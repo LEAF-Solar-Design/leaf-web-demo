@@ -142,6 +142,7 @@ function WorkspacePanel({ onClose, ...props }) {
     panel.current.focus()
     return () => trigger?.focus()
   }, [])
+  const toolCount = model.integrations.reduce((sum, row) => sum + row.tool_count, 0)
   const pending = model.integrations.some(row => row.auth_type === 'oauth2' && row.state === 'pending')
   useEffect(() => {
     if (!pending) return
@@ -163,6 +164,10 @@ function WorkspacePanel({ onClose, ...props }) {
           onClick={() => { model.clearError(); setNotice(''); setAdding(true) }}>Add integration</button>}
         <button disabled={model.loading} onClick={model.refresh}>{model.loading ? 'Refreshing...' : 'Refresh'}</button>
       </div>
+      {model.loaded && model.integrations.length > 0 && <p role="status">
+        {model.integrations.filter(row => row.state === 'connected').length} of {model.integrations.length} connected
+        {' · '}{toolCount} {toolCount === 1 ? 'tool' : 'tools'} listed
+      </p>}
       {model.loaded && !model.integrations.length && <p>No integrations yet. Connect your module database or CAD server for plugins to use.</p>}
       {notice && <p role="status">{notice}</p>}
       {model.integrations.map(row => <article key={row.id}>
@@ -173,7 +178,17 @@ function WorkspacePanel({ onClose, ...props }) {
           try { await navigator.clipboard.writeText(row.slug); setNotice('Slug copied.') }
           catch { setNotice('Select the slug to copy it.') }
         }}>Copy <code>{row.slug}</code></button>
-        <div>{row.host} {row.last4 && '****' + row.last4} · {row.tool_count} tools</div>
+        <div>{row.host} {row.last4 && '****' + row.last4}</div>
+        <div>{row.last_used_at
+          ? <>Last used <time dateTime={row.last_used_at}>{new Date(row.last_used_at).toLocaleString()}</time></>
+          : 'No recorded use'}</div>
+        {row.tool_count ? <details>
+          <summary>{row.tool_count} {row.tool_count === 1 ? 'tool' : 'tools'} · {row.label}</summary>
+          <ul>{row.tools.map(tool => <li key={tool.tool_id}>
+            <code>{tool.tool_id}</code> · {tool.effect === 'external_write' ? 'External write' : tool.effect === 'external_read' ? 'External read' : 'Read'}
+            {tool.description && <p>{tool.description}</p>}
+          </li>)}</ul>
+        </details> : <p>No tools listed</p>}
         {model.owner && <fieldset disabled={!!model.busyIds[row.id]}>
           <label><input type="checkbox" checked={row.require_approval_for_reads}
             onChange={e => model.toggleApprovalForReads(row.id, e.target.checked)} /> Require approval for reads</label>

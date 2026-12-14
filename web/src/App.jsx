@@ -188,6 +188,7 @@ import {
   dismissRunIntent, drawingVersionForRun, mintCorrelationId, prepareCatalogRunParams, stageRunIntent,
 } from './runIntent.js'
 import useExit from './useExit.js'
+import WorkspaceUsage from './components/WorkspaceUsage.jsx'
 import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
 import {
@@ -1662,7 +1663,7 @@ export default function App() {
   // Honest identity: tenant id and tier are DISTINCT. tenant defaults to "demo"
   // off-auth; tier is only known when the session echo carries it (auth live).
   const tenantLabel = tenant || 'demo'
-  const tierDisplay = tier || 'not available'
+  const tierDisplay = entitlements?.tier || tier || 'not available'
   // Entitlement tier prefers the policy read (authoritative) over the session echo.
   const entTier = entitlements?.tier || tier || 'demo'
   const gateTier = entTier
@@ -4277,6 +4278,7 @@ export default function App() {
   const openSessionDetails = useCallback(() => {
     setDrawer({ urlKey: 'details', title: 'Session details' })
   }, [])
+  const accountPanelsLocked = notYetAvailable('profile.account-panels', demoEnv) !== null
   const sessionDetails = useMemo(() => {
     if (drawer?.urlKey !== 'details') return drawer
     const rows = [
@@ -4285,14 +4287,11 @@ export default function App() {
       `Plan: ${tierDisplay}`,
       mock ? 'Demo (sample data)' : healthError ? 'Service unreachable' : health ? 'Service connected' : 'Checking service...',
     ]
-    if (!mock && usage) {
-      rows.push(`Usage: $${Number(usage.today?.usd_est || 0).toFixed(3)} today · ${usage.today?.runs || 0} run${(usage.today?.runs || 0) === 1 ? '' : 's'}`)
-      if (usage.cap?.enabled && typeof usage.cap?.remaining === 'number') {
-        rows.push(`Budget: $${Number(usage.cap.remaining).toFixed(2)} left`)
-      }
-    }
     return {
       title: 'Session details',
+      account: !mock && !knownGuest && signedIn && !accountPanelsLocked
+        ? <WorkspaceUsage usage={usage} checkedAt={usageAt} loading={usageLoading} refresh={loadUsage} />
+        : null,
       // S24: the one DT2 drawer the URL may name (`drawer=details`).
       urlKey: 'details',
       rows,
@@ -4319,7 +4318,7 @@ export default function App() {
           onClick: () => Promise.all([knownGuest ? null : loadUsage(), loadHealth()]) },
       foot: 'Your account and usage.',
     }
-  }, [drawer, org, tenantLabel, tierDisplay, mock, usage, loadUsage, loadHealth, sessionActions, health, healthError, healthLoading, usageLoading, checkout.readFailed, checkout.failure, lock.unknown, heldByUs, otherHeldCheckout, knownGuest, signedIn])
+  }, [drawer, org, tenantLabel, tierDisplay, accountPanelsLocked, mock, usage, usageAt, loadUsage, loadHealth, sessionActions, health, healthError, healthLoading, usageLoading, checkout.readFailed, checkout.failure, lock.unknown, heldByUs, otherHeldCheckout, knownGuest, signedIn])
 
   // Esc while a live run is in flight: detach this session from the job (the
   // rail keeps tracking it; the close beacon flags it reap-able server-side).
@@ -4481,7 +4480,6 @@ export default function App() {
   // Take-3 film cleanup: which account chips the CAD drawing header keeps (see headerChromeFor).
   // The authoring demo profile takes the account panels (Claude accounts, Costs,
   // session Details) and Add-ons away; both null outside the profile.
-  const accountPanelsLocked = notYetAvailable('profile.account-panels', demoEnv) !== null
   const addonsLocked = notYetAvailable('profile.addons', demoEnv) !== null
   const headerChrome = headerChromeFor({ studioGround, surface: activeSurface, grant, signedOut, grantLoading, grantErr, profileLocked: accountPanelsLocked })
   // The authoring demo profile's first screen (studioAvailability.js
@@ -5966,7 +5964,7 @@ export default function App() {
                 {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
               </button>
             )}
-            {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · build ${__BUILD_HASH__}`}>Details</button>}
+            {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · plan and usage · build ${__BUILD_HASH__}`}>Details</button>}
             {devControls && (
               <label className="switch">
                 <input
@@ -7440,8 +7438,10 @@ export default function App() {
         <ServiceStatus mock={mock} health={health} healthError={healthError} authRequired={authRequired} />
         {/* One census per surface: under the studio the footer counts the same surface-scoped families the rail shows. */}
         <span className="dim">Tools: {studioGround ? railFamilies.reduce((n, f) => n + f.capabilities.length, 0) : capCount} available · Plan: {planLabel(gateTier) || gateTier}</span>
-        {!mock && usage && (
-          <span className="dim">${Number(usage.today?.usd_est || 0).toFixed(3)} today</span>
+        {!mock && !knownGuest && signedIn && !accountPanelsLocked && (
+          <button type="button" className="chip-act" onClick={openSessionDetails} aria-haspopup="dialog">
+            Usage{Number.isSafeInteger(usage?.today?.runs) && ` · ${usage.today.runs} ${usage.today.runs === 1 ? 'run' : 'runs'} today`}
+          </button>
         )}
         {mock && !tourOn && tourAvailable.current && studioShell && (
           <button
