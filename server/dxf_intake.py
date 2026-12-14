@@ -28,6 +28,7 @@ extracts through APS.
 from __future__ import annotations
 
 from decimal import Decimal, DecimalException
+import bisect
 import json
 import math
 import re
@@ -36,6 +37,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BINARY_SENTINEL = b"AutoCAD Binary DXF"
 MAX_POINTS_PER_ENTITY = 10_000
+MAX_SPLINE_DEGREE = 10  # AutoCAD's maximum SPLINE degree; larger is hostile input (O(degree^2) per sample)
+MAX_SPLINE_KNOTS = MAX_POINTS_PER_ENTITY + MAX_SPLINE_DEGREE + 1
 # Bounds on model-space 3DFACE rows kept in `faces3d`: a row cap and an estimated
 # compact-JSON byte cap. Faces past either are counted in `faces3d_truncated`, not stored.
 MAX_FACES3D = 60_000
@@ -1717,6 +1720,11 @@ def _ellipse_measurement_path(record):
     return path
 
 
+def _spline_within_bounds(degree: int, n_ctrl: int, n_knots: int) -> bool:
+    return (1 <= degree <= MAX_SPLINE_DEGREE and n_ctrl <= MAX_POINTS_PER_ENTITY
+            and n_knots <= MAX_SPLINE_KNOTS)
+
+
 def _spline_measurement_path(record):
     groups = dict(record)
     path = {"kind": "SPLINE", "layer": groups.get(8) or "0", "handle": groups.get(5)}
@@ -1751,7 +1759,8 @@ def _spline_measurement_path(record):
                 and int(groups.get(73, 0)) == 0 and int(groups.get(72, 0)) == 0):
             path["spline_error"] = "Fit-point-only SPLINE length is unsupported without a control net."
             return path
-        if (len(points) <= degree or degree < 1 or int(groups.get(73, -1)) != len(points)
+        if (not _spline_within_bounds(degree, len(points), len(knots))
+                or len(points) <= degree or int(groups.get(73, -1)) != len(points)
                 or any(len(p) < 2 or not all(math.isfinite(x) for x in p) for p in points)):
             raise ValueError("Invalid spline degree or control points.")
         if (len(knots) != len(points) + degree + 1 or int(groups.get(72, -1)) != len(knots)
@@ -1968,6 +1977,8 @@ def _tessellate_spline(record, max_segments=24):
                 y = float(value)
                 if math.isfinite(cur[0]) and math.isfinite(y):
                     raw.append([round(cur[0], 3), round(y, 3)])
+                    if len(raw) > MAX_POINTS_PER_ENTITY:
+                        return None
             except ValueError:
                 pass
             cur = None
@@ -2966,13 +2977,7 @@ def _tessellate_model_ellipse(record: List[Tuple[int, str]], segments: int = 32)
 def _de_boor(degree: int, knots: List[float], ctrl: List[Tuple[float, float, float]], u: float) -> Tuple[float, float, float]:
     n_ctrl = len(ctrl)
     # Find knot span k such that knots[k] <= u < knots[k+1]
-    k = degree
-    for idx in range(degree, n_ctrl):
-        if knots[idx] <= u < knots[idx + 1]:
-            k = idx
-            break
-    else:
-        k = n_ctrl - 1
+    k = min(max(bisect.bisect_right(knots, u) - 1, degree), n_ctrl - 1)
     d = [ctrl[j + k - degree] for j in range(degree + 1)]
     for r in range(1, degree + 1):
         for j in range(degree, r - 1, -1):
@@ -3006,7 +3011,7 @@ def _tessellate_model_spline(record: List[Tuple[int, str]], samples: int = 32) -
         elif code == 70:
             flags = _int(value)
         elif code == 71:
-            degree = max(1, _int(value))
+            degree = _int(value)
         elif code == 40:
             kv = _float(value)
             if math.isfinite(kv):
@@ -3032,8 +3037,13 @@ def _tessellate_model_spline(record: List[Tuple[int, str]], samples: int = 32) -
     if fx is not None and fy is not None:
         fit.append((fx, fy, fz or 0.0))
 
+    if (len(ctrl) > MAX_POINTS_PER_ENTITY or len(fit) > MAX_POINTS_PER_ENTITY
+            or len(knots) > MAX_SPLINE_KNOTS):
+        return None
     raw_pts: List[Tuple[float, float, float]] = []
-    if len(ctrl) >= degree + 1 and len(knots) == len(ctrl) + degree + 1:
+    if (_spline_within_bounds(degree, len(ctrl), len(knots))
+            and len(ctrl) >= degree + 1 and len(knots) == len(ctrl) + degree + 1
+            and all(a <= b for a, b in zip(knots, knots[1:]))):
         u_min = knots[degree]
         u_max = knots[len(ctrl)]
         if u_max > u_min:
