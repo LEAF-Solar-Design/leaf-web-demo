@@ -22,6 +22,7 @@ import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes
 import { revitProposal, revitHeightRevision } from "../../../agent/revitRecipes.js";
 import { ductProposal, ductUpgradeProposal } from "../../../agent/ductConstruction.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
+import { constructionGuide, withConstructionPieces } from "../../../agent/constructionPieces.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
 
@@ -537,7 +538,11 @@ export async function runBranchTargetSession(
     // Keep the common prefix cacheable. Only append static, target-specific guidance.
     const guide = !options.responses && !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
       ? compatibleBranchGuide(input.description) : "";
-    const systemPrompt = archicad ? archicadTargetPrompt() + archicadGuide(input.description) : revit ? revitTargetPrompt() : input.systemPrompt + guide;
+    const target = input.target ?? "branch";
+    const offerPieces = !input.revision && leafPiecesEnabled();
+    const library = offerPieces ? constructionGuide(target, input.description) : "";
+    const systemPrompt = (archicad ? archicadTargetPrompt() + archicadGuide(input.description)
+      : revit ? revitTargetPrompt() : input.systemPrompt + guide) + library;
     // Keep the SDK's heavy declaration graph out of the harness build.
     const sdk = options.responses ?? (options.sdkImport ? await options.sdkImport()
       : await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as BranchAuthorSdk);
@@ -589,7 +594,8 @@ export async function runBranchTargetSession(
         try {
           if (submitted) return reply("V16: only one successful package submission is allowed", true);
           if (sessionClosed) return reply("V16: submission is closed", true);
-          const result = await input.submitBranchToolProposal(proposal);
+          const result = await input.submitBranchToolProposal(
+            offerPieces ? withConstructionPieces(proposal, target) : proposal);
           if (sessionClosed) return reply("V16: submission is closed", true);
           submitted = true;
           graceTimer = setTimeout(finishGrace, options.acceptedGraceMs ?? BRANCH_ACCEPTED_GRACE_MS);
