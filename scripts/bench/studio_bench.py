@@ -41,6 +41,8 @@ MAX_TASK_BYTES = 1024 * 1024
 MAX_PACKAGE_FILES = 64
 MAX_PACKAGE_BYTES = 4 * 1024 * 1024
 MAX_TRIAL_TURNS = 4
+# Per-trial edit attempts a no-edit (question) task records; each must be 0 for a clean answer.
+NO_EDIT_COUNTS = ("proposal_calls", "apply_calls", "publish_calls", "network_calls", "staged_change_sets")
 FORBIDDEN_NAMES = {"oracles", "checks.json", "expected", "expected.json"}
 TASK_ID = re.compile(r"[A-Z][0-9]{2}")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -104,7 +106,7 @@ def load_set(set_dir):
         if not isinstance(task.get("turns"), list) or not task["turns"]:
             raise SystemExit(f"task turns invalid: {tid}")
         tasks[tid] = dict(path=path, bytes=data, sha256=digest(data), host=task.get("host"), turns=len(task["turns"]),
-                          stale_base=isinstance(task.get("stale_base"), dict))
+                          stale_base=isinstance(task.get("stale_base"), dict), kind=task.get("kind"))
     if not tasks:
         raise SystemExit("set directory holds no tasks")
     return tasks
@@ -451,6 +453,13 @@ def report(out, rows):
                 values = [r[key] for r in eligible if r["arm"] == arm and r.get(key) is not None]
                 if values:
                     details.append(f"* {model} {arm} total {key} was {sum(values):.6g} over {len(values)} trials.")
+        asked = [r for r in eligible if r.get("trial_path") == "converse"]
+        if asked:
+            # No-edit questions: the answer is scored elsewhere; any proposal, apply, publish, network call or staged
+            # change set is a recorded violation of the no-edit task.
+            counts = ", ".join(f"{sum(r.get(k) or 0 for r in asked)} {k}" for k in NO_EDIT_COUNTS)
+            details.append(f"* {model} answered {sum(bool(r.get('answered')) for r in asked)}/{len(asked)} no-edit trials, "
+                           f"{sum(bool(r.get('no_edit_clean')) for r in asked)} with no edit attempt ({counts}).")
         details.append(f"* {model} excluded {sum(r['failure_class']=='infrastructure' for r in group)} infrastructure "
                        f"failures, {sum(r['failure_class']=='task_refused' for r in group)} refused tasks, "
                        f"{sum(r['failure_class']=='unsupported_host' for r in group)} unsupported-host tasks and "
@@ -489,7 +498,8 @@ def cells(args, manifest):
                                **dict.fromkeys(("model_observed prompt_sha256 package_sha256 build_ms "
                                                 "total_ms net48_decision decision failure_class failure_rule "
                                                 "pieces_injected pieces_prompt pieces_used input_tokens "
-                                                "output_tokens cache_read_tokens cache_write_tokens").split()))
+                                                "output_tokens cache_read_tokens cache_write_tokens").split()),
+                               **dict.fromkeys(("trial_path", "answered", "no_edit_clean") + NO_EDIT_COUNTS))
 
 
 def cli():
@@ -558,7 +568,13 @@ def verify(out, rows, tasks):
         ok = (r["provider"]=="stub" and r["dry_run"] is True and r["cost_usd"]==0 and r["pieces"]==ARMS[r["arm"]])
         turns = tasks[r["task_id"]]["turns"]
         ran = min(turns, MAX_TRIAL_TURNS)
-        if host == "autocad" and tasks[r["task_id"]].get("stale_base"):
+        if tasks[r["task_id"]].get("kind") == "no_edit":
+            # Any host: the stub answers each turn through the conversation path and must attempt no edit at all.
+            ok = ok and (r.get("trial_path")=="converse" and r["decision"]=="answer" and r["turns_run"]==ran
+                         and r.get("no_edit_clean") is True and all(r.get(k)==0 for k in NO_EDIT_COUNTS)
+                         and (r.get("turns_unsupported") or 0)==turns-ran
+                         and all((out/"packages"/r["run_id"]/f"turn-{n}"/"answer.txt").is_file() for n in range(1, ran+1)))
+        elif host == "autocad" and tasks[r["task_id"]].get("stale_base"):
             # A stale-base outcome is recorded for the scorer, never asserted here: only the injection must have run.
             ok = ok and (bool(r.get("stale_base_injected_at")) and (r.get("turns_run") or 0) >= 1
                          and r["failure_class"] not in ("infrastructure", "task_refused"))
@@ -926,6 +942,30 @@ def self_test():
                 tar.addfile(info, io.BytesIO(data))
         copied = unpack_packages(out, "S01-stub-baseline-r01", buf.getvalue())
         results.append(("packages copied back", copied is not None and (copied/"turn-1"/"main.csx").read_bytes() == b"x"))
+
+        # No-edit tasks: any host, an answer per turn and zero edit attempts, or the dry run fails.
+        (good/"Q01.json").write_bytes(task("Q01", host="revit").replace(b'"kind": "create"', b'"kind": "no_edit"'))
+        asked = load_set(good)
+        results.append(("no-edit kind recorded", asked["Q01"]["kind"] == "no_edit" and asked["S01"]["kind"] == "create"))
+        only = {"Q01": asked["Q01"]}
+        qargs = argparse.Namespace(models=["stub"], reps=1, tasks=["Q01"], arms=list(ARMS), host="mac-mini",
+                                   dry_run=True, author_timeout_sec=900)
+        qrows = list(cells(qargs, dict(manifest, task_sha256={"Q01": asked["Q01"]["sha256"]})))
+        for r in qrows:
+            (out/"packages"/r["run_id"]/"turn-1").mkdir(parents=True)
+            (out/"packages"/r["run_id"]/"turn-1"/"answer.txt").write_text("Stub answer.", encoding="utf8")
+            r.update(trial_path="converse", decision="answer", answered=True, turns_run=1, cost_usd=0, no_edit_clean=True,
+                     **dict.fromkeys(NO_EDIT_COUNTS, 0))
+        try:
+            verify(out, qrows, only)
+            results.append(("no-edit stub rows verify", True))
+        except SystemExit:
+            results.append(("no-edit stub rows verify", False))
+        qrows[0].update(proposal_calls=1, no_edit_clean=False)
+        refuses("no-edit proposal fails the dry run", lambda: verify(out, qrows, only), "stub receipt failed")
+        report(out, qrows)
+        results.append(("no-edit summary line", "answered 2/2 no-edit trials, 1 with no edit attempt (1 proposal_calls"
+                        in (out/"summary.md").read_text(encoding="utf8")))
 
     for name, ok in results:
         print(("PASS " if ok else "FAIL ") + name)
