@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { constructionProposal, GLASS_REQUEST, SLEEVE_REQUEST } from "../src/agent/archicadConstruction.ts";
+import { constructionProposal, CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST } from "../src/agent/archicadConstruction.ts";
 
 const guid = i => "aa123456-7890-4000-8000-" + String(i).padStart(12, "0");
 const row = (i, type, fields) => ({ elementId: { guid: guid(i) }, type, details: {}, ...fields });
@@ -46,7 +46,7 @@ function execute(request, selection, args = {}, others = [], ok = true) {
 }
 
 test("only the complete requests use these packages", () => {
-  for (const prompt of [GLASS_REQUEST, SLEEVE_REQUEST]) {
+  for (const prompt of [CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST]) {
     const first = constructionProposal(prompt);
     const named = constructionProposal(prompt, "project-check");
     assert.equal(named.name, "project-check");
@@ -56,6 +56,29 @@ test("only the complete requests use these packages", () => {
   }
   assert.deepEqual(constructionProposal(GLASS_REQUEST).capabilities, ["drawing.read"]);
   assert.equal(constructionProposal(SLEEVE_REQUEST).params.properties.draw_on_review_copy.default, false);
+});
+
+
+test("selection clashes exclude touches, reconcile skips and never edit or return marks", () => {
+  const rows = [opening(1, 0), pipe(2, 0), pipe(3, 0.1), row(4, "Wall", {}),
+    row(5, "Wall", { bounds3D: { ...bounds(0), zMin: 1, zMax: 2 } })];
+  const doc = execute(CLASH_REQUEST, rows, {}, [pipe(7, 0)]);
+  assert.equal(doc.non_read_calls, 0);
+  assert.equal(doc.returned.total, 1);
+  assert.equal(doc.returned.skipped, 1);
+  assert.equal(doc.returned.inspected, 4);
+  assert.deepEqual(doc.returned.pairs, [{ first_id: guid(1), second_id: guid(2) }]);
+  assert.equal(JSON.stringify(doc.returned).includes("S-1"), false);
+});
+
+test("dense selection pages stay distinct and stable across batches", () => {
+  const rows = Array.from({ length: 101 }, (_,i) => pipe(i+1, 0));
+  const first = execute(CLASH_REQUEST, rows).returned;
+  const next = execute(CLASH_REQUEST, rows.reverse(), { offset: 100 }).returned;
+  assert.equal(first.total, 5050);
+  assert.equal(next.total, 5050);
+  assert.equal(first.more, true);
+  assert.equal(new Set([...first.pairs,...next.pairs].map(p => JSON.stringify(p))).size, 200);
 });
 
 test("panel groups span batches, preserve IDs across revisions and exclude unselected controls", () => {

@@ -1155,6 +1155,27 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("builds a read-only Archicad clash package only for the standalone request", async () => {
+    const description = "Check selected elements for possible clashes using 3D bounding boxes.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "clash-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual(["drawing.read"]);
+    const source = pkg.files["main.csx"];
+    expect(source).toContain("Ctx.Ac.GetSelectionDetails(batch)");
+    expect(source).not.toMatch(/Ctx[.]Ac[.](Delete|Move|Create)/);
+    for (const other of ["Do not " + description, description + " Remove duplicates."]) {
+      expect(selectionProposal(other)).toBeUndefined();
+      expect(preserveSelectionRequest(args, { ...turn, selectionRequest: other })).toBe(args);
+    }
+  });
+
   it("builds a read-only schedule with reconciled totals and no raw properties", async () => {
     const description = "Create a quantity schedule of selected elements by type.";
     const submit = vi.fn();
