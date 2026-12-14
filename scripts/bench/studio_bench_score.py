@@ -394,6 +394,49 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+def try_writer_lock(stream):
+    """Take the runner's writer lock (byte 0, exactly as studio_bench.writer takes it) without blocking. False when
+    another handle holds it."""
+    stream.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def release_writer_lock(stream):
+    stream.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def writer_running(lock):
+    """True while a runner holds .writer.lock. The runner never deletes the file, so its existence proves nothing:
+    take the same OS lock non-blocking and release it at once. Never creates, writes or deletes the file. An
+    unreadable lock file fails closed (treated as held)."""
+    try:
+        stream = open(lock, "rb")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    with stream:
+        if not try_writer_lock(stream):
+            return True
+        release_writer_lock(stream)
+        return False
+
+
 def run(a):
     if not (a.run_dir and a.set_dir and a.subset and a.receipt and a.out):
         raise Fail(2, "need --run-dir --set-dir --subset --receipt --out")
@@ -409,8 +452,8 @@ def run(a):
     if not (run_dir / "runs.jsonl").is_file():
         raise Fail(2, "runs.jsonl missing")
     lock = run_dir / ".writer.lock"
-    if lock.exists():
-        raise Fail(4, "trial still running (.writer.lock present)")
+    if writer_running(lock):
+        raise Fail(4, "trial still running (.writer.lock held)")
     index = load_sets(a.set_dir, a.subset, a.receipt)
     rows = []
     with open(run_dir / "runs.jsonl", encoding="utf8") as stream:
@@ -428,7 +471,7 @@ def run(a):
     out.mkdir(parents=True, exist_ok=True)
     scores = []
     for row in rows:
-        if lock.exists():
+        if writer_running(lock):
             raise Fail(4, "trial started while scoring")
         ran = row.get("turns_run") if isinstance(row.get("turns_run"), int) else 0
         if ran < 1:
@@ -573,15 +616,21 @@ def _self_test_in(selftest_root, check, args, results):
             stream.write(b"tamper")
         check("tampered zip exits 3", main(args(base, set_dir, receipt, run_dir, out2)) == 3
               and not (out2/"scores.jsonl").exists())
-        # A present writer lock exits 4.
+        # A writer lock HELD by another handle exits 4; the same file, existing but free, scores and is never deleted.
         base3 = base/"b3"
         base3.mkdir()
         set3, receipt3, _ = _build_set(base3)
-        (run_dir/".writer.lock").write_text("1", encoding="utf8")
-        out3 = base/"out-locked"
-        check("writer lock exits 4", main(args(base3, set3, receipt3, run_dir, out3)) == 4
-              and not (out3/"scores.jsonl").exists())
-        (run_dir/".writer.lock").unlink()
+        lock = run_dir/".writer.lock"
+        out3, out3b = base/"out-locked", base/"out-unlocked"
+        with open(lock, "a+b") as held:
+            taken = try_writer_lock(held)
+            check("held writer lock exits 4", taken and main(args(base3, set3, receipt3, run_dir, out3)) == 4
+                  and not (out3/"scores.jsonl").exists())
+            if taken:
+                release_writer_lock(held)
+        check("free writer lock file scores and stays", main(args(base3, set3, receipt3, run_dir, out3b)) == 0
+              and (out3b/"scores.jsonl").is_file() and lock.is_file())
+        lock.unlink()
         # A zip member named ../evil is refused.
         base4 = base/"b4"
         base4.mkdir()

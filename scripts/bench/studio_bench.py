@@ -188,11 +188,40 @@ def meter_prices(source=None):
     return prices
 
 
+def meter_family(model, table):
+    """The MODEL_USD_PER_MTOK row stepUnits picks for a model id: haiku, else sonnet, else opus."""
+    return table["haiku"] if "haiku" in model else table["sonnet"] if "sonnet" in model else table["opus"]
+
+
+LEDGER_FIELDS = dict(input="input_tokens", output="output_tokens", cache_write="cache_write_tokens",
+                     cache_read="cache_read_tokens")
+
+
+def list_cost(r, model, meter=None):
+    """Tokens at the REQUESTED model's Anthropic list rate exactly as the vendored stepUnits prices them (cache writes
+    1.25x input, cache reads 0.1x input), in integer 1e-8 USD units, then USD. None when any count is missing or
+    invalid. Same operations as studioBenchTrial.ts priceLedger, so the two agree bit for bit."""
+    if not all(type(r.get(f)) in (int, float) and math.isfinite(r[f]) and r[f] >= 0 for f in LEDGER_FIELDS.values()):
+        return None
+    family = meter_family(model, meter or meter_prices())
+    units = 0
+    for kind, (side, weight) in METER_WEIGHTS.items():
+        units += math.ceil(r[LEDGER_FIELDS[kind]]) * (family[side] * weight)
+    return units / 1e8
+
+
+def ledger_cost(r, prices, model, meter=None):
+    """The OpenRouter ledger figure: (floor, list, max(floor, list)), or None when a token count is missing. The SDK's
+    total_cost_usd never enters it: the Claude CLI does not know `anthropic/claude-*-5.5` and prices it at Opus list."""
+    floor, listed = priced_cost(r, prices), list_cost(r, model, meter)
+    return None if floor is None or listed is None else (floor, listed, max(floor, listed))
+
+
 def meter_ratio(model, prices, meter=None):
     """R = max(1, max over kinds of floor price / meter price), the model family picked as stepUnits does. Same
     operations as studioBenchTrial.ts meterRatio, so the trial's check agrees bit for bit."""
     table = meter or meter_prices()
-    family = table["haiku"] if "haiku" in model else table["sonnet"] if "sonnet" in model else table["opus"]
+    family = meter_family(model, table)
     units = {kind: family[side] * weight for kind, (side, weight) in METER_WEIGHTS.items()}
     return max(1, *(prices[kind] * 1e8 / units[kind] for kind in ("input", "output", "cache_write", "cache_read")))
 
@@ -477,12 +506,21 @@ def readback(output,row,key):
         if type(result.get("cost_usd")) not in (int,float) or not math.isfinite(result["cost_usd"]) or result["cost_usd"]<0:
             result.update(cost_usd=None,usage_incomplete=True)
         if row["provider"] == "openrouter":
-            # Never under-count: the trial's cost is at least its tokens at the run-start prices.
-            priced = priced_cost(result, row["prices"])
+            # Ledger = max(floor at the run-start prices, tokens at the requested model's list rate). The SDK figure is
+            # Opus-priced for these ids, so it is recorded as sdk_cost_usd and never charged. An incomplete row keeps
+            # the largest figure it has (never under-counts) and stops paid cells.
+            sdk = result.get("sdk_cost_usd")
+            result["sdk_cost_usd"] = sdk if type(sdk) in (int, float) and math.isfinite(sdk) and sdk >= 0 else None
+            priced = ledger_cost(result, row["prices"], row["model_requested"])
             if priced is None:
                 result["usage_incomplete"] = True
             else:
-                result.update(token_cost_usd=priced, cost_usd=max(priced, result["cost_usd"] or 0))
+                result.update(floor_cost_usd=priced[0], list_cost_usd=priced[1])
+            if priced is not None and result.get("usage_incomplete") is False:
+                result["cost_usd"] = priced[2]
+            else:
+                figures = [v for v in (result["cost_usd"], *(priced or ())) if v is not None]
+                result["cost_usd"] = max(figures) if figures else None
             result.update(credential_source="aws:"+OPENROUTER_SECRET_ID,
                           credential_fingerprint="sha256:"+digest(key.encode())[:12])
         else:
@@ -1085,7 +1123,7 @@ def preflight_on_mini(payload, key):
 def preflight_openrouter(run=None, key_source=None, fetch=None):
     """--preflight-openrouter: one minimal turn per allowlisted model through the trial's Claude Agent SDK path (bearer
     auth to OPENROUTER_ENDPOINT, no tools, a one-word answer), run on the mini. Checks the reported model id equals the
-    requested id, all four usage fields are present and cost = max(SDK, floor). Prints one ok/fail line per model
+    requested id, all four usage fields are present and cost = max(floor, list) (ledger_cost). Prints one ok/fail line per model
     (model, cost_usd, usage fields present) and the total, which must stay under PREFLIGHT_CEILING_USD. Never the key."""
     try:
         listing = (fetch or fetch_openrouter_models)()
@@ -1115,9 +1153,8 @@ def preflight_openrouter(run=None, key_source=None, fetch=None):
         r = seen.get(model, {})
         usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
         present = [k for k in PREFLIGHT_FIELDS if type(usage.get(k)) in (int, float) and math.isfinite(usage[k]) and usage[k] >= 0]
-        floor, sdk, reported = priced_cost(usage, prices[model]), r.get("sdk_cost_usd"), r.get("cost_usd")
-        cost = (max(floor, sdk) if floor is not None and type(sdk) in (int, float) and math.isfinite(sdk) and sdk >= 0
-                else None)
+        priced, reported = ledger_cost(usage, prices[model], model), r.get("cost_usd")
+        cost = None if priced is None else priced[2]
         ok = (r.get("ok") is True and r.get("model_observed") == model and len(present) == 4 and cost is not None
               and type(reported) in (int, float) and abs(reported - cost) <= 1e-9)
         total += cost if cost is not None else PREFLIGHT_CEILING_USD
@@ -1269,14 +1306,16 @@ def self_test():
                                dry_run=False, author_timeout_sec=900)
     orow = dict(next(cells(oargs, dict(manifest, models={"openrouter": OPENROUTER_MODELS[0]}))), budget=50.0, prices=prices)
     captured = dict(argv=[], stdin=[])
-    reply = dict(cost=0.001, leak=False, cache_read=10000)
+    reply = dict(cost=0.001, leak=False, cache_read=10000, row=orow, tokens=dict(input_tokens=1000, output_tokens=100,
+                                                                              cache_write_tokens=0))
 
     def fake_run(argv, input=None, **kwargs):
         captured["argv"].append(list(argv))
         captured["stdin"].append(input)
-        echo = dict(orow, failure_class=None, decision="accept", input_tokens=1000, output_tokens=100,
-                    cache_read_tokens=reply["cache_read"], cache_write_tokens=0, cost_usd=reply["cost"], usage_incomplete=False,
-                    model_observed=orow["model_requested"], provider_error=key if reply["leak"] else None)
+        echo = dict(reply["row"], failure_class=None, decision="accept", **reply["tokens"],
+                    cache_read_tokens=reply["cache_read"], cost_usd=reply["cost"], sdk_cost_usd=reply["cost"],
+                    usage_incomplete=False, model_observed=reply["row"]["model_requested"],
+                    provider_error=key if reply["leak"] else None)
         return subprocess.CompletedProcess(argv, 0, json.dumps(echo).encode(), None)
     real_run, real_key = subprocess.run, globals()["resolve_openrouter_key"]
     subprocess.run, globals()["resolve_openrouter_key"] = fake_run, lambda: key
@@ -1292,15 +1331,29 @@ def self_test():
             print(json.dumps(low), json.dumps(high), json.dumps(leaked))
             reply.update(leak=False, cost=0.001, cache_read=None)
             nocache = execute(folder, dict(orow), 600)
+            # First paid pilot (S01, haiku, main 8099f5e): the SDK priced the turn at Opus list rates.
+            hprices = openrouter_prices(OPENROUTER_MODELS[1], lambda: json.dumps({"data": [{"id": OPENROUTER_MODELS[1],
+                "pricing": {"prompt": "0.0000001", "completion": "0.0000005"}}]}).encode())
+            hrow = dict(orow, model_requested=OPENROUTER_MODELS[1], prices=hprices)
+            reply.update(row=hrow, cost=0.84002, cache_read=0,
+                         tokens=dict(input_tokens=0, output_tokens=28783, cache_write_tokens=19268))
+            pilot = execute(folder, dict(hrow), 600)
     finally:
         subprocess.run, globals()["resolve_openrouter_key"] = real_run, real_key
-    results.append(("openrouter cost takes the token floor over a lower SDK figure",
-                    low.get("cost_usd") == priced and low.get("token_cost_usd") == priced and low.get("usage_incomplete") is False))
-    results.append(("openrouter cost keeps a higher SDK figure", high.get("cost_usd") == 0.5))
+    results.append(("openrouter ledger takes the token floor; the SDK figure is recorded apart",
+                    low.get("cost_usd") == priced and low.get("floor_cost_usd") == priced and low.get("sdk_cost_usd") == 0.001
+                    and low.get("usage_incomplete") is False))
+    results.append(("openrouter ledger never charges a higher SDK figure", high.get("cost_usd") == priced
+                    and high.get("sdk_cost_usd") == 0.5))
+    pilot_floor = 28783 * 5e-7 + 19268 * 1e-7
+    results.append(("openrouter Opus-priced SDK row is charged max(floor, requested model list)",
+                    pilot.get("list_cost_usd") == 16_800_000 / 1e8 == 0.168 and pilot.get("floor_cost_usd") == pilot_floor
+                    and pilot.get("cost_usd") == max(pilot_floor, 0.168) == 0.168 and pilot.get("sdk_cost_usd") == 0.84002
+                    and pilot.get("usage_incomplete") is False and not paid_stop([dict(pilot, failure_class=None)])))
     results.append(("a key echoed by the trial is refused", leaked.get("failure_class") == "infrastructure"))
     scripts = [base64.b64decode(re.search(r"echo (\S+) \| base64 -D", argv[-1]).group(1)).decode() for argv in captured["argv"]]
     results.append(("openrouter missing cache count stops paid cells", nocache.get("usage_incomplete") is True
-                    and "token_cost_usd" not in nocache and paid_stop([dict(nocache, failure_class=None)])
+                    and "floor_cost_usd" not in nocache and nocache.get("cost_usd") == 0.001 and paid_stop([dict(nocache, failure_class=None)])
                     and not paid_stop([dict(low, failure_class=None)])))
     captured["argv"], captured["stdin"] = captured["argv"][:3], captured["stdin"][:3]
     results.append(("openrouter key on stdin only, never argv or log", len(captured["argv"]) == 3
@@ -1381,13 +1434,13 @@ def self_test():
     refuses("meter prices fail closed", lambda: meter_prices("export const MODEL_USD_PER_MTOK = Object.freeze({});"),
             "meter_prices_unavailable")
 
-    # The SDK preflight: both models ok, cost = max(SDK, floor); a missing usage field or a wrong model fails.
+    # The SDK preflight: both models ok, cost = max(floor, list); a missing usage field or a wrong model fails.
     def preflight_line(model, **over):
         usage = dict(input_tokens=20, output_tokens=2, cache_read_tokens=0, cache_write_tokens=0)
         usage.update(over.pop("usage", {}))
-        priced = priced_cost(usage, openrouter_prices(model, lambda: listing))
-        row = dict(ok=True, model=model, model_observed=model, usage=usage, sdk_cost_usd=0.0,
-                   cost_usd=None if priced is None else max(priced, 0.0))
+        priced = ledger_cost(usage, openrouter_prices(model, lambda: listing), model)
+        row = dict(ok=True, model=model, model_observed=model, usage=usage, sdk_cost_usd=1.0,
+                   cost_usd=None if priced is None else priced[2])
         row.update(over)
         return "PREFLIGHT " + json.dumps(row)
 

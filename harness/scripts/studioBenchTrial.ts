@@ -332,22 +332,35 @@ function pricesOk(prices: unknown) {
 }
 
 /**
- * OpenRouter cost never under-counts: the turn's cost is max(SDK figure, tokens x the run-start prices), cache reads
- * at the input price. A missing token count (cache counts included, never read as 0) leaves the turn
- * usage_incomplete, which stops a paid run.
+ * The OpenRouter ledger figure for one turn: cost_usd = max(floor, list), never the SDK figure. The Claude CLI does not
+ * know `anthropic/claude-*-5.5`, so the SDK's total_cost_usd prices the turn at Opus list rates; it is kept as
+ * sdk_cost_usd (informational) and never charged. A missing token count (cache counts included, never read as 0) leaves
+ * the turn usage_incomplete, which stops a paid run, and its cost stays the SDK figure (over-counts, never under).
  */
-export function floorCost(row: Row) {
+export async function ledgerCost(row: Row) {
   if (row.provider !== "openrouter") return;
-  const p = row.prices;
-  const [input, output, read, write] = [row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens];
-  if (![input, output, read, write].every(v => typeof v === "number" && Number.isFinite(v) && v >= 0)) {
+  row.sdk_cost_usd = typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0 ? row.cost_usd : null;
+  await priceLedger(row);
+}
+
+/**
+ * floor = tokens x the run-start OpenRouter prices, cache reads at the input price; list = tokens at the REQUESTED
+ * model's Anthropic list rate exactly as the vendored stepUnits prices them (integer 1e-8 USD units, then USD). Sets
+ * floor_cost_usd, list_cost_usd and cost_usd = max(both); usage_incomplete when a count is missing. studio_bench.py
+ * ledger_cost computes the same figure with the same operations, so the two agree bit for bit.
+ */
+async function priceLedger(row: Row) {
+  const tokens = [row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens];
+  if (!tokens.every(v => typeof v === "number" && Number.isFinite(v) && v >= 0)) {
     row.usage_incomplete = true;
     return;
   }
-  const priced = (input + read) * p.input + output * p.output + write * p.cache_write;
-  const sdk = typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0 ? row.cost_usd : 0;
-  row.token_cost_usd = priced;
-  row.cost_usd = Math.max(sdk, priced);
+  const [input, output, read, write] = tokens as number[];
+  const p = row.prices, units = await meterUnits(row.model_requested);
+  const floor = (input + read) * p.input + output * p.output + write * p.cache_write;
+  const listed = (Math.ceil(input) * units.input + Math.ceil(output) * units.output + Math.ceil(write) * units.cache_write +
+    Math.ceil(read) * units.cache_read) / 1e8;
+  Object.assign(row, { floor_cost_usd: floor, list_cost_usd: listed, cost_usd: Math.max(floor, listed) });
 }
 
 /** Floor price kinds and the usage field the vendored meter (stepUnits) charges for each. */
@@ -595,6 +608,9 @@ const offlineStubStager: Stager = async ({ row, repo, turn, base, targetToolName
 };
 
 const USAGE_KEYS = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd", "author_turns"];
+/** OpenRouter rows also carry the ledger's parts; claude rows are unchanged. */
+const LEDGER_KEYS = ["sdk_cost_usd", "floor_cost_usd", "list_cost_usd"];
+const usageKeys = (row: Row) => row.provider === "openrouter" ? [...USAGE_KEYS, ...LEDGER_KEYS] : USAGE_KEYS;
 
 /** Sum of one numeric field over turn records; null when no turn reported it. */
 function sumTurns(turns: Row[], key: string) {
@@ -604,8 +620,18 @@ function sumTurns(turns: Row[], key: string) {
 
 /** Copies this turn's usage from the row (where telemetry and the SDK observer write it) into its turn record. */
 function captureUsage(record: Row, row: Row) {
-  for (const key of USAGE_KEYS) record[key] = row[key] ?? null;
+  for (const key of usageKeys(row)) record[key] = row[key] ?? null;
   record.usage_incomplete = row.usage_incomplete === true;
+}
+
+/**
+ * Row totals over every turn that ran. A complete OpenRouter row is re-priced from its token totals, exactly as
+ * studio_bench.py prices the row, so both report one figure (never above the per-turn sum the in-trial cap charged).
+ */
+async function totalUsage(row: Row, turns: Row[], stub: boolean) {
+  for (const key of usageKeys(row)) row[key] = sumTurns(turns, key) ?? (key === "cost_usd" && stub ? 0 : null);
+  if (turns.length) row.usage_incomplete = turns.some(t => t.usage_incomplete === true);
+  if (row.provider === "openrouter" && turns.length && !row.usage_incomplete) await priceLedger(row);
 }
 
 /** Failure classes exactly as R1 classified a failed turn 1; `elapsedMs` is the failed turn's own wall time. */
@@ -853,7 +879,7 @@ async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: s
       const spent = sumTurns(turns, "cost_usd") ?? 0;
       turns.push(record);
       if (n > 1) {
-        for (const key of USAGE_KEYS) row[key] = null;
+        for (const key of usageKeys(row)) row[key] = null;
         row.cost_usd = stub ? 0 : null;
         row.author_turns = 0;
         row.usage_incomplete = !stub;
@@ -898,7 +924,7 @@ async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: s
         cache_write_tokens: usage.cache_creation_tokens ?? null, cost_usd: usage.total_cost_usd ?? row.cost_usd,
         usage_incomplete: !stub && [usage.total_cost_usd, usage.input_tokens, usage.output_tokens].some(v => typeof v !== "number"),
       });
-      floorCost(row);
+      await ledgerCost(row);
       captureUsage(record, row);
       row.turn_dirs.push(writeAnswer(row.out_dir, row.run_id, n, answer.text));
       const failure = converseFailure(row, record, events, thrown, stub);
@@ -911,8 +937,7 @@ async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: s
     row.answered = true;
     row.decision = "answer";
   } finally {
-    for (const key of USAGE_KEYS) row[key] = sumTurns(turns, key) ?? (key === "cost_usd" && stub ? 0 : null);
-    if (turns.length) row.usage_incomplete = turns.some(t => t.usage_incomplete === true);
+    await totalUsage(row, turns, stub);
     row.build_ms = sumTurns(turns, "build_ms");
     for (const key of COUNT_KEYS) row[key] = sumTurns(turns, key) ?? 0;
     row.no_edit_clean = turns.length > 0 && COUNT_KEYS.every(key => row[key] === 0);
@@ -984,7 +1009,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       turns.push(record);
       if (n > 1) {
         // Usage fields on the row hold the current turn; the totals are summed from the turn records at the end.
-        for (const key of USAGE_KEYS) row[key] = null;
+        for (const key of usageKeys(row)) row[key] = null;
         row.cost_usd = stub ? 0 : null;
         row.author_turns = 0;
         row.usage_incomplete = !stub;
@@ -1018,7 +1043,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       if (failed) {
         if (n === 1 && teammate) row.stale_base_outcome = errorOutcome(failure);
         classifyFailure(row, failure, record.build_ms, stub, history);
-        floorCost(row);
+        await ledgerCost(row);
         captureUsage(record, row);
         row.failed_turn = n;
         record.failure_class = row.failure_class ?? null;
@@ -1033,7 +1058,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
         cache_read_tokens: t.cache_read_input_tokens, cache_write_tokens: t.cache_creation_input_tokens,
         usage_incomplete: "usage_incomplete" in t && t.usage_incomplete === true, cost_usd: t.total_cost_usd ?? row.cost_usd,
       });
-      floorCost(row);
+      await ledgerCost(row);
       captureUsage(record, row);
       if (row.provider_mismatch || row.model_observed !== row.model_requested ||
           (!stub && row.compile_attempts === compilesBefore) || row.compile_decisions.some((s: string) => s.startsWith("unavailable")))
@@ -1078,8 +1103,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       /\bLeaf_\w+\s*\(/.test(last!.files[n]));
   } finally {
     // Row usage is the total over every turn that ran; per-turn figures stay in row.turns.
-    for (const key of USAGE_KEYS) row[key] = sumTurns(turns, key) ?? (key === "cost_usd" && stub ? 0 : null);
-    if (turns.length) row.usage_incomplete = turns.some(t => t.usage_incomplete === true);
+    await totalUsage(row, turns, stub);
     row.build_ms = sumTurns(turns, "build_ms");
     if (!row.accepted && turns.length && row.failed_turn === undefined) row.failed_turn = turns.length;
     // Only turns beyond the four-turn bound are unsupported; turns a failure skipped are named by failed_turn.
@@ -1306,15 +1330,27 @@ async function selfTest() {
       const key = "sk-or-v1-" + "b2".repeat(32);
       results.push(["openrouter key shape refusal", keyShapeOk("openrouter", key) && !keyShapeOk("openrouter", "sk-ant-api03-" + "a".repeat(40)) &&
         !keyShapeOk("openrouter", "sk-or-v1-short") && !keyShapeOk("openrouter", key + " x") && !keyShapeOk("claude", key)]);
-      const costed = (cost: number | null, tokens = true) => {
-        const r: Row = { provider: "openrouter", prices, cost_usd: cost, usage_incomplete: false,
-          input_tokens: tokens ? 1000 : null, output_tokens: 100, cache_read_tokens: 10000, cache_write_tokens: 0 };
-        floorCost(r);
+      const costed = async (cost: number | null, tokens = true) => {
+        const r: Row = { provider: "openrouter", model_requested: OPENROUTER_MODELS[0], prices, cost_usd: cost,
+          usage_incomplete: false, input_tokens: tokens ? 1000 : null, output_tokens: 100, cache_read_tokens: 10000,
+          cache_write_tokens: 0 };
+        await ledgerCost(r);
         return r;
       };
       const priced = (1000 + 10000) * 2e-6 + 100 * 1e-5;
-      results.push(["openrouter cost is max(SDK, tokens x prices)", costed(0.001).cost_usd === priced &&
-        costed(0.5).cost_usd === 0.5 && costed(null).cost_usd === priced && costed(0.001, false).usage_incomplete === true]);
+      const [lowSdk, highSdk, noSdk, partial] = [await costed(0.001), await costed(0.5), await costed(null), await costed(0.001, false)];
+      results.push(["openrouter ledger is max(floor, list), the SDK figure kept apart", lowSdk.cost_usd === priced &&
+        lowSdk.floor_cost_usd === priced && lowSdk.sdk_cost_usd === 0.001 && highSdk.cost_usd === priced &&
+        highSdk.sdk_cost_usd === 0.5 && noSdk.cost_usd === priced && noSdk.sdk_cost_usd === null && partial.usage_incomplete === true]);
+      // First paid pilot (S01, haiku): an Opus-priced SDK figure; the ledger charges haiku list over the cheaper floor.
+      const haiku: Row = { provider: "openrouter", model_requested: OPENROUTER_MODELS[1], cost_usd: 0.84002,
+        prices: { input: 1e-7, output: 5e-7, cache_read: 1e-7, cache_write: 1e-7 }, usage_incomplete: false,
+        input_tokens: 0, output_tokens: 28_783, cache_read_tokens: 0, cache_write_tokens: 19_268 };
+      await ledgerCost(haiku);
+      const haikuFloor = 28_783 * 5e-7 + 19_268 * 1e-7;
+      results.push(["openrouter ledger prices an Opus-priced SDK turn at the requested model's list rate",
+        haiku.list_cost_usd === 16_800_000 / 1e8 && haiku.floor_cost_usd === haikuFloor &&
+        haiku.cost_usd === Math.max(haikuFloor, 0.168) && haiku.sdk_cost_usd === 0.84002]);
 
       const lines: string[] = [];
       const [log, info, error] = [console.log, console.info, console.error];
@@ -1335,7 +1371,7 @@ async function selfTest() {
           const options: Row = { model: row.model_requested, env };
           const stream = (observeSdk(fakeSdk(reported), row, OPENROUTER_ENDPOINT, key).query({ prompt: "x", options } as any) as any)[Symbol.asyncIterator]();
           while (!(await stream.next()).done) { /* drain */ }
-          floorCost(row);
+          await ledgerCost(row);
           console.log(redactProvider(JSON.stringify(row)));
         } catch (err) { row.debug = redactProvider(String(err)); console.log(redactProvider(JSON.stringify(row))); }
         return row;
@@ -1357,11 +1393,11 @@ async function selfTest() {
         !JSON.stringify(orRow(OPENROUTER_MODELS[0])).includes(key) && !redactProvider(JSON.stringify(live)).includes(key)]);
 
       // A missing cache count leaves the turn incomplete (which stops paid cells); it is never priced as 0.
-      const noCache: Row = { provider: "openrouter", prices, cost_usd: 0.001, usage_incomplete: false, input_tokens: 1000,
-        output_tokens: 100, cache_read_tokens: null, cache_write_tokens: 0 };
-      floorCost(noCache);
+      const noCache: Row = { provider: "openrouter", model_requested: OPENROUTER_MODELS[0], prices, cost_usd: 0.001,
+        usage_incomplete: false, input_tokens: 1000, output_tokens: 100, cache_read_tokens: null, cache_write_tokens: 0 };
+      await ledgerCost(noCache);
       results.push(["openrouter missing cache count is incomplete, never 0", noCache.usage_incomplete === true &&
-        noCache.token_cost_usd === undefined && noCache.cost_usd === 0.001]);
+        noCache.floor_cost_usd === undefined && noCache.list_cost_usd === undefined && noCache.cost_usd === 0.001]);
 
       // The meter budget is remaining / R: the most cache-read tokens the vendored meter lets through, charged on the
       // floor, stay under the remaining budget (and would not with remaining as the meter budget).
@@ -1370,17 +1406,17 @@ async function selfTest() {
       const meterModel = OPENROUTER_MODELS[0];
       const units = await meterUnits(meterModel);
       const ratio = await meterRatio(meterModel, prices);
-      const floorAtMeterCap = (meterBudget: number) => {
+      const floorAtMeterCap = async (meterBudget: number) => {
         const n = Number(usdToUnits(meterBudget, "floor") / stepUnits({ cache_read_input_tokens: 1 }, meterModel));
-        const r: Row = { provider: "openrouter", prices, cost_usd: 0, input_tokens: 0, output_tokens: 0,
-          cache_read_tokens: n, cache_write_tokens: 0 };
-        floorCost(r);
+        const r: Row = { provider: "openrouter", model_requested: meterModel, prices, cost_usd: 0, input_tokens: 0,
+          output_tokens: 0, cache_read_tokens: n, cache_write_tokens: 0 };
+        await ledgerCost(r);
         return r.cost_usd as number;
       };
       results.push(["openrouter meter prices are stepUnits prices", ratio >= 1 &&
         PRICE_KINDS.every(([kind, field]) => Number(stepUnits({ [field]: 1 }, meterModel)) === units[kind])]);
-      results.push(["openrouter cache-heavy turn near the cap stays under it", floorAtMeterCap(1 / ratio) <= 1 + 1e-9 &&
-        floorAtMeterCap(1) > 1]);
+      results.push(["openrouter cache-heavy turn near the cap stays under it", await floorAtMeterCap(1 / ratio) <= 1 + 1e-9 &&
+        await floorAtMeterCap(1) > 1]);
       const metered = (meter_budget: number) => meterFor({ ...orRow(meterModel), budget: 1, meter_ratio: ratio, meter_budget })
         .then(() => true, () => false);
       results.push(["openrouter meter budget over remaining / R refused", await metered(1 / ratio) && !(await metered(1)) &&
@@ -1405,7 +1441,7 @@ const PREFLIGHT_FIELDS = ["input_tokens", "output_tokens", "cache_read_tokens", 
 /**
  * `--preflight-openrouter <json>`: one minimal turn per allowlisted model through the trial's SDK path (the Claude Agent
  * SDK behind observeSdk, bearer auth to OpenRouter, no tools, a one-word answer). The key arrives on stdin only. Prints one
- * `PREFLIGHT {json}` line per model: reported model id, the four usage fields, SDK and floor cost. Never the key. A model
+ * `PREFLIGHT {json}` line per model: reported model id, the four usage fields, the ledger cost and its SDK, floor and list parts. Never the key. A model
  * is skipped once spend reaches half the ceiling, so the whole preflight stays under it. Every turn times out at 120 s.
  */
 async function preflightOpenRouter(payload: Row) {
@@ -1445,8 +1481,7 @@ async function preflightOpenRouter(payload: Row) {
       } catch (err) {
         error = redactProvider(String((err as Row)?.message ?? err)).slice(0, 200);
       } finally { clearTimeout(timer); }
-      const sdkCost = row.cost_usd;
-      floorCost(row);
+      await ledgerCost(row);
       const present = PREFLIGHT_FIELDS.filter(k => typeof row[k] === "number" && Number.isFinite(row[k]) && row[k] >= 0);
       const ok = !error && row.model_observed === model && !row.provider_mismatch && present.length === 4 &&
         !row.usage_incomplete && typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd);
@@ -1454,7 +1489,8 @@ async function preflightOpenRouter(payload: Row) {
       else spent = ceiling;
       if (!ok) failed++;
       console.log("PREFLIGHT " + redactProvider(JSON.stringify({ ok, model, model_observed: row.model_observed ?? null,
-        cost_usd: row.cost_usd ?? null, sdk_cost_usd: sdkCost ?? null, token_cost_usd: row.token_cost_usd ?? null,
+        cost_usd: row.cost_usd ?? null, sdk_cost_usd: row.sdk_cost_usd ?? null, floor_cost_usd: row.floor_cost_usd ?? null,
+        list_cost_usd: row.list_cost_usd ?? null,
         usage: Object.fromEntries(PREFLIGHT_FIELDS.map(k => [k, row[k] ?? null])), usage_fields_present: present,
         provider_mismatch: !!row.provider_mismatch, error: error ?? (ok ? null : row.provider_error ?? null) })));
     }
