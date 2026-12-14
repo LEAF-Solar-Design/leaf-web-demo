@@ -585,3 +585,46 @@ def test_aps_dxfout_activity_spec_and_guest_vs_auth_routing(monkeypatch, tmp_pat
     assert intake["convert_engine"] == "aps_dxfout"
     assert intake["degraded"] is False
     assert len(intake["polylines"]) == 1
+
+
+def test_dxf_intake_tessellates_ellipse_spline_and_2d_solid():
+    import dxf_intake
+
+    dxf = "\n".join([
+        "0", "SECTION", "2", "ENTITIES",
+        # Full ELLIPSE centered at (10, 20) with major (5, 0) and ratio 0.5
+        "0", "ELLIPSE", "5", "E1", "8", "CURVES",
+        "10", "10.0", "20", "20.0", "30", "0.0",
+        "11", "5.0", "21", "0.0", "31", "0.0",
+        "40", "0.5", "41", "0.0", "42", "6.283185307179586",
+        # Quadratic B-spline (degree 2, 3 control points, 6 clamped knots)
+        "0", "SPLINE", "5", "SP1", "8", "CURVES",
+        "70", "0", "71", "2",
+        "40", "0.0", "40", "0.0", "40", "0.0", "40", "1.0", "40", "1.0", "40", "1.0",
+        "10", "0.0", "20", "0.0", "30", "0.0",
+        "10", "5.0", "20", "10.0", "30", "0.0",
+        "10", "10.0", "20", "0.0", "30", "0.0",
+        # 2D SOLID quad in DXF bow-tie order (0,0)-(10,0)-(0,5)-(10,5) -> perimeter (0,0)-(10,0)-(10,5)-(0,5)
+        "0", "SOLID", "5", "SO1", "8", "FILLS",
+        "10", "0.0", "20", "0.0",
+        "11", "10.0", "21", "0.0",
+        "12", "0.0", "22", "5.0",
+        "13", "10.0", "23", "5.0",
+        "0", "ENDSEC",
+        "0", "EOF",
+    ]).encode("utf-8")
+
+    parsed = dxf_intake.parse_dxf_bytes(dxf)
+    by_handle = {p["handle"]: p for p in parsed["polylines"]}
+    assert "E1" in by_handle and by_handle["E1"]["closed"] is True
+    assert len(by_handle["E1"]["pts"]) >= 16
+    assert "SP1" in by_handle and by_handle["SP1"]["closed"] is False
+    assert by_handle["SP1"]["pts"][0] == [0.0, 0.0]
+    assert by_handle["SP1"]["pts"][-1] == [10.0, 0.0]
+    # Midpoint of quadratic Bezier (0,0)-(5,10)-(10,0) is (5, 5)
+    mid_ys = [pt[1] for pt in by_handle["SP1"]["pts"]]
+    assert max(mid_ys) > 4.5
+
+    assert len(parsed["hatches"]) == 1
+    assert parsed["hatches"][0]["handle"] == "SO1"
+    assert parsed["hatches"][0]["loops"] == [[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]]

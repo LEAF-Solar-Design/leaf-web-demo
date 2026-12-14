@@ -614,17 +614,36 @@ def parse_dxf_bytes(
             if props is not None and entity.get("handle"):
                 insert_properties[entity["handle"]] = props
             continue
-        if include_measurement_evidence and section == "ENTITIES" and code == 0 and value in ("SPLINE", "ELLIPSE"):
-            if value == "SPLINE":
-                entity = _spline_measurement_path(record)
-                splines.append(entity)
-            else:
-                entity = _ellipse_measurement_path(record)
-                beam_ellipses.append(entity)
-            entity.update(space_info)
-            if entity["layer"] not in seen_layers:
-                seen_layers.add(entity["layer"])
-                layers.append(entity["layer"])
+        if section == "ENTITIES" and code == 0 and value == "SOLID":
+            if not space_info and len(hatches) < 5000:
+                solid_row = _parse_model_solid_2d(record)
+                if solid_row is not None:
+                    handle_seq += 1
+                    if not solid_row["handle"]:
+                        solid_row["handle"] = f"L{handle_seq:X}"
+                    if solid_row["layer"] not in seen_layers:
+                        seen_layers.add(solid_row["layer"])
+                        layers.append(solid_row["layer"])
+                    hatches.append(solid_row)
+            i = j
+            continue
+        if section == "ENTITIES" and code == 0 and value in ("SPLINE", "ELLIPSE"):
+            if include_measurement_evidence:
+                if value == "SPLINE":
+                    entity = _spline_measurement_path(record)
+                    splines.append(entity)
+                else:
+                    entity = _ellipse_measurement_path(record)
+                    beam_ellipses.append(entity)
+                entity.update(space_info)
+                if entity["layer"] not in seen_layers:
+                    seen_layers.add(entity["layer"])
+                    layers.append(entity["layer"])
+            if not space_info:
+                tess = _tessellate_model_spline(record) if value == "SPLINE" else _tessellate_model_ellipse(record)
+                if tess is not None:
+                    handle_seq += 1
+                    _finish_entity(tess, handle_seq, layers, seen_layers, polylines, properties)
             i = j
             continue
         if section == "ENTITIES" and code == 0 and value == "LWPOLYLINE":
@@ -2867,6 +2886,177 @@ def _strip_mtext(s: str, *, preserve_newlines: bool = False) -> str:
         out.append(c)
         j += 1
     return "".join(out)
+
+
+def _parse_model_solid_2d(record: List[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
+    """Parse a 2D DXF SOLID entity (filled triangle or bow-tie quad) into a hatch loop."""
+    groups = dict(record)
+    layer = groups.get(8, "0") or "0"
+    handle = groups.get(5, "")
+    corners: List[List[float]] = []
+    for k in range(4):
+        if (10 + k) not in groups or (20 + k) not in groups:
+            break
+        x = _float(groups[10 + k])
+        y = _float(groups[20 + k])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        corners.append([round(x, 3), round(y, 3)])
+    if len(corners) < 3:
+        return None
+    if len(corners) == 4:
+        # DXF SOLID stores quad vertices in bow-tie order (0, 1, 2, 3 -> perimeter 0, 1, 3, 2).
+        if corners[2] == corners[3]:
+            loop = [corners[0], corners[1], corners[2]]
+        else:
+            loop = [corners[0], corners[1], corners[3], corners[2]]
+    else:
+        loop = corners
+    return {"handle": handle, "layer": layer, "loops": [loop]}
+
+
+def _tessellate_model_ellipse(record: List[Tuple[int, str]], segments: int = 32) -> Optional[Dict[str, Any]]:
+    """Tessellate a DXF ELLIPSE into a viewer polyline."""
+    groups = dict(record)
+    if 10 not in groups or 20 not in groups or 11 not in groups or 21 not in groups:
+        return None
+    cx, cy, cz = _float(groups[10]), _float(groups[20]), _float(groups.get(30, "0"))
+    mx, my, mz = _float(groups[11]), _float(groups[21]), _float(groups.get(31, "0"))
+    ratio = _float(groups.get(40, "1"))
+    t0 = _float(groups.get(41, "0"))
+    t1 = _float(groups.get(42, str(2.0 * math.pi)))
+    nx, ny, nz = _float(groups.get(210, "0")), _float(groups.get(220, "0")), _float(groups.get(230, "1"))
+    if not all(math.isfinite(v) for v in (cx, cy, cz, mx, my, mz, ratio, t0, t1, nx, ny, nz)):
+        return None
+    if ratio <= 0 or (abs(mx) < 1e-12 and abs(my) < 1e-12 and abs(mz) < 1e-12):
+        return None
+    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if nlen < 1e-12:
+        nx, ny, nz = 0.0, 0.0, 1.0
+    else:
+        nx, ny, nz = nx / nlen, ny / nlen, nz / nlen
+    # minor = ratio * (normal x major)
+    bx = ratio * (ny * mz - nz * my)
+    by = ratio * (nz * mx - nx * mz)
+    bz = ratio * (nx * my - ny * mx)
+    span = t1 - t0
+    if span <= 0:
+        span += 2.0 * math.pi
+    closed = abs(span - 2.0 * math.pi) < 1e-4
+    steps = max(8, min(segments, int(math.ceil(abs(span) / (2.0 * math.pi) * segments))))
+    pts: List[List[float]] = []
+    count = steps if closed else steps + 1
+    for k in range(count):
+        ang = t0 + (span * k / steps)
+        ca, sa = math.cos(ang), math.sin(ang)
+        px = cx + ca * mx + sa * bx
+        py = cy + ca * my + sa * by
+        pz = cz + ca * mz + sa * bz
+        pts.append([round(px, 3), round(py, 3)] if abs(pz) < 1e-6 else [round(px, 3), round(py, 3), round(pz, 3)])
+    if len(pts) < 2:
+        return None
+    layer = groups.get(8, "0") or "0"
+    handle = groups.get(5, "")
+    ent: Dict[str, Any] = {"layer": layer, "closed": closed, "pts": pts, "handle": handle}
+    if not closed:
+        ent["strokeOnly"] = True
+    return ent
+
+
+def _de_boor(degree: int, knots: List[float], ctrl: List[Tuple[float, float, float]], u: float) -> Tuple[float, float, float]:
+    n_ctrl = len(ctrl)
+    # Find knot span k such that knots[k] <= u < knots[k+1]
+    k = degree
+    for idx in range(degree, n_ctrl):
+        if knots[idx] <= u < knots[idx + 1]:
+            k = idx
+            break
+    else:
+        k = n_ctrl - 1
+    d = [ctrl[j + k - degree] for j in range(degree + 1)]
+    for r in range(1, degree + 1):
+        for j in range(degree, r - 1, -1):
+            denom = knots[j + 1 + k - r] - knots[j + k - degree]
+            alpha = (u - knots[j + k - degree]) / denom if abs(denom) > 1e-12 else 0.0
+            p0, p1 = d[j - 1], d[j]
+            d[j] = (
+                (1.0 - alpha) * p0[0] + alpha * p1[0],
+                (1.0 - alpha) * p0[1] + alpha * p1[1],
+                (1.0 - alpha) * p0[2] + alpha * p1[2],
+            )
+    return d[degree]
+
+
+def _tessellate_model_spline(record: List[Tuple[int, str]], samples: int = 32) -> Optional[Dict[str, Any]]:
+    """Tessellate a DXF SPLINE into a viewer polyline using De Boor B-spline evaluation."""
+    layer = "0"
+    handle = ""
+    flags = 0
+    degree = 3
+    knots: List[float] = []
+    ctrl: List[Tuple[float, float, float]] = []
+    fit: List[Tuple[float, float, float]] = []
+    cx = cy = cz = None
+    fx = fy = fz = None
+    for code, value in record:
+        if code == 8:
+            layer = value or "0"
+        elif code == 5:
+            handle = value
+        elif code == 70:
+            flags = _int(value)
+        elif code == 71:
+            degree = max(1, _int(value))
+        elif code == 40:
+            kv = _float(value)
+            if math.isfinite(kv):
+                knots.append(kv)
+        elif code == 10:
+            if cx is not None and cy is not None:
+                ctrl.append((cx, cy, cz or 0.0))
+            cx, cy, cz = _float(value), None, 0.0
+        elif code == 20:
+            cy = _float(value)
+        elif code == 30:
+            cz = _float(value)
+        elif code == 11:
+            if fx is not None and fy is not None:
+                fit.append((fx, fy, fz or 0.0))
+            fx, fy, fz = _float(value), None, 0.0
+        elif code == 21:
+            fy = _float(value)
+        elif code == 31:
+            fz = _float(value)
+    if cx is not None and cy is not None:
+        ctrl.append((cx, cy, cz or 0.0))
+    if fx is not None and fy is not None:
+        fit.append((fx, fy, fz or 0.0))
+
+    raw_pts: List[Tuple[float, float, float]] = []
+    if len(ctrl) >= degree + 1 and len(knots) == len(ctrl) + degree + 1:
+        u_min = knots[degree]
+        u_max = knots[len(ctrl)]
+        if u_max > u_min:
+            steps = max(8, min(samples, len(ctrl) * 6))
+            for k in range(steps + 1):
+                u = u_min + (u_max - u_min) * (k / steps)
+                raw_pts.append(_de_boor(degree, knots, ctrl, u))
+    if not raw_pts:
+        raw_pts = fit if len(fit) >= 2 else ctrl
+    if len(raw_pts) < 2:
+        return None
+    pts = [
+        [round(x, 3), round(y, 3)] if abs(z) < 1e-6 else [round(x, 3), round(y, 3), round(z, 3)]
+        for x, y, z in raw_pts
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(z)
+    ]
+    if len(pts) < 2:
+        return None
+    closed = bool(flags & 1)
+    ent: Dict[str, Any] = {"layer": layer, "closed": closed, "pts": pts, "handle": handle}
+    if not closed:
+        ent["strokeOnly"] = True
+    return ent
 
 
 def _int(value: str) -> int:
