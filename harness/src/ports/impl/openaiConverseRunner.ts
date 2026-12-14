@@ -264,8 +264,47 @@ function catalogPage(item: { output: string }): CatalogPage | undefined {
       ranked_names: data.matches.map((m: { name: string }) => m.name),
       omitted: "Repeat this catalog_search with the original arguments for current details and schema.",
     });
-    if (Buffer.byteLength(JSON.stringify(summary)) < bytes) return { item, summary, bytes };
+    return { item, summary: Buffer.byteLength(JSON.stringify(summary)) < bytes ? summary : item.output, bytes };
   } catch { /* Unknown response format. Preserve it verbatim. */ }
+}
+
+// History normally keeps a fresh parallel batch intact, including two ordinary
+// pages. A single page over budget or a larger burst must not bypass compaction.
+// Measure the escaped JSON string sent on the wire, not JS character counts.
+function boundFreshCatalog(pages: CatalogPage[], budget: number) {
+  if (!pages.some(p => p.bytes > budget) &&
+      pages.reduce((n,p) => n + p.bytes, 0) <= 2 * budget) return;
+  const share = Math.floor(budget / pages.length);
+  const size = (value: string) => Buffer.byteLength(JSON.stringify(value));
+  for (const page of pages) {
+    if (page.bytes <= share) continue;
+    // catalogPage has already checked the successful result shape. Keep only
+    // whole entries, in ranked order. A partial schema is unsafe to use.
+    const { matches } = JSON.parse(page.item.output) as { matches: {name:string; params_schema?: unknown; capabilities?: unknown}[] };
+    const ranked_names = matches.map(m => m.name);
+    const omitted = "Details omitted. Do not guess parameters. Search one exact name with k=1. If still missing, ask the user.";
+    const fit = (count: number) => JSON.stringify({ matches: matches.slice(0,count), ranked_names, omitted });
+    let output = fit(0);
+    if (size(output) > share) {
+      output = JSON.stringify({ matches: [], omitted });
+    } else {
+      const first = matches[0];
+      if (first?.params_schema) {
+        const { name, capabilities, params_schema } = first;
+        const contract = JSON.stringify({ matches: [{ name, capabilities, params_schema }], ranked_names, omitted });
+        if (size(contract) <= share) output = contract;
+      }
+      for (let i = 1; i <= matches.length; i++) {
+        const candidate = fit(i);
+        if (size(candidate) > share) break;
+        output = candidate;
+      }
+    }
+    page.item.output = output;
+    page.bytes = size(output);
+    // Never expand a previously shortened page when the history rolls over.
+    if (size(page.summary) >= page.bytes) page.summary = output;
+  }
 }
 
 const LLAMA_SCHEMA_MAX_DEPTH = 64;
@@ -522,8 +561,9 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
           }
           input.push(item);
         }
-        // Every result in the newest parallel batch must be visible at least once.
+        // Keep every call paired with a result, even for oversized fresh batches.
         if (opts.catalogHistoryBytes && pages.length > priorPages) {
+          boundFreshCatalog(pages.slice(priorPages), opts.catalogHistoryBytes);
           let bytes = pages.reduce((sum, page) => sum + page.bytes, 0);
           for (let i = 0; i < priorPages && bytes > opts.catalogHistoryBytes; i++) {
             const page = pages[i]!;
