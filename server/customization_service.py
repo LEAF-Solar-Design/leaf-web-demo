@@ -2944,6 +2944,8 @@ class CustomizationService:
             "target": target,
             "source_commit": headers.get("X-Leaf-Source-Commit"),
             **({"package_digest": _branch_preview_digest(files)} if target == "branch" else {}),
+            **(_staged_library(tenant, headers.get("X-Leaf-Source-Commit"), files)
+               if target == "archicad" and manifest.get("capabilities") == ["drawing.read"] else {}),
             "manifest": manifest,
         }
 
@@ -5761,6 +5763,52 @@ def _host_run_package_files(data: bytes, headers: Mapping[str, str], *,
     if "tool.json" not in files or (require_entry and "main.csx" not in files):
         raise CustomizationServiceError("host_run_failed", 502)
     return slug, files
+
+
+# Public read-only scripts emitted by the four fixed Archicad recipes at c161db7f.
+# Keep historical mappings immutable. Never forward free-form commit or manifest fields.
+_STAGED_LIBRARY = {
+    "ef8bf4149133ad027adf8a494ad0b1db6dc13927f82b7056529f3794429abd2e": (
+        "leaf.recipe.archicad.selection-count", "1.0.5",
+        "sha256:089c73f0bc988e2ef671ffbcbe94fd470c8f8aaa246c413f134cb8f06126ebdb",
+    ),
+    "4fb1ee1c711adba1a7d96d730984ca361f3d94a19dbad037bbbb932cdddd5de0": (
+        "leaf.recipe.archicad.glass-schedule", "1.0.0",
+        "sha256:2d97a914a86324f8f0d93ab7c656cb28c88086693affa6ee56e50fb3a85c5e0e",
+    ),
+    "8ee275f33f4defd52c02133593b7e3b30e9b21ab2aa7a77e50b0c27f0c4b5137": (
+        "leaf.recipe.archicad.clash-report", "1.0.0",
+        "sha256:07867785052885a17b0fd3f83749466ac105958724ab6206abbafa11ed6a70cf",
+    ),
+    "75c8ad047234eace1092fc12ab6a27013ad46691ac332a812ec76828182adceb": (
+        "leaf.recipe.archicad.selection-schedule", "1.0.2",
+        "sha256:a719bc08a059a3cf07f6ac1fa98575d224b84d7a1c3c1683eb92c29778e38a97",
+    ),
+}
+
+
+def _staged_library(tenant: Any, commit: str | None, files: Mapping[str, str]) -> dict[str, Any]:
+    if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or set(files) != {"main.csx", "tool.json"}):
+        return {}
+    recipe = _STAGED_LIBRARY.get(hashlib.sha256(files["main.csx"].encode()).hexdigest())
+    if recipe is None:
+        return {}
+    ref, version, digest = recipe
+    pin = {"version": version, "digest": digest, "visibility": "public"}
+    lock = {"entries": {ref: pin}}
+    package_hash = _branch_preview_digest(files)
+    expected = [f"Studio-Package-SHA256: {package_hash}",
+                "Studio-Library-Lock: " + json.dumps(lock, separators=(",", ":"))]
+    try:
+        # The caller already authorized and read these bytes from this tenant and commit.
+        trailers = _git(_bare_repo(_tenant_id(tenant)), "--no-replace-objects", "show", "-s",
+                        "--format=%(trailers:only)", commit, "--")
+    except (CustomizationServiceError, UnicodeError):
+        return {}
+    if trailers.splitlines() != expected:
+        return {}
+    return {"library_record": {"package_sha256": package_hash, "lock": lock}}
 
 
 def _branch_preview_digest(files: Mapping[str, str]) -> str:
