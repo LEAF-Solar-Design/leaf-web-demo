@@ -108,8 +108,9 @@ export function converseProviderFromEnv(env: NodeJS.ProcessEnv):
 }
 
 type Args = Record<string, unknown>;
+type BoundRecipe = { target: "revit" | "archicad"; description: string };
 interface Tool {
-  boundRevitRequest?: string;
+  boundRecipe?: BoundRecipe;
   name: string;
   description: string;
   shape: z.ZodRawShape;
@@ -236,10 +237,10 @@ async function functionOutput(call: FunctionCall, catalog: Map<string, { tool: T
   } catch {
     return { output: "Invalid tool arguments" };
   }
-  if (entry.tool.boundRevitRequest) {
+  if (entry.tool.boundRecipe) {
     // Never take revision, confirmation or host authority from a recipe call.
     if (Object.keys(args).length) return { output: "This recipe takes no arguments. Call author_tool with {}." };
-    args = { description: entry.tool.boundRevitRequest, target: "revit", mode: "build" };
+    args = { description: entry.tool.boundRecipe.description, target: entry.tool.boundRecipe.target, mode: "build" };
   }
   const permission = await canUseTool(entry.qualified, args);
   if (permission.behavior !== "allow") return { output: permission.message };
@@ -328,7 +329,7 @@ function sanitizeSchemaNode(node: unknown, depth: number): unknown {
   return out;
 }
 
-export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRevitRequest?: string) {
+export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRecipe) {
   const endpoint = (opts.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "") + "/responses";
   return {
     tool(name: string, description: string, shape: Tool["shape"], handler: Tool["handler"]): Tool {
@@ -346,10 +347,10 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRevitRequest?: s
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)) continue;
           if (catalog.has(tool.name)) throw new Error("Duplicate OpenAI function name");
           const qualified = `mcp__${server.name}__${tool.name}`;
-          const bind = boundRevitRequest && !opts.direct && qualified === "mcp__spine__author_tool";
+          const bind = boundRecipe && !opts.direct && qualified === "mcp__spine__author_tool";
           catalog.set(tool.name, { qualified, tool: bind ? {
-            ...tool, shape: {}, boundRevitRequest,
-            description: "Build the requested Revit recipe. Call with {}. Studio supplies the original request and host.",
+            ...tool, shape: {}, boundRecipe,
+            description: "Build the requested standalone recipe. Call with {}. Studio supplies the original request and host.",
           } : tool });
         }
       }
@@ -615,9 +616,9 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
     // the shorter default request deadline. Unset keeps both defaults exactly.
     const requestTimeoutMs = explicitTimeoutMs
       ?? (hostOptions.turnTimeoutS !== undefined ? hostOptions.turnTimeoutS * 1000 : undefined);
-    const binding = input.tools as typeof input.tools & { boundRevitRequest?: string };
+    const binding = input.tools as typeof input.tools & { boundRecipe?: BoundRecipe };
     const request = !direct && input.directStudio && _identity?.provider === "openai_compatible"
-      ? binding.boundRevitRequest : undefined;
+      ? binding.boundRecipe : undefined;
     yield* new ConverseSdkRunner({
       ...hostOptions,
       // The vendor's schema factory uses the one-argument record(value) signature.
@@ -631,6 +632,6 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
         ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
       }, request),
     }).run(request ? { ...input, systemPrompt: input.systemPrompt +
-      "\nFor this standalone Revit recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields." } : input);
+      "\nFor this standalone recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields." } : input);
   }
 }

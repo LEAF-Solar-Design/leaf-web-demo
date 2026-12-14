@@ -1891,9 +1891,16 @@ export class ConverseLoop {
     // Connected Studio turns retain service discovery, but an exact building
     // request must not inherit a previous tool's name from conversation history.
     const bindRecipe = instant.selectionBuild || isRevitStoreys(instant.revitRecipeRequest);
-    const executor = { list: () => names, execute,
-      boundRevitRequest: bindRecipe && instant.studioDirect && !instant.planMode
-        ? instant.revitRecipeRequest : undefined };
+    // selectionBuild is the compact standalone route. selectionRequest alone
+    // also exists on ordinary turns and cannot authorize this smaller schema.
+    const boundRecipe = bindRecipe && instant.studioDirect && !instant.planMode
+      ? instant.revitRecipeRequest
+        ? { target: "revit" as const, description: instant.revitRecipeRequest }
+        : instant.selectionRequest && isSelectionRecipe(instant.selectionRequest)
+          ? { target: "archicad" as const, description: instant.selectionRequest }
+          : undefined
+      : undefined;
+    const executor = { list: () => names, execute, boundRecipe };
     return executor;
   }
 
