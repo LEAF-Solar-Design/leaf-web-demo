@@ -18,6 +18,9 @@ const SEED_IDENTITY: HarnessIdentity = {
 
 function git(cwd: string, args: string[], identity?: HarnessIdentity): string {
   const base = [
+    // A background maintenance.lock can disappear while cpSync copies the seed.
+    "-c", "maintenance.auto=false",
+    "-c", "gc.auto=0",
     "-c",
     "core.autocrlf=false",
     "-c",
