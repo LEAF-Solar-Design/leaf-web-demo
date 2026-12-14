@@ -1167,6 +1167,49 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("preserves the source path, not model-invented vertices or converted lengths", async () => {
+    const description="Create an Archicad route plugin. Count 175 cm stock per segment. Markers every 25 cm. From (-3, 2) via (1, 2) then (1, 5) to (2, 5) in meters.";
+    const original="Build an Archicad plugin to measure a route through [[-3,2],[1,2],[1,5],[2,5]] in metres with markers every 250 mm and count 1750 mm stock lengths per segment.";
+    const args={target:"archicad",description:original.replace("[1,2]","[1,8]")};
+    const turn={studioDirect:true,planMode:false,selectionRequest:description};
+    expect(selectionBuild({sessionId:"s",tenantId:"t",text:description,
+      contextPacket:{classifier_hint:{target:"archicad"},inline_authoring:{studio_direct:true}}})).toBe(true);
+    const restored=preserveSelectionRequest(args,turn);
+    expect(restored.description).toBe(description);
+    expect(selectionProposal(String(restored.description))).toEqual(selectionProposal(original));
+    const submit=vi.fn();
+    const sdkImport=vi.fn(async ():Promise<BranchAuthorSdk>=>{throw Error("unexpected model call");});
+    const result=await runBranchTargetSession({...input,description,submitBranchToolProposal:submit},{sdkImport});
+    expect(result.telemetry).toMatchObject({output_tokens:0});
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg=prepareBoundBranchPackage(submit.mock.calls[0][0],"source-path",new Date(),input.toolName,"archicad");
+    expect(pkg.files["main.csx"]).toEqual(selectionProposal(original)!.main_csx);
+    expect(pkg.manifest.capabilities).toEqual([]);
+    for(const bad of [description+" Draw markers.",description.replace("25 cm","0.1 mm"),
+      description.replace(" in meters",""),description+" Markers every 3 m.",description.replace("via","except")]){
+      expect(selectionProposal(bad)).toBeUndefined();
+      expect(preserveSelectionRequest(args,{...turn,selectionRequest:bad})).toBe(args);
+    }
+  });
+
+  it("validates explicit closed geometry before selecting a read-only recipe",()=>{
+    const triangle="Make an Archicad path tool. Close a triangle from (0,0) through (2,0) and (2,3) back to the start. All coordinates in metres. Put markers at 50 cm intervals.";
+    expect(selectionProposal(triangle)).toEqual(selectionProposal("Build an Archicad plugin to measure a route through [[0,0],[2,0],[2,3],[0,0]] in metres with markers every 500 mm."));
+    for(const bad of [triangle.replace("(2,3)","(5,0)"),triangle.replace(" back to the start",""),
+      triangle.replace("(2,3)","(2,3) then (0,1)")]) expect(selectionProposal(bad)).toBeUndefined();
+  });
+
+  it("checks all grid clauses including explicit units, margins and multiple exclusions",()=>{
+    const grid="Create an Archicad grid preview. Site 10 m wide and 7 m deep. Gap 20 mm, edge margin 10 cm. Tile size 75 cm by 500 mm. Add 8% spare. Exclude a rectangle from (2, 1) to (3, 2) metres. Shift alternate rows by 25 cm. Exclude a rectangle from (6,2) to (7,3) metres.";
+    const reference="Build an Archicad plugin to preview a 10 m by 7 m grid with 750 mm by 500 mm tiles, 100 mm margins, 20 mm gaps, stagger alternate rows by 250 mm, exclude [[2,1,3,2],[6,2,7,3]], add 8% spare.";
+    expect(selectionProposal(reference)).toBeDefined();
+    expect(selectionProposal(grid)).toEqual(selectionProposal(reference));
+    for(const bad of [grid+" Draw them.",grid+" Add 9% spare.",grid.replace("25 cm","90 cm"),
+      grid.replace("20 mm","0.01 cm"),grid.replace("20 mm","20"),grid.replace("10 cm","-1 cm"),
+      grid.replace("7,3","11,3"),grid.replace("Gap 20 mm, ",""),grid.replace("10 m","10 ft")])
+      expect(selectionProposal(bad)).toBeUndefined();
+  });
+
   it("builds a read-only Archicad staggered grid from a complete request", async () => {
     const description = "Build an Archicad plugin to preview a 7 m by 5 m grid with 2 m by 1 m tiles, 0.5 m margins, 0 mm gaps, stagger alternate rows by 1 m, exclude [[0.5,0.5,1,1],[0.6,0.6,1,1]], add 10% spare.";
     expect(selectionBuild({ sessionId:"s", tenantId:"t", text:description,
