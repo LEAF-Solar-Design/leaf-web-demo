@@ -249,6 +249,28 @@ async function functionOutput(call: FunctionCall, catalog: Map<string, { tool: T
   return { output: text, catalogSearch: !result.isError && entry.qualified === "mcp__spine__catalog_search" };
 }
 
+// Read only a small provider error envelope. Never log or replay its text.
+async function contextRejection(response: Response): Promise<boolean> {
+  if (response.status !== 400 || !response.body) return false;
+  const reader = response.body.getReader();
+  try {
+    const decoder = new TextDecoder();
+    let text = "", bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 16384) return false;
+      text += decoder.decode(value, { stream: true });
+    }
+    const error = JSON.parse(text + decoder.decode())?.error;
+    return error?.code === "context_length_exceeded" ||
+      (typeof error?.message === "string" &&
+        /^request \(\d+ tokens\) exceeds the available context size \(\d+ tokens\)(?:, try increasing it)?$/.test(error.message));
+  } catch { return false; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
 type CatalogPage = { item: { output: string }; summary: string; bytes: number };
 
 // Keep the original call and ranked names. Repeating it goes through authorization
@@ -404,6 +426,7 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
       const seen = new Set<string>();
       const input = await promptItems(prompt);
       const pages: CatalogPage[] = [];
+      let catalogOnly = true, retriedContext = false;
       const total: Usage = {};
       let turns = 0;
       const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_OPENAI_REQUEST_TIMEOUT_MS;
@@ -463,6 +486,20 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
             }
             if (attempt < GATEWAY_RETRIES && RETRYABLE_GATEWAY_STATUSES.has(response.status) && !signal.aborted) {
               void response.body?.cancel().catch(() => {});
+              continue;
+            }
+            // Retry only the rejected inference, within the same deadline. Never
+            // repeat a tool or retry after a potentially mutating operation.
+            if (catalogOnly && !retriedContext && !signal.aborted &&
+                pages.some(p => Buffer.byteLength(JSON.stringify(p.summary)) < p.bytes) &&
+                await contextRejection(response) && !signal.aborted) {
+              retriedContext = true;
+              for (const page of pages) {
+                const size = Buffer.byteLength(JSON.stringify(page.summary));
+                if (size >= page.bytes) continue;
+                page.item.output = page.summary;
+                page.bytes = size;
+              }
               continue;
             }
             break;
@@ -555,6 +592,7 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
           if (signal.aborted) throw new Error("OpenAI request failed (network)");
           const { output, catalogSearch } = await functionOutput(call, catalog, options.canUseTool);
           const item = { type: "function_call_output" as const, call_id: call.call_id, output };
+          if (!catalogSearch) catalogOnly = false;
           if (opts.catalogHistoryBytes && catalogSearch) {
             const page = catalogPage(item);
             if (page) pages.push(page);
