@@ -7,6 +7,7 @@
     "leaf.data.rectangle-totals@1.0.0": "sha256:9ae153b3245f73dea5eba2fc596618056ecefcd08325d90dd58888be5b59660a",
     "leaf.geometry.rect-grid@1.0.0": "sha256:a42dcfa1a962eeb86bbf27f1999f00f3e0325466750d09812d0ebc5e45b2ceb5",
     "leaf.geometry.rect-grid@1.0.1": "sha256:f8bc672ccc713c72b10738722acd03eb428284fcb5ff061833943866b98ad311",
+    "leaf.geometry.simple-polygon@1.0.0": "sha256:0fc0329309536aa74c3a052affa78218ae5ff2507573b9d248375d772c589707",
     "leaf.pieces.archicad.slab.create@1.0.0": "sha256:26e20f08cd1ecd3d29bde4c0cb9f738b230b1b8d1c96ded8e1f99811803e4a44",
     "leaf.pieces.archicad.wall.create@1.0.0": "sha256:987da7f0dbcace4911b71523f47d5270ebb4336e8ca6538bc6d27ef5f85ac2f8",
     "leaf.pieces.draw.arc@1.0.0": "sha256:6f3b66fc6a17ecfb9e46a7f3e6ee88e0d24c9371e47e6dc1e4b4de30ed2164ce",
