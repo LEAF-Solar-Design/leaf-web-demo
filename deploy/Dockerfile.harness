@@ -108,21 +108,25 @@ RUN set -eu; \
 # above; the locked restore and both fixture self-tests run at build time.
 FROM branch-compile AS archicad-compile
 COPY harness/archicad-compile/ /acsrc/
+COPY harness/script-host-gate/ /script-host-gate/
 RUN --mount=type=tmpfs,target=/root set -eu; \
     dotnet restore /acsrc/Leaf.Archicad.ScriptHost.csproj --locked-mode; \
     dotnet publish /acsrc/Leaf.Archicad.ScriptHost.csproj -c Release --no-restore -o /out/archicad/bin; \
     /out/archicad/bin/archicad-check check /acsrc/fixtures/good | grep -q '"decision":"compiled"'; \
     ! /out/archicad/bin/archicad-check check /acsrc/fixtures/bad > /tmp/bad.json; \
+    printf '%s\n' 'System . IO . File . ReadAllText("x");' > /acsrc/fixtures/bad/main.csx && /out/archicad/bin/archicad-check check /acsrc/fixtures/bad | grep -q '"decision":"compile_failed"'; \
     grep -q '"decision":"compile_failed"' /tmp/bad.json
 
 # Revit compile checker and emulator, using the pinned .NET SDK and locked restore.
 FROM branch-compile AS revit-compile
 COPY harness/revit-compile/ /rvsrc/
+COPY harness/script-host-gate/ /script-host-gate/
 RUN --mount=type=tmpfs,target=/root set -eu; \
     dotnet restore /rvsrc/Leaf.Revit.ScriptHost.csproj --locked-mode; \
     dotnet publish /rvsrc/Leaf.Revit.ScriptHost.csproj -c Release --no-restore -o /out/revit/bin; \
     /out/revit/bin/revit-check check /rvsrc/fixtures/good | grep -q '"decision":"compiled"'; \
     ! /out/revit/bin/revit-check check /rvsrc/fixtures/bad > /tmp/rv-bad.json; \
+    printf '%s\n' 'System . IO . File . ReadAllText("x");' > /rvsrc/fixtures/bad/main.csx && /out/revit/bin/revit-check check /rvsrc/fixtures/bad | grep -q '"decision":"compile_failed"'; \
     grep -q '"decision":"compile_failed"' /tmp/rv-bad.json; \
     printf '%s' '{"width":5,"depth":2}' > /tmp/rv-args.json; \
     /out/revit/bin/revit-check run /rvsrc/fixtures/good /tmp/rv-args.json --emulate | grep -q '"ok":true'; \

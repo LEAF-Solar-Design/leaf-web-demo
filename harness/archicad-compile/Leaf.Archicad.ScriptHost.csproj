@@ -15,6 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Sdk/ is its own project (and its obj/ holds generated .cs); fixtures are .csx, never compiled here. -->
+    <Compile Include="$(MSBuildThisFileDirectory)../script-host-gate/ScriptHostGate.cs" Link="ScriptHostGate.cs" />
     <Compile Remove="Sdk/**" />
     <None Remove="Sdk/**" />
     <Compile Remove="fixtures/**" />

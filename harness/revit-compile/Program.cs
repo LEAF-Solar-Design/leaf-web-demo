@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Text.RegularExpressions;
+using Gate = Leaf.ScriptHostGate.ScriptHostGate;
 using Leaf.Revit;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Scripting;
@@ -29,26 +29,12 @@ try
     var manifest = JObject.Parse(File.ReadAllText(Path.Combine(dir, "tool.json")));
     result["tool"] = manifest["name"]; result["version"] = manifest["version"];
     var source = File.ReadAllText(Path.Combine(dir, "main.csx"));
-    var banned = new Regex(@"\b(System\.IO|System\.Net|System\.Diagnostics\.Process|System\.Reflection|Process\.Start|File\.|Directory\.|HttpClient|Assembly\.|#r\b)");
-    foreach (var file in Directory.EnumerateFiles(dir, "*.csx", SearchOption.AllDirectories))
-    {
-        var text = File.ReadAllText(file);
-        var match = banned.Match(text);
-        if (!match.Success) continue;
-        // A V18 refusal is a structured compile_failed report, so the author sees the rule, file and line to repair.
-        var rel = Path.GetRelativePath(dir, file).Replace('\\', '/');
-        var message = $"V18 allowlist: '{match.Value}' is not allowed (disk, network, process and reflection APIs are refused)";
-        result["ok"] = false; result["decision"] = "compile_failed";
-        result["diagnostics"] = new JArray(new JObject { ["code"] = "V18", ["file"] = rel,
-            ["line"] = text.Take(match.Index).Count(c => c == '\n') + 1, ["message"] = message });
-        result["error"] = $"{message} in {rel}";
-        Console.WriteLine(result.ToString(Formatting.None));
-        return 1;
-    }
     var options = ScriptOptions.Default
         .WithReferences(typeof(Revit).Assembly, typeof(JObject).Assembly, typeof(Enumerable).Assembly, typeof(System.Text.Json.Nodes.JsonNode).Assembly)
         .WithImports("System", "System.Linq", "System.Collections.Generic", "Leaf.Revit", "Newtonsoft.Json.Linq")
-        .WithSourceResolver(new SourceFileResolver(System.Collections.Immutable.ImmutableArray.Create(dir), dir))
+        .AddReferences(Gate.FrameworkReferences)
+        .WithMetadataResolver(Gate.NoReferences)
+        .WithSourceResolver(Gate.LibOnly(dir))
         .WithFilePath(Path.Combine(dir, "main.csx"));
     var script = CSharpScript.Create<object>(source, options, typeof(ToolGlobals));
     var diags = script.Compile().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
@@ -57,6 +43,20 @@ try
         ["code"] = d.Id, ["file"] = Path.GetFileName(d.Location.SourceTree?.FilePath ?? "main.csx"),
         ["line"] = d.Location.GetLineSpan().StartLinePosition.Line + 1, ["message"] = d.GetMessage(),
     }));
+    var findings = diags.Count == 0
+        ? Gate.Scan(script.GetCompilation(), CancellationToken.None)
+        : Gate.SyntaxFindings(script.GetCompilation(), CancellationToken.None);
+    if (findings.Count > 0)
+    {
+        result["ok"] = false; result["decision"] = "compile_failed";
+        result["diagnostics"] = new JArray(findings.Select(f => new JObject
+        {
+            ["code"] = "V18", ["file"] = f.File, ["line"] = f.Line, ["message"] = f.Message,
+        }));
+        result["error"] = $"{findings[0].Message} in {findings[0].File}";
+        Console.WriteLine(result.ToString(Formatting.None));
+        return 1;
+    }
     if (diags.Count > 0) { result["ok"] = false; result["decision"] = "compile_failed"; Console.WriteLine(result.ToString(Formatting.None)); return 1; }
     result["decision"] = "compiled";
     if (mode == "run")

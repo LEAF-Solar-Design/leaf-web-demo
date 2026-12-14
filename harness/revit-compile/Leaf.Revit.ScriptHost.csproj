@@ -14,6 +14,7 @@
     <PublishTrimmed>false</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)../script-host-gate/ScriptHostGate.cs" Link="ScriptHostGate.cs" />
     <Compile Remove="Sdk/**" />
     <None Remove="Sdk/**" />
     <Compile Remove="fixtures/**" />
