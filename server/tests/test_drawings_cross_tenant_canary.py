@@ -628,3 +628,30 @@ def test_dxf_intake_tessellates_ellipse_spline_and_2d_solid():
     assert len(parsed["hatches"]) == 1
     assert parsed["hatches"][0]["handle"] == "SO1"
     assert parsed["hatches"][0]["loops"] == [[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]]
+
+
+def test_dxf_spline_degree_bomb_is_skipped_fast():
+    from unittest.mock import patch
+
+    def clamped_spline(degree):
+        count = degree + 1
+        return (
+            "0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n8\n"
+            f"71\n{degree}\n72\n{2 * count}\n73\n{count}\n"
+            + "40\n0\n" * count + "40\n1\n" * count
+            + "".join(f"10\n{i}\n20\n{i % 2}\n" for i in range(count))
+            + "0\nENDSEC\n0\nEOF\n"
+        ).encode("ascii")
+
+    raw = clamped_spline(500)
+    # Reject quadratic work regardless of host speed.
+    with patch.object(dxf_intake, "_de_boor", side_effect=AssertionError("Unbounded spline evaluation")):
+        for options in ({}, {"include_measurement_evidence": True}):
+            parsed = dxf_intake.parse_dxf_bytes(raw, source_name="bomb.dxf", **options)
+            assert isinstance(parsed, dict)
+            assert not parsed["polylines"] or len(parsed["polylines"][0]["pts"]) == 501
+            if options:
+                assert "spline_error" in parsed["splines"][0]
+
+    cubic = dxf_intake.parse_dxf_bytes(clamped_spline(3), source_name="cubic.dxf")
+    assert len(cubic["polylines"][0]["pts"]) > 4
