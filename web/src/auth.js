@@ -322,10 +322,16 @@ export async function loginWithPopupFromClick() {
   }
 }
 
+// The public landing page has no active drawing to restore. Embedded hosts,
+// service sessions and local builds keep their normal workspace entry.
+export function canStartLandingLogin() {
+  return humanAuthConfigured && !isHostAuthMode() && !serviceState().mode && !isSignedIn()
+}
+
 // Kick the Authorization-Code + PKCE redirect to Auth0 Universal Login.
 export async function login() {
   // Keep the no-argument declaration used by the checkout wiring checker.
-  const { isCurrent = () => true } = arguments[0] || {}
+  const { isCurrent = () => true, landingIntent } = arguments[0] || {}
   if (!isCurrent()) return
   if (isHostAuthMode()) { hostReauth(); return }
   serviceSession().human()
@@ -336,10 +342,13 @@ export async function login() {
   }
   const c = await client()
   if (c && isCurrent()) {
-    const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`
+    const fromLanding = landingIntent === 'signup' || landingIntent === 'login'
+    const returnTo = fromLanding ? '/app' : `${window.location.pathname}${window.location.search}${window.location.hash}`
     stageCheckoutAuthReturn()
     try {
-      await c.loginWithRedirect({ authorizationParams: { audience: await resolveAudience() }, appState: { returnTo }, openUrl: (url) => {
+      const authorizationParams = { audience: await resolveAudience() }
+      if (landingIntent === 'signup') authorizationParams.screen_hint = 'signup'
+      await c.loginWithRedirect({ authorizationParams, appState: { returnTo }, openUrl: (url) => {
         if (isCurrent()) window.location.assign(url)
       } })
     } catch (error) {

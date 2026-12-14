@@ -10,17 +10,28 @@ import { useEffect, useState } from 'react'
 import { navigate } from './router.js'
 import { loadDemoSolve } from './intakeCache.js'
 import { humanizeError } from '../errorHumanize.js'
-import { isSignedIn } from '../auth.js'
+import { canStartLandingLogin, isSignedIn, login } from '../auth.js'
 import { notYetAvailable } from './studioAvailability.js'
 
 export function enterWorkspace() {
   navigate(isSignedIn() ? '/app' : '/try')
 }
 
-// The account door: /app signs a visitor in (or up) and creates their workspace on first sign-in.
-// Signed-out visitors were offered only the guest sandbox and a waitlist (rehearsal issue 1).
-export function enterAccount() {
-  navigate('/app')
+let pendingAccount = false
+export async function enterAccount(intent) {
+  if (pendingAccount) return
+  if (!canStartLandingLogin()) return navigate('/app')
+  const page = window.location.href
+  const isCurrent = () => window.location.href === page && canStartLandingLogin()
+  pendingAccount = true
+  try {
+    await login({ landingIntent: intent === 'signup' ? 'signup' : 'login', isCurrent })
+  } catch {
+    // Keep the existing in-workspace sign-in available if the redirect fails.
+    if (isCurrent()) navigate('/app')
+  } finally {
+    pendingAccount = false
+  }
 }
 
 export function enterDemo() {
@@ -80,7 +91,7 @@ export default function LandingCast({ onTryTool = enterWorkspace, onTryDemo = en
         <div className="lp-top-slot">
           <div className="lp-top-site" data-cast="site" style={{ '--rank': 0 }}>
             <span className="lp-sheetno">Sheet 01 of {String(SHEETS.length + 1).padStart(2, '0')}, Cover</span>
-            <button type="button" className="lp-trial" onClick={onAccount}>{signedIn ? 'Open workspace' : 'Sign in / Create account'}</button>
+            <button type="button" className="lp-trial" onClick={() => onAccount('login')}>{signedIn ? 'Open workspace' : 'Sign in / Create account'}</button>
           </div>
         </div>
       </div>
@@ -101,7 +112,7 @@ export default function LandingCast({ onTryTool = enterWorkspace, onTryDemo = en
         </div>
         {!signedIn && (
           <div className="lp-account-row">
-            <button type="button" className="lp-cta lp-account" onClick={onAccount}>Create your Studio account</button>
+            <button type="button" className="lp-cta lp-account" onClick={() => onAccount('signup')}>Create your Studio account</button>
             <span className="lp-price">Sign in with Google or email. Your workspace is set up for you.</span>
           </div>
         )}
