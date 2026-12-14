@@ -1,4 +1,5 @@
 // Fixed source only. A request, property name or project value never becomes script text.
+export const CLASH_REQUEST = "Check selected elements for possible clashes using 3D bounding boxes.";
 export const GLASS_REQUEST = "Group selected glass panels by mark and actual size.";
 export const SLEEVE_REQUEST = "Compare selected sleeves and risers and preview review clouds.";
 
@@ -218,6 +219,42 @@ return new { selected = ids.Length, sleeves = openings.Length, risers = risers.L
     preview = !draw, created, rows, issues };
 `;
 
+const clashes = String.raw`
+if (Ctx.Args["offset"] != null && Ctx.Args["offset"].Type != JTokenType.Integer)
+    throw new ArgumentException("Use a whole pair offset.");
+int offset = Ctx.Args.Value<int?>("offset") ?? 0;
+if (offset < 0 || offset > 1999000) throw new ArgumentOutOfRangeException("offset");
+var boxes = new List<(string id, double x, double y, double z, double right, double back, double top)>();
+foreach (var (id, row) in Read(ids)) {
+    var b = row?["bounds3D"] as JsonObject;
+    double x = Number(b?["xMin"]), y = Number(b?["yMin"]), z = Number(b?["zMin"]);
+    double right = Number(b?["xMax"]), back = Number(b?["yMax"]), top = Number(b?["zMax"]);
+    if (!(x < right && y < back && z < top)) {
+        if (issues.Count < 20) Skip(id, "Missing, invalid or flat bounds");
+        continue;
+    }
+    boxes.Add((id, x, y, z, right, back, top));
+}
+var ordered = boxes.OrderBy(b => b.x).ThenBy(b => b.id, StringComparer.OrdinalIgnoreCase).ToArray();
+var pairs = new List<object>();
+int total = 0;
+for (int i = 0; i < ordered.Length; i++) {
+    Ctx.Cancel.ThrowIfCancellationRequested();
+    var a = ordered[i];
+    for (int j = i + 1; j < ordered.Length; j++) {
+        var b = ordered[j];
+        if (b.x >= a.right) break;
+        if (a.y >= b.back || b.y >= a.back || a.z >= b.top || b.z >= a.top) continue;
+        if (total >= offset && pairs.Count < 100) pairs.Add(new { first_id = a.id, second_id = b.id });
+        total++;
+    }
+}
+int skipped = ids.Length - boxes.Count;
+string status = boxes.Count < 2 ? "Need two valid boxes" : skipped > 0 ? "Partial bounds check" : "Bounds check complete";
+return new { selected = ids.Length, skipped, status, issues, inspected = boxes.Count, total, offset,
+    more = offset + pairs.Count < total, pairs };
+`;
+
 const text = { type: "string" };
 const number = { type: "number" };
 const integer = { type: "integer" };
@@ -230,6 +267,17 @@ const field = (value: string) => ({ type: "string", minLength: 1, maxLength: 128
 
 export function constructionProposal(description: string, name?: string) {
   const prompt = description.trim().replace(/\s+/g, " ").toLowerCase();
+  if (prompt === CLASH_REQUEST.toLowerCase()) return {
+    name: name ?? "selection-clashes", version: "1.0.0",
+    description: "Read selected 3D bounds. Touching is excluded. Verify possible clashes in Archicad. Shows up to 20 skipped IDs and 100 candidate pairs. Increase offset by 100 for the next page with the same selection.",
+    params: { type: "object", additionalProperties: false, properties: {
+      offset: { ...integer, minimum: 0, maximum: 1999000, default: 0 },
+    } },
+    returns: record({ ...commonResult, inspected: integer, total: integer, offset: integer, more: boolean,
+      pairs: list(record({ first_id: text, second_id: text })) }),
+    capabilities: ["drawing.read"], hosts: { archicad_min: 28 }, timeout_ms: 30000,
+    idempotent: true, lib: {}, main_csx: selection + clashes,
+  };
   const panels = prompt === GLASS_REQUEST.toLowerCase();
   if (!panels && prompt !== SLEEVE_REQUEST.toLowerCase()) return undefined;
   const fields = panels ? {
