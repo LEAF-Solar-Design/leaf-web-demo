@@ -484,3 +484,60 @@ def test_drawing_profile_and_inspect_bounds():
         inv_res = drawing_profile.inspect_intake(ce_intake, op="texts", q="INV")
         assert inv_res["total_matches"] >= 9
         assert len(json.dumps(inv_res, separators=(",", ":")).encode("utf-8")) < 8000
+
+
+def test_dxf_intake_linetypes_bg_mask_multiline_and_libredwg_attrib():
+    import dxf_intake
+
+    dxf = "\n".join([
+        "0", "SECTION", "2", "HEADER",
+        "9", "$LTSCALE", "40", "2.5",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "TABLES",
+        "0", "TABLE", "2", "LTYPE",
+        "0", "LTYPE", "2", "CENTER", "73", "4", "40", "2.0",
+        "49", "1.25", "49", "-0.25", "49", "0.25", "49", "-0.25",
+        "0", "LTYPE", "2", "DASHED", "73", "0", "40", "0.0",
+        "0", "ENDTAB",
+        "0", "TABLE", "2", "LAYER",
+        "0", "LAYER", "2", "B-SET BACK", "62", "30", "6", "DASHED", "370", "30",
+        "0", "LAYER", "2", "B-OBSTRUCT", "62", "32", "6", "CENTER",
+        "0", "ENDTAB",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "BLOCKS",
+        "0", "BLOCK", "2", "REV", "10", "0", "20", "0", "30", "0",
+        "0", "ENDBLK",
+        "0", "ENDSEC",
+        "0", "SECTION", "2", "ENTITIES",
+        "0", "MTEXT", "5", "M1", "8", "0",
+        "10", "100.0", "20", "200.0", "30", "0.0",
+        "40", "6.5", "41", "33.0", "71", "3",
+        "90", "3", "45", "1.5",
+        "1", r"INV 7\PS1-P17",
+        "0", "INSERT", "5", "I1", "8", "0", "2", "REV", "66", "1",
+        "10", "50.0", "20", "60.0", "30", "0.0",
+        "0", "ATTRIB", "5", "A1", "8", "0",
+        "10", "50.0", "20", "60.0", "30", "0.0",
+        "40", "18.0", "1", "3", "100", "AcDbAttribute", "2", "REV", "70", "0",
+        "100", "AcDbXrecord", "280", "0", "70", "1",
+        "0", "SEQEND", "5", "S1", "8", "0",
+        "0", "ENDSEC",
+        "0", "EOF",
+    ]).encode("utf-8")
+
+    parsed = dxf_intake.parse_dxf_bytes(dxf)
+    assert parsed["ltscale"] == 2.5
+    assert parsed["linetypes"]["CENTER"] == [1.25, -0.25, 0.25, -0.25]
+    assert parsed["linetypes"]["DASHED"] == [0.5, -0.25]
+    assert parsed["layer_linetypes"] == {"B-SET BACK": "DASHED", "B-OBSTRUCT": "CENTER"}
+    assert parsed["layer_lineweights"] == {"B-SET BACK": 30}
+
+    mt = parsed["texts"][0]
+    assert mt["text"] == "INV 7 S1-P17"
+    assert mt["lines"] == ["INV 7", "S1-P17"]
+    assert mt["bg_mask"] is True
+    assert mt["bg_offset"] == 1.5
+
+    attr = parsed["inserts"][0]["attribs"][0]
+    assert attr["tag"] == "REV" and attr["text"] == "3"
+    assert not attr.get("invisible")

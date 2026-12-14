@@ -242,6 +242,10 @@ def parse_dxf_bytes(
     faces3d_truncated = 0
     faces3d_invalid = 0
     layer_colors: Dict[str, Any] = {}
+    layer_linetypes: Dict[str, str] = {}
+    layer_lineweights: Dict[str, int] = {}
+    linetypes: Dict[str, List[float]] = {}
+    ltscale: Optional[float] = None
     tables: List[Dict[str, Any]] = []
     hatches: List[Dict[str, Any]] = []
     hatches_skipped = 0
@@ -291,6 +295,14 @@ def parse_dxf_bytes(
                 declared_units.add(insunits)
             else:
                 declared_units.add(None)
+        if section == "HEADER" and code == 9 and value == "$LTSCALE":
+            if i + 1 < n and pairs[i + 1][0] == 40:
+                try:
+                    v = float(pairs[i + 1][1])
+                    if math.isfinite(v) and v > 0:
+                        ltscale = v
+                except ValueError:
+                    pass
         if section == "HEADER" and code == 9 and value in ("$EXTMIN", "$EXTMAX"):
             j = i + 1
             ext_pt = {}
@@ -338,12 +350,37 @@ def parse_dxf_bytes(
                     **{field: groups[code] for code, field, _ in _TEXT_STYLE_FIELDS if code in groups},
                 })
             continue
+        if section == "TABLES" and code == 0 and value == "LTYPE":
+            j = i + 1
+            lt_name = None
+            dashes: List[float] = []
+            while j < n and pairs[j][0] != 0:
+                code_j, value_j = pairs[j]
+                if code_j == 2 and lt_name is None:
+                    lt_name = value_j.strip()
+                elif code_j == 49:
+                    try:
+                        dv = float(value_j.strip())
+                        if math.isfinite(dv):
+                            dashes.append(round(dv, 5))
+                    except ValueError:
+                        pass
+                j += 1
+            if lt_name and lt_name.casefold() not in ("continuous", "bylayer", "byblock"):
+                if not dashes:
+                    dashes = list(_STANDARD_LTYPE_FALLBACKS.get(lt_name.upper(), ()))
+                if dashes:
+                    linetypes[lt_name] = dashes
+            i = j
+            continue
         if section == "TABLES" and code == 0 and value == "LAYER":
             # the next code-2 before the next code-0 names the layer
             j = i + 1
             name, hidden = None, False
             layer_aci = None
             layer_rgb = None
+            layer_ltype = None
+            layer_lw = None
             while j < n and pairs[j][0] != 0:
                 code_j, value_j = pairs[j]
                 if code_j == 2 and name is None:
@@ -351,6 +388,17 @@ def parse_dxf_bytes(
                     if value_j not in seen_layers:
                         seen_layers.add(value_j)
                         layers.append(value_j)
+                elif code_j == 6 and layer_ltype is None:
+                    lt_v = value_j.strip()
+                    if lt_v and lt_v.casefold() not in ("continuous", "bylayer", "byblock"):
+                        layer_ltype = lt_v
+                elif code_j == 370:
+                    try:
+                        lw_v = int(value_j.strip())
+                        if lw_v > 0:
+                            layer_lw = lw_v
+                    except ValueError:
+                        pass
                 elif code_j == 70:
                     try:
                         hidden = hidden or bool(int(value_j.strip()) & 1)
@@ -380,6 +428,10 @@ def parse_dxf_bytes(
                 if layer_rgb is not None:
                     color_entry["rgb"] = layer_rgb
                 layer_colors[name] = color_entry
+            if name is not None and layer_ltype is not None:
+                layer_linetypes[name] = layer_ltype
+            if name is not None and layer_lw is not None:
+                layer_lineweights[name] = layer_lw
             i = j
             continue
         if section == "TABLES" and code == 0 and value == "DIMSTYLE":
@@ -697,6 +749,14 @@ def parse_dxf_bytes(
         out["hidden_layers"] = hidden_layers
     if layer_colors:
         out["layer_colors"] = layer_colors
+    if layer_linetypes:
+        out["layer_linetypes"] = layer_linetypes
+    if layer_lineweights:
+        out["layer_lineweights"] = layer_lineweights
+    if linetypes:
+        out["linetypes"] = linetypes
+    if ltscale is not None and abs(ltscale - 1.0) > 1e-6:
+        out["ltscale"] = round(ltscale, 5)
     if extmin is not None and extmax is not None and extmin[0] <= extmax[0] and extmin[1] <= extmax[1]:
         out["extents"] = {"min": extmin, "max": extmax}
     if xrefs_unresolved:
@@ -2623,7 +2683,10 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
     attach: Optional[int] = None
     tag = ""
     attr_flags = 0
+    bg_flags = 0
+    bg_offset: Optional[float] = None
     in_embedded = False
+    in_xrecord = False
     n = len(pairs)
     while i < n and pairs[i][0] != 0:
         code, value = pairs[i]
@@ -2631,7 +2694,13 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
             in_embedded = True
             i += 1
             continue
-        if in_embedded:
+        if code == 100 and value == "AcDbXrecord":
+            # LibreDWG appends an AcDbXrecord trailer with (70, 1) to ATTRIBs;
+            # never let it overwrite AcDbAttribute's visibility flag (70).
+            in_xrecord = True
+            i += 1
+            continue
+        if in_embedded or in_xrecord:
             i += 1
             continue
         if code == 8:
@@ -2656,6 +2725,8 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
             height = _float(value)
         elif code == 41:
             width = _float(value)
+        elif code == 45:
+            bg_offset = _float(value)
         elif code == 50:
             rot = _float(value)
         elif code == 70:
@@ -2666,6 +2737,8 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
             halign = _int(value)
         elif code == 73:
             valign = _int(value)
+        elif code == 90:
+            bg_flags = _int(value)
         elif code == 2:
             tag = value
         elif code == 210:
@@ -2702,11 +2775,18 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
     else:
         pt = _ocs_to_wcs([px, py, pz], normal)
     text = "".join(parts)
+    mtext_lines: Optional[List[str]] = None
     if kind == "MTEXT":
-        text = _strip_mtext(text)
+        raw_stripped = _strip_mtext(text, preserve_newlines=True)
+        if "\n" in raw_stripped:
+            split_lines = [" ".join(ln.split()) for ln in raw_stripped.split("\n")]
+            split_lines = [ln for ln in split_lines if ln]
+            if len(split_lines) > 1:
+                mtext_lines = split_lines
+        text = " ".join(raw_stripped.split())[:_TEXT_MAX_CHARS]
     else:
         text = _decode_dxf_escapes(text)
-    text = " ".join(text.split())[:_TEXT_MAX_CHARS]
+        text = " ".join(text.split())[:_TEXT_MAX_CHARS]
     entity: Dict[str, Any] = {"kind": kind, "layer": layer, "pt": pt, "text": text, "handle": handle}
     if not identity:
         entity["normal"] = [round(v, 6) for v in normal]
@@ -2720,6 +2800,12 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
         entity["width"] = round(width, 3)
     if kind == "MTEXT" and attach is not None and attach > 0:
         entity["attach"] = attach
+    if kind == "MTEXT" and (bg_flags & 3):
+        entity["bg_mask"] = True
+        if bg_offset is not None and math.isfinite(bg_offset) and bg_offset > 0:
+            entity["bg_offset"] = round(bg_offset, 3)
+    if mtext_lines:
+        entity["lines"] = mtext_lines
     if kind in ("ATTRIB", "ATTDEF"):
         if tag:
             entity["tag"] = tag
@@ -2728,7 +2814,23 @@ def _parse_text(pairs: List[Tuple[int, str]], i: int, kind: str):
     return entity, i
 
 
-def _strip_mtext(s: str) -> str:
+_STANDARD_LTYPE_FALLBACKS: Dict[str, Tuple[float, ...]] = {
+    "DASHED": (0.5, -0.25),
+    "DASHED2": (0.25, -0.125),
+    "DASHEDX2": (1.0, -0.5),
+    "HIDDEN": (0.25, -0.125),
+    "HIDDEN2": (0.125, -0.0625),
+    "CENTER": (1.25, -0.25, 0.25, -0.25),
+    "CENTER2": (0.75, -0.125, 0.125, -0.125),
+    "PHANTOM": (1.25, -0.25, 0.25, -0.25, 0.25, -0.25),
+    "PHANTOM2": (0.625, -0.125, 0.125, -0.125, 0.125, -0.125),
+    "DOT": (0.0, -0.25),
+    "DOT2": (0.0, -0.125),
+    "DASHDOT": (0.5, -0.25, 0.0, -0.25),
+}
+
+
+def _strip_mtext(s: str, *, preserve_newlines: bool = False) -> str:
     """Drop MTEXT formatting: {\\fArial|b0;...} groups keep their text, \\P is a line break."""
     s = _decode_dxf_escapes(s)
     out: List[str] = []
@@ -2738,7 +2840,11 @@ def _strip_mtext(s: str) -> str:
         c = s[j]
         if c == "\\" and j + 1 < L:
             code = s[j:j + 2]
-            if code in ("\\P", "\\~"):
+            if code == "\\P":
+                out.append("\n" if preserve_newlines else " ")
+                j += 2
+                continue
+            if code == "\\~":
                 out.append(" ")
                 j += 2
                 continue
