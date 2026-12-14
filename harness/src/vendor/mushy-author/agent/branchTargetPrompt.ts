@@ -19,7 +19,7 @@ import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API,
 
 import { repositoryReader } from "../../../agent/repositoryReader.js";
 import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
-import { revitProposal } from "../../../agent/revitRecipes.js";
+import { revitProposal, revitHeightRevision } from "../../../agent/revitRecipes.js";
 import { ductProposal, ductUpgradeProposal } from "../../../agent/ductConstruction.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
@@ -523,7 +523,7 @@ export async function runBranchTargetSession(
     // Supported recipes and the exact stock duct upgrade use the same validator,
     // vetted library injection, compiler and stage submission as the SDK.
     const recipe = input.revision
-      ? ductUpgradeProposal(input)
+      ? revit ? revitHeightRevision(input) : ductUpgradeProposal(input)
       : archicad ? selectionProposal(input.description, input.toolName)
       : revit ? revitProposal(input.description, input.toolName)
       : ductProposal(input.description, input.toolName ?? undefined)
@@ -612,7 +612,7 @@ export async function runBranchTargetSession(
       prompt: branchAuthorUserPrompt({
         targetLabel, description: input.description,
         ...(input.toolName !== undefined ? { toolName: input.toolName } : {}),
-        ...(!archicad && !revit && input.revision ? { revision: input.revision } : {}),
+        ...(!archicad && input.revision ? { revision: input.revision } : {}),
       }),
       options: {
         // A custom string system prompt is sent as one system block with an

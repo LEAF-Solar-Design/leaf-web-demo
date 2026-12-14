@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import type { ReadonlyFsTenantRepoTool } from "../vendor/mushy-author/ports/index.js";
 import clashes from "./revitClashes.json" with { type: "json" };
 import building from "./revitBuilding.json" with { type: "json" };
 import storeys from "./revitStoreys.json" with { type: "json" };
@@ -66,8 +68,12 @@ export function revitProposal(description: string, name?: string) {
   const defaults = buildingDefaults(description);
   const envelope = !!defaults || wantsBuilding(description);
   const lower = defaults?.lower ?? 3.2, upper = defaults?.upper ?? 3;
+  return storeyProposal(name, envelope, lower, upper);
+}
+
+function storeyProposal(name: string | undefined, envelope: boolean, lower: number, upper: number) {
   const source = (envelope ? building : storeys).join("\n");
-  const main = defaults ? source.replace(
+  const main = envelope ? source.replace(
     'Ctx.Args.Value<double?>("lowerHeight") ?? 3.2, Ctx.Args.Value<double?>("upperHeight") ?? 3.0',
     `Ctx.Args.Value<double?>("lowerHeight") ?? ${literal(lower)}, Ctx.Args.Value<double?>("upperHeight") ?? ${literal(upper)}`,
   ) : source;
@@ -86,4 +92,34 @@ export function revitProposal(description: string, name?: string) {
     capabilities: ["drawing.read", "drawing.write"], hosts: { revit_min: 2025 },
     timeout_ms: 60000, idempotent: false, lib: {}, main_csx: main,
   };
+}
+
+// Narrow edits can reuse the verified building script only when the complete
+// package still matches the recipe, including any earlier height revisions.
+export function revitHeightRevision(input: {
+  target?: string; description: string; toolName?: string;
+  revision?: { packagePath: string; version: string };
+  fsTenantRepo: Pick<ReadonlyFsTenantRepoTool, "listDir" | "readFile">;
+}) {
+  if (input.target !== "revit" || !input.revision) return undefined;
+  const { packagePath, version } = input.revision;
+  const name = /^revit-tools\/([a-z0-9-]+)$/.exec(packagePath)?.[1];
+  const match = /^(?:change|set) (?:the )?(lower|upper) (?:storey|story|floor)(?: height)? to ([1-9]\d{0,2}(?:\.\d{1,3})?) ?m[.!]?$/i.exec(input.description.trim().replace(/\s+/g, " "));
+  if (!name || (input.toolName !== undefined && input.toolName !== name) || !match) return undefined;
+  const height = Number(match[2]);
+  if (height < 2.4 || height > 100) throw new Error("Use a storey height from 2.4 to 100 m.");
+  const repo = input.fsTenantRepo;
+  const source = repo.readFile(packagePath + "/main.csx");
+  const values = /"lowerHeight"\) \?\? (\d+\.\d{1,3}), Ctx\.Args\.Value<double\?>\("upperHeight"\) \?\? (\d+\.\d{1,3})/.exec(source);
+  if (!values) return undefined;
+  const lower = Number(values[1]), upper = Number(values[2]);
+  const { main_csx, lib, ...stock } = storeyProposal(name, true, lower, upper);
+  const { provenance, review, ...manifest } = JSON.parse(repo.readFile(packagePath + "/tool.json"));
+  if (!isDeepStrictEqual(repo.listDir(packagePath).slice().sort(), ["main.csx", "tool.json"]) ||
+      source !== main_csx || !isDeepStrictEqual(manifest, { ...stock, version, entry: "main.csx" }) ||
+      !provenance?.session?.startsWith("revit-author:") || review?.status !== "unreviewed") return undefined;
+  const changeLower = match[1].toLowerCase() === "lower";
+  if (height === (changeLower ? lower : upper)) throw new Error("That storey already has this default height.");
+  const next = storeyProposal(name, true, changeLower ? height : lower, changeLower ? upper : height);
+  return { ...next, version: version.replace(/\d+$/, patch => String(BigInt(patch) + 1n)) };
 }
