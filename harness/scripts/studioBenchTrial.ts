@@ -7,7 +7,8 @@
  * made no proposal, staged no change set and made no host or network call.
  * It never reads oracles: a task path naming an oracle segment is refused before any byte is read,
  * and there is no emulator run and no scoring here. Every input is bounded and fails closed.
- * Invocation: `node dist/scripts/studioBenchTrial.js <rowjson>` or `--self-test` (offline, no model).
+ * Invocation: `node dist/scripts/studioBenchTrial.js <rowjson>`, `--self-test` (offline, no model) or
+ * `--preflight-openrouter <json>` (one minimal live turn per OpenRouter model, key on stdin).
  * Runtime modules from src load lazily so the self-test also runs under --experimental-strip-types; the converse
  * path loads the compiled tree (`npm --prefix harness run build`) in that mode, because src imports name .js files.
  */
@@ -308,7 +309,79 @@ function bumpMinor(version: string) {
 }
 
 function redactProvider(text: string) {
-  return text.replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-***");
+  return text.replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-***").replace(/sk-or-[A-Za-z0-9_-]+/g, "sk-or-***");
+}
+
+/** Operator 12-14: the Claude arms route through OpenRouter's Anthropic-Messages API while the org key is limited. */
+export const OPENROUTER_MODELS = ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5"];
+export const OPENROUTER_ENDPOINT = "https://openrouter.ai/api";
+const OPENROUTER_KEY = /^sk-or-v1-[A-Za-z0-9_-]{31,191}$/;
+/** Paid providers: one budget rule, stderr capture, rate-limit and provider-error classification. */
+const isPaid = (row: Row) => row.provider === "claude" || row.provider === "openrouter";
+
+/** The delivered key's shape for a paid provider. Never echoes the value, its length or a prefix. */
+export function keyShapeOk(provider: string, key: string) {
+  return provider === "openrouter" ? OPENROUTER_KEY.test(key) : provider === "claude" ? /^sk-ant-api[\w-]+$/.test(key) : true;
+}
+
+/** Run-start per-token USD prices for an OpenRouter row: finite, positive and bounded, or the row is refused. */
+function pricesOk(prices: unknown) {
+  return isObject(prices) && ["input", "output", "cache_read", "cache_write"].every(k =>
+    typeof prices[k] === "number" && Number.isFinite(prices[k]) && prices[k] > 0 && prices[k] < 1e-3) &&
+    prices.cache_read >= prices.input;
+}
+
+/**
+ * OpenRouter cost never under-counts: the turn's cost is max(SDK figure, tokens x the run-start prices), cache reads
+ * at the input price. A missing token count (cache counts included, never read as 0) leaves the turn
+ * usage_incomplete, which stops a paid run.
+ */
+export function floorCost(row: Row) {
+  if (row.provider !== "openrouter") return;
+  const p = row.prices;
+  const [input, output, read, write] = [row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens];
+  if (![input, output, read, write].every(v => typeof v === "number" && Number.isFinite(v) && v >= 0)) {
+    row.usage_incomplete = true;
+    return;
+  }
+  const priced = (input + read) * p.input + output * p.output + write * p.cache_write;
+  const sdk = typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0 ? row.cost_usd : 0;
+  row.token_cost_usd = priced;
+  row.cost_usd = Math.max(sdk, priced);
+}
+
+/** Floor price kinds and the usage field the vendored meter (stepUnits) charges for each. */
+const PRICE_KINDS = [["input", "input_tokens"], ["output", "output_tokens"], ["cache_write", "cache_creation_input_tokens"],
+  ["cache_read", "cache_read_input_tokens"]] as const;
+
+/** Units of 1e-8 USD the vendored meter charges per token of each kind: MODEL_USD_PER_MTOK picked as stepUnits does. */
+async function meterUnits(model: string): Promise<Record<string, number>> {
+  const { MODEL_USD_PER_MTOK } = await import(srcModule("vendor/mushy-author/ports/impl/agentSdkTurnRunner.js")) as
+    typeof import("../src/vendor/mushy-author/ports/impl/agentSdkTurnRunner.js");
+  const price = model.includes("haiku") ? MODEL_USD_PER_MTOK.haiku
+    : model.includes("sonnet") ? MODEL_USD_PER_MTOK.sonnet : MODEL_USD_PER_MTOK.opus;
+  // stepUnits weights per 100 units: input 100, output 100 (at the output price), cache writes 125, cache reads 10.
+  return { input: price.input * 100, output: price.output * 100, cache_write: price.input * 125, cache_read: price.input * 10 };
+}
+
+/**
+ * R = max(1, max over kinds of floor price / meter price). The in-trial meter enforces list prices while the ledger
+ * charges the floor, so an OpenRouter turn gets a meter budget of remaining / R and floor spend <= R x meter spend.
+ * studio_bench.py meter_ratio computes the same figure with the same operations.
+ */
+export async function meterRatio(model: string, prices: Row) {
+  const units = await meterUnits(model);
+  return Math.max(1, ...PRICE_KINDS.map(([kind]) => prices[kind] * 1e8 / units[kind]));
+}
+
+/** The meter divisor for a row: 1 for claude; for openrouter the row's R, refused unless meter_budget <= budget / R. */
+export async function meterFor(row: Row) {
+  if (row.provider !== "openrouter") return 1;
+  const r = await meterRatio(row.model_requested, row.prices);
+  if (!(typeof row.meter_ratio === "number" && row.meter_ratio >= r && typeof row.meter_budget === "number" &&
+        row.meter_budget > 0 && row.meter_budget <= row.budget / r))
+    throw Error("meter budget exceeds remaining / R");
+  return row.meter_ratio as number;
 }
 
 function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: string): BranchAuthorSdk {
@@ -322,14 +395,26 @@ function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: st
         row.provider_error = [diagnostic.slice(0, detail ? 360 : 500), detail && "stderr: " + detail]
           .filter(Boolean).join("\n").slice(0, 500);
     }
-    if ((env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com") !== endpoint ||
+    const openrouter = row.provider === "openrouter";
+    // OpenRouter rides the same api_key grant with no baseUrl (so the prompt matches the claude arm); it is
+    // re-pointed below, after the grant is verified.
+    if ((env.ANTHROPIC_BASE_URL ?? (openrouter ? OPENROUTER_ENDPOINT : "https://api.anthropic.com")) !== endpoint ||
         input.options.model !== row.model_requested) throw Error("provider mismatch");
     row.endpoint = endpoint;
-    if (row.provider === "claude") {
+    if (isPaid(row)) {
       if (env.ANTHROPIC_API_KEY !== apiKey ||
-          Object.keys(env).filter(k => k.toUpperCase() === "ANTHROPIC_API_KEY").length !== 1) {
+          Object.keys(env).filter(k => k.toUpperCase() === "ANTHROPIC_API_KEY").length !== 1 ||
+          (openrouter && Object.keys(env).some(k => k.toUpperCase() === "ANTHROPIC_AUTH_TOKEN"))) {
         row.failure_class = "credential_delivery";
         throw Error("SDK grant mismatch");
+      }
+      if (openrouter) {
+        // OpenRouter's Anthropic-compatible API takes the key as a bearer token: ANTHROPIC_AUTH_TOKEN, with
+        // ANTHROPIC_API_KEY explicitly empty so the CLI sends no x-api-key header.
+        env.ANTHROPIC_BASE_URL = endpoint;
+        env.ANTHROPIC_AUTH_TOKEN = apiKey;
+        env.ANTHROPIC_API_KEY = "";
+        env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
       }
       row.sdk_grant_verified = true;
       env.CLAUDE_CODE_MAX_RETRIES = "0";
@@ -345,7 +430,7 @@ function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: st
       if (prop === Symbol.asyncIterator) return async function* () {
         for await (const item of target) {
           const m = item as Row;
-          if (row.provider === "claude") {
+          if (isPaid(row)) {
             if (m.type === "system" && m.subtype === "init")
               row.sdk_api_key_source = m.apiKeySource === "ANTHROPIC_API_KEY" ? "ANTHROPIC_API_KEY" : "other_or_unknown";
             if (m.message?.model === "<synthetic>" || m.error || m.message?.error || m.is_error || m.errors?.length) {
@@ -355,7 +440,7 @@ function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: st
                 .filter(Boolean).map(v => typeof v === "string" ? v : JSON.stringify(v)).join(" "));
             }
           }
-          if (row.provider === "claude" && (
+          if (isPaid(row) && (
             (m.type === "rate_limit_event" && m.rate_limit_info?.status === "rejected") ||
             /\b(429|529)\b|rate.limit|overload/i.test(JSON.stringify([m.error, m.errors,
               m.is_error && m.result, m.message?.error, (m.error || m.message?.model === "<synthetic>") && m.message?.content])))) {
@@ -465,7 +550,7 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint, cha
     workspaceContractDigest: hash("studio-bench-v1"), idempotencyKey: randomUUID(),
     target: "branch" as const, toolName: repo.toolName, ...(targetToolName ? { targetToolName } : {}),
     credentialGrant: { kind: "api_key" as const, apiKey, model: row.model_requested, ...(mini ? { baseUrl: endpoint } : {}) },
-    ...(row.provider === "claude" ? { budgetUsd: budgetUsd ?? row.budget } : {}),
+    ...(isPaid(row) ? { budgetUsd: budgetUsd ?? row.budget } : {}),
   };
   try {
     const staged = await loop.stage("studio-bench", text, request);
@@ -531,7 +616,7 @@ function classifyFailure(row: Row, err: unknown, elapsedMs: number, stub: boolea
   row.compile_history = [...history, ...(Array.isArray(e.compile?.compile_attempts) ? e.compile.compile_attempts : [])];
   row.failure_rule = row.refusals.at(-1)?.rule ?? null;
   if (stub) row.stage_error = String(e.message ?? err).slice(0, 400);
-  if (row.provider === "claude" && !row.provider_error && !row.model_observed)
+  if (isPaid(row) && !row.provider_error && !row.model_observed)
     row.provider_error = redactProvider(String(e.message ?? err)).slice(0, 500);
   if (row.failure_class === "credential_delivery") return;
   const unavailable = row.compile_decisions.some((s: string) => s.includes("unavailable"));
@@ -738,7 +823,7 @@ function converseFailure(row: Row, record: Row, events: Row[], thrown: unknown, 
  * change sets staged (new or moved tenant repo refs). A failed turn stops the run. Never builds, never scores.
  */
 async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: string; apiKey: string },
-  converse: ConverseRunnerFactory) {
+  converse: ConverseRunnerFactory, meter = 1) {
   const stub = row.provider === "stub";
   const planned = Math.min(task.turns.length, MAX_RUN_TURNS);
   const repo = tenantRepo(root, task);
@@ -773,12 +858,14 @@ async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: s
         row.author_turns = 0;
         row.usage_incomplete = !stub;
       }
-      const budgetUsd = row.provider === "claude" ? row.budget - spent : undefined;
-      if (budgetUsd !== undefined && !(budgetUsd > 0)) {
+      const remaining = isPaid(row) ? row.budget - spent : undefined;
+      if (remaining !== undefined && !(remaining > 0)) {
         row.failed_turn = n;
         row.failure_class = record.failure_class = "budget_exhausted";
         return;
       }
+      // The meter prices at list; remaining / R keeps the floor ledger under the cap (R = 1 for claude).
+      const budgetUsd = remaining === undefined ? undefined : remaining / meter;
       const start = performance.now();
       let events: Row[] = [], thrown: unknown = null;
       try {
@@ -811,6 +898,7 @@ async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: s
         cache_write_tokens: usage.cache_creation_tokens ?? null, cost_usd: usage.total_cost_usd ?? row.cost_usd,
         usage_incomplete: !stub && [usage.total_cost_usd, usage.input_tokens, usage.output_tokens].some(v => typeof v !== "number"),
       });
+      floorCost(row);
       captureUsage(record, row);
       row.turn_dirs.push(writeAnswer(row.out_dir, row.run_id, n, answer.text));
       const failure = converseFailure(row, record, events, thrown, stub);
@@ -852,15 +940,16 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
     return;
   }
   const stub = row.provider === "stub", mini = row.provider === "qwen4";
-  const endpoint = mini ? "http://127.0.0.1:8080" : "https://api.anthropic.com";
+  const endpoint = mini ? "http://127.0.0.1:8080" : row.provider === "openrouter" ? OPENROUTER_ENDPOINT : "https://api.anthropic.com";
   const apiKey = stub ? "stub-no-network" : mini
     ? readFileSync(process.env.PIECES_MINI_KEY_FILE!, "utf8").trim() : readFileSync(0, "utf8").trim();
-  if (!stub && !mini && !/^sk-ant-api[\w-]+$/.test(apiKey)) {
+  if (!stub && !mini && !keyShapeOk(row.provider, apiKey)) {
     row.failure_class = "credential_delivery";
     return;
   }
   if (!apiKey || (!stub && !mini && !(row.budget > 0))) throw Error("grant unavailable");
-  if (task.kind === "no_edit") return noEditTrial(row, root, task, { endpoint, apiKey }, converse);
+  const meter = await meterFor(row);
+  if (task.kind === "no_edit") return noEditTrial(row, root, task, { endpoint, apiKey }, converse, meter);
   const planned = Math.min(task.turns.length, MAX_RUN_TURNS);
   const teammate = task.stale_base ? staleBaseFiles(task.stale_base) : null;
   const repo = tenantRepo(root, task);
@@ -900,12 +989,14 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
         row.author_turns = 0;
         row.usage_incomplete = !stub;
       }
-      const budgetUsd = row.provider === "claude" ? row.budget - spent : undefined;
-      if (budgetUsd !== undefined && !(budgetUsd > 0)) {
+      const remaining = isPaid(row) ? row.budget - spent : undefined;
+      if (remaining !== undefined && !(remaining > 0)) {
         row.failed_turn = n;
         row.failure_class = record.failure_class = "budget_exhausted";
         return;
       }
+      // The meter prices at list; remaining / R keeps the floor ledger under the cap (R = 1 for claude).
+      const budgetUsd = remaining === undefined ? undefined : remaining / meter;
       let injectionError: unknown = null;
       const inject = n === 1 && teammate ? () => {
         try {
@@ -927,6 +1018,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       if (failed) {
         if (n === 1 && teammate) row.stale_base_outcome = errorOutcome(failure);
         classifyFailure(row, failure, record.build_ms, stub, history);
+        floorCost(row);
         captureUsage(record, row);
         row.failed_turn = n;
         record.failure_class = row.failure_class ?? null;
@@ -941,6 +1033,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
         cache_read_tokens: t.cache_read_input_tokens, cache_write_tokens: t.cache_creation_input_tokens,
         usage_incomplete: "usage_incomplete" in t && t.usage_incomplete === true, cost_usd: t.total_cost_usd ?? row.cost_usd,
       });
+      floorCost(row);
       captureUsage(record, row);
       if (row.provider_mismatch || row.model_observed !== row.model_requested ||
           (!stub && row.compile_attempts === compilesBefore) || row.compile_decisions.some((s: string) => s.startsWith("unavailable")))
@@ -997,18 +1090,24 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
 
 const ARMS: Record<string, boolean> = { baseline: false, assisted: true };
 
+/** Arm, model and budget selection. OpenRouter takes only the two allowlisted Claude ids, a 0-50 USD budget and prices. */
+export function selectionOk(row: Row) {
+  return !(typeof row.pieces !== "boolean" || !Object.hasOwn(ARMS, row.arm) || ARMS[row.arm] !== row.pieces ||
+    (row.provider === "claude" && (row.model_requested !== "claude-sonnet-5-5" || !(row.budget > 0 && row.budget <= 50))) ||
+    (row.provider === "openrouter" && (!OPENROUTER_MODELS.includes(row.model_requested) ||
+      !(row.budget > 0 && row.budget <= 50) || !pricesOk(row.prices))) ||
+    (row.provider === "stub" && (row.model_requested !== "stub" || row.rep !== 1)));
+}
+
 /** Identity checks as piecesAb.ts:322-334. The task hash replaces the fixture hash; stub runs on any host. */
 export function checkIdentity(row: Row) {
   const laptops = new Map([["zachs-laptop", "zwlaptop"], ["kevs-laptop", "kevs-laptop"]]);
   const allowed = row.provider === "stub" || (process.platform === "darwin"
     ? row.host === "mac-mini" && execFileSync("scutil", ["--get", "LocalHostName"], {encoding:"utf8"}).trim().toLowerCase() === "evans-mac-mini"
     : process.platform === "win32" && laptops.get(row.host) === hostname().toLowerCase() && row.provider !== "qwen4");
-  if (!allowed || typeof row.pieces !== "boolean" || !Object.hasOwn(ARMS, row.arm) || ARMS[row.arm] !== row.pieces ||
-      (row.provider === "claude" && (row.model_requested !== "claude-sonnet-5-5" || !(row.budget > 0 && row.budget <= 50))) ||
-      (row.provider === "stub" && (row.model_requested !== "stub" || row.rep !== 1)))
-    throw Error("trial host or selection mismatch");
+  if (!allowed || !selectionOk(row)) throw Error("trial host or selection mismatch");
   if ((row.pieces ? "on" : "off") !== process.env.LEAF_BRANCH_PIECES ||
-      !["stub", "claude", "qwen4"].includes(row.provider) || row.dry_run !== (row.provider === "stub") ||
+      !["stub", "claude", "openrouter", "qwen4"].includes(row.provider) || row.dry_run !== (row.provider === "stub") ||
       typeof row.run_id !== "string" || !SAFE_SEGMENT.test(row.run_id) || typeof row.out_dir !== "string" || !row.out_dir ||
       !(row.author_timeout > 0))
     throw Error("trial identity mismatch");
@@ -1195,6 +1294,98 @@ async function selfTest() {
         pushed.no_edit_clean === false && typeof p1?.answer_text === "string" && p1.answer_text.includes("was refused") &&
         existsSync(answerFile(pushed)) && pushed.submit_attempts === 0 && !pushed.debug]);
       if (pushed.debug) console.log("no-edit propose debug: " + pushed.debug);
+
+      // OpenRouter (operator 12-14): model allowlist, key shape, the cost max() rule, the bearer grant and no key leak.
+      const prices = { input: 2e-6, output: 1e-5, cache_read: 2e-6, cache_write: 2.5e-6 };
+      const orRow = (model: string): Row => ({ ...stubRow("X07-openrouter-baseline-r01", "X07", okPath), provider: "openrouter",
+        model_requested: model, dry_run: false, budget: 5, prices });
+      results.push(["openrouter model allowlist", OPENROUTER_MODELS.every(m => selectionOk(orRow(m))) &&
+        !selectionOk(orRow("anthropic/claude-opus-5.5")) && !selectionOk(orRow("claude-sonnet-5-5")) &&
+        !selectionOk({ ...orRow(OPENROUTER_MODELS[0]), prices: { ...prices, input: 0 } }) &&
+        !selectionOk({ ...orRow(OPENROUTER_MODELS[0]), budget: 51 })]);
+      const key = "sk-or-v1-" + "b2".repeat(32);
+      results.push(["openrouter key shape refusal", keyShapeOk("openrouter", key) && !keyShapeOk("openrouter", "sk-ant-api03-" + "a".repeat(40)) &&
+        !keyShapeOk("openrouter", "sk-or-v1-short") && !keyShapeOk("openrouter", key + " x") && !keyShapeOk("claude", key)]);
+      const costed = (cost: number | null, tokens = true) => {
+        const r: Row = { provider: "openrouter", prices, cost_usd: cost, usage_incomplete: false,
+          input_tokens: tokens ? 1000 : null, output_tokens: 100, cache_read_tokens: 10000, cache_write_tokens: 0 };
+        floorCost(r);
+        return r;
+      };
+      const priced = (1000 + 10000) * 2e-6 + 100 * 1e-5;
+      results.push(["openrouter cost is max(SDK, tokens x prices)", costed(0.001).cost_usd === priced &&
+        costed(0.5).cost_usd === 0.5 && costed(null).cost_usd === priced && costed(0.001, false).usage_incomplete === true]);
+
+      const lines: string[] = [];
+      const [log, info, error] = [console.log, console.info, console.error];
+      console.log = console.info = console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+      let seenEnv: Row = {};
+      const fakeSdk = (reported: string) => ({ query(input: Row) {
+        seenEnv = { ...input.options.env };
+        input.options.stderr("upstream noise sk-or-v1-" + "b2".repeat(16));
+        input.options.stderr("b2".repeat(16) + " end");
+        return (async function* () {
+          yield { type: "assistant", message: { model: reported, error: "upstream echoed " + key } };
+          yield { type: "result", usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 10000,
+            cache_creation_input_tokens: 0 }, total_cost_usd: 0.001, modelUsage: { [reported]: {} } };
+        })();
+      } }) as unknown as BranchAuthorSdk;
+      const drive = async (row: Row, reported: string, env: Row) => {
+        try {
+          const options: Row = { model: row.model_requested, env };
+          const stream = (observeSdk(fakeSdk(reported), row, OPENROUTER_ENDPOINT, key).query({ prompt: "x", options } as any) as any)[Symbol.asyncIterator]();
+          while (!(await stream.next()).done) { /* drain */ }
+          floorCost(row);
+          console.log(redactProvider(JSON.stringify(row)));
+        } catch (err) { row.debug = redactProvider(String(err)); console.log(redactProvider(JSON.stringify(row))); }
+        return row;
+      };
+      const grant = () => ({ ANTHROPIC_API_KEY: key, ANTHROPIC_MODEL: OPENROUTER_MODELS[0] });
+      const live = await drive(orRow(OPENROUTER_MODELS[0]), OPENROUTER_MODELS[0], grant());
+      const liveEnv = seenEnv;
+      const swapped = await drive(orRow(OPENROUTER_MODELS[0]), OPENROUTER_MODELS[1], grant());
+      const doubled = await drive(orRow(OPENROUTER_MODELS[0]), OPENROUTER_MODELS[0], { ...grant(), ANTHROPIC_AUTH_TOKEN: key });
+      [console.log, console.info, console.error] = [log, info, error];
+      results.push(["openrouter grant is a bearer token with an empty api key", liveEnv.ANTHROPIC_BASE_URL === OPENROUTER_ENDPOINT &&
+        liveEnv.ANTHROPIC_AUTH_TOKEN === key && liveEnv.ANTHROPIC_API_KEY === "" && live.sdk_grant_verified === true &&
+        live.endpoint === OPENROUTER_ENDPOINT && live.model_observed === OPENROUTER_MODELS[0] && !live.provider_mismatch &&
+        live.cost_usd === priced && !live.debug]);
+      results.push(["openrouter provider mismatch flagged", swapped.provider_mismatch === true && /provider mismatch/.test(swapped.debug ?? "")]);
+      results.push(["openrouter preset auth token refused", doubled.failure_class === "credential_delivery"]);
+      results.push(["openrouter key never in argv or a log line", lines.length === 3 &&
+        !lines.some(l => l.includes(key) || /sk-or-v1-/.test(l)) && /sk-or-\*\*\*/.test(live.provider_error ?? "") &&
+        !JSON.stringify(orRow(OPENROUTER_MODELS[0])).includes(key) && !redactProvider(JSON.stringify(live)).includes(key)]);
+
+      // A missing cache count leaves the turn incomplete (which stops paid cells); it is never priced as 0.
+      const noCache: Row = { provider: "openrouter", prices, cost_usd: 0.001, usage_incomplete: false, input_tokens: 1000,
+        output_tokens: 100, cache_read_tokens: null, cache_write_tokens: 0 };
+      floorCost(noCache);
+      results.push(["openrouter missing cache count is incomplete, never 0", noCache.usage_incomplete === true &&
+        noCache.token_cost_usd === undefined && noCache.cost_usd === 0.001]);
+
+      // The meter budget is remaining / R: the most cache-read tokens the vendored meter lets through, charged on the
+      // floor, stay under the remaining budget (and would not with remaining as the meter budget).
+      const { stepUnits, usdToUnits } = await import(srcModule("vendor/mushy-author/ports/impl/usdBudget.js")) as
+        typeof import("../src/vendor/mushy-author/ports/impl/usdBudget.js");
+      const meterModel = OPENROUTER_MODELS[0];
+      const units = await meterUnits(meterModel);
+      const ratio = await meterRatio(meterModel, prices);
+      const floorAtMeterCap = (meterBudget: number) => {
+        const n = Number(usdToUnits(meterBudget, "floor") / stepUnits({ cache_read_input_tokens: 1 }, meterModel));
+        const r: Row = { provider: "openrouter", prices, cost_usd: 0, input_tokens: 0, output_tokens: 0,
+          cache_read_tokens: n, cache_write_tokens: 0 };
+        floorCost(r);
+        return r.cost_usd as number;
+      };
+      results.push(["openrouter meter prices are stepUnits prices", ratio >= 1 &&
+        PRICE_KINDS.every(([kind, field]) => Number(stepUnits({ [field]: 1 }, meterModel)) === units[kind])]);
+      results.push(["openrouter cache-heavy turn near the cap stays under it", floorAtMeterCap(1 / ratio) <= 1 + 1e-9 &&
+        floorAtMeterCap(1) > 1]);
+      const metered = (meter_budget: number) => meterFor({ ...orRow(meterModel), budget: 1, meter_ratio: ratio, meter_budget })
+        .then(() => true, () => false);
+      results.push(["openrouter meter budget over remaining / R refused", await metered(1 / ratio) && !(await metered(1)) &&
+        !(await meterFor({ ...orRow(meterModel), budget: 1 }).then(() => true, () => false)) &&
+        await meterFor({ provider: "claude" }) === 1]);
     } finally {
       if (previous === undefined) delete process.env.LEAF_BRANCH_PIECES;
       else process.env.LEAF_BRANCH_PIECES = previous;
@@ -1209,8 +1400,72 @@ async function selfTest() {
   return failed ? 1 : 0;
 }
 
+const PREFLIGHT_FIELDS = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"];
+
+/**
+ * `--preflight-openrouter <json>`: one minimal turn per allowlisted model through the trial's SDK path (the Claude Agent
+ * SDK behind observeSdk, bearer auth to OpenRouter, no tools, a one-word answer). The key arrives on stdin only. Prints one
+ * `PREFLIGHT {json}` line per model: reported model id, the four usage fields, SDK and floor cost. Never the key. A model
+ * is skipped once spend reaches half the ceiling, so the whole preflight stays under it. Every turn times out at 120 s.
+ */
+async function preflightOpenRouter(payload: Row) {
+  const key = readFileSync(0, "utf8").trim();
+  const ceiling = payload?.ceiling_usd;
+  if (!keyShapeOk("openrouter", key) || !(typeof ceiling === "number" && ceiling > 0 && ceiling <= 0.05) ||
+      !Array.isArray(payload.models) || !payload.models.length || payload.models.length > OPENROUTER_MODELS.length ||
+      !payload.models.every((m: unknown) => typeof m === "string" && OPENROUTER_MODELS.includes(m))) {
+    console.log("PREFLIGHT " + JSON.stringify({ ok: false, error: "preflight input refused" }));
+    return 1;
+  }
+  const { buildScrubbedEnv } = await import(srcModule("vendor/mushy-author/ports/impl/agentSdkRunner.js")) as
+    typeof import("../src/vendor/mushy-author/ports/impl/agentSdkRunner.js");
+  const sdk = await import(["@anthropic-ai", "claude-agent-sdk"].join("/")) as unknown as BranchAuthorSdk;
+  const cwd = mkdtempSync(join(tmpdir(), "studio-bench-preflight-"));
+  let spent = 0, failed = 0;
+  try {
+    for (const model of payload.models as string[]) {
+      const row: Row = { provider: "openrouter", model_requested: model, prices: payload.prices?.[model], author_turns: 0,
+        cost_usd: null, input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null };
+      if (!pricesOk(row.prices) || spent >= ceiling / 2) {
+        failed++;
+        console.log("PREFLIGHT " + JSON.stringify({ ok: false, model, error: spent >= ceiling / 2 ? "ceiling" : "prices invalid" }));
+        continue;
+      }
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 120_000);
+      let error: string | null = null;
+      try {
+        const grant = { kind: "api_key" as const, apiKey: key, model } as Parameters<typeof buildScrubbedEnv>[0];
+        const query = observeSdk(sdk, row, OPENROUTER_ENDPOINT, key).query({ prompt: "Reply with the single word ok.",
+          options: { systemPrompt: "Reply with the single word ok and nothing else.", cwd, model,
+            env: buildScrubbedEnv(grant, process.env), maxTurns: 1, settingSources: [], permissionMode: "default",
+            tools: [], allowedTools: [], abortController: abort } });
+        const stream = (query as unknown as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+        while (!(await stream.next()).done) { /* observeSdk records model, usage and cost */ }
+      } catch (err) {
+        error = redactProvider(String((err as Row)?.message ?? err)).slice(0, 200);
+      } finally { clearTimeout(timer); }
+      const sdkCost = row.cost_usd;
+      floorCost(row);
+      const present = PREFLIGHT_FIELDS.filter(k => typeof row[k] === "number" && Number.isFinite(row[k]) && row[k] >= 0);
+      const ok = !error && row.model_observed === model && !row.provider_mismatch && present.length === 4 &&
+        !row.usage_incomplete && typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd);
+      if (typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd)) spent += row.cost_usd;
+      else spent = ceiling;
+      if (!ok) failed++;
+      console.log("PREFLIGHT " + redactProvider(JSON.stringify({ ok, model, model_observed: row.model_observed ?? null,
+        cost_usd: row.cost_usd ?? null, sdk_cost_usd: sdkCost ?? null, token_cost_usd: row.token_cost_usd ?? null,
+        usage: Object.fromEntries(PREFLIGHT_FIELDS.map(k => [k, row[k] ?? null])), usage_fields_present: present,
+        provider_mismatch: !!row.provider_mismatch, error: error ?? (ok ? null : row.provider_error ?? null) })));
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+  return failed ? 1 : 0;
+}
+
 if (process.argv[2] === "--self-test") {
   process.exitCode = await selfTest();
+} else if (process.argv[2] === "--preflight-openrouter") {
+  process.exitCode = await preflightOpenRouter(JSON.parse(process.argv[3] ?? "null"));
 } else {
   const row: Row = JSON.parse(process.argv[2]);
   await runRow(row, authorLoopStager);
