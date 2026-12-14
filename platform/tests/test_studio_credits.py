@@ -925,10 +925,20 @@ def test_free_grant_waitlist_admits_queues_fifo_and_sweeps(waitlist, ledger):
 
     # S5 hooks: admitted, not yet emailed, with the stored subject.
     ours = {first: f"auth0|{tag}-1", second: f"auth0|{tag}-2", late: f"auth0|{tag}-late"}
+    for org in ours:
+        g.record_waitlist_email(conn, org, "ready@example.org")
     pending = {row["org_id"]: row["subject_ref"]
                for row in g.pending_admission_emails(conn, 1000) if row["org_id"] in ours}
     assert pending == ours
-    assert g.mark_emailed(conn, first) is True and g.mark_emailed(conn, first) is False
+    # Seed a claimed row without unpausing delivery in the shared database.
+    with conn.transaction():
+        attempt = conn.execute(
+            "UPDATE studio_free_grant_waitlist SET email_status = 'sending', email_attempted_at = now() "
+            "WHERE org_id = %s RETURNING email_generation, email_attempted_at", (first,),
+        ).fetchone()
+    claim = dict(generation=attempt["email_generation"], attempted_at=attempt["email_attempted_at"])
+    assert g.mark_emailed(conn, first, **claim) is True
+    assert g.mark_emailed(conn, first, **claim) is False
     assert first not in {row["org_id"] for row in g.pending_admission_emails(conn, 1000)}
 
     # Headroom is the daily counter, settled plus held: a 0.5 hold leaves 0.4 of 0.9.
@@ -978,3 +988,209 @@ def test_free_grant_queueing_behind_others_with_headroom_records_no_cap_day(wait
     capped = g.admit_or_queue(conn, waitlist.org(), f"auth0|{tag}-c", daily_cap_usd=D("0.5"))
     assert capped.notice == {"day": day, "spent_usd": D("0"), "waitlist_count": 3}
     assert cap_days() == 1
+
+
+def test_admission_email_pause_claim_and_daily_retry_limit(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    subject = f"auth0|{ledger.tag}-mail"
+    g.admit_or_queue(conn, org, subject, daily_cap_usd=D("0.5"))
+    g.admit_waitlisted(conn, daily_cap_usd=D("2"))
+    assert g.email_settings(conn)["admission_emails_paused"] is True
+    assert g.claim_admission_email(conn, org) is None
+    # Never commit an unpause in the shared test database.
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        assert g.claim_admission_email(conn, org) is None
+        g.record_waitlist_email(conn, org, "verified@example.org")
+        g.set_admission_emails_paused(conn, True)
+        assert g.claim_admission_email(conn, org) is None
+        g.set_admission_emails_paused(conn, False)
+        for _ in range(3):
+            attempt = g.claim_admission_email(conn, org)
+            assert attempt["email"] == "verified@example.org"
+            assert attempt["email_generation"] == 0
+            assert g.claim_admission_email(conn, org) is None
+            g.record_admission_email_failure(
+                conn, org, generation=attempt["email_generation"],
+                attempted_at=attempt["email_attempted_at"], http_status=429,
+            )
+        assert g.claim_admission_email(conn, org) is None
+        row = conn.execute("SELECT email_attempts, email_status, email_http_status "
+                           "FROM studio_free_grant_waitlist WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"email_attempts": 3, "email_status": "failed", "email_http_status": 429}
+        snapshot = "SELECT * FROM studio_free_grant_waitlist WHERE org_id = %s"
+        before = conn.execute(snapshot, (org,)).fetchone()
+        reset = g.resend_admission_email(conn, org)
+        assert reset == g.admin_summary(conn, D("2"))["resets_at"]
+        assert conn.execute(snapshot, (org,)).fetchone() == before
+        conn.execute("UPDATE studio_free_grant_waitlist SET email_attempted_at = now() - "
+                     "interval '24 hours' WHERE org_id = %s", (org,))
+        # The refused resend left today's marker unused. Only the sender resets attempts.
+        assert g.resend_admission_email(conn, org) is True
+        assert conn.execute(snapshot, (org,)).fetchone()["email_attempts"] == 3
+        attempt = g.claim_admission_email(conn, org)
+        g.record_admission_email_failure(conn, org, generation=attempt["email_generation"],
+                                         attempted_at=attempt["email_attempted_at"])
+        row = conn.execute("SELECT email_attempts, email_status FROM studio_free_grant_waitlist "
+                           "WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"email_attempts": 1, "email_status": "failed"}
+
+
+def test_resend_keeps_failed_attempt_in_daily_count(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-retry", daily_cap_usd=D("0.5"))
+    g.admit_waitlisted(conn, daily_cap_usd=D("2"))
+    g.record_waitlist_email(conn, org, "retry@example.org")
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        first = g.claim_admission_email(conn, org)
+        g.record_admission_email_failure(conn, org, generation=first["email_generation"],
+                                         attempted_at=first["email_attempted_at"], http_status=429)
+        assert g.resend_admission_email(conn, org) is True
+        row = conn.execute("SELECT email_attempts, email_attempted_at, email_generation, "
+                           "email_status, email_http_status FROM studio_free_grant_waitlist "
+                           "WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"email_attempts": 1, "email_attempted_at": first["email_attempted_at"],
+                       "email_generation": 1, "email_status": None, "email_http_status": None}
+        assert g.claim_admission_email(conn, org)["email_generation"] == 1
+
+
+def test_waitlist_email_becomes_due_on_late_verified_capture(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    subject = f"auth0|{ledger.tag}-missing"
+    g.admit_or_queue(conn, org, subject, daily_cap_usd=D("0.5"))
+    g.admit_waitlisted(conn, daily_cap_usd=D("2"))
+    row = next(r for r in g.admin_waitlist(conn, 200)["rows"] if r["org_id"] == org)
+    assert row["email_status"] == "no_address"
+    conn.execute("UPDATE studio_free_grant_waitlist SET admitted_at = now() - "
+                 "interval '8 days' WHERE org_id = %s", (org,))
+    conn.commit()
+    assert org not in {r["org_id"] for r in g.pending_admission_emails(conn, 1000)}
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        assert g.claim_admission_email(conn, org) is None
+        conn.execute("UPDATE studio_free_grant_waitlist SET email = 'unverified@example.org' "
+                     "WHERE org_id = %s", (org,))
+        assert g.claim_admission_email(conn, org) is None
+        assert conn.execute("SELECT email_attempts FROM studio_free_grant_waitlist "
+                            "WHERE org_id = %s", (org,)).fetchone()["email_attempts"] == 0
+
+    # Older senders persisted this status. A capture alone must make the row due.
+    conn.execute("UPDATE studio_free_grant_waitlist SET email_status = 'no_address' "
+                 "WHERE org_id = %s", (org,))
+    conn.commit()
+    assert g.needs_waitlist_email(conn, org, subject)
+    g.record_waitlist_email(conn, org, "late@example.org", subject=subject)
+    assert org in {r["org_id"] for r in g.pending_admission_emails(conn, 1000)}
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        # The verified address can change between the pending scan and the claim.
+        assert g.needs_waitlist_email(conn, org, subject)
+        g.record_waitlist_email(conn, org, "latest@example.org", subject=subject)
+        attempt = g.claim_admission_email(conn, org)
+        assert (attempt["email"], attempt["email_generation"]) == ("latest@example.org", 0)
+
+
+def test_expired_sending_retries_same_generation_and_rejects_stale_results(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-crash", daily_cap_usd=D("0.5"))
+    g.admit_waitlisted(conn, daily_cap_usd=D("2"))
+    g.record_waitlist_email(conn, org, "retry@example.org")
+    stale = one(conn, "UPDATE studio_free_grant_waitlist SET email_status = 'sending', "
+                "email_attempts = 1, email_attempted_at = now() - interval '6 minutes' "
+                "WHERE org_id = %s RETURNING email_attempted_at", (org,))
+    assert org in {r["org_id"] for r in g.pending_admission_emails(conn, 1000)}
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        retry = g.claim_admission_email(conn, org)
+        assert retry["email_generation"] == 0
+        g.record_admission_email_failure(conn, org, generation=0, attempted_at=stale["email_attempted_at"])
+        assert not g.mark_emailed(conn, org, generation=0, attempted_at=stale["email_attempted_at"])
+        assert g.mark_emailed(conn, org, generation=0, attempted_at=retry["email_attempted_at"])
+        assert g.claim_admission_email(conn, org) is None
+
+
+@pytest.mark.parametrize(("address", "masked"), [
+    ("alice@example.org", "a***@example.org"), ("x@example.org", "x***@example.org"),
+    (None, None), ("", None), ("bad@alice@example.org", None),
+])
+def test_trial_admin_email_mask(address, masked):
+    from leaf_platform import studio_free_grants as grants
+
+    assert grants._masked_email(address) == masked
+
+
+def test_trial_admin_waitlist_redacts_identity_and_pages_by_position(waitlist, ledger):
+    g, conn = waitlist.grants, waitlist.conn
+    first, second = waitlist.org(), waitlist.org()
+    subject = f"auth0|{ledger.tag}-private"
+    g.admit_or_queue(conn, first, subject, daily_cap_usd=D("0.5"))
+    g.admit_or_queue(conn, second, subject + "-2", daily_cap_usd=D("0.5"))
+    with conn.transaction(force_rollback=True):
+        assert g.needs_waitlist_email(conn, first, subject)
+        assert not g.needs_waitlist_email(conn, first, subject + "-2")
+        g.record_waitlist_email(conn, first, "private@example.org", subject=subject)
+        g.record_waitlist_email(conn, first, "other@example.org", subject=subject + "-2")
+        g.set_admission_emails_paused(conn, False)
+        assert g.claim_admission_email(conn, first) is None
+        stored = conn.execute("SELECT email, email_verified_at FROM studio_free_grant_waitlist "
+                              "WHERE org_id = %s", (first,)).fetchone()
+        assert stored["email"] == "private@example.org" and stored["email_verified_at"] is not None
+        page = g.admin_waitlist(conn, limit=1)
+        row, = page["rows"]
+        assert set(row) == {"org_id", "position", "email_masked", "queued_at", "admitted_at",
+                            "emailed_at", "email_status"}
+        assert (row["org_id"], row["position"], row["email_masked"]) == (
+            first, 1, "p***@example.org")
+        assert subject not in repr(page) and "private@example.org" not in repr(page)
+        row, = g.admin_waitlist(conn, limit=1, cursor=page["next_cursor"])["rows"]
+        assert (row["org_id"], row["position"], row["email_masked"]) == (second, 2, None)
+
+
+def test_trial_admin_resend_once_per_utc_day_even_after_delivery(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    assert g.resend_admission_email(conn, org) is None
+    g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-resend", daily_cap_usd=D("0.5"))
+    assert g.resend_admission_email(conn, org) is None
+    assert g.admit_waitlisted(conn, daily_cap_usd=D("2")) == 1
+    g.record_waitlist_email(conn, org, "resend@example.org")
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        attempt = g.claim_admission_email(conn, org)
+        assert g.mark_emailed(conn, org, generation=attempt["email_generation"],
+                              attempted_at=attempt["email_attempted_at"])
+        g.record_waitlist_email(conn, org, "updated@example.org")
+        assert g.claim_admission_email(conn, org) is None
+        assert g.resend_admission_email(conn, org) is True
+        resend = g.claim_admission_email(conn, org)
+        assert (resend["email_generation"], resend["email"]) == (1, "updated@example.org")
+        conn.execute("UPDATE studio_free_grant_waitlist SET email_status = 'sent', emailed_at = now() "
+                     "WHERE org_id = %s", (org,))
+        assert g.resend_admission_email(conn, org) is False
+        assert g.claim_admission_email(conn, org) is None
+        conn.execute("UPDATE studio_credit_counters SET updated_at = now() - interval '24 hours' "
+                     "WHERE namespace = 'studio_trial_resend' AND counter_key = %s", (str(org),))
+        assert g.resend_admission_email(conn, org) is True
+        assert g.claim_admission_email(conn, org)["email_generation"] == 2
+
+
+def test_resend_survives_completion_of_inflight_admission_email(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-inflight", daily_cap_usd=D("0.5"))
+    assert g.admit_waitlisted(conn, daily_cap_usd=D("2")) == 1
+    g.record_waitlist_email(conn, org, "resend@example.org")
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        original = g.claim_admission_email(conn, org)
+        assert original["email_generation"] == 0
+        assert g.resend_admission_email(conn, org) is True
+        assert not g.mark_emailed(conn, org, generation=0, attempted_at=original["email_attempted_at"])
+        row = conn.execute("SELECT emailed_at, email_status, email_generation "
+                           "FROM studio_free_grant_waitlist WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"emailed_at": None, "email_status": None, "email_generation": 1}
+        resend = g.claim_admission_email(conn, org)
+        assert resend["email_generation"] == 1
+        # PostgreSQL now() is constant in this transaction, so generation alone distinguishes them.
+        g.record_admission_email_failure(conn, org, generation=0, attempted_at=original["email_attempted_at"])
+        assert not g.mark_emailed(conn, org, generation=0, attempted_at=original["email_attempted_at"])
+        assert g.mark_emailed(conn, org, generation=1, attempted_at=resend["email_attempted_at"])

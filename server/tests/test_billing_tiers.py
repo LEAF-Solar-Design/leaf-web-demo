@@ -492,11 +492,14 @@ def test_free_grant_refusals_map_to_402_409_503(grant_ledger, start_grant,
 
 
 def test_free_grant_waitlisted_turn_answers_402_and_never_loads_the_key(grant_ledger,
-                                                                       start_grant, caplog):
+                                                                       start_grant, caplog,
+                                                                       monkeypatch):
     """Money invariant (S4): a new account past the daily cap is queued, gets 402
     ai_free_grant_waitlisted with its waitlist object, and nothing reserves or
     loads Leaf's platform key. The day's first queueing alarms once."""
     g = grant_ledger
+    capture = Mock()
+    monkeypatch.setattr(paid, "_capture_waitlist_email", capture)
     g.grants.admit_or_queue.return_value = _admission(
         "waitlisted", headroom_usd=Decimal("0.4"),
         notice={"day": "2026-12-14", "spent_usd": Decimal("24.6"), "waitlist_count": 3})
@@ -504,6 +507,8 @@ def test_free_grant_waitlisted_turn_answers_402_and_never_loads_the_key(grant_le
         with pytest.raises(paid.GrantRefused) as refused:
             start_grant()
     value = refused.value
+    capture.assert_called_once()
+    assert capture.call_args.args[1:] == (uuid.UUID(str(g.org)), SUBJECT)
     assert (value.status_code, value.error_code, value.retryable) == (
         402, "ai_free_grant_waitlisted", False)
     assert value.extra == {"connect_ai_required": True, "waitlist": {
@@ -750,3 +755,189 @@ def test_free_grant_admission_loop_is_independent_of_the_trial_sweep(monkeypatch
     monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ENABLED")
     app_module.start_free_grant_admission()
     assert app_module._free_grant_admit_stop is None
+
+
+@pytest.fixture
+def trial_mail(grant_ledger, monkeypatch):
+    import studio_trial_email as mail
+
+    monkeypatch.setenv("LEAF_STUDIO_RESEND_SECRET_ID", "test/resend")
+    monkeypatch.setenv("LEAF_STUDIO_TRIAL_EMAIL_FROM", "Leaf Automation <hello@leafautomation.ai>")
+    monkeypatch.setenv("LEAF_STUDIO_TRIAL_EMAIL_LINK", "https://example.org/?a=1&b=2")
+    monkeypatch.setattr(mail, "_cached", ("", "", 0.0))
+    post = Mock(return_value=nullcontext(SimpleNamespace(status_code=202)))
+    monkeypatch.setattr(mail.requests, "post", post)
+    grants = grant_ledger.grants
+    grants.email_settings.return_value = {"admission_emails_paused": False}
+    grants.pending_admission_emails.return_value = [{"org_id": grant_ledger.org}]
+    grants.claim_admission_email.return_value = {"email": "recipient@example.org",
+                                                "email_generation": 0,
+                                                "email_attempted_at": RESET}
+    return mail, post, grants
+
+
+def test_trial_mail_paused_or_missing_config_never_loads_key(trial_mail, grant_ledger, monkeypatch):
+    mail, post, grants = trial_mail
+    grants.email_settings.return_value = {"admission_emails_paused": True}
+    mail.send_pending()
+    grants.email_settings.return_value = {"admission_emails_paused": False}
+    for name in ("RESEND_SECRET_ID", "TRIAL_EMAIL_FROM", "TRIAL_EMAIL_LINK"):
+        with monkeypatch.context() as patch:
+            patch.delenv("LEAF_STUDIO_" + name)
+            mail.send_pending()
+    grant_ledger.stripe.load_secret.assert_not_called()
+    grants.pending_admission_emails.assert_not_called()
+    post.assert_not_called()
+
+
+def test_trial_mail_sends_once_and_marks_only_success(trial_mail, grant_ledger, caplog):
+    mail, post, grants = trial_mail
+    grants.claim_admission_email.side_effect = [grants.claim_admission_email.return_value, None]
+    mail.send_pending()
+    mail.send_pending()
+    post.assert_called_once()
+    kwargs = post.call_args.kwargs
+    assert kwargs["headers"]["Authorization"] == f"Bearer {PLATFORM_KEY}"
+    assert kwargs["json"]["to"] == ["recipient@example.org"]
+    assert "$1.00" in kwargs["json"]["text"] and "&amp;" in kwargs["json"]["html"]
+    grants.mark_emailed.assert_called_once_with(grants.claim_admission_email.call_args.args[0],
+                                                grant_ledger.org, generation=0, attempted_at=RESET)
+    grant_ledger.stripe.load_secret.assert_called_once_with("test/resend")
+    assert PLATFORM_KEY not in caplog.text and "recipient@example.org" not in caplog.text
+
+
+@pytest.mark.parametrize("subject", ["guest-0123456789abcdef", "leaf-investor-demo|staging"])
+def test_trial_email_never_queries_userinfo_for_guest_or_demo(grant_ledger, monkeypatch, subject):
+    import investor_demo
+    import requests
+
+    get = Mock()
+    monkeypatch.setattr(requests, "get", get)
+    scope = {"headers": [(b"authorization", b"Bearer test")],
+             "state": {"_integration_verified_expiry": paid.deps._VerifiedPlatformExpiry(
+                 subject, float("inf"))}}
+    token = investor_demo._SCOPE.set(scope)
+    try:
+        paid._capture_waitlist_email(object(), grant_ledger.org, subject)
+    finally:
+        investor_demo._SCOPE.reset(token)
+    get.assert_not_called()
+    grant_ledger.grants.needs_waitlist_email.assert_not_called()
+
+
+def test_trial_mail_skips_missing_address(trial_mail):
+    mail, post, grants = trial_mail
+    grants.claim_admission_email.return_value["email"] = None
+    mail.send_pending()
+    post.assert_not_called()
+    grants.mark_emailed.assert_not_called()
+    grants.record_admission_email_failure.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["http", "transport"])
+def test_trial_mail_failure_keeps_only_status(trial_mail, failure, caplog):
+    mail, post, grants = trial_mail
+    sensitive = f"{PLATFORM_KEY} recipient@example.org response-body"
+    if failure == "http":
+        post.return_value = nullcontext(SimpleNamespace(status_code=429, text=sensitive))
+    else:
+        post.side_effect = mail.requests.RequestException(sensitive)
+    mail.send_pending()
+    post.assert_called_once()
+    grants.mark_emailed.assert_not_called()
+    grants.record_admission_email_failure.assert_called_once()
+    assert grants.record_admission_email_failure.call_args.kwargs == {
+        "generation": 0, "attempted_at": RESET,
+        "http_status": 429 if failure == "http" else None}
+    assert all(token not in caplog.text for token in sensitive.split())
+
+
+@pytest.fixture
+def trial_admin_app():
+    from fastapi import FastAPI
+    from routers import studio_trial_admin
+
+    app = FastAPI()
+    app.include_router(studio_trial_admin.router)
+    return app
+
+
+@pytest.mark.parametrize("resource", ["summary", "waitlist", "daily", "notices"])
+def test_trial_admin_reads_require_ops_secret(trial_admin_app, monkeypatch, resource):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_OPS_SECRET", "test-ops")
+    path = "/api/admin/studio-trial/" + resource
+    with TestClient(trial_admin_app) as client:
+        assert client.get(path).status_code == 403
+        assert client.get(path, headers={"X-Ops-Secret": "wrong"}).status_code == 403
+        monkeypatch.delenv("LEAF_OPS_SECRET")
+        assert client.get(path).status_code == 503
+
+
+def test_trial_admin_ops_secret_cannot_write(trial_admin_app, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    monkeypatch.setenv("LEAF_OPS_SECRET", "test-ops")
+    with TestClient(trial_admin_app, headers={"X-Ops-Secret": "test-ops"}) as client:
+        for response in (
+            client.post("/api/admin/studio-trial/admission-emails", json={"paused": False}),
+            client.post(f"/api/admin/studio-trial/waitlist/{uuid4()}/resend-email"),
+        ):
+            assert response.status_code == 404
+            assert response.json()["detail"] == "operator_not_found"
+
+
+def test_trial_admin_resend_requires_admitted_org(trial_admin_app, grant_ledger):
+    from fastapi.testclient import TestClient
+    import operator_deps
+
+    trial_admin_app.dependency_overrides[operator_deps.require_operator] = lambda: object()
+    grant_ledger.grants.resend_admission_email.side_effect = [None, True, False]
+    path = f"/api/admin/studio-trial/waitlist/{grant_ledger.org}/resend-email"
+    with TestClient(trial_admin_app) as client:
+        assert client.post(path).status_code == 404
+        assert client.post(path).json()["queued"] is True
+        assert client.post(path).json()["queued"] is False
+
+
+def test_trial_admin_resend_daily_attempt_limit(trial_admin_app, grant_ledger):
+    from fastapi.testclient import TestClient
+    import operator_deps
+
+    trial_admin_app.dependency_overrides[operator_deps.require_operator] = lambda: object()
+    grant_ledger.grants.resend_admission_email.return_value = RESET
+    with TestClient(trial_admin_app) as client:
+        response = client.post(f"/api/admin/studio-trial/waitlist/{grant_ledger.org}/resend-email")
+    assert response.status_code == 409
+    assert response.json()["error"]["message"] == (
+        "Today's delivery attempts for this account are used up. Try again after the daily reset."
+    )
+    assert response.json()["resets_at"] == "2026-12-15T00:00:00Z"
+
+
+def test_trial_mail_retry_reuses_key_and_resend_changes_it(trial_mail, grant_ledger):
+    mail, post, grants = trial_mail
+    post.side_effect = [nullcontext(SimpleNamespace(status_code=status)) for status in (429, 202, 202)]
+    mail.send_pending()
+    mail.send_pending()
+    grants.claim_admission_email.return_value["email_generation"] = 1
+    mail.send_pending()
+    keys = [call.kwargs["headers"]["Idempotency-Key"] for call in post.call_args_list]
+    assert keys == [f"trial-ready:{grant_ledger.org}:{generation}" for generation in (0, 0, 1)]
+    assert grants.mark_emailed.call_args.kwargs == {"generation": 1, "attempted_at": RESET}
+
+
+def test_trial_admin_non_ascii_waitlist_cursor_returns_422(trial_admin_app, monkeypatch):
+    from fastapi.testclient import TestClient
+    import platform_link
+
+    platform_link._ensure_platform_package()
+    monkeypatch.setattr(platform_link, "platform_db", lambda: SimpleNamespace(connection=nullcontext))
+    monkeypatch.setenv("LEAF_OPS_SECRET", "test-ops")
+    with TestClient(trial_admin_app, headers={"X-Ops-Secret": "test-ops"}) as client:
+        response = client.get("/api/admin/studio-trial/waitlist", params={"cursor": "_w=="})
+    assert response.status_code == 422
+    assert "Invalid waitlist cursor" in response.text

@@ -537,7 +537,9 @@ _REQUIRED_COLUMNS = {
     # Studio Lite free AI grant daily-cap waitlist (0142, platform/studio_free_grants.py).
     "studio_free_grant_waitlist": {
         "org_id", "identity_hmac", "subject_ref", "queued_at", "admitted_at", "emailed_at",
+        "email_status", "email_attempts", "email_attempted_at", "email_http_status",
     },
+    "studio_free_grant_email_settings": {"id", "admission_emails_paused", "updated_at"},
     "studio_free_grant_cap_days": {"day", "reached_at"},
     # New Studio guest trial and tenancy wall (0126, server/studio_trial.py).
     "studio_guests": {
@@ -1453,6 +1455,10 @@ _REQUIRED_CONSTRAINTS = {
     # cap-reached row per UTC day (the once-a-day alarm guarantee).
     "studio_free_grant_waitlist_pkey": _catalog_contract(
         "studio_free_grant_waitlist", "PRIMARY KEY (org_id)"),
+    "studio_free_grant_email_settings_pkey": _catalog_contract(
+        "studio_free_grant_email_settings", "PRIMARY KEY (id)"),
+    "studio_free_grant_email_settings_id_check": _catalog_contract(
+        "studio_free_grant_email_settings", "CHECK", "id"),
     "studio_free_grant_waitlist_identity_check": _catalog_contract(
         "studio_free_grant_waitlist", "CHECK", "identity_hmac ~ '^[0-9a-f]{64}$'"),
     "studio_free_grant_cap_days_pkey": _catalog_contract(
