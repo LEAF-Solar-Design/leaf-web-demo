@@ -1,6 +1,30 @@
 import { LEAF_STD_CSX, LEAF_STD_PATH } from "../vendor/mushy-author/agent/leafStd.js";
 import { BranchPackageError, type BranchDiagnostic, type BranchManifest } from "../vendor/mushy-author/registry/branchPackageSchema.js";
 
+// Keep literal keys, but never treat comments or displayed examples as code.
+// Interpolations can contain arbitrary expressions. Preserve the existing
+// conservative check for those, raw strings, or incomplete literals.
+function gridCode(text: string): string {
+  const token = /\/\/[^\r\n\u0085\u2028\u2029]*|\/\*[\s\S]*?\*\/|@"(?:[^"]|"")*"|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'/y;
+  const start = /\/[/*]|[$@]?[$@]?"|'/g;
+  const chunks: string[] = [];
+  let from = 0;
+  for (let match; (match = start.exec(text));) {
+    const i = match.index;
+    if (match[0].includes("$") || text.startsWith('"""', i)) return text;
+    token.lastIndex = i;
+    const value = token.exec(text)?.[0];
+    if (!value) return text;
+    chunks.push(text.slice(from, i));
+    if (value.startsWith("/")) chunks.push(" ");
+    else if (/^@?"(?:Args|Ctx|Leaf_Num|Leaf_Int|Leaf_Str|Leaf_PointArg)"$/.test(value)) chunks.push('"_"');
+    else if (/^@?"[a-zA-Z0-9_]+"$/.test(value)) chunks.push(value.replace(/^@/, ""));
+    else chunks.push('""');
+    from = start.lastIndex = token.lastIndex;
+  }
+  return chunks.join("") + text.slice(from);
+}
+
 // Only reason about the vetted grid helpers with statically named arguments.
 // Direct context reads, delegated access or computed keys need execution evidence.
 export function checkGridInputs(params: BranchManifest["params"], files: Record<string, string>, description = "") {
@@ -28,7 +52,7 @@ export function checkGridInputs(params: BranchManifest["params"], files: Record<
   }
   if (files[LEAF_STD_PATH] !== LEAF_STD_CSX) return;
   const source = Object.entries(files).filter(([path]) => path !== LEAF_STD_PATH && path.endsWith(".csx"))
-    .map(([, text]) => text).join("\n");
+    .map(([, text]) => gridCode(text)).join("\n");
   if (!/\bLeaf_(?:RectGrid|Grid)\s*\(/.test(source) ||
       /\bArgs\b|\bCtx\b(?!\s*\.\s*(?:Cancel|Db)\b)|\\[uU]/.test(source)) return;
   const reads = new Set<string>();
