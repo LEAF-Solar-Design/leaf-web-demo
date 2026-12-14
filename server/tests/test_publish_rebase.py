@@ -468,3 +468,47 @@ def test_stage_reports_only_reviewed_package_activity(tmp_path, monkeypatch):
 
     monkeypatch.setattr(studio, "_published_branch_result", unavailable)
     assert "branch" not in studio.stage_status_change(change)
+
+
+def test_branch_host_run_emits_intake_patch_and_forwards_log():
+    body = {
+        "ok": True,
+        "mode": "emulate",
+        "tool": "panel-labeler",
+        "version": "1.0.0",
+        "ms": 12,
+        "delta": {"created": ["A1", "A2", "A3", "A4", "A5", "A6"], "updated": ["10"], "erased": ["20"]},
+        "plan_lines": [],
+        "fidelity": [],
+        "log": ["placed 1 label", "done"],
+        "returned": {"count": 1},
+        "elements": [
+            {"handle": "A1", "type": "Polyline", "layer": "PANELS", "color": "#00ff00", "linetype": "DASHED",
+             "points": [[0, 0], [10, 0], [10, 5], [0, 5]], "closed": True},
+            {"handle": "A2", "type": "Circle", "layer": "NOTES", "center": [5, 5], "radius": 2.5},
+            {"handle": "A3", "type": "Arc", "layer": "NOTES", "center": [1, 2], "radius": 3.0,
+             "start_angle": 0.0, "end_angle": 1.57079632679},
+            {"handle": "A4", "type": "MText", "layer": "NOTES", "position": [2, 3], "text": "P1\\P360W",
+             "height": 1.5, "rotation": 0.78539816339, "width": 8.0, "color": "#ff0000"},
+            {"handle": "A5", "type": "BlockReference", "layer": "EQ", "name": "INV-1",
+             "position": [4, 4], "rotation": 1.57079632679, "scale": [2, 2, 1]},
+            {"handle": "A6", "type": "Solid", "layer": "FILL", "points": [[0, 0], [1, 0], [1, 1], [0, 1]]},
+        ],
+    }
+    env = customization_service._host_run_envelope(body, "panel-labeler", 1.0, 15, host="branch")
+    assert env["ok"] is True
+    assert env["result"]["log"] == ["placed 1 label", "done"]
+    patch = env["result"]["intake_patch"]
+    assert set(patch["layers"]) == {"EQ", "FILL", "NOTES", "PANELS"}
+    assert len(patch["polylines"]) == 1 and patch["polylines"][0]["color"] == [0, 255, 0]
+    assert patch["entity_props"]["A1"]["linetype"] == "DASHED"
+    assert len(patch["circles"]) == 1 and patch["circles"][0]["r"] == 2.5
+    assert len(patch["arcs"]) == 1 and abs(patch["arcs"][0]["end_deg"] - 90.0) < 1e-4
+    assert len(patch["texts"]) == 1 and patch["texts"][0]["kind"] == "MTEXT"
+    assert abs(patch["texts"][0]["rot"] - 45.0) < 1e-4 and patch["texts"][0]["width"] == 8.0
+    assert len(patch["inserts"]) == 1 and patch["inserts"][0]["scale"] == [2.0, 2.0, 1.0]
+    assert len(patch["hatches"]) == 1 and patch["hatches"][0]["solid"] is True
+    # Backward-compatible overlay is still emitted unchanged
+    assert len(env["overlay"]["polylines"]) >= 1
+    assert len(env["overlay"]["markers"]) == 2
+

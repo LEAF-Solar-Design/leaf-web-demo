@@ -5589,6 +5589,8 @@ HOST_RUN_MAX_MARKERS = 5_000
 HOST_RUN_MAX_PLAN_LINES = 20_000
 HOST_RUN_MAX_PLAN_LINE_CHARS = 2_000
 HOST_RUN_MAX_DELTA_BYTES = 2 * 1024 * 1024
+HOST_RUN_MAX_LOG_LINES = 200
+HOST_RUN_MAX_LOG_CHARS = 500
 _HOST_RUN_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _HOST_RUN_SLUG = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 _HOST_RUN_PACKAGE_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
@@ -5889,6 +5891,177 @@ def _host_run_branch_overlay(elements: list[Any], units_per_m: float,
     return counts, {"polylines": polylines, "markers": markers}
 
 
+def _hex_to_rgb(value: Any) -> list[int] | None:
+    if not isinstance(value, str) or len(value) != 7 or not value.startswith("#"):
+        return None
+    try:
+        return [int(value[1:3], 16), int(value[3:5], 16), int(value[5:7], 16)]
+    except ValueError:
+        return None
+
+
+def _host_run_log(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value[:HOST_RUN_MAX_LOG_LINES]:
+        if isinstance(item, str):
+            out.append(item[:HOST_RUN_MAX_LOG_CHARS])
+    return out
+
+
+def _host_run_branch_intake_patch(elements: list[Any], units_per_m: float) -> dict[str, Any]:
+    """Map validated Branch emulator elements into an IntakeData-compatible patch for CadCanvas."""
+    layers_seen: set[str] = set()
+    polylines: list[dict[str, Any]] = []
+    circles: list[dict[str, Any]] = []
+    arcs: list[dict[str, Any]] = []
+    texts: list[dict[str, Any]] = []
+    inserts: list[dict[str, Any]] = []
+    hatches: list[dict[str, Any]] = []
+    entity_props: dict[str, dict[str, Any]] = {}
+
+    for element in elements:
+        if not isinstance(element, dict):
+            continue
+        kind = element.get("type")
+        if not isinstance(kind, str):
+            continue
+        layer = element.get("layer") if isinstance(element.get("layer"), str) and element.get("layer") else "0"
+        layers_seen.add(layer)
+        handle = element.get("handle") if isinstance(element.get("handle"), str) else None
+        rgb = _hex_to_rgb(element.get("color"))
+        linetype = element.get("linetype") if isinstance(element.get("linetype"), str) and element.get("linetype") else None
+        if handle and (rgb is not None or linetype):
+            prop: dict[str, Any] = {}
+            if rgb is not None:
+                prop["rgb"] = rgb
+            if linetype:
+                prop["linetype"] = linetype
+            entity_props[handle] = prop
+
+        if kind == "Circle" and isinstance(element.get("center"), list) and isinstance(element.get("radius"), (int, float)):
+            if len(circles) < HOST_RUN_MAX_OVERLAY_POLYLINES:
+                r = float(element["radius"]) / units_per_m
+                if math.isfinite(r) and r > 0:
+                    entry: dict[str, Any] = {
+                        "layer": layer,
+                        "c": _host_run_point(element["center"], units_per_m),
+                        "r": round(r, 6),
+                    }
+                    if handle:
+                        entry["handle"] = handle
+                    if rgb is not None:
+                        entry["color"] = rgb
+                    circles.append(entry)
+            continue
+
+        if kind == "Arc" and isinstance(element.get("center"), list) and isinstance(element.get("radius"), (int, float)):
+            if len(arcs) < HOST_RUN_MAX_OVERLAY_POLYLINES:
+                r = float(element["radius"]) / units_per_m
+                sa = element.get("start_angle")
+                ea = element.get("end_angle")
+                if math.isfinite(r) and r > 0 and isinstance(sa, (int, float)) and isinstance(ea, (int, float)):
+                    entry = {
+                        "layer": layer,
+                        "c": _host_run_point(element["center"], units_per_m),
+                        "r": round(r, 6),
+                        "start_deg": round(math.degrees(float(sa)), 6),
+                        "end_deg": round(math.degrees(float(ea)), 6),
+                    }
+                    if handle:
+                        entry["handle"] = handle
+                    if rgb is not None:
+                        entry["color"] = rgb
+                    arcs.append(entry)
+            continue
+
+        if kind in ("DBText", "MText") and isinstance(element.get("position"), list):
+            if len(texts) < HOST_RUN_MAX_MARKERS:
+                text_str = element.get("text") if isinstance(element.get("text"), str) else ""
+                h = element.get("height")
+                height = round(float(h) / units_per_m, 6) if isinstance(h, (int, float)) and math.isfinite(float(h)) and float(h) > 0 else 1.0
+                rot_rad = element.get("rotation")
+                rot_deg = round(math.degrees(float(rot_rad)), 6) if isinstance(rot_rad, (int, float)) and math.isfinite(float(rot_rad)) else 0.0
+                entry = {
+                    "kind": "MTEXT" if kind == "MText" else "TEXT",
+                    "layer": layer,
+                    "pt": _host_run_point(element["position"], units_per_m),
+                    "text": text_str[:500],
+                    "height": height,
+                    "rot": rot_deg,
+                }
+                if handle:
+                    entry["handle"] = handle
+                w = element.get("width")
+                if isinstance(w, (int, float)) and math.isfinite(float(w)) and float(w) > 0:
+                    entry["width"] = round(float(w) / units_per_m, 6)
+                if rgb is not None:
+                    entry["color"] = rgb
+                texts.append(entry)
+            continue
+
+        if kind == "BlockReference" and isinstance(element.get("position"), list) and isinstance(element.get("name"), str):
+            if len(inserts) < HOST_RUN_MAX_MARKERS:
+                rot_rad = element.get("rotation")
+                rot_deg = round(math.degrees(float(rot_rad)), 6) if isinstance(rot_rad, (int, float)) and math.isfinite(float(rot_rad)) else 0.0
+                entry = {
+                    "layer": layer,
+                    "name": element["name"][:200],
+                    "pt": _host_run_point(element["position"], units_per_m),
+                    "rot": rot_deg,
+                }
+                if handle:
+                    entry["handle"] = handle
+                raw_scale = element.get("scale")
+                if isinstance(raw_scale, list) and len(raw_scale) >= 2 and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in raw_scale[:3]):
+                    entry["scale"] = [round(float(v), 6) for v in raw_scale[:3]]
+                inserts.append(entry)
+            continue
+
+        if kind == "Solid" and isinstance(element.get("points"), list) and len(element["points"]) >= 3:
+            if len(hatches) < HOST_RUN_MAX_OVERLAY_POLYLINES:
+                pts = [_host_run_point(pt, units_per_m) for pt in element["points"]]
+                entry = {
+                    "layer": layer,
+                    "solid": True,
+                    "loops": [pts],
+                }
+                if handle:
+                    entry["handle"] = handle
+                if rgb is not None:
+                    entry["color"] = rgb
+                hatches.append(entry)
+            continue
+
+        raw_pts = element.get("points")
+        if isinstance(raw_pts, list) and len(raw_pts) >= 2 and len(polylines) < HOST_RUN_MAX_OVERLAY_POLYLINES:
+            pts = [_host_run_point(pt, units_per_m) for pt in raw_pts]
+            entry = {
+                "layer": layer,
+                "pts": pts,
+                "closed": bool(element.get("closed") is True),
+            }
+            if handle:
+                entry["handle"] = handle
+            if rgb is not None:
+                entry["color"] = rgb
+            polylines.append(entry)
+
+    patch: dict[str, Any] = {
+        "layers": sorted(layers_seen),
+        "polylines": polylines,
+        "circles": circles,
+        "arcs": arcs,
+        "texts": texts,
+        "inserts": inserts,
+        "hatches": hatches,
+    }
+    if entity_props:
+        patch["entity_props"] = entity_props
+    return patch
+
+
 def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
                        elapsed_ms: int, *, host: str = "archicad") -> dict[str, Any]:
     """Map the C1 emulator object to a Studio tool envelope (engine/envelope_schema.json).
@@ -5943,7 +6116,8 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
             "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
             "result": {"host": host, "emulated": True, "error_code": code,
                        "diagnostics": _host_run_diagnostics(body.get("diagnostics")),
-                       "fidelity": fidelity},
+                       "fidelity": fidelity,
+                       "log": _host_run_log(body.get("log"))},
             "overlay": None,
             "error": error_obj(ErrorCode.WORKITEM_FAILED,
                                f"The tool did not finish in Studio's {_HOST_RUN_LABELS.get(host, host)} "
@@ -5962,11 +6136,15 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
         delta = _host_run_delta(body.get("delta"))
         plan_lines = _host_run_plan_lines(body.get("plan_lines"))
         counts, overlay = _host_run_branch_overlay(elements, units_per_m, fidelity)
+        log_lines = _host_run_log(body.get("log"))
+        intake_patch = _host_run_branch_intake_patch(elements, units_per_m) if host == "branch" else None
         return {
             "ok": True, "tool": slug, "version": version, "timing_ms": timing_ms,
             "result": {"host": host, "emulated": True, "returned": body.get("returned"),
                        "element_counts": counts, "fidelity": fidelity,
                        "delta": delta, "plan_lines": plan_lines,
+                       "log": log_lines,
+                       **({"intake_patch": intake_patch} if intake_patch is not None else {}),
                        **({"revit_calls": calls} if host == "revit" else {})},
             "overlay": overlay,
             "error": None,
