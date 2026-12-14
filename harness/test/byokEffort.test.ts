@@ -33,10 +33,11 @@ describe("BYOK wire allowlist", () => {
   it("keeps the direct request reservation on missing usage and enforces cumulative cost", async () => {
     const env = { LEAF_STUDIO_PROVIDER_MAX_USD: "2", LEAF_TURN_BUDGET_MAX_USD: "1" };
     expect(gatewayPolicy.authors.map(a => [a.id, a.context, a.prompt, a.completion])).toEqual([
-      ["openai/gpt-5", 400000, 1.25, 10], ["openai/gpt-5-mini", 400000, 0.25, 2],
+      ["deepseek/deepseek-v4.1-flash", 262144, 0.14, 0.42], ["minimax/minimax-m3", 262144, 0.28, 1.1],
+      ["openai/gpt-5-mini", 400000, 0.25, 2], ["openai/gpt-5", 400000, 1.25, 10],
       ["anthropic/claude-sonnet-4.5", 200000, 3, 15], ["google/gemini-3.1-pro-preview", 200000, 2, 12],
-      ["deepseek/deepseek-v4-pro", 262144, 1.3, 2.6], ["deepseek/deepseek-v4.1-flash", 262144, 0.14, 0.42],
-      ["z-ai/glm-5.3", 262144, 0.56, 1.76], ["qwen/qwen3-coder", 262144, 0.3, 1],
+      ["deepseek/deepseek-v4-pro", 262144, 1.3, 2.6], ["z-ai/glm-5.3", 262144, 0.56, 1.76],
+      ["qwen/qwen3-coder", 262144, 0.3, 1],
     ]);
     for (const pin of gatewayPolicy.authors) {
       const gateway = await resolveGateway("acme", { preset: "openrouter", model: pin.id }, {
