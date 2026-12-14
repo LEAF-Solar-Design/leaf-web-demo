@@ -624,7 +624,7 @@ def _secret(name: str) -> bytes:
 def _tenant_id(value: Any) -> str:
     """Return the one canonical tenant identity used by flags, stores and paths.
 
-    Inline LITERAL restatement of tenant_id_validator.TENANT_ID_PATTERN — a
+    Inline LITERAL restatement of tenant_id_validator.TENANT_ID_PATTERN â€” a
     literal fullmatch is a taint barrier static analysis proves, and every
     tenant-derived path in this module flows through here. Pinned equal to the
     canonical rule by server/tests/test_codeql_barrier_literals.py.
@@ -636,7 +636,7 @@ def _tenant_id(value: Any) -> str:
 
 
 def _harness_config() -> tuple[str, str]:
-    """The (url, secret) pair exactly as the stage dispatch will use them —
+    """The (url, secret) pair exactly as the stage dispatch will use them â€”
     one normalization, shared by the pre-charge guard and ``_harness_stage``,
     so the two can never diverge on what "configured" means."""
     return (os.environ.get("LEAF_AUTHOR_HARNESS_URL", "").strip().rstrip("/"),
@@ -711,15 +711,15 @@ def _harness_misconfigured() -> bool:
     Deterministic, so ``stage()`` refuses BEFORE charging the daily authoring
     quota. Total by construction rather than shape-by-shape: it PREPARES the
     same request ``_harness_stage`` will send, so everything the HTTP client
-    refuses without any network I/O — a URL that is not an http(s) origin, an
+    refuses without any network I/O â€” a URL that is not an http(s) origin, an
     invalid port, a malformed IPv6 literal, a secret that is not a valid
-    header value — refuses here first, as does a blank secret (the harness's
+    header value â€” refuses here first, as does a blank secret (the harness's
     caller gate 401s every dispatch; same definition of "configured" as the
     repo-preparation fallback). The boundary: this guard owns the app's own
     harness configuration as validated client-side at prepare time. Anything
     past prepare (proxy/DNS/TLS/connect, a secret the harness REJECTS) is
     transport or harness state whose outcome is ambiguous or external, and
-    such an attempt is charged like any other refused-in-flight attempt — a
+    such an attempt is charged like any other refused-in-flight attempt â€” a
     timed-out dispatch may well have reached the harness and spent.
     """
     url, secret = _harness_config()
@@ -1855,8 +1855,10 @@ class CustomizationService:
             # Same Plan-off named create as enqueue_stage: a name the tenant's
             # catalog does not hold stages as a create, never a missing revise.
             change_kind, create_name, target_tool_name = "create", target_tool_name, None
-        elif target in ("archicad", "revit") and change_kind != "create":
+        elif target == "archicad" and change_kind != "create":
             raise CustomizationServiceError(f"{target}_create_only", 422)
+        if target == "revit" and change_kind == "revise":
+            self._revit_revision_base(tenant_id, target_tool_name)
         if target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
         change = self._reserve_stage(
@@ -1915,11 +1917,11 @@ class CustomizationService:
         try:
             # The daily authoring cap is charged HERE, at the last point before
             # authoring spends money, and never refunded. Everything deterministic
-            # has already refused above — a disabled rollout, an invalid mode or
+            # has already refused above â€” a disabled rollout, an invalid mode or
             # blank description, a missing binding, a tier without Build, a role
             # `authorize_stage` denies, an already-STAGED replay that returns its
             # durable receipt without calling the harness, and a harness this
-            # deployment never configured — so none of those spends a slot. A retry
+            # deployment never configured â€” so none of those spends a slot. A retry
             # that DOES reach here re-invokes the harness and so counts again,
             # which is why the unit is an attempt and not a change-set row.
             author_quota.enforce(tenant_id, tier)
@@ -2149,8 +2151,10 @@ class CustomizationService:
             _LOG.info("plan_off_stage_named_create: tenant_id=%s target=%s",
                       tenant_id, target or "studio")
             change_kind, create_name, target_tool_name = "create", target_tool_name, None
-        elif target in ("archicad", "revit") and change_kind != "create":
+        elif target == "archicad" and change_kind != "create":
             raise CustomizationServiceError(f"{target}_create_only", 422)
+        elif target == "revit" and change_kind == "revise":
+            self._revit_revision_base(tenant_id, target_tool_name)
         elif target == "branch" and target_tool_name:
             self._branch_revision_base(tenant_id, base, target_tool_name)
         elif (target == "branch" and change_kind == "create" and planned_tool_name is not None
@@ -3232,7 +3236,7 @@ class CustomizationService:
     # The only harness failure messages that may cross the boundary VERBATIM.
     # The harness's catch-all 500 serializes raw exception messages (only its
     # stderr copy is token-redacted), so an arbitrary message can carry a
-    # credential fragment, internal URL, or path — length and printable-char
+    # credential fragment, internal URL, or path â€” length and printable-char
     # filtering are not secret redaction (sol-critic, PR #553). These full-match
     # patterns pin the deliberate, authored Agent SDK terminal failures
     # (agentSdkRunner.ts); anything else surfaces as reason_code only, and the
@@ -3287,7 +3291,7 @@ class CustomizationService:
         DETECTION and SURFACING are deliberately separate (sol-critic round 2,
         PR #553). A parseable JSON error body carrying a string message means
         the harness was reachable and ANSWERED: the authoring job itself
-        failed, terminally — regardless of whether its message is safe to
+        failed, terminally â€” regardless of whether its message is safe to
         show. That is distinct from a transport failure, where nothing about
         the job is known and retrying is honest.
 
@@ -3405,6 +3409,8 @@ class CustomizationService:
         if create_name is not None:
             description = prompt
         tool_name = _stage_tool_name(change, create_name)
+        if target == "revit" and change.target_tool_name:
+            revision_base = self._revit_revision_base(change.tenant_id, change.target_tool_name)
         if target == "branch" and change.target_tool_name:
             revision_base = self._branch_revision_base(change.tenant_id, change.base_commit, change.target_tool_name)
         # Last read before the request: a Stop or withdraw that landed during
@@ -3757,6 +3763,39 @@ class CustomizationService:
         ).split("\0") if path]
         return {"target": change.tool_target, "package_path": package_path, "package_files": sorted(files)}
 
+    def _revit_revision_base(
+        self, tenant_id: str, name: str | None, *, allow_missing: bool = False,
+    ) -> tuple[str, str] | None:
+        """Bind the editable Git source to the latest visible tenant publication."""
+        missing = CustomizationServiceError("branch_revise_target_missing", 404)
+        if not name or not customization_flags.plugin_builder_enabled(tenant_id):
+            raise missing
+        try:
+            catalog = tenant_catalog.list_tool_versions(
+                os.environ["LEAF_TENANT_TOOLS_DIR"], tenant_id, name, target="revit")
+            rows = self.store.list_published_branch_change_sets(
+                tenant_id=tenant_id, tool_name=name, target="revit")
+        except (KeyError, sqlite3.DatabaseError, PostgresError, OSError, tenant_catalog.TenantCatalogError) as exc:
+            raise CustomizationServiceError("record_fields_read_failed", 503) from exc
+        latest = next(iter(catalog["versions"]), None)
+        if catalog["pinned_version"] and (not latest or catalog["pinned_version"] != latest["version"]):
+            raise CustomizationServiceError("stale_base", 409)
+        package = f"revit-tools/{name}"
+        candidates = [row for row in rows if row.tenant_id == tenant_id and row.tool_target == "revit"
+                      and re.fullmatch(r"[0-9a-f]{40}", row.staged_commit or "")]
+        kinds = _git_object_types(_bare_repo(tenant_id), [f"{row.staged_commit}:{package}" for row in candidates])
+        for row, kind in zip(candidates, kinds):
+            if kind != "tree" or self._branch_receipt_fields(row)["package_path"] != package:
+                continue
+            if not latest:
+                raise missing
+            result = self._published_branch_result(row)
+            if result["version"] == latest["version"] and result["package_digest"] == latest["package_digest"]:
+                return row.change_set_id, row.staged_commit
+        if allow_missing and not latest:
+            return None
+        raise missing
+
     def _branch_revision_base(self, tenant_id: str, base_commit: str, name: str) -> tuple[str, str] | None:
         bare = _bare_repo(tenant_id)
         package = f"branch-tools/{name}"
@@ -3854,7 +3893,9 @@ class CustomizationService:
                 entry = _git(bare, "ls-tree", base, "--", path)
                 if re.fullmatch(r"[0-7]+ blob [0-9a-f]+\t" + re.escape(path), entry):
                     return True
-                if target in ("archicad", "revit"):
+                if target == "revit":
+                    return self._revit_revision_base(tenant_id, name, allow_missing=True) is not None
+                if target == "archicad":
                     return False
                 return self._published_branch_package_exists(tenant_id, bare, name)
             registry = json.loads(_git_blob(bare, f"{base}:registry.json"))
@@ -3920,9 +3961,18 @@ class CustomizationService:
             if not paths or any(not p.startswith(package_path + "/") for p in paths):
                 raise ValueError("seed must introduce only the revision package")
             tree = _git(bare, "rev-parse", f"{seed}:{package_path}")
+            if change.tool_target == "revit":
+                _, commit = self._revit_revision_base(change.tenant_id, change.target_tool_name)
+                if tree != _git(bare, "rev-parse", f"{commit}:{package_path}"):
+                    raise CustomizationServiceError("stale_base", 409)
+                return seed
             published = self.store.list_published_branch_change_sets(
                 tenant_id=change.tenant_id, tool_name=change.target_tool_name,
             )
+        except CustomizationServiceError as exc:
+            if exc.code == "stale_base":
+                raise
+            raise missing from exc
         except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError, ValueError) as exc:
             raise missing from exc
         for row in published:
@@ -3939,7 +3989,9 @@ class CustomizationService:
         self, change: ChangeSet, receipt: Mapping[str, Any],
     ) -> tuple[tuple[str, ...], dict[str, bytes]]:
         receipt = self._validate_receipt(receipt, change)
-        if change.tool_target in ("archicad", "revit") and (change.change_kind != "create" or change.target_tool_name):
+        if change.tool_target == "revit" and change.change_kind != ("revise" if change.target_tool_name else "create"):
+            raise CustomizationServiceError("branch_target_mismatch", 422)
+        if change.tool_target == "archicad" and (change.change_kind != "create" or change.target_tool_name):
             raise CustomizationServiceError(f"{change.tool_target}_create_only", 422)
         bare = _bare_repo(change.tenant_id)
         package_path = receipt["package_path"]
@@ -3980,6 +4032,8 @@ class CustomizationService:
         manifest_path = package_path + "/tool.json"
         revision_base = change.base_commit
         if change.target_tool_name:
+            if change.tool_target == "revit" and base_entries:
+                raise CustomizationServiceError("branch_tool_exists", 409)
             if manifest_path not in base_entries:
                 revision_base = self._published_branch_seed(change, bare, package_path)
         elif base_entries:
@@ -4007,6 +4061,9 @@ class CustomizationService:
                     or base_manifest["provenance"].get("author") != "agent"
                 ):
                     raise CustomizationServiceError("branch_revise_target_missing", 404)
+                if (change.tool_target == "revit" and
+                        checked.manifest["provenance"]["created"] != base_manifest["provenance"]["created"]):
+                    raise CustomizationServiceError("branch_target_mismatch", 422)
                 base_version = _BRANCH_VERSION.fullmatch(base_manifest["version"])
                 staged_version = _BRANCH_VERSION.fullmatch(checked.manifest["version"])
                 if (not base_version or not staged_version
@@ -4779,6 +4836,9 @@ class CustomizationService:
             raise CustomizationServiceError("independent_approval_pending", 409)
         if confirmation.approval_kind is not None and require_actor_binding:
             raise CustomizationServiceError("inline_review_required", 403)
+        if (change.tool_target == "revit" and change.target_tool_name
+                and change.state is not ChangeState.PUBLISHING):
+            self._published_branch_seed(change, _bare_repo(tenant_id), f"revit-tools/{change.target_tool_name}")
         publishing = self.store.prepare_publish(
             tenant_id=tenant_id,
             change_set_id=change.change_set_id,

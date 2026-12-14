@@ -172,7 +172,7 @@ def _validated_bytes(value):
     _require(value["target"] in TARGETS, "target")
     _require(value["change_kind"] in CHANGE_KINDS, "change_kind")
     revise = value["change_kind"] == "revise"
-    _require(value["target"] not in ("archicad", "revit") or not revise, "change_kind")
+    _require(value["target"] != "archicad" or not revise, "change_kind")
     _require(("target_tool_name" in value) == revise, "target_tool_name")
     tool_name_keys = ("tool_name", "target_tool_name") if revise else ("tool_name",)
     for key in tool_name_keys:

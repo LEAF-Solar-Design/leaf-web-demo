@@ -597,15 +597,16 @@ export class AuthorLoop {
     }
   }
 
-  private prepareBranchRevision(repoDir: string, name: string, sha?: string) {
+  private prepareBranchRevision(repoDir: string, name: string, sha?: string, revit = false) {
     const missing = new AuthorLoopError("branch revision target is missing", 422, [], {
       code: "branch_revision_target_missing",
     });
     if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name) || name.length > 64) throw missing;
-    const packagePath = `branch-tools/${name}`;
+    const packagePath = `${revit ? "revit" : "branch"}-tools/${name}`;
     const path = `${packagePath}/tool.json`;
     const fs = new FsTenantRepo(repoDir);
     const versionPattern = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+    if (revit && (!sha || fs.exists(packagePath))) throw missing;
     if (fs.exists(path)) {
       if (sha !== undefined) throw new AuthorLoopError("revision base conflicts with the checked-out package", 409);
       // Existing packages continue through the submission validator.
@@ -619,6 +620,19 @@ export class AuthorLoop {
     let version: string;
     try {
       this.branchGit(repoDir, ["cat-file", "-e", `${sha}^{commit}`]);
+      if (revit) {
+        const entries = this.branchGit(repoDir, ["ls-tree", "-r", "-z", sha, "--", packagePath]).split("\0").filter(Boolean);
+        if (!entries.length || entries.length > 64 || entries.some(e => !/^100(?:644|755) blob /.test(e))) throw missing;
+        const files: Record<string, string> = Object.create(null);
+        for (const e of entries) {
+          const filename = e.slice(e.indexOf("\t") + 1);
+          if (!filename.startsWith(packagePath + "/")) throw missing;
+          files[filename.slice(packagePath.length + 1)] = this.branchGit(repoDir, ["show", sha + ":" + filename]);
+        }
+        const manifest = JSON.parse(files["tool.json"]);
+        if (validateBranchPackage(manifest, files, name, "revit").length ||
+            !manifest.provenance.session.startsWith("revit-author:")) throw missing;
+      }
       const entry = this.branchGit(repoDir, ["ls-tree", sha, "--", path]);
       if (!/^100(?:644|755) blob /.test(entry)) throw missing;
       this.branchGit(repoDir, ["-c", "core.autocrlf=false", "checkout", "--no-overlay", sha, "--", packagePath]);
@@ -631,6 +645,8 @@ export class AuthorLoop {
     }
     this.branchGit(repoDir, ["-c", `user.name=${HARNESS_IDENTITY.name}`, "-c", `user.email=${HARNESS_IDENTITY.email}`,
       "commit", "-m", `revision base: ${name}@${version} ${sha}`]);
+    if (revit && this.branchGit(repoDir, ["rev-parse", "HEAD:" + packagePath]) !==
+        this.branchGit(repoDir, ["rev-parse", sha + ":" + packagePath])) throw missing;
     return { packagePath, version };
   }
 
@@ -671,7 +687,7 @@ export class AuthorLoop {
           : branchTargetPrompt(undefined, definitions), repoDir, grant,
         ...(scriptHost ? { target } : {}),
         ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
-        ...(!scriptHost && revision ? { revision } : {}),
+        ...(revision ? { revision } : {}),
         ...(request.budgetUsd !== undefined ? { budgetUsd: request.budgetUsd } : {}),
         fsTenantRepo: new FsTenantRepo(repoDir),
         submitBranchToolProposal: async proposal => {
@@ -684,6 +700,13 @@ export class AuthorLoop {
           // files, and the 64-file / 4 MiB caps count the library.
           if (!scriptHost) proposal = withLeafStdProposal(proposal);
           let { manifest, files } = prepareBoundBranchPackage(proposal, session, now, request.toolName, target);
+          if (target === "revit" && revision) {
+            if (revision.packagePath !== "revit-tools/" + manifest.name)
+              throw new AuthorLoopError("Revit revision must keep the published tool name", 422);
+            const prior = JSON.parse(new FsTenantRepo(repoDir).readFile(revision.packagePath + "/tool.json"));
+            manifest.provenance.created = prior.provenance.created;
+            files["tool.json"] = JSON.stringify(manifest, null, 2) + "\n";
+          }
           if (!scriptHost) checkGridInputs(manifest.params, files, revision ? "" : description);
           let sourceDecoded: BranchCompileAttempt["source_decoded"];
           let decodedRefusal: { entities: number; diagnostics: string[] } | undefined;
@@ -765,6 +788,8 @@ export class AuthorLoop {
           const result = submitBranchToolProposal(repoDir, proposal, {
             session, now, targetToolName: request.targetToolName, toolName: request.toolName, target,
           });
+          if (target === "revit" && revision && !isDeepStrictEqual({ ...result.contents }, { ...files }))
+            throw new AuthorLoopError("Revit revision differs from compiled bytes", 422);
           if (sourceDecoded) result.source_decoded = sourceDecoded.entities;
           submission = snapshotUntrusted(result) as BranchSubmissionResult;
           return result;
@@ -1568,8 +1593,13 @@ export class AuthorLoop {
       progress,
     };
     try {
-      if ((request.target === "archicad" || request.target === "revit") && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined)) {
-        throw new AuthorLoopError(`${request.target === "revit" ? "Revit" : "Archicad"} revisions are unavailable`, 422);
+      if (request.target === "archicad" && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined)) {
+        throw new AuthorLoopError("Archicad revisions are unavailable", 422);
+      }
+      if (request.target === "revit" && (request.targetToolName !== undefined || request.revisionBaseCommit !== undefined) &&
+          (!request.targetToolName || !request.revisionBaseCommit || !/^[0-9a-f]{40}$/.test(request.revisionBaseCommit) ||
+           (request.toolName !== undefined && request.toolName !== request.targetToolName))) {
+        throw new AuthorLoopError("Revit revision requires a bound published package", 422);
       }
       const result = await this.stageInner(tenantId, description, request, scrub);
       progress("complete");
@@ -1640,6 +1670,15 @@ export class AuthorLoop {
           }
           const branchMetadata = target !== "studio"
             ? await runFenced(() => this.branchStageMetadata(change, target)) : undefined;
+          if (target === "revit" && branchMetadata) {
+            const parent = this.branchGit(change.dir, ["rev-parse", stagedSha + "^"]).trim();
+            if (request.revisionBaseCommit ? (
+              this.branchGit(change.dir, ["rev-parse", parent + "^"]).trim() !== change.expectedBaseSha ||
+              this.branchGit(change.dir, ["rev-parse", parent + ":" + branchMetadata.package_path]) !==
+              this.branchGit(change.dir, ["rev-parse", request.revisionBaseCommit + ":" + branchMetadata.package_path])
+            ) : parent !== change.expectedBaseSha)
+              throw new AuthorLoopError("Revit retry does not match the original revision base", 409);
+          }
           if (branchMetadata && request.targetToolName !== undefined &&
             branchMetadata.package_path !== `${target}-tools/${request.targetToolName}`) {
             throw new AuthorLoopError("branch retry target does not match the staged package", 409);
@@ -1700,7 +1739,7 @@ export class AuthorLoop {
         if (target !== "studio") {
           const name = request.targetToolName;
           const revision = name
-            ? await runFenced(() => this.prepareBranchRevision(change.dir, name, request.revisionBaseCommit))
+            ? await runFenced(() => this.prepareBranchRevision(change.dir, name, request.revisionBaseCommit, target === "revit"))
             : undefined;
           const { submission, run } = await this.authorBranchInRepo(
             tenantId, description, change.dir, request, scrub, compileAttempts, definitions, revision,
@@ -1716,6 +1755,10 @@ export class AuthorLoop {
             if (target === "archicad" || target === "revit") {
               // Write the checked bytes directly to the index, bypassing clean
               // filters. Keep the commit detached until its blobs are verified.
+              if (target === "revit" && revision) {
+                // Remove prior index entries before adding the complete compiled file set.
+                this.branchGit(change.dir, ["rm", "-r", "--cached", "--", revision.packagePath]);
+              }
               for (const [path, source] of Object.entries(submission.contents)) {
                 const blob = this.branchGit(change.dir, ["hash-object", "-w", "--no-filters", "--stdin"], source).trim();
                 this.branchGit(change.dir, [

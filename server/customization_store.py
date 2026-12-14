@@ -306,7 +306,7 @@ class CustomizationRepository:
         raise NotImplementedError
 
     def list_published_branch_change_sets(
-        self, *, tenant_id: str, tool_name: Optional[str] = None, limit: int = 200,
+        self, *, tenant_id: str, tool_name: Optional[str] = None, limit: int = 200, target: str = "branch",
     ) -> list[ChangeSet]:
         raise NotImplementedError
 
@@ -703,15 +703,15 @@ class SQLiteCustomizationStore(CustomizationRepository):
             return self._find_change_set(conn, tenant_id, change_set_id)
 
     def list_published_branch_change_sets(
-        self, *, tenant_id: str, tool_name: Optional[str] = None, limit: int = 200,
+        self, *, tenant_id: str, tool_name: Optional[str] = None, limit: int = 200, target: str = "branch",
     ) -> list[ChangeSet]:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be an integer from 1 to 500")
         query = (
             "SELECT * FROM customization_change_sets "
-            "WHERE tenant_id = ? AND tool_target = 'branch' AND state = ?"
+            "WHERE tenant_id = ? AND tool_target = ? AND state = ?"
         )
-        params = [tenant_id, ChangeState.PUBLISHED.value]
+        params = [tenant_id, target, ChangeState.PUBLISHED.value]
         if tool_name is not None:
             query += " AND (target_tool_name = ? OR target_tool_name IS NULL)"
             params.append(tool_name)

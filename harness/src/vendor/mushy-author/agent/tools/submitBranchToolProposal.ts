@@ -51,7 +51,6 @@ export function submitBranchToolProposal(
     throw new BranchPackageError([{ rule, path: packagePath, message }]);
   };
   if (options.target === "archicad" && options.targetToolName !== undefined) refuse("V3", "Archicad revisions are unavailable");
-  if (options.target === "revit" && options.targetToolName !== undefined) refuse("V3", "Revit revisions are unavailable");
   for (const path of [manifest.name, ...Object.keys(files).map(p => p.split("/").at(-1)!)]) {
     if (isWindowsUnsafeRepoComponent(path)) refuse("V16", "unsafe Windows file name");
   }
@@ -69,6 +68,8 @@ export function submitBranchToolProposal(
     if (!fs.exists(`${packagePath}/tool.json`)) refuse("V3", "revision target is missing");
     const previous = JSON.parse(fs.readFile(`${packagePath}/tool.json`)) as BranchManifest;
     if (previous.name !== manifest.name || previous.provenance?.author !== "agent" || previous.entry !== "main.csx") refuse("V3", "revision target is not an authored branch package");
+    if (options.target === "revit" && (!previous.provenance.session.startsWith("revit-author:") ||
+        !("revit_min" in previous.hosts))) refuse("V3", "expected an authored Revit package");
     const before = previous.version.split(".");
     const after = manifest.version.split(".");
     if (before.length !== 3 || before.some(s => !/^(0|[1-9][0-9]*)(?![\s\S])/.test(s))) refuse("V4", "revision target has an invalid version");
@@ -76,7 +77,7 @@ export function submitBranchToolProposal(
     if (compare <= 0) refuse("V4", "revision version must increase");
     manifest.provenance.created = previous.provenance.created;
     files["tool.json"] = JSON.stringify(manifest, null, 2) + "\n";
-    const diagnostics = validateBranchPackage(manifest, files, manifest.name);
+    const diagnostics = validateBranchPackage(manifest, files, manifest.name, options.target);
     if (diagnostics.length) throw new BranchPackageError(diagnostics);
   } else if (fs.exists(packagePath)) refuse("V3", "package already exists");
 
