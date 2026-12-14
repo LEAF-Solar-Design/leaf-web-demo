@@ -249,7 +249,7 @@ export function storeyEdit(input: PreparedInput) {
 export function namedHeightRequest(input: PreparedInput) {
   if (input.instantAssignment || input.projectExecution || !input.text) return;
   const command = /^(?:for|in) (?:the )?revit (?:plugin|tool) ([a-z0-9-]{1,64}), (.+)$/i
-    .exec(input.text.trim().replace(/\\s+/g, " "));
+    .exec(input.text.trim().replace(/\s+/g, " "));
   if (!command || !standaloneBuild(input, "revit") || !matchStoreyEdit(command[2])) return;
   const edit = storeyEdit({ ...input, text: command[2] });
   const hint = input.classifierHint;

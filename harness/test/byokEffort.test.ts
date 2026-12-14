@@ -918,6 +918,8 @@ it("requires a named Revit edit and routes it once through permission and the ex
   const turn = { sessionId: "s", tenantId: "t", text,
     contextPacket: { inline_authoring: { studio_direct: true }, classifier_hint: hint } };
   const command = namedHeightRequest(turn)!;
+  expect(namedHeightRequest({ ...turn, text: text.replace("For ", "For  \t") })).toEqual(command);
+  expect(namedHeightRequest({ ...turn, text: text.replace("For ", "For\\s") })).toBeUndefined();
   expect(command.edit).toEqual({ name: hint.target_tool_name, description });
   for (const other of [description, text + " Add doors.", text.replace("Revit", "Archicad")])
     expect(namedHeightRequest({ ...turn, text: other })).toBeUndefined();
