@@ -1169,6 +1169,9 @@ describe("Archicad recipe selection", () => {
 
   it("builds an editable Archicad solar package only for the standalone request", async () => {
     const description = "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.";
+    const natural = "Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps.";
+    expect(selectionBuild({ sessionId:"s", tenantId:"t", text:natural,
+      contextPacket:{ classifier_hint:{target:"archicad"}, inline_authoring:{studio_direct:true} } })).toBe(true);
     const submit = vi.fn();
     const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
     const turn = { studioDirect: true, planMode: false, selectionRequest: description };
@@ -1183,6 +1186,10 @@ describe("Archicad recipe selection", () => {
     expect(pkg.manifest.params).toMatchObject({ properties: {
       panel_width_mm: { default: 1000 }, watts: { default: 425 },
     } });
+    const plain = await runBranchTargetSession({ ...input, description:natural, submitBranchToolProposal:submit }, { sdkImport });
+    expect(plain.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    expect(submit.mock.calls[1][0].params.properties.gap_x_mm.default).toBe(50);
     expect(preserveSelectionRequest(args, { ...turn, selectionRequest: description + " Add walls." })).toBe(args);
   });
 

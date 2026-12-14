@@ -3,11 +3,71 @@
 const prefix="Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. ";
 const keys=["setback_mm","panel_width_mm","panel_depth_mm","gap_x_mm","gap_y_mm","watts"];
 
-export function solarDefaults(text:string){
-  if(!text.startsWith(prefix)||text.length>4096) return;
+// Only a complete request to build a preview plugin qualifies. Every clause
+// must be consumed once. Unrecognized work stays on the ordinary model path.
+const lengthToken=String.raw`(\d{1,9}(?:\.\d{1,3})?) *(mm|cm|m|metres?|meters?)`;
+const pair=lengthToken+" *(?:by|x|×) *"+lengthToken;
+const sitePattern=new RegExp("^(?:build|create|make) (?:me )?an? (?:editable )?(?:archicad )?(?:tool|plugin) to preview (?:a )?(?:solar panel (?:layout|array|field)|pv array) (?:on|for) (?:a )?"+pair+" (?:site|rectangle) (?:with|using) (.+)$","i");
+const panelPattern=new RegExp("^"+pair+" panels (?:rated (?:at )?|at )(\\d{1,6}) *(?:w|watts?)(?: dc)?(?: each)?$","i");
+const spacingPattern=new RegExp("^(?:a )?"+lengthToken+" ((?:edge )?setbacks?|column gaps?|row gaps?)$","i");
+const aislePattern=new RegExp("^(?:a )?"+lengthToken+" (?:wide )?full-depth aisle starting at x *= *"+lengthToken+"$","i");
+
+// Convert decimal units as integers so submillimetre input is never rounded.
+function metric(match:RegExpExecArray,index:number){
+  const [whole,fraction=""]=match[index].split(".");
+  const scale=({mm:1,cm:10} as Record<string,number>)[match[index+1].toLowerCase()]??1000;
+  return Number(whole+fraction)*scale/(10**fraction.length);
+}
+
+function previewRequest(text:string){
+  const site=sitePattern.exec(text.replace(/[.!]$/,""));
+  if(!site) return;
+  const w=metric(site,1),h=metric(site,3);
+  let a:number|undefined,b:number|undefined,watts:number|undefined;
+  let setback:number|undefined,gx:number|undefined,gy:number|undefined;
+  const blocked:number[][]=[];
+  for(const clause of site[5].split(/, *(?:and )?| and /i)){
+    const panel=panelPattern.exec(clause);
+    if(panel && a===undefined){
+      a=metric(panel,1); b=metric(panel,3); watts=Number(panel[5]);
+      continue;
+    }
+    const gap=spacingPattern.exec(clause);
+    if(gap){
+      const key=gap[3].toLowerCase();
+      if(key.includes("setback") && setback===undefined) setback=metric(gap,1);
+      else if(key.startsWith("column") && gx===undefined) gx=metric(gap,1);
+      else if(key.startsWith("row") && gy===undefined) gy=metric(gap,1);
+      else return;
+      continue;
+    }
+    const aisle=aislePattern.exec(clause);
+    if(!aisle || blocked.length) return;
+    const x=metric(aisle,3),width=metric(aisle,1);
+    if(!Number.isInteger(x)||!Number.isInteger(width)) return;
+    blocked.push([x,0,x+width,h].map(n=>n/1000));
+  }
+  if(a===undefined||b===undefined||watts===undefined||setback===undefined||gx===undefined||gy===undefined) return;
+  const dims=[w,h,setback,a,b,gx,gy];
+  if(!dims.every(Number.isInteger)) return;
+  return {values:[...dims.map(n=>n/1000),watts],boxes:blocked};
+}
+
+function pickerRequest(text:string){
+  if(!text.startsWith(prefix)) return;
   const inputs=text.slice(prefix.length).split(" W DC each.")[0].match(/\d+(?:\.\d+)?/g);
-  if(inputs?.length!==8) return;
-  const values=inputs.map(Number);
+  const match=/ exclusion (\[[\d.,\[\]]*\])\. Allow edge contact\./.exec(text);
+  if(inputs?.length!==8||!match) return;
+  try { return {values:inputs.map(Number),boxes:JSON.parse(match[1]) as unknown}; }
+  catch { return; }
+}
+
+export function solarDefaults(text:string){
+  if(text.length>4096) return;
+  const picker=text.startsWith(prefix);
+  const parsed=picker?pickerRequest(text):previewRequest(text);
+  if(!parsed) return;
+  const {values,boxes}=parsed;
   const watts=values.pop()!;
   const mm=values.map(v=>Math.round(v*1000));
   if(!Number.isInteger(watts)||watts<1||watts>100000||
@@ -16,10 +76,6 @@ export function solarDefaults(text:string){
   if(!a||!b||a+gx>100000000||b+gy>100000000||w-2*s<a||h-2*s<b) return;
   const columns=1+Math.floor((w-2*s-a)/(a+gx)),rows=1+Math.floor((h-2*s-b)/(b+gy));
   if(columns*rows>2000) return;
-  const match=/ exclusion (\[[\d.,\[\]]*\])\. Allow edge contact\./.exec(text);
-  if(!match) return;
-  let boxes:unknown;
-  try { boxes=JSON.parse(match[1]); } catch { return; }
   if(!Array.isArray(boxes)||boxes.length>33) return;
   const blocked:number[][]=[];
   for(const box of boxes){
@@ -40,7 +96,7 @@ export function solarDefaults(text:string){
     "Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. "+
     "Skip positive-area overlap with any [left,bottom,right,top] exclusion "+JSON.stringify(boxes)+". Allow edge contact. "+
     "Check "+count+" panels, "+skipped+" skipped, "+count*watts/1000+" kW DC. Preview only. Do not change the drawing.";
-  if(!count||expected!==text) return;
+  if(!count||(picker && expected!==text)) return;
   return {w,h,blocked,defaults:[s,a,b,gx,gy,watts]};
 }
 
