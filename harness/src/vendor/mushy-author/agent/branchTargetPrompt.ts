@@ -20,7 +20,7 @@ import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API,
 import { repositoryReader } from "../../../agent/repositoryReader.js";
 import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
 import { revitProposal } from "../../../agent/revitRecipes.js";
-import { ductProposal } from "../../../agent/ductConstruction.js";
+import { ductProposal, ductUpgradeProposal } from "../../../agent/ductConstruction.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
@@ -520,20 +520,19 @@ export async function runBranchTargetSession(
     const archicad = input.target === "archicad";
     const revit = input.target === "revit";
     const targetLabel = archicad ? "Archicad" : revit ? "Revit" : "branch";
-    // A supported new recipe needs no model call. Use the same package validator,
+    // Supported recipes and the exact stock duct upgrade use the same validator,
     // vetted library injection, compiler and stage submission as the SDK.
-    if (!input.revision) {
-      const recipe = archicad
-        ? selectionProposal(input.description, input.toolName)
-        : revit ? revitProposal(input.description, input.toolName)
-        : ductProposal(input.description, input.toolName ?? undefined)
-          ?? roofProposal(input.description, input.toolName ?? undefined, process.env);
-      if (recipe) {
-        await input.submitBranchToolProposal(recipe);
-        return { preview: recipe.description, telemetry: {
-          turns: 0, input_tokens: 0, output_tokens: 0, models: [], total_cost_usd: 0,
-        } };
-      }
+    const recipe = input.revision
+      ? ductUpgradeProposal(input)
+      : archicad ? selectionProposal(input.description, input.toolName)
+      : revit ? revitProposal(input.description, input.toolName)
+      : ductProposal(input.description, input.toolName ?? undefined)
+        ?? roofProposal(input.description, input.toolName ?? undefined, process.env);
+    if (recipe) {
+      await input.submitBranchToolProposal(recipe);
+      return { preview: recipe.description, telemetry: {
+        turns: 0, input_tokens: 0, output_tokens: 0, models: [], total_cost_usd: 0,
+      } };
     }
     // Keep the common prefix cacheable. Only append static, target-specific guidance.
     const guide = !options.responses && !archicad && !revit && input.grant.kind === "api_key" && input.grant.baseUrl
