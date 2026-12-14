@@ -26,6 +26,8 @@ import { LIBRARY_INDEX } from "../src/agent/library/index.generated.js";
 import {
   canonicalDigest, forScope, LibraryScopeError, type LibraryAdmissionCounts,
 } from "../src/agent/library/registry.js";
+import { composeLibrary } from "../src/agent/library/compose.js";
+import { composeOperations } from "../src/agent/composeOperations.js";
 
 it("clears only the current app mapping when its SDK transcript is lost", async () => {
   const store = new FakeSessionStore();
@@ -516,5 +518,127 @@ describe("library registry scope", () => {
     expect(top(granted.find({ goal: "xanthic-ledger" }))).toBe(refOf(X));
     expect(JSON.stringify(forScope({ tenantId: "b", projectIds: [P1] }, setB).inspect({ ref: String(X.id) })))
       .toBe(UNAVAILABLE);
+  });
+});
+
+describe("library compose", () => {
+  const template = LIBRARY_INDEX.entries[0]!;
+  type PortSpec = [name: string, type: string, unit: string, frame?: string];
+  const ports = (list: PortSpec[]) => list.map(([name, type, unit, frame = "none"]) => ({ name, type, unit, frame }));
+  const entry = (id: string, spec: {
+    visibility?: string; inputs?: PortSpec[]; outputs?: PortSpec[]; permissions?: string[];
+    undo?: [string, string]; drawing?: string; files?: string; dependencies?: { id: string; range: string }[];
+  }) => {
+    const base = JSON.parse(JSON.stringify(template)) as Record<string, unknown>;
+    const files = (base.sources as { files: unknown }[])[0]!.files;
+    const record: Record<string, unknown> = { ...base, id, title: `Fixture ${id}`, aliases: [],
+      purpose: "Compose fixture.", owner: "team:fixture", visibility: spec.visibility ?? "firm:a",
+      sources: [{ repo: "tenant", revision: "0".repeat(40), target: "studio", files }],
+      ports: { inputs: ports(spec.inputs ?? []), outputs: ports(spec.outputs ?? []) },
+      hosts: ["autocad", "archicad", "revit"].map(host => ({ host, status: "implemented" })),
+      permissions: spec.permissions ?? [],
+      undo: { mode: spec.undo?.[0] ?? "not-needed", verified_on: spec.undo?.[1] ?? "none" },
+      side_effects: { drawing: spec.drawing ?? "none", files: spec.files ?? "none", network: "none" },
+      ...(spec.dependencies ? { dependencies: spec.dependencies } : {}) };
+    record.digest = canonicalDigest(record);
+    return record;
+  };
+  const setA = { ownerTenantId: "a", entries: [
+    entry("acme-a.mm-source", { outputs: [["length", "Number", "mm"]] }),
+    entry("acme-a.m-sink", { inputs: [["length", "Number", "m"]] }),
+    entry("acme-a.world-source", { outputs: [["at", "Point", "m", "world"]] }),
+    entry("acme-a.site-sink", { inputs: [["at", "Point", "m", "site-lower-left"]] }),
+    entry("acme-a.drawing-source", { outputs: [["at", "Point", "drawing", "world"]] }),
+    entry("acme-a.metric-sink", { inputs: [["at", "Point", "m", "world"]] }),
+    entry("acme-a.needs-hidden", { dependencies: [{ id: "acme-b.heron-layout", range: "^1.0.0" }] }),
+    entry("acme-a.needs-visible", { dependencies: [{ id: "acme-a.mm-source", range: "^1.0.0" }] }),
+    entry("acme-a.reader", { outputs: [["ids", "Id[]", "none"]], permissions: ["drawing.read"], drawing: "read" }),
+    entry("acme-a.writer", { inputs: [["ids", "Id[]", "none"]], outputs: [["ids", "Id[]", "none"]],
+      permissions: ["drawing.write"], undo: ["host-transaction", "emulator"], drawing: "modify" }),
+    entry("acme-a.filer", { inputs: [["ids", "Id[]", "none"]], permissions: ["drawing.write", "file.read"],
+      undo: ["compensating", "unit"], drawing: "add", files: "read-local" }),
+  ] };
+  const tenantA = forScope({ tenantId: "a", projectIds: [] }, setA);
+  const tenantB = forScope({ tenantId: "b", projectIds: [] },
+    { ownerTenantId: "b", entries: [entry("acme-b.heron-layout", { visibility: "firm:b" })] });
+  const UNAVAILABLE = '{"error":"unavailable","message":"No accessible library entry matches that reference."}';
+  const pair = (host: string, from: string, to: string, link: [string, string]) => ({ version: 1, host,
+    nodes: [{ id: "src", ref: from }, { id: "dst", ref: to }], connections: [{ from: link[0], to: link[1] }] });
+
+  it("(a) rejects a mm -> m connection at its exact input port", () => {
+    const proposal = pair("archicad", "acme-a.mm-source", "acme-a.m-sink", ["src.length", "dst.length"]);
+    const rejected = { valid: false, path: "dst.inputs.length", error: "unit mismatch: src.length mm -> dst.length m" };
+    expect(composeLibrary(tenantA, proposal)).toMatchObject(rejected);
+    expect(composeLibrary(tenantA, JSON.stringify(proposal))).toMatchObject(rejected);
+  });
+
+  it("(b) rejects a world -> site-lower-left frame mismatch", () => {
+    expect(composeLibrary(tenantA, pair("revit", "acme-a.world-source", "acme-a.site-sink", ["src.at", "dst.at"])))
+      .toMatchObject({ valid: false, path: "dst.inputs.at",
+        error: "frame mismatch: src.at world -> dst.at site-lower-left" });
+  });
+
+  it("(c) returns a drawing_units decision for a drawing <-> m link on AutoCAD only", () => {
+    const link: [string, string] = ["src.at", "dst.at"];
+    expect(composeLibrary(tenantA, pair("autocad", "acme-a.drawing-source", "acme-a.metric-sink", link)))
+      .toMatchObject({ valid: true, missing: [{ path: "dst.inputs.at", decision: "drawing_units" }],
+        proposal_only: true });
+    expect(composeLibrary(tenantA, pair("archicad", "acme-a.drawing-source", "acme-a.metric-sink", link)))
+      .toMatchObject({ valid: true, missing: [] });
+  });
+
+  it("(d) answers another tenant's firm entry with the uniform unavailable bytes", () => {
+    const single = (ref: string) => ({ version: 1, host: "archicad", nodes: [{ id: "n", ref }], connections: [] });
+    for (const ref of ["acme-a.mm-source", "acme-a.mm-source@1.0.0", "nobody.invented-this"]) {
+      expect(JSON.stringify(composeLibrary(tenantB, single(ref)))).toBe(UNAVAILABLE);
+    }
+    expect(JSON.stringify(composeLibrary(tenantA, single("acme-b.heron-layout")))).toBe(UNAVAILABLE);
+    expect(composeLibrary(tenantA, { ...single("acme-a.mm-source"), tenant: "b" }))
+      .toMatchObject({ error: "scope_not_allowed" });
+  });
+
+  it("(e) fails a dependency on an invisible entry without naming it", () => {
+    const hidden = JSON.stringify(composeLibrary(tenantA,
+      { version: 1, host: "archicad", nodes: [{ id: "n", ref: "acme-a.needs-hidden" }], connections: [] }));
+    expect(hidden).toBe(UNAVAILABLE);
+    expect(hidden).not.toContain("heron");
+    expect(composeLibrary(tenantA,
+      { version: 1, host: "archicad", nodes: [{ id: "n", ref: "acme-a.needs-visible" }], connections: [] }))
+      .toMatchObject({ valid: true, lock_proposal: { entries: {
+        "acme-a.mm-source": { version: "1.0.0", visibility: "private" },
+        "acme-a.needs-visible": { version: "1.0.0", visibility: "private" } } } });
+  });
+
+  it("(f) produces the same order and checks as sdk:compose for a pieces-only graph", () => {
+    const grid = (rows: number) => ({ origin: { x: 0, y: 0 }, rows, cols: 3, dx: 1, dy: 1 });
+    const library = (rows: number) => composeLibrary(tenantA, { version: 1, host: "autocad", nodes: [
+      { id: "circle", ref: "leaf.pieces.draw.circle", params: { radius: 0.5 } },
+      { id: "center", ref: "leaf.pieces.geom.center" },
+      { id: "grid", ref: "leaf.pieces.geom.grid", params: grid(rows) },
+    ], connections: [{ from: "grid.points", to: "center.points" }, { from: "center.center", to: "circle.center" }] });
+    const sdk = (rows: number) => composeOperations(JSON.stringify({ version: 1, host: "autocad", units: "drawing",
+      permissions: ["drawing.write"], nodes: [
+        { id: "circle", op: "draw.circle", args: { radius: 0.5, center: { from: "center.center" } } },
+        { id: "center", op: "geom.center", args: { points: { from: "grid.points" } } },
+        { id: "grid", op: "geom.grid", args: grid(rows) },
+      ] }));
+    const good = sdk(2);
+    if (!good.valid) throw new Error(good.error);
+    expect(good.order).toEqual(["grid", "center", "circle"]);
+    expect(library(2)).toMatchObject({ valid: true, order: good.order, lowered: good.order, preview: good.preview,
+      required_permissions: good.required_permissions, missing: [] });
+    const bad = sdk(0);
+    if (bad.valid) throw new Error("rows 0 must fail");
+    expect(library(0)).toMatchObject({ valid: false, path: "grid.inputs.rows", error: bad.error, check: "sdk:compose" });
+  });
+
+  it("(g) unions permissions and takes the strongest side effects and the weakest undo", () => {
+    expect(composeLibrary(tenantA, { version: 1, host: "archicad", nodes: [
+      { id: "read", ref: "acme-a.reader" }, { id: "write", ref: "acme-a.writer" }, { id: "file", ref: "acme-a.filer" },
+    ], connections: [{ from: "read.ids", to: "write.ids" }, { from: "write.ids", to: "file.ids" }] }))
+      .toMatchObject({ valid: true, order: ["read", "write", "file"],
+        required_permissions: ["drawing.read", "drawing.write", "file.read"],
+        side_effects: { drawing: "modify", files: "read-local", network: "none" },
+        undo: { mode: "compensating", verified_on: "unit" }, missing: [] });
   });
 });
