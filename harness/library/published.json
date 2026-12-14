@@ -5,6 +5,7 @@
     "leaf.data.placement-csv@1.0.0": "sha256:056e420567553e34f9bb684f543001f3398d4da0d69963e63de6035072912546",
     "leaf.data.quantity-csv@1.0.0": "sha256:493a0b231b4ad3b9068780bb7ac5189a7ce96db50638d748f950685f12cd11e6",
     "leaf.data.rectangle-totals@1.0.0": "sha256:9ae153b3245f73dea5eba2fc596618056ecefcd08325d90dd58888be5b59660a",
+    "leaf.geometry.inset-boundary@1.0.0": "sha256:ae5f2060a3bda790d75a4803d21c21087b551a497912aea5b26fd9e5d3f576e9",
     "leaf.geometry.rect-grid@1.0.0": "sha256:a42dcfa1a962eeb86bbf27f1999f00f3e0325466750d09812d0ebc5e45b2ceb5",
     "leaf.geometry.rect-grid@1.0.1": "sha256:f8bc672ccc713c72b10738722acd03eb428284fcb5ff061833943866b98ad311",
     "leaf.geometry.simple-polygon@1.0.0": "sha256:0fc0329309536aa74c3a052affa78218ae5ff2507573b9d248375d772c589707",
