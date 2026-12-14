@@ -546,3 +546,176 @@ def test_overshoot_settle_charges_full_usage_to_account_and_caps(ledger):
     assert one(conn, "SELECT usd FROM studio_usage_events WHERE turn_ref = %s",
                (ledger.ref("1"),))["usd"] == D("0.30")
     assert ledger.counters() == {"trial_day": 300000, "trial_ip": 300000}
+
+
+# --------------------------------------------------------------------------- #
+# Studio Lite free AI grant (0141, studio_free_grants.py). Money invariants.
+# --------------------------------------------------------------------------- #
+GRANT_KEY = b"free-grant-test-key-" * 2
+
+
+@pytest.fixture
+def grant_key(monkeypatch):
+    from leaf_platform import studio_byok
+
+    monkeypatch.setattr(studio_byok, "fingerprint_hmac_key", lambda: GRANT_KEY)
+
+
+def test_free_grant_settle_amount_is_the_money_rule():
+    from leaf_platform import studio_free_grants as grants
+
+    hold = D("0.500000")
+    assert str(grants.settle_amount("metered", D("0.031"), hold)) == "0.031000"
+    assert grants.settle_amount("metered", 0.031, hold) == D("0.031000")
+    # Measured cost rounds UP to the micro-dollar; float noise never adds one.
+    assert grants.settle_amount("metered", D("0.0000001"), hold) == D("0.000001")
+    assert grants.settle_amount("metered", 1e-07, hold) == D("0.000001")
+    assert grants.settle_amount("metered", 0.1, hold) == D("0.100000")
+    assert grants.settle_amount("metered", D("0"), hold) == D("0")
+    # Overshoot is charged in full; the ledger handles it.
+    assert grants.settle_amount("metered", D("2.5"), hold) == D("2.500000")
+    for cost in (None, D("1"), 0.2):
+        assert grants.settle_amount("no_model", cost, hold) == D("0")
+    for outcome in ("unknown", "timeout", "", None):
+        assert grants.settle_amount(outcome, D("0.01"), hold) == hold
+    for bad in (None, -1, D("-1"), -0.01, D("NaN"), D("sNaN"), float("nan"), float("inf"),
+                D("Infinity"), D("-Infinity"), True, "0.03", D("1000000")):
+        assert grants.settle_amount("metered", bad, hold) == hold, bad
+    for bad_hold in (None, 0.5, D("NaN"), D("-0.01"), D("Infinity")):
+        with pytest.raises(ValueError, match="hold_usd"):
+            grants.settle_amount("unknown", None, bad_hold)
+
+
+def test_free_grant_identity_and_principal_fail_closed(grant_key):
+    from leaf_platform import studio_free_grants as grants
+
+    org = uuid.uuid4()
+    assert grants.principal(org) == credits.Principal("org", f"trial:{org}")
+    assert grants.principal(str(org).upper()) == grants.principal(org)
+    for bad in ("not-a-uuid", "", None, 7, "trial:" + str(org)):
+        with pytest.raises(ValueError, match="org_id"):
+            grants.principal(bad)
+    first = grants.identity_hmac("auth0|alice")
+    assert len(first) == 64 and set(first) <= set("0123456789abcdef")
+    assert grants.identity_hmac("auth0|alice") == first
+    assert grants.identity_hmac("auth0|bob") != first
+    assert len(grants.identity_hmac("x" * 256)) == 64
+    for bad in ("", "x" * 257, None, b"auth0|alice", 7):
+        with pytest.raises(ValueError, match="subject"):
+            grants.identity_hmac(bad)
+    # Inputs are refused before any database access (conn=None).
+    with pytest.raises(ValueError, match="org_id"):
+        grants.ensure_free_grant(None, "not-a-uuid", "auth0|alice")
+    with pytest.raises(ValueError, match="subject"):
+        grants.ensure_free_grant(None, org, "")
+    for bad in (None, 0.5, 1, True, D("0"), D("-0.5"), D("NaN"), D("Infinity")):
+        with pytest.raises(ValueError, match="cap_usd"):
+            grants.reserve_grant_turn(None, org, turn_ref="t", cap_usd=bad,
+                                      daily_cap_usd=D("10"))
+        with pytest.raises(ValueError, match="daily_cap_usd"):
+            grants.reserve_grant_turn(None, org, turn_ref="t", cap_usd=D("0.50"),
+                                      daily_cap_usd=bad)
+
+
+def test_free_grant_is_one_lifetime_grant_per_identity(ledger, grant_key):
+    from leaf_platform import studio_free_grants as grants
+
+    conn, org, second = ledger.conn, uuid.uuid4(), uuid.uuid4()
+    subject = f"auth0|{ledger.tag}"
+    assert grants.ensure_free_grant(conn, org, subject) == D("1.000000")
+    assert grants.ensure_free_grant(conn, org, subject) == D("1.000000")
+    assert grants.budget_summary(conn, org) == {
+        "granted_usd": D("1"), "remaining_usd": D("1"), "exhausted": False}
+    # The same identity in a second org starts exhausted.
+    assert grants.ensure_free_grant(conn, second, subject) == D("0")
+    assert grants.budget_summary(conn, second) == {
+        "granted_usd": D("0"), "remaining_usd": D("0"), "exhausted": True}
+    assert grants.reserve_grant_turn(
+        conn, second, turn_ref=ledger.ref("second"), cap_usd=D("0.50"),
+        daily_cap_usd=D("999999")) == credits.Refusal("insufficient_credit", D("0"))
+    claims = conn.execute("SELECT org_id, granted_usd FROM studio_free_grant_claims "
+                          "WHERE identity_hmac = %s", (grants.identity_hmac(subject),)).fetchall()
+    conn.commit()
+    assert claims == [{"org_id": org, "granted_usd": D("1")}]
+    # No account reads as exhausted.
+    assert grants.budget_summary(conn, uuid.uuid4()) == {
+        "granted_usd": D("0"), "remaining_usd": D("0"), "exhausted": True}
+
+
+def test_free_grant_concurrent_orgs_for_one_identity_grant_once(ledger, grant_key):
+    from leaf_platform import studio_free_grants as grants
+
+    subject, orgs = f"auth0|{ledger.tag}-race", [uuid.uuid4() for _ in range(4)]
+    connections = [ledger.connect() for _ in orgs]
+    with ThreadPoolExecutor(len(orgs)) as pool:
+        granted = list(pool.map(lambda pair: grants.ensure_free_grant(pair[0], pair[1], subject),
+                                zip(connections, orgs)))
+    assert sorted(granted) == [D("0"), D("0"), D("0"), D("1")]
+
+
+def test_free_grant_turns_settle_by_outcome(ledger, grant_key):
+    from leaf_platform import studio_free_grants as grants
+
+    conn, org = ledger.conn, uuid.uuid4()
+    grants.ensure_free_grant(conn, org, f"auth0|{ledger.tag}")
+    cap, daily = D("0.50"), D("999999")
+
+    def turn(name):
+        hold = grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref(name), cap_usd=cap,
+                                         daily_cap_usd=daily)
+        assert isinstance(hold, credits.Hold), hold
+        assert (hold.principal, hold.payer) == (grants.principal(org), "leaf_usage")
+        return hold
+
+    def remaining():
+        return grants.budget_summary(conn, org)["remaining_usd"]
+
+    hold = turn("1")
+    assert hold.amount_usd == D("0.50") and remaining() == D("0.50")
+    done = grants.settle_grant_turn(conn, hold.hold_id, outcome="metered",
+                                    cost_usd=D("0.031"), hold_usd=hold.amount_usd)
+    assert (done.charged_usd, done.source) == (D("0.031"), "turn_usage")
+    assert remaining() == D("0.969")
+    again = grants.settle_grant_turn(conn, hold.hold_id, outcome="unknown", cost_usd=None,
+                                     hold_usd=hold.amount_usd)
+    assert again.replayed and again.charged_usd == D("0.031")
+
+    # A confirmed pre-model failure charges nothing and frees the grant.
+    hold = turn("2")
+    done = grants.settle_grant_turn(conn, hold.hold_id, outcome="no_model", cost_usd=None,
+                                    hold_usd=hold.amount_usd)
+    assert (done.charged_usd, done.released_usd) == (D("0"), D("0.50"))
+    assert remaining() == D("0.969")
+
+    # An unknown outcome charges the full hold, never zero.
+    hold = turn("3")
+    done = grants.settle_grant_turn(conn, hold.hold_id, outcome="unknown", cost_usd=None,
+                                    hold_usd=hold.amount_usd)
+    assert (done.charged_usd, done.source) == (D("0.50"), "turn_usage")
+    assert remaining() == D("0.469")
+
+    # The hold is min(remaining, cap); metered overshoot is charged in full.
+    hold = turn("4")
+    assert hold.amount_usd == D("0.469")
+    done = grants.settle_grant_turn(conn, hold.hold_id, outcome="metered", cost_usd=0.5,
+                                    hold_usd=hold.amount_usd)
+    assert done.charged_usd == D("0.50")
+    assert grants.budget_summary(conn, org) == {
+        "granted_usd": D("1"), "remaining_usd": D("0"), "exhausted": True}
+    assert _settled(conn, grants.principal(org)) == D("1.031")
+    assert grants.reserve_grant_turn(
+        conn, org, turn_ref=ledger.ref("5"), cap_usd=cap,
+        daily_cap_usd=daily) == credits.Refusal("insufficient_credit", D("0"))
+
+
+def test_free_grant_daily_cap_refuses_without_a_hold(ledger, grant_key):
+    from leaf_platform import studio_free_grants as grants
+
+    conn, org = ledger.conn, uuid.uuid4()
+    grants.ensure_free_grant(conn, org, f"auth0|{ledger.tag}")
+    refusal = grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref("1"), cap_usd=D("0.50"),
+                                        daily_cap_usd=D("0.10"))
+    assert refusal == credits.Refusal("daily_cap", D("1"), "free_grant_day")
+    assert one(conn, "SELECT count(*) AS n FROM studio_credit_holds WHERE turn_ref = %s",
+               (ledger.ref("1"),))["n"] == 0
+    assert grants.budget_summary(conn, org)["remaining_usd"] == D("1")

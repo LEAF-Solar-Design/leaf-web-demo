@@ -530,6 +530,8 @@ _REQUIRED_COLUMNS = {
         "org_id", "ciphertext", "nonce", "encrypted_data_key", "kms_key_id",
         "fingerprint_hmac", "last4", "created_at", "updated_at",
     },
+    # Studio Lite free AI grant claims (0141, platform/studio_free_grants.py).
+    "studio_free_grant_claims": {"identity_hmac", "org_id", "granted_usd", "created_at"},
     # New Studio guest trial and tenancy wall (0126, server/studio_trial.py).
     "studio_guests": {
         "guest_id", "ip_hash", "created_at", "expires_at", "claimed_by_org_id",
@@ -1427,6 +1429,17 @@ _REQUIRED_CONSTRAINTS = {
         "studio_byok_keys", "CHECK", "fingerprint_hmac ~ '^[0-9a-f]{64}$'"),
     "studio_byok_keys_last4_check": _catalog_contract(
         "studio_byok_keys", "CHECK", "char_length(last4) = 4", "last4 ~"),
+    # 0141 Studio Lite free AI grant claims. One grant per identity and per org is
+    # the anti-farming guarantee, so a drifted key or check fails readiness.
+    "studio_free_grant_claims_pkey": _catalog_contract(
+        "studio_free_grant_claims", "PRIMARY KEY (identity_hmac)"),
+    "studio_free_grant_claims_org_id_key": _catalog_contract(
+        "studio_free_grant_claims", "UNIQUE (org_id)"),
+    "studio_free_grant_claims_identity_check": _catalog_contract(
+        "studio_free_grant_claims", "CHECK", "identity_hmac ~ '^[0-9a-f]{64}$'"),
+    "studio_free_grant_claims_granted_check": _catalog_contract(
+        "studio_free_grant_claims", "CHECK", "granted_usd >= 0",
+        "granted_usd <> 'NaN'::numeric"),
     # 0127 Studio Stripe billing.
     "studio_accounts_pkey": _catalog_contract("studio_accounts", "PRIMARY KEY (org_id)"),
     "studio_accounts_org_fkey": _catalog_contract(
