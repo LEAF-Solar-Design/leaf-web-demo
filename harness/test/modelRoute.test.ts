@@ -2017,6 +2017,12 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
       invalidate("acme");
       const drifted = await resolveGateway("acme", { preset: "openrouter", model }, env, false, request);
       expect(drifted.provider).toMatchObject({ order: ["deepinfra/turbo"], max_price: { prompt: 0.3, completion: 1 } });
+      // ...but chat still reserves at the higher catalog-derived price, so the reservation never under-covers the turn.
+      expect(drifted.rate.reservePrice.prompt).toBeGreaterThan(0.3);
+      expect(drifted.rate.reservePrice.completion).toBeGreaterThan(1);
+      expect(chat.rate.reservePrice.prompt).toBeGreaterThanOrEqual(0.3);
+      expect(chat.rate.reservePrice.completion).toBeGreaterThanOrEqual(1);
+      expect(drifted.rate.maxOutput).toBeLessThanOrEqual(8192);
     });
     expect(new Headers(request.mock.calls[0][1]?.headers).get("authorization")).toBe("Bearer " + turnKey);
     expect(hasRequestGatewayKey()).toBe(false);

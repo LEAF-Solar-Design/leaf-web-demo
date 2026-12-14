@@ -194,9 +194,16 @@ export async function resolveGateway(tenant: string, route: Pick<GatewayRecord,"
   };
   const provider = { ...routing, ...(reviewed ? { order: reviewed.order } : {}), max_price };
   const window = Math.min(rate.window, pin?.context ?? rate.window);
+  // Chat keeps the full catalog window, so it reserves at least the catalog's top-tier price: a reviewed price that
+  // only holds up to the policy context must never under-reserve a long-context chat turn. Builds keep the pin.
+  const reservePrice = pin ? max_price : {
+    prompt: Math.max(max_price.prompt, Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin)),
+    completion: Math.max(max_price.completion, Math.min(chat.completion, rate.reservePrice.completion * chat.margin)),
+    request: 0,
+  };
   return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort, provider,
     authorInputLimit: pin ? window : undefined,
-    rate: { ...rate, window, version, reservePrice: max_price,
-      maxOutput: Math.min(rate.maxOutput, pin?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
+    rate: { ...rate, window, version, reservePrice,
+      maxOutput: Math.min(rate.maxOutput, reviewed?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
 }
 export type Gateway = Awaited<ReturnType<typeof resolveGateway>>;
