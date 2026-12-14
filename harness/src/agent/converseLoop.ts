@@ -14,6 +14,7 @@
  */
 
 import { clashPreview, groupPreview } from "./clashPreview.js";
+import { libraryQuery } from "./library/query.js";
 import { composeOperations } from "./composeOperations.js";
 import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2130,6 +2131,7 @@ export class ConverseLoop {
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
         const query = String(args.query ?? "");
+        if (query.startsWith("library:")) return ok(libraryQuery(query, tenantId));
         if (query.startsWith("sdk:groups:")) return ok(JSON.stringify(groupPreview(query.slice(11))));
         if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
         if (query.startsWith("sdk:compose:")) return ok(JSON.stringify(composeOperations(query.slice(12))));
@@ -2910,6 +2912,7 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
     case "create_blank_drawing":
       return `new blank drawing (${String(args.target ?? "current_project")})`;
     case "catalog_search":
+      if (String(args.query ?? "").startsWith("library:")) return "check Studio library references";
       if (String(args.query ?? "").trim().toLowerCase().startsWith("sdk:find:")) return "find CAD operation references";
       if (String(args.query ?? "").startsWith("sdk:groups:")) return "group supplied element bounds";
       if (String(args.query ?? "").startsWith("sdk:clashes:")) return "check supplied element bounds";
