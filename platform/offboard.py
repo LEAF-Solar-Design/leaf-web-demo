@@ -50,6 +50,9 @@ RETAINED_RECORDS = (
     "terms_acceptance_records",
     "encrypted_db_backups_35d",
     "encrypted_efs_backups_104d",
+    # Free AI grant claims (0141): identity HMAC and org id only, kept so one
+    # identity can never receive a second lifetime grant after offboarding.
+    "studio_free_grant_claims",
 )
 
 _CREDENTIAL_REF = re.compile(r"leaf/[0-9a-f-]{36}/credentials")
@@ -504,9 +507,12 @@ def _delete_studio_account(cur: Any, params: Dict[str, Any]) -> Dict[str, Any]:
     return _step(name, deleted + scrubbed, detail=detail)
 
 
-# Credit principals (0125): the org itself plus every guest it claimed. Exact match on
-# (principal_kind, principal_id); never a pattern.
-_CREDIT_PRINCIPALS = ("((principal_kind = 'org' AND principal_id = %(principal_org)s) OR "
+# Credit principals (0125): the org itself, its free AI grant principal "trial:<org_id>"
+# (0141, studio_free_grants.py) and every guest it claimed. Exact match on
+# (principal_kind, principal_id); never a pattern. studio_free_grant_claims rows are NOT
+# credit state and are never deleted here: they stop one identity farming a second grant.
+_CREDIT_PRINCIPALS = ("((principal_kind = 'org' AND principal_id IN "
+                      "(%(principal_org)s, %(principal_trial)s)) OR "
                       "(principal_kind = 'guest' "
                       "AND principal_id = ANY(%(principal_guests)s::text[])))")
 
@@ -530,7 +536,8 @@ def _delete_credit_state(cur: Any, org_id: uuid.UUID) -> Tuple[Dict[str, Any], D
         cur.execute("SELECT guest_id FROM studio_guests WHERE claimed_by_org_id = %(org_id)s",
                     {"org_id": org_id})
         guests = [row["guest_id"] for row in cur.fetchall()]
-    params = {"org_id": org_id, "principal_org": str(org_id), "principal_guests": guests,
+    params = {"org_id": org_id, "principal_org": str(org_id),
+              "principal_trial": f"trial:{org_id}", "principal_guests": guests,
               "namespace": CREDIT_COUNTER_NAMESPACE}
     mine = _CREDIT_PRINCIPALS
     charged = ("SELECT c.counter_key FROM studio_credit_hold_caps c "

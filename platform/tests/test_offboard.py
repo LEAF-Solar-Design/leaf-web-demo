@@ -765,6 +765,91 @@ def test_offboard_deletes_stripe_ids_and_credit_state_but_keeps_billing_ledger(m
                  (org_a.org_id,))[0]["stripe_subscription_id"] == a_sub
 
 
+def test_offboard_purges_free_grant_credit_state_but_keeps_the_claim(make_org, monkeypatch):
+    """Money/anti-farming invariant: the trial:<org> grant account and its holds go,
+    the identity's claim stays, so re-provisioning the same subject gets no new grant."""
+    from decimal import Decimal
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from leaf_platform import studio_byok, studio_credits
+    from leaf_platform import studio_free_grants as grants
+
+    monkeypatch.setattr(studio_byok, "fingerprint_hmac_key", lambda: b"free-grant-test-key-" * 2)
+    org_a, org_b = make_org(name="Keep free grant"), make_org(name="Purge free grant")
+    tag = uuid.uuid4().hex
+    subject, kept_subject = f"auth0|purge-{tag}", f"auth0|keep-{tag}"
+    with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+        assert grants.ensure_free_grant(conn, org_b.org_id, subject) == Decimal("1")
+        assert grants.ensure_free_grant(conn, org_a.org_id, kept_subject) == Decimal("1")
+        for org in (org_a, org_b):
+            hold = grants.reserve_grant_turn(conn, org.org_id, turn_ref=f"t-{uuid.uuid4().hex}",
+                                             cap_usd=Decimal("0.50"),
+                                             daily_cap_usd=Decimal("999999"))
+            assert isinstance(hold, studio_credits.Hold)
+
+    steps = _steps(_offboard(org_b.org_id))
+
+    assert steps["credit_state_delete"]["status"] == "completed"
+    assert _credit_rows("org", grants.principal(org_b.org_id).id) == {
+        "studio_credit_accounts": 0, "studio_credit_holds": 0, "studio_usage_events": 0}
+    assert _credit_rows("org", grants.principal(org_a.org_id).id) == {
+        "studio_credit_accounts": 1, "studio_credit_holds": 1, "studio_usage_events": 0}
+    claims = _rows("SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = ANY(%s) "
+                   "ORDER BY org_id", ([grants.identity_hmac(subject),
+                                        grants.identity_hmac(kept_subject)],))
+    assert sorted(row["org_id"] for row in claims) == sorted([org_a.org_id, org_b.org_id])
+    with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+        fresh = uuid.uuid4()
+        assert grants.ensure_free_grant(conn, fresh, subject) == Decimal("0")
+        assert grants.budget_summary(conn, fresh)["exhausted"] is True
+
+
+def test_offboard_keeps_a_used_free_grant_account_as_the_usage_ledger_parent(make_org,
+                                                                            monkeypatch):
+    """Money/billing invariant: a used grant's holds go, its usage events stay as
+    financial records with the grant account as their parent, and the claim stays."""
+    from decimal import Decimal
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from leaf_platform import studio_byok, studio_credits
+    from leaf_platform import studio_free_grants as grants
+
+    monkeypatch.setattr(studio_byok, "fingerprint_hmac_key", lambda: b"free-grant-test-key-" * 2)
+    org = make_org(name="Used free grant")
+    subject = f"auth0|used-{uuid.uuid4().hex}"
+    trial_id = grants.principal(org.org_id).id
+
+    def turn(conn):
+        hold = grants.reserve_grant_turn(conn, org.org_id, turn_ref=f"t-{uuid.uuid4().hex}",
+                                         cap_usd=Decimal("0.50"), daily_cap_usd=Decimal("999999"))
+        assert isinstance(hold, studio_credits.Hold), hold
+        return hold
+
+    with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+        assert grants.ensure_free_grant(conn, org.org_id, subject) == Decimal("1")
+        for outcome, cost in (("metered", Decimal("0.031")), ("no_model", None)):
+            grants.settle_grant_turn(conn, turn(conn).hold_id, outcome=outcome, cost_usd=cost)
+        turn(conn)  # left open
+    assert _credit_rows("org", trial_id) == {
+        "studio_credit_accounts": 1, "studio_credit_holds": 3, "studio_usage_events": 2}
+
+    steps = _steps(_offboard(org.org_id))
+
+    assert steps["credit_state_delete"]["status"] == "completed"
+    assert steps["credit_state_delete"]["detail"] == "accounts_kept_as_usage_ledger_parent=1"
+    assert _credit_rows("org", trial_id) == {
+        "studio_credit_accounts": 1, "studio_credit_holds": 0, "studio_usage_events": 2}
+    claims = _rows("SELECT org_id FROM studio_free_grant_claims WHERE identity_hmac = %s",
+                   (grants.identity_hmac(subject),))
+    assert [row["org_id"] for row in claims] == [org.org_id]
+    with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+        assert grants.ensure_free_grant(conn, uuid.uuid4(), subject) == Decimal("0")
+
+
 def test_offboard_route_returns_steps_and_retained_records(make_org, client, efs, monkeypatch):
     monkeypatch.setenv("PLATFORM_ADMIN_TOKEN", "offboard-test-token")
     org = make_org(name="Route org")
