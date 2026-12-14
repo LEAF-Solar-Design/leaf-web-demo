@@ -20,6 +20,7 @@ import {
 } from "./branchTargetPrompt.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
+import { stagedPins } from "../../../agent/library/stagedPins.js";
 import { checkGridInputs } from "../../../agent/gridInputs.js";
 import { leafCallHint } from "../../../agent/leafCallHint.js";
 import { withLeafStdProposal } from "./leafStd.js";
@@ -1750,7 +1751,8 @@ export class AuthorLoop {
             const catalogDigest = createHash("sha256").update(
               this.branchGit(change.dir, ["show", `${request.expectedBaseSha}:${REGISTRY_FILE}`]),
             ).digest("hex");
-            const message = `stage ${target} tool: ${submission.manifest.name}`;
+            const message = `stage ${target} tool: ${submission.manifest.name}` +
+              (target === "archicad" ? stagedPins(tenantId,submission) : "");
             let stagedCommit: string;
             if (target === "archicad" || target === "revit") {
               // Write the checked bytes directly to the index, bypassing clean
