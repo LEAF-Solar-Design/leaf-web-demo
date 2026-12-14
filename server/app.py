@@ -449,6 +449,10 @@ def _start_free_grant_waitlist_sweeper(stop: threading.Event) -> None:
                 import studio_paid_turns  # noqa: PLC0415
 
                 studio_paid_turns.admit_waitlisted_tick()
+                if studio_paid_turns.free_grant_enabled():
+                    import studio_trial_email  # noqa: PLC0415
+
+                    studio_trial_email.send_pending()
             except Exception as exc:  # noqa: BLE001 - next tick retries
                 print(f"[free-grant] waitlist sweep failed: {type(exc).__name__}",
                       file=sys.stderr)
