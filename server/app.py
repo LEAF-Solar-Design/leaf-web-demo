@@ -99,6 +99,7 @@ from routers import (
     workspace_integrations,
     devices,
     device_relay,
+    local_llm_relay,
     tools,
     uploads,
     usage, overlay, cost as cost_router)
@@ -522,6 +523,7 @@ app.include_router(tenant_mcp.router)  # slice 8b: tenant MCP server registry (s
 app.include_router(workspace_integrations.router)
 app.include_router(devices.router)  # Device bridge: tenant management and signed outbound agent polling
 app.include_router(device_relay.router)
+app.include_router(local_llm_relay.router)
 app.include_router(site.router)  # public site-facing namespace for the leaf_website Next app (/api/site/*)
 app.include_router(investor_exchange.router)
 app.include_router(uploads.router)  # §19 guest/account drawing uploads (+ /api/site/guest-upload-policy in site.router)
