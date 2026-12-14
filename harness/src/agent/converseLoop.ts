@@ -26,7 +26,7 @@ import { angledDefaults } from "./archicadAngledSolar.js";
 import { solarDefaults } from "./archicadSolar.js";
 import { gridDefaults } from "./archicadGrid.js";
 import { routeDefaults } from "./archicadRoute.js";
-import { isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest, selectionProposal } from "./archicadRecipes.js";
+import { explicitSelectionBuild, isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest, selectionProposal } from "./archicadRecipes.js";
 import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
@@ -282,6 +282,10 @@ export function explicitTakeoff(input: PreparedInput) {
   // drawing. Require an explicit creation verb and the complete fixed recipe.
   if (/^(?:create|build|make|generate) .*quantity schedule /i.test(description) &&
       selectionProposal(description)?.name === "selection-schedule") return { description };
+  if (explicitSelectionBuild(description)) {
+    const recipe=selectionProposal(description);
+    if (recipe && recipe.capabilities.length===1 && recipe.capabilities[0]==="drawing.read") return { description };
+  }
   const metric = metricDescription(description) ?? description;
   if (gridDefaults(metric) || routeDefaults(metric) || solarDefaults(description) || angledDefaults(description)) return { description };
 }
