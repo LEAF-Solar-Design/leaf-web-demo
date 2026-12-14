@@ -4,7 +4,7 @@
 import index from "./index.generated.json" with { type: "json" };
 
 /** sha256 (hex) of index.generated.json with CRLF normalized to LF. */
-export const LIBRARY_INDEX_SHA256 = "b9486f754081b76dc83b44c3f4763a7ac2c040b1dc0558ab70dfa057f53ecbd6";
+export const LIBRARY_INDEX_SHA256 = "6c8ec264eaa7e0213d30eaacbfe723baaa884219121cd4ddd5a831326ad07507";
 
 /** Number of entries in the index (public entries only). */
 export const LIBRARY_INDEX_COUNT = 48;
