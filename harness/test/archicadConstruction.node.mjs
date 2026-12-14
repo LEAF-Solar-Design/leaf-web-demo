@@ -312,3 +312,30 @@ test("R06 leaves missing, ambiguous, unsafe and additional instructions to the m
     natural.replace("1 m setbacks","1 m setbacks, a 2m full-depth aisle starting at x=19m")])
     assert.equal(solarProposal(bad),undefined,bad);
 });
+
+import { routeProposal } from "../src/agent/archicadRoute.ts";
+
+const route = "Build an Archicad plugin to measure a route through [[-1,2],[3,2],[3,5]] in metres with markers every 1.5 m and count 3 m stock lengths per segment.";
+test("G08 measures through a bend and counts unshared cuts",()=>{
+  const pkg=routeProposal(route);
+  assert.deepEqual(pkg.capabilities,[]);
+  const run=execute(pkg,[]);
+  assert.equal(run.archicad_calls,0);
+  assert.deepEqual(run.returned,{length_m:7,segment_count:2,stock_lengths:3,
+    stations_m:[[-1,2],[.5,2],[2,2],[3,2.5],[3,4],[3,5]]});
+  const edit=execute(pkg,[],{step_mm:4000,stock_mm:2000});
+  assert.equal(edit.returned.stock_lengths,4);
+  assert.deepEqual(edit.returned.stations_m,[[-1,2],[3,2],[3,5]]);
+  assert.equal(execute(pkg,[],{step_mm:1},[],false).archicad_calls,0);
+});
+test("G08 closes the loop once and skips ambiguous requests",()=>{
+  const text="Create a read-only Archicad tool for a route along [[0,0],[3,0],[3,4],[0,0]] in meters, stations every 3000 mm.";
+  const result=execute(routeProposal(text),[]);
+  assert.equal(result.returned.length_m,12);
+  assert.equal(result.returned.stations_m.length,4);
+  assert.equal(result.returned.stock_lengths,undefined);
+  for(const bad of [text+" Draw it.",text.replace("mm","ft"),text.replace("3000","0.2"),
+    text.replace("3000","1"),text.replace("[3,4]","[3,0]"),text.replace("[3,0]","[3,0,1]"),
+    text.replace("[0,0]","[0,0.0001]"),text.replace("[0,0]","[10001,0]")])
+    assert.equal(routeProposal(bad),undefined,bad);
+});
