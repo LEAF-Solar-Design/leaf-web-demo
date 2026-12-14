@@ -293,7 +293,8 @@ namespace Leaf.AutoCAD.Emulator
                 if (color != null) record["color"] = color;
                 if (!string.IsNullOrEmpty(e.Linetype) && !string.Equals(e.Linetype, "ByLayer", StringComparison.OrdinalIgnoreCase))
                     record["linetype"] = e.Linetype;
-                var outline = e.Outline();
+                // Display only. Never turn a block into loose geometry in PlanLines or drawing seeds.
+                var outline = e is BlockReference block ? block.PreviewOutline() : e.Outline();
                 if (outline != null && (!AllFinite(outline) || outline.Any(p => Math.Abs(p.X) > MaxCoordinate || Math.Abs(p.Y) > MaxCoordinate)))
                 {
                     Note("geometry_out_of_range", $"{e.Kind} {e.Handle} has a non-finite or out-of-range coordinate; not drawn.");
@@ -305,7 +306,7 @@ namespace Leaf.AutoCAD.Emulator
                     else
                     {
                         points += outline.Count;
-                        record["points"] = new JsonArray(outline.Select(p => (JsonNode)Xy(p.X, p.Y)).ToArray());
+                        record[e is BlockReference ? "preview_outline" : "points"] = new JsonArray(outline.Select(p => (JsonNode)Xy(p.X, p.Y)).ToArray());
                         if (e.OutlineClosed) record["closed"] = true;
                     }
                 }
@@ -1545,6 +1546,27 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public Scale3d ScaleFactors { get => scale; set { W(); scale = value; } }
         public ObjectId BlockTableRecord => new ObjectId(Definition, block);
         public string Name => (Definition.Lookup(block) as Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)?.Name ?? "";
+        // A single flat, closed centreline can be projected exactly without exploding a definition.
+        // Bound work per insert even when many references share one large definition.
+        internal IReadOnlyList<Point3d> PreviewOutline()
+        {
+            if (!(Definition.Lookup(block) is BlockTableRecord def) || def.IsLayout || def.IsErased) return null;
+            var children = def.EntityHandles().Take(2).ToArray();
+            if (children.Length != 1 || !(Definition.Lookup(children[0]) is Polyline path) ||
+                path.IsErased || !path.Closed || path.NumberOfVertices < 3 || path.NumberOfVertices > 256 ||
+                path.HasBulges) return null;
+            var points = new Point3d[path.NumberOfVertices];
+            double c = Math.Cos(rotation), s = Math.Sin(rotation);
+            for (int i = 0; i < points.Length; i++)
+            {
+                if (path.GetStartWidthAt(i) != 0 || path.GetEndWidthAt(i) != 0) return null;
+                var p = path.GetPoint3dAt(i);
+                double x = (p.X - def.Origin.X) * scale.X, y = (p.Y - def.Origin.Y) * scale.Y;
+                points[i] = new Point3d(position.X + c * x - s * y, position.Y + s * x + c * y,
+                    position.Z + (p.Z - def.Origin.Z) * scale.Z);
+            }
+            return points;
+        }
         internal override string Kind => "BlockReference";
         internal override Point3d Anchor => position;
         internal override void Describe(JsonObject record)

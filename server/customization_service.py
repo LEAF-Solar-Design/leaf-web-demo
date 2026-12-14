@@ -5866,7 +5866,18 @@ def _host_run_branch_overlay(elements: list[Any], units_per_m: float,
                 continue
             label = element.get("text") if isinstance(element.get("text"), str) else (
                 element.get("name") if isinstance(element.get("name"), str) else kind)
-            markers.append({"pt": _host_run_point(position, units_per_m), "label": label[:200]})
+            marker = {"pt": _host_run_point(position, units_per_m), "label": label[:200]}
+            outline = element.get("preview_outline")
+            if kind == "BlockReference" and outline is not None:
+                if not isinstance(outline, list) or not 3 <= len(outline) <= 256:
+                    raise CustomizationServiceError("host_run_failed", 502)
+                points_seen += len(outline)
+                if points_seen > HOST_RUN_MAX_POINTS:
+                    raise CustomizationServiceError("host_run_failed", 502)
+                marker["preview_outline"] = [_host_run_point(point, units_per_m) for point in outline]
+                if isinstance(element.get("handle"), str):
+                    marker["preview_handle"] = element["handle"]
+            markers.append(marker)
             continue
         raw = element.get("points")
         if raw is None:

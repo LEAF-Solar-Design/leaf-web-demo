@@ -13,7 +13,18 @@ Dictionary<string,object> Verify()
         var def = new BlockTableRecord { Name = "TestColumn" };
         var id = table.Add(def);
         tr.AddNewlyCreatedDBObject(def, true);
-        var block = new BlockReference(Point3d.Origin, id);
+        def.Origin = new Point3d(1, 1, 0);
+        var outline = new Polyline();
+        outline.AddVertexAt(0, new Point2d(1, 1), 0, 0, 0);
+        outline.AddVertexAt(1, new Point2d(3, 1), 0, 0, 0);
+        outline.AddVertexAt(2, new Point2d(3, 2), 0, 0, 0);
+        outline.Closed = true;
+        def.AppendEntity(outline);
+        tr.AddNewlyCreatedDBObject(outline, true);
+        var block = new BlockReference(new Point3d(10, 20, 0), id)
+        {
+            Rotation = Math.PI / 2, ScaleFactors = new Scale3d(-2, 3, 1)
+        };
         reference = model.AppendEntity(block);
         tr.AddNewlyCreatedDBObject(block, true);
         var source = new AttributeReference { Tag = "SOURCE_ID", TextString = "C1", Invisible = true };
