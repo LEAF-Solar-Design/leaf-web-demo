@@ -614,30 +614,30 @@ def set_admission_emails_paused(conn: Any, paused: bool) -> None:
 
 _NEW_EMAIL_DAY = "(email_attempted_at AT TIME ZONE 'UTC')::date < (now() AT TIME ZONE 'UTC')::date"
 _EMAIL_ATTEMPTS_AVAILABLE = f"(email_attempts < 3 OR {_NEW_EMAIL_DAY})"
+_VERIFIED_EMAIL = "email IS NOT NULL AND btrim(email) <> '' AND email_verified_at IS NOT NULL"
 _EMAIL_DUE = (
     "admitted_at IS NOT NULL AND emailed_at IS NULL "
-    "AND (email IS NOT NULL OR admitted_at < now() - interval '7 days') "
-    "AND email_status IS DISTINCT FROM 'no_address' "
+    f"AND {_VERIFIED_EMAIL} "
     "AND (email_status IS DISTINCT FROM 'sending' OR email_attempted_at < now() - interval '5 minutes') "
     f"AND {_EMAIL_ATTEMPTS_AVAILABLE}"
 )
 
 
 def needs_waitlist_email(conn: Any, org_id: Any, subject: str) -> bool:
+    """Allow the matching subject to refresh its address. The caller throttles lookups."""
     with conn.transaction():
         return conn.execute(
-            f"SELECT 1 FROM {WAITLIST_TABLE} WHERE org_id = %s AND subject_ref = %s "
-            "AND email IS NULL",
+            f"SELECT 1 FROM {WAITLIST_TABLE} WHERE org_id = %s AND subject_ref = %s",
             (_org_uuid(org_id), _subject(subject)),
         ).fetchone() is not None
 
 
 def record_waitlist_email(conn: Any, org_id: Any, email: str, *, subject: Optional[str] = None) -> None:
-    """Keep the first verified address, even when concurrent requests finish out of order."""
+    """Refresh the verified address without reopening delivery or resetting attempts."""
     with conn.transaction():
         conn.execute(
             f"UPDATE {WAITLIST_TABLE} SET email = %s, email_verified_at = now() "
-            "WHERE org_id = %s AND email IS NULL AND subject_ref = coalesce(%s, subject_ref)",
+            "WHERE org_id = %s AND subject_ref = coalesce(%s, subject_ref)",
             (email, _org_uuid(org_id), subject),
         )
 
@@ -646,12 +646,11 @@ def claim_admission_email(conn: Any, org_id: Any) -> Optional[Dict[str, Any]]:
     """Commit one attempt before network I/O. Only the winning worker gets a row."""
     with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
         return cur.execute(
-            f"UPDATE {WAITLIST_TABLE} SET email_status = "
-            "CASE WHEN email IS NULL THEN 'no_address' ELSE 'sending' END, "
+            f"UPDATE {WAITLIST_TABLE} SET email_status = 'sending', "
             f"email_attempts = CASE WHEN {_NEW_EMAIL_DAY} THEN 1 ELSE email_attempts + 1 END, "
             "email_attempted_at = now(), email_http_status = NULL "
             f"WHERE org_id = %s AND {_EMAIL_DUE} AND EXISTS ("
-            "SELECT 1 FROM studio_free_grant_email_settings WHERE id AND NOT admission_emails_paused) "
+            "SELECT 1 FROM studio_free_grant_email_settings WHERE id AND NOT admission_emails_paused FOR SHARE) "
             "RETURNING email_attempted_at, email_generation, email",
             (_org_uuid(org_id),),
         ).fetchone()
@@ -777,7 +776,9 @@ def admin_waitlist(conn: Any, limit: int = 50, cursor: str = "") -> Dict[str, An
                 predicate += f" AND ({stamp}, org_id) {comparison} (%s, %s)"
                 params.extend(key[1:])
             page = cur.execute(
-                f"SELECT org_id, queued_at, admitted_at, emailed_at, email_status, "
+                "SELECT org_id, queued_at, admitted_at, emailed_at, "
+                f"CASE WHEN admitted_at IS NOT NULL AND emailed_at IS NULL AND NOT ({_VERIFIED_EMAIL}) "
+                "THEN 'no_address' ELSE nullif(email_status, 'no_address') END AS email_status, "
                 f"email FROM {WAITLIST_TABLE} w WHERE {predicate} "
                 f"ORDER BY {stamp} {direction}, org_id {direction} LIMIT %s",
                 (*params, limit + 1 - len(rows)),
@@ -821,7 +822,7 @@ def admin_daily(conn: Any, days: int = 30) -> List[Dict[str, Any]]:
                 UNION ALL SELECT admitted_at, 'admit' FROM {WAITLIST_TABLE}
                 UNION ALL SELECT emailed_at, 'sent' FROM {WAITLIST_TABLE}
                 UNION ALL SELECT email_attempted_at, 'failed' FROM {WAITLIST_TABLE}
-                    WHERE email_status IN ('failed', 'no_address')
+                    WHERE email_status = 'failed'
             ), totals AS (
                 SELECT (stamp AT TIME ZONE 'UTC')::date AS day,
                     count(*) FILTER (WHERE kind = 'start') AS trials_started,
