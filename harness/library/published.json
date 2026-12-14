@@ -3,6 +3,7 @@
   "doc": "Append-only: id@version -> entry digest for every library entry ever generated. scripts/library_gen.py --check fails when a published version's content changes; bump the version instead.",
   "entries": {
     "leaf.data.placement-csv@1.0.0": "sha256:056e420567553e34f9bb684f543001f3398d4da0d69963e63de6035072912546",
+    "leaf.data.quantity-csv@1.0.0": "sha256:493a0b231b4ad3b9068780bb7ac5189a7ce96db50638d748f950685f12cd11e6",
     "leaf.data.rectangle-totals@1.0.0": "sha256:9ae153b3245f73dea5eba2fc596618056ecefcd08325d90dd58888be5b59660a",
     "leaf.geometry.rect-grid@1.0.0": "sha256:a42dcfa1a962eeb86bbf27f1999f00f3e0325466750d09812d0ebc5e45b2ceb5",
     "leaf.geometry.rect-grid@1.0.1": "sha256:f8bc672ccc713c72b10738722acd03eb428284fcb5ff061833943866b98ad311",
@@ -40,6 +41,7 @@
     "leaf.recipe.archicad.selection-count@1.0.1": "sha256:8d58881768f95d0d2e5f396ad992b127626bda7f16204cc2a1f698401aa3e865",
     "leaf.recipe.archicad.selection-count@1.0.2": "sha256:44de958215acf1f7c2f94019639ff01771a58d88277123d322102e68b0801cb1",
     "leaf.recipe.archicad.selection-count@1.0.3": "sha256:89e6fa7482f6640ad2f70f9a214058664fc15b17a219dd837019909e2db61d1a",
+    "leaf.recipe.archicad.selection-schedule@1.0.0": "sha256:10c863b3b4bd2255b1a2cc078c658ba94102bcafb607e13751390ae16fd56ecd",
     "leaf.recipe.archicad.slab-array@1.0.0": "sha256:2d521c20319f9fd9001583899ba3bc7d25d9392bb56cdf7f1d053022b2c61059",
     "leaf.recipe.archicad.slab-array@1.0.1": "sha256:0c0c1db2dfeea93fb23b1370a76bf50d53da12a4da4ff025ca782e60d49ee23a",
     "leaf.recipe.archicad.sleeve-check@1.0.0": "sha256:53aaefc5f89eedd49a821bf292a8f77bc6cf242e2bdd3c680ec54458b383dda1",
@@ -51,6 +53,7 @@
     "leaf.recipe.revit.footprint-clashes@1.0.1": "sha256:01cf883f2e8005462515f51a51b6f8fab516ad354b5a5eccf81bae878087176c",
     "leaf.recipe.revit.footprint-storeys@1.0.0": "sha256:08143c6044e6f743b5e647fb511e69cd924b1034def30e17e5a73777bf784be7",
     "leaf.recipe.revit.footprint-storeys@1.0.1": "sha256:91ec8329804197206445f94c9c749188d22f5f178fb8fdb9c8f0edbfa1104817",
-    "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f"
+    "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f",
+    "leaf.ui.quantity-schedule@1.0.0": "sha256:70d88b2bde07d053411415c8e4dda1023052ebb979f910fc34337402304de37e"
   }
 }
