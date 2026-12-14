@@ -247,3 +247,32 @@ test("refuses an ambiguous main or insufficient seam clearance before writing", 
   short.polylines[1].points[2] = [3.75,8];
   unchanged(execute(short, { ...review, fitting_seams: true }, false));
 });
+
+test("room number inserts protect fitting frames and leaders on a translated floor plan", () => {
+  const seed = drawing();
+  for (const p of seed.polylines) p.points = p.points.map(([x,y]) => [x + 65.75, y + 34.31]);
+  seed.layers.push({ name: "A-SIZE" });
+  seed.texts = [{ layer: "A-SIZE", position: [70.15,40.43], text: "400 mm", height: 0.2 }];
+  const args = { review_copy: true, size_tag_layer: "A-SIZE", main_width_mm: 600, fitting_seams: true };
+  const clear = execute(seed, args);
+  const tee = doc => doc.elements.find(e => e.text === "T-03").position;
+  // The emulator returns point extents for inserts. Exercise the visible
+  // attribute fallback at the native room and at the emulator's preferred tag.
+  const rooms = [[77.55,38.10], tee(clear)];
+  seed.inserts = rooms.map(position => ({ name: "RMNUM", layer: "0", position,
+    attribs: [{ tag: "NUMBER", text: "1290", height: 0.34, position }] }));
+  seed.inserts.push({ name: "EMPTY", layer: "0", position: [79.51,37.19] });
+  const shifted = execute(seed, args);
+  assert.notDeepEqual(tee(shifted), tee(clear));
+  const duct = doc => doc.elements.filter(e => e.layer === "A-DUCT").map(e => e.points);
+  assert.deepEqual(duct(shifted), duct(clear));
+  assert.equal(shifted.returned.added, 62);
+  const shapes = shifted.elements.filter(e => e.layer === "A-TAG" && e.points);
+  assert.equal(shapes.length, 14);
+  for (const [x,y] of rooms) {
+    for (const { points } of shapes) {
+      assert.ok(points.every(([a]) => a < x) || points.every(([a]) => a > x + 0.88) ||
+        points.every(([,b]) => b < y) || points.every(([,b]) => b > y + 0.34));
+    }
+  }
+});

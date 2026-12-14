@@ -9,7 +9,7 @@ export function isDuctRequest(text: string) {
 export function ductProposal(description: string, name?: string) {
   if (!isDuctRequest(description)) return undefined;
   return {
-    name: name ?? "supply-duct-review", version: "3.1.0",
+    name: name ?? "supply-duct-review", version: "3.1.1",
     description: "Use orthogonal supply lines in metres. Leave width_mm blank to read branch notes. Optional main_width_mm widens one continuous main through every tee. Enable fitting_seams for port lines. Preview before enabling review_copy. Use fresh layers for revisions.",
     params: recipe.params,
     returns: { type: "object" },
