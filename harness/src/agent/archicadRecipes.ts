@@ -1,5 +1,6 @@
 // Studio R01 v1.0.0, leaf-studio c72b327a. The source is a fixed package input.
 // Never interpolate a customer's request, drawing data or tool name into C#.
+import { constructionProposal, GLASS_REQUEST, SLEEVE_REQUEST } from "./archicadConstruction.js";
 import selection from "./selectionRecipe.json" with { type: "json" };
 
 const countOnly = /^(?:(?:build|create|make) (?:me )?an? (?:read-only )?(?:archicad )?(?:tool|plugin) (?:to |that )?)?count(?:s)? (?:the )?(?:(?:currently )?selected (?:elements|objects)|(?:current )?selection) by (?:element )?type[.!]?$/i;
@@ -40,7 +41,8 @@ function scheduleProposal(name?: string) {
 
 export function isSelectionRecipe(request?: string | null): boolean {
   const text = request?.trim().replace(/\s+/g, " ");
-  return !!text && (countOnly.test(text) || scheduleOnly.test(text));
+  return !!text && (countOnly.test(text) || scheduleOnly.test(text) ||
+    [GLASS_REQUEST, SLEEVE_REQUEST].some(request => text.toLowerCase() === request.toLowerCase()));
 }
 
 // Only restore an exact standalone request after the conversation model has
@@ -60,7 +62,7 @@ export function preserveSelectionRequest(
 export function selectionProposal(description: string, name?: string) {
   const text = description.trim().replace(/\s+/g, " ");
   if (scheduleOnly.test(text)) return scheduleProposal(name);
-  if (!countOnly.test(text)) return undefined;
+  if (!countOnly.test(text)) return constructionProposal(text, name);
   return {
     name: name ?? "selection-counts", version: selection.version,
     description: selection.description,
@@ -76,6 +78,9 @@ export function selectionProposal(description: string, name?: string) {
 // Only fixed instructions cross the system boundary. Preserve custom requests for the model.
 export function archicadGuide(description: string): string {
   const hints: string[] = [];
+  if (/\b(?:sleeves?|risers?|panels?|glass|openings?|curtain\s*walls?)\b/i.test(description)) {
+    hints.push("For a selection from the Archicad bridge use Ctx.Ac.GetReviewSelection() to expand selected curtain walls into panels, then Ctx.Ac.GetSelectionDetails(ids) in batches of up to 100. Read optional mark, properties, floorIndex, bounds3D and details. Units are metres. Use actual panel width and height from properties, never infer them from axis-aligned bounds. Report missing data, ambiguous matches and omitted objects. The preview selection can be partial. Reread the current model when run in Archicad. Default to read-only preview. Require explicit approval before drawing on a review copy.");
+  }
   if (/\b(?:selected|selection)\b/i.test(description) && /\b(?:count|counts|report|quantity|summari[sz]e|group)\b/i.test(description)) {
     hints.push("For a selection report use Ctx.Ac.GetSelection().Distinct(), then Ctx.Ac.GetDetails in batches of 100. Check Ctx.Cancel between batches. Handle empty selection and missing details. Group by the requested field and report skipped entries. Counting needs only drawing.read.");
   }

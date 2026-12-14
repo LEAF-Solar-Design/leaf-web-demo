@@ -13,7 +13,7 @@ namespace Leaf.Archicad;
 /// that catches Archicad errors cannot swallow it; the host also checks ArchicadEmulator.CapExceeded.
 public sealed class EmulatorCapExceededException() : Exception("emulator_cap_exceeded");
 
-public sealed class ArchicadEmulator : ITransport
+public sealed partial class ArchicadEmulator : ITransport
 {
     public const int MaxElements = 20_000;
     public const int MaxPoints = 200_000;
@@ -44,7 +44,7 @@ public sealed class ArchicadEmulator : ITransport
     private sealed class Element
     {
         public required string Guid { get; init; }
-        public required string Type { get; init; }   // "Wall" | "Slab" | "PolyLine" | "Circle" | "Arc"
+        public required string Type { get; init; }
         public Pt[] Points { get; set; } = [];       // slab outline (closed ring, first not repeated), polyline points, or curve tessellation
         public Pt Begin { get; set; }                // wall begin, or the origin of a circle or arc
         public Pt End { get; set; }
@@ -56,9 +56,10 @@ public sealed class ArchicadEmulator : ITransport
         public double BegAngle { get; init; }        // radians, counter-clockwise
         public double EndAngle { get; init; }
         public int? LayerIndex { get; init; }
-        /// Loaded from the drawing seed: the tool can query and edit it, the snapshot omits it until it moves.
+        /// Legacy seed geometry can move. A native selection is read-only and never enters the preview delta.
         public bool Seeded { get; set; }
-        public int PointCount => Type == "Wall" ? WallOutlinePoints : Points.Length;
+        public CapturedRow? Capture { get; init; }
+        public int PointCount => Capture?.Points ?? (Type == "Wall" ? WallOutlinePoints : Points.Length);
 
         public Element Translated(string guid, double dx, double dy, double dz) => new()
         {
@@ -158,7 +159,8 @@ public sealed class ArchicadEmulator : ITransport
     /// Pre-populates the model from the project's drawing intake before the tool runs (Studio Test tool).
     /// Shape: {"slabs": [{"guid"?, "outline": [[x, y]...], "thickness", "level"?}],
     ///         "walls": [{"guid"?, "begin": [x, y], "end": [x, y], "thickness", "height"}],
-    ///         "polylines": [{"guid"?, "points": [[x, y]...], "closed"?}]}; any other key is ignored.
+    ///         "polylines": [{"guid"?, "points": [[x, y]...], "closed"?}],
+    ///         "archicad": {"version":1, "elements":[Tapir details rows], "selectedIds":[guid], "coveredTypes":[type]}}.
     /// Bounded by the same caps as tool-created elements; a malformed entry fails the whole seed (nothing loaded).
     public void Seed(JsonObject seed)
     {
@@ -219,10 +221,17 @@ public sealed class ArchicadEmulator : ITransport
                     var closed = (p as JsonObject)?["closed"] is JsonValue c && c.TryGetValue<bool>(out var b) && b;
                     Push(new Element { Guid = Id(p), Type = "PolyLine", Points = points, Closed = closed });
                 }
+            var capture = seed.ContainsKey("archicad") ? ReadCapture(seed["archicad"], Push) : null;
             if (pending.Select(e => e.Guid).Concat(_byGuid.Keys).Distinct(StringComparer.OrdinalIgnoreCase).Count()
                 != pending.Count + _byGuid.Count)
                 throw Bad(cmd, "duplicate element guid in the drawing seed");
             foreach (var e in pending) Add(e);
+            if (capture is not null)
+            {
+                _capture = capture;
+                Note("archicad_selection_snapshot", "Read-only Archicad selection. Counts cover the captured selection and preview geometry only.");
+            }
+            NoteLegacyGaps(seed);
         }
     }
 
@@ -382,14 +391,18 @@ public sealed class ArchicadEmulator : ITransport
         var type = Str(cmd, p, "elementType");
         if (!ValidElementTypes.Contains(type))
         {
+            Note("unsupported_element_type", $"'{type}' is not a Tapir element type.");
             var hint = string.Equals(type, "Polyline", StringComparison.Ordinal) ? " (use 'PolyLine')" : "";
             throw Bad(cmd, $"schema enum error: 'elementType' value '{type}' is not in the Tapir ElementType enum{hint}");
         }
+        if (!(_capture?.CoveredTypes ?? _legacyTypes).Contains(type))
+            Note("archicad_type_not_captured", $"{type} was not covered by the drawing seed. Preview counts cannot establish its absence in Archicad.");
         return IdsNode(_order.Where(e => string.Equals(e.Type, type, StringComparison.Ordinal)).Select(e => e.Guid));
     }
 
     private JsonNode GetSelectedElements()
     {
+        if (_capture is not null) return IdsNode(_capture.Selected);
         Note("emulated_selection", "GetSelectedElements: the emulator has no user selection, so it returned none.");
         return IdsNode([]);
     }
@@ -397,11 +410,21 @@ public sealed class ArchicadEmulator : ITransport
     private JsonNode GetDetails(string cmd, JsonObject p)
     {
         var details = new JsonArray();
-        foreach (var guid in Guids(cmd, Arr(cmd, p, "elements")))
+        var ids = Arr(cmd, p, "elements");
+        if (ids.Count > MaxElements) throw Cap();
+        long captureSize = 0;
+        foreach (var guid in Guids(cmd, ids))
         {
             if (!_byGuid.TryGetValue(guid, out var e))
             {
                 details.Add(new JsonObject { ["error"] = new JsonObject { ["code"] = -1, ["message"] = $"element not found: {guid}" } });
+                continue;
+            }
+            if (e.Capture is { } capture)
+            {
+                // Repeating an id must not expand one large captured record without bound.
+                if ((captureSize += capture.Size) > MaxCaptureSize) throw Cap();
+                details.Add(capture.Row.DeepClone());
                 continue;
             }
             JsonObject body = e.Type switch
@@ -444,7 +467,8 @@ public sealed class ArchicadEmulator : ITransport
         var results = new JsonArray();
         foreach (var g in guids)
         {
-            var found = _byGuid.ContainsKey(g);
+            var found = _byGuid.TryGetValue(g, out var target);
+            RequireEditable(cmd, target);
             if (found) doomed.Add(g);
             results.Add(found ? Ok() : NotFound(g));
         }
@@ -471,6 +495,7 @@ public sealed class ArchicadEmulator : ITransport
                 ? (c is JsonValue cv && cv.TryGetValue<bool>(out var b) ? b : throw Bad(cmd, "'copy' must be a boolean"))
                 : false;
             _byGuid.TryGetValue(guid, out var target);
+            RequireEditable(cmd, target);
             if (copy && target is not null)
             {
                 newElements++; newPoints += target.PointCount;

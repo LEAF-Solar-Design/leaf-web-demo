@@ -20,6 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview } from "./revitRecipes.js";
 import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
+import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
 import { BuildPlan, PLAN_CONFIRMATION_TTL_S, PlanBuildRequest, Questions, TurnAnswers, planDigest, planModeEnabled } from "../ports/index.js";
@@ -840,6 +841,7 @@ export class ConverseLoop {
         selectionBuild: !planMode && compactRecipeBuild(input),
         selectionRequest: input.text ?? undefined,
         revitRecipeRequest: !planMode && (storeyBuild(input) || clashBuild(input)) ? input.text ?? undefined : undefined,
+        ductRequest: input.text && isDuctRequest(input.text) ? input.text : undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
         instantAssignment: input.instantAssignment,
         instantDrawingContext: input.instantDrawingContext,
@@ -1171,6 +1173,7 @@ export class ConverseLoop {
       selectionBuild?: boolean;
       selectionRequest?: string;
       revitRecipeRequest?: string;
+      ductRequest?: string;
       roofRequest?: string;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -1536,6 +1539,12 @@ export class ConverseLoop {
           (args.mode === undefined || args.mode === "build") && args.target_tool_name === undefined &&
           args.plan_confirmation_id === undefined && typeof args.description === "string" && args.description.trim()) {
         args = { ...args, description: instant.revitRecipeRequest };
+      }
+      if (tool === "author_tool" && instant.studioDirect && !instant.planMode && instant.ductRequest &&
+          args.target === "branch" && (args.mode === undefined || args.mode === "build") &&
+          args.target_tool_name === undefined && args.plan_confirmation_id === undefined &&
+          typeof args.description === "string" && args.description.trim()) {
+        args = { ...args, description: instant.ductRequest };
       }
       if (tool === "author_tool" && instant.studioDirect && !instant.planMode && instant.roofRequest &&
           args.target === "branch" && args.mode !== "one_off" && typeof args.description === "string" &&

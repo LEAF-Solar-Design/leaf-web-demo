@@ -20,6 +20,7 @@ import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API,
 import { repositoryReader } from "../../../agent/repositoryReader.js";
 import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
 import { revitProposal } from "../../../agent/revitRecipes.js";
+import { ductProposal } from "../../../agent/ductConstruction.js";
 import { roofProposal } from "../../../agent/roofGrid.js";
 import { compatibleBranchGuide } from "../../../agent/compatibleBranchGuide.js";
 import { integrationPrompt } from "../../../agent/integrationDefinitions.js";
@@ -525,7 +526,8 @@ export async function runBranchTargetSession(
       const recipe = archicad
         ? selectionProposal(input.description, input.toolName)
         : revit ? revitProposal(input.description, input.toolName)
-        : roofProposal(input.description, input.toolName ?? undefined, process.env);
+        : ductProposal(input.description, input.toolName ?? undefined)
+          ?? roofProposal(input.description, input.toolName ?? undefined, process.env);
       if (recipe) {
         await input.submitBranchToolProposal(recipe);
         return { preview: recipe.description, telemetry: {
