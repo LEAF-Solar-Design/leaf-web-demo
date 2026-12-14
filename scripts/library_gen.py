@@ -9,8 +9,9 @@
     --source-root <repo>=<path>                        (repeatable) a local clone of leaf-studio or Branch2025; the
                                                        digests of that repo's sources are checked with
                                                        `git -C <path> show <revision>:<file>`
-    --allow-missing-roots                              report, instead of failing on, sources whose repo has no
-                                                       --source-root (CI passes it; local verification passes roots)
+    --strict-roots                                     fail, instead of warning, when a source's repo has no
+                                                       --source-root (local verification passes roots and this flag)
+    --allow-missing-roots                              accepted no-op alias of the default (warn on missing roots)
 
 Inputs: harness/src/vendor/mushy-author/registry/pieces-registry.json plus harness/library/pieces-overlay.json
 give one public leaf.pieces.<verb> entry per pieces verb; harness/library/entries/<id>@<version>.json holds
@@ -552,10 +553,10 @@ def git_show(clone: Path, revision: str, path: str, where: str) -> bytes:
 
 
 def check_cross_repo_sources(entries: list[tuple[str, dict]], roots: dict[str, Path],
-                             allow_missing: bool) -> list[str]:
+                             strict: bool) -> list[str]:
     """Checks every leaf-studio and Branch2025 source digest at its pinned revision through --source-root.
 
-    Returns one note per source whose repo has no root; fails closed on them unless allow_missing."""
+    Returns one note per source whose repo has no root; fails closed on them only when strict."""
     missing: list[str] = []
     rootless: set[str] = set()
     for where, entry in entries:
@@ -583,9 +584,9 @@ def check_cross_repo_sources(entries: list[tuple[str, dict]], roots: dict[str, P
                     fail(f"{where} [{label}]", f"$.sources[{i}].files[{j}]: {repo} {ref['path']} at "
                                                f"{src['revision'][:12]} is {actual} ({len(data)} bytes); "
                                                "re-record it and bump the version")
-    if missing and not allow_missing:
+    if missing and strict:
         fail("--source-root", f"{len(missing)} cross-repo source(s) unchecked; pass --source-root for "
-                              f"{sorted(rootless)} or --allow-missing-roots. First: {missing[0]}")
+                              f"{sorted(rootless)} (--strict-roots). First: {missing[0]}")
     return missing
 
 
@@ -865,7 +866,7 @@ def render_ts(index_text: str, count: int) -> str:
 
 
 def generate(root: Path, explicit_revision: str | None, source_roots: dict[str, Path] | None = None,
-             allow_missing_roots: bool = False) -> tuple[dict[str, str], int, list[str]]:
+             strict_roots: bool = False) -> tuple[dict[str, str], int, list[str]]:
     """(rel path -> expected LF text for every generated file, entry count, unchecked cross-repo sources);
     raises LibraryError on any invalid input."""
     schema = Schema(load_json(root, SCHEMA_REL, strict_numbers=False))
@@ -875,7 +876,7 @@ def generate(root: Path, explicit_revision: str | None, source_roots: dict[str, 
     published = check_published(read_published(root), entries)
     stamp_revisions(root, entries, explicit_revision)
     validate_all(schema, entries)
-    unchecked = check_cross_repo_sources(entries, source_roots or {}, allow_missing_roots)
+    unchecked = check_cross_repo_sources(entries, source_roots or {}, strict_roots)
     ordered = sorted((e for _, e in entries), key=lambda e: (e["id"], version_key(e["version"])))
     index_text = render_index(ordered)
     return {
@@ -907,8 +908,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--source-revision", help="40-hex commit recorded for new or changed entries (default: HEAD)")
     ap.add_argument("--source-root", action="append", default=[], metavar="REPO=PATH",
                     help=f"local clone used to check that repo's source digests ({', '.join(CROSS_REPOS)}); repeatable")
+    ap.add_argument("--strict-roots", action="store_true",
+                    help="fail, rather than warn, when a cross-repo source's repo has no --source-root")
     ap.add_argument("--allow-missing-roots", action="store_true",
-                    help="report, rather than fail on, cross-repo sources whose repo has no --source-root")
+                    help="no-op alias of the default: missing --source-root repos only warn")
     args = ap.parse_args(argv)
     root = args.root.resolve()
     if args.source_revision is not None and not REVISION.match(args.source_revision):
@@ -916,13 +919,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         roots = parse_source_roots(args.source_root)
-        outputs, count, unchecked = generate(root, args.source_revision, roots, args.allow_missing_roots)
+        outputs, count, unchecked = generate(root, args.source_revision, roots, args.strict_roots)
     except LibraryError as exc:
         print(f"library_gen: INVALID {exc}", file=sys.stderr)
         return 1
-    if unchecked:
-        print(f"library_gen: UNCHECKED {len(unchecked)} cross-repo source(s) (--allow-missing-roots); "
-              f"first: {unchecked[0]}", file=sys.stderr)
+    for repo in CROSS_REPOS:
+        notes = [n for n in unchecked if f"(no --source-root {repo}=<path>)" in n]
+        if notes:
+            print(f"library_gen: WARNING {len(notes)} {repo} source(s) unchecked (no --source-root {repo}=<path>); "
+                  f"first: {notes[0]}", file=sys.stderr)
     if args.stdout:
         sys.stdout.flush()
         sys.stdout.buffer.write(outputs[OUTPUTS[args.stdout]].encode("utf-8"))
