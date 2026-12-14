@@ -242,6 +242,22 @@ it("supplies a bounded static reference before the user message without needing 
     expect(withHistory).toContain(priorMessages[0].text);
     expect(withHistory).not.toContain(reference);
   }
+  for (const [text, id] of [
+    ["Shrink a parcel by a setback and keep holes", "geometry.inset-boundary"],
+    ["Cluster nearby elements in my saved selection", "geometry.adjacent-selection"],
+    ["Export quantities as a CSV file", "data.quantity-csv"],
+  ] as const) {
+    const input = turn("studio", text + " PRIVATE_893");
+    const plain = loop(1)["buildTurnPrompt"](input, null);
+    const output = loop()["buildTurnPrompt"](input, null);
+    expect(output).toContain('catalog_search library:inspect:{"ref":"leaf.' + id + '@');
+    expect(output.split("PRIVATE_893")).toHaveLength(2);
+    expect(Buffer.byteLength(output) - Buffer.byteLength(plain)).toBeLessThanOrEqual(256);
+    expect(plain).not.toContain("STUDIO LIBRARY");
+    expect(loop()["buildTurnPrompt"]({...input,answerLines:["answer"]},null)).not.toContain("STUDIO LIBRARY");
+  }
+  for (const request of ["CSV", "export CSV and import", "import rows or export CSV", "Revit export CSV", "render trees"])
+    expect(loop()["buildTurnPrompt"](turn("studio",request),null)).not.toContain("STUDIO LIBRARY");
   const base = turn("archicad", "Group adjacent elements");
   for (const input of [
     turn("archicad", "Count selected elements by type."), turn("branch", "Check adjacent boxes in Revit"),

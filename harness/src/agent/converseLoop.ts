@@ -14,6 +14,7 @@
  */
 
 import { clashPreview, groupPreview } from "./clashPreview.js";
+import { libraryHint } from "./library/registry.js";
 import { libraryQuery } from "./library/query.js";
 import { composeOperations } from "./composeOperations.js";
 import { operationReference, taskReference } from "./operationReference.js";
@@ -229,7 +230,7 @@ type PreparedInput = ConverseMessageInput & { answerLines?: string[] };
 
 // Narrow discovery only for standalone Studio builds. Permission and dispatch
 // still use the ordinary executor, including the original selection request.
-function standaloneBuild(input: PreparedInput, target: "archicad" | "revit" | "branch"): boolean {
+function standaloneBuild(input: PreparedInput, target: "studio" | "archicad" | "revit" | "branch"): boolean {
   const packet = input.contextPacket;
   const hint = packet.classifier_hint as Record<string, unknown> | undefined;
   return !input.images?.length && !input.confirm && !input.answers && !input.answerLines
@@ -837,8 +838,9 @@ export class ConverseLoop {
     // fits on both initial and resumed turns, even during the binary search.
     if (!recipe && !confirmation && !input.standardServicesContext && input.text) {
       const target = (input.contextPacket.classifier_hint as Record<string, unknown> | undefined)?.target;
-      if ((target === "branch" || target === "archicad" || target === "revit") && standaloneBuild(input, target)) {
-        const hint = taskReference(target === "branch" ? "autocad" : target, input.text);
+      if ((target === "branch" || target === "archicad" || target === "revit" || target === "studio") && standaloneBuild(input, target)) {
+        const host = target === "branch" ? "autocad" : target;
+        const hint = (host === "studio" ? "" : taskReference(host, input.text)) || libraryHint(host, input.text);
         const budget = this.ports.runner?.promptBudgetChars;
         if (hint && (budget === undefined || before.length + message.length + Buffer.byteLength(hint) <= budget))
           return before + hint + message;
