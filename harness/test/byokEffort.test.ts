@@ -216,6 +216,49 @@ it("keeps grid order and normalizes simple rings at large drawing offsets", () =
   expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
 });
 
+it("finds host references and runnable preview examples without touching the tenant catalog", async () => {
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  async function search(query: string) {
+    const result = await loop["dispatchAllowed"]("catalog_search", { query }, {
+      session: { tenant_id: "fixture" }, catalogFor: async () => { throw Error("unexpected catalog lookup"); },
+    } as never);
+    return JSON.parse(result.content);
+  }
+  for (const [host, task, target] of [
+    ["archicad", "group adjacent elements by gap", "sdk:groups:"],
+    ["revit", "find overlapping boxes", "sdk:clashes:"],
+    ["autocad", "label each panel", "draw.text"],
+    ["archicad", "read current selection", "select.picked"],
+    ["revit", "duplicate selected objects by a vector", "entity.move"],
+    ["autocad", "array with rows and columns", "geom.grid"],
+    ["revit", "calculate enclosed area", "geom.area"],
+    ["autocad", "filter by layer", "select.by_layer"],
+  ]) {
+    const answer = await search("sdk:find:" + host + ":" + task);
+    expect(answer.reference_only).toBe(true);
+    expect(answer.results.length).toBeLessThanOrEqual(5);
+    const top = answer.results[0];
+    if (target.startsWith("sdk:")) {
+      expect(top.example_query.startsWith(target)).toBe(true);
+      expect(await search(top.example_query)).toMatchObject({ preview_only: true, valid: true });
+    } else {
+      expect(top.query).toBe("sdk:" + host + ":" + target);
+      expect(await search(top.query)).toMatchObject({ reference_only: true, host, name: target });
+    }
+  }
+  for (const host of ["autocad", "archicad", "revit"] as const) {
+    for (const v of pieces.verbs.filter(v => v.hosts[host]?.status === "implemented")) {
+      const answer = await search("sdk:find:" + host + ":" + v.name);
+      expect(answer.results[0].query).toBe("sdk:" + host + ":" + v.name);
+    }
+  }
+  expect((await search("sdk:find:revit:label text")).results).toEqual([]);
+  expect((await search("sdk:find:autocad:arc")).results).toEqual([]);
+  expect((await search("sdk:find:archicad:render photorealistically")).results).toEqual([]);
+  expect((await search("sdk:find:unknown:move")).error).toBeTruthy();
+  expect((await search("sdk:find:archicad:" + "x".repeat(257))).error).toBeTruthy();
+});
+
 it("groups touching and nearby bounds transitively with stable IDs and bounded pages", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   async function search(boxes: unknown[], gap = 0, offset = 0) {

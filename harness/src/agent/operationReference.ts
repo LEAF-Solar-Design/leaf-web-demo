@@ -45,12 +45,65 @@ function referencedTypes(...schemas: unknown[]) {
   return Object.fromEntries(types);
 }
 
+// Static search hints only. The registry still determines which operations
+// exist on each host. Preview routes use supplied coordinates, never a drawing.
+const keywords = new Map<string, string>([
+  ["layer.ensure", "ensure layer layers missing create"],
+  ["select.by_layer", "select filter find layer layers"],
+  ["select.by_kind", "select filter find kind type types"],
+  ["select.picked", "selection selected picked current"],
+  ["entity.props", "inspect read properties property attributes colour color"],
+  ["entity.move", "translate translation move shift copy duplicate copies displacement vector"],
+  ["entity.delete", "remove erase delete"],
+  ["draw.lwpolyline", "polyline polylines path paths connected vertices"],
+  ["draw.line", "line lines segment segments straight"],
+  ["draw.circle", "circle circles circular radius diameter"],
+  ["draw.arc", "arc arcs sweep angles"],
+  ["draw.region", "region hatch filled fill outline polygon"],
+  ["draw.text", "text label labels annotation annotate"],
+  ["geom.grid", "grid array rows columns spacing lattice points"],
+  ["geom.center", "center centre midpoint bounding extents"],
+  ["geom.area", "area measure enclosed polygon footprint"],
+  ["geom.offset", "offset parallel buffer"],
+]);
+const previews = [
+  { prefix: "sdk:groups:", terms: "group groups cluster clusters touching adjacent adjacency nearby connected gap neighbors neighbours",
+    summary: "Group supplied boxes transitively by inclusive Euclidean gap. Includes touching." },
+  { prefix: "sdk:clashes:", terms: "clash clashes collision collisions overlap overlapping interference intersect intersecting intersections",
+    summary: "Find strictly overlapping supplied boxes. Excludes touching. Verify actual shapes separately." },
+];
+
+function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
+  const terms = new Set(task.split(/[^a-z0-9]+/).filter(t => t.length > 1));
+  const score = (words: string) => [...new Set(words.split(" "))].filter(t => terms.has(t)).length;
+  const cards = registry.verbs.flatMap(v => {
+    if (v.hosts[host]?.status !== "implemented" || !examples.has(v.name)) return [];
+    const hits = task === v.name ? 100 : score(keywords.get(v.name) ?? v.name.split(".").join(" "));
+    return hits ? [{ hits, card: { kind: "operation", query: "sdk:" + host + ":" + v.name, summary: v.summary } }] : [];
+  });
+  const boxes = [{ id: "A", min: [0, 0], max: [2, 2] }, { id: "B", min: [1, 1], max: [3, 3] }];
+  const tools = previews.map(p => ({
+    hits: score(p.terms), card: {
+      kind: "preview", summary: p.summary,
+      example_query: p.prefix + JSON.stringify({ version: 1, units: "drawing", boxes,
+        ...(p.prefix === "sdk:groups:" ? { gap: 0 } : {}) }),
+    },
+  })).filter(p => p.hits);
+  return [...tools, ...cards].sort((a, b) => b.hits - a.hits).slice(0, 5).map(p => p.card);
+}
+
 /** Static authoring documentation only. Never register these verbs as executable tools. */
 export function operationReference(query: string) {
   const key = query.trim().toLowerCase();
   if (!key.startsWith("sdk:")) return undefined;
   const [, host, verb, ...extra] = key.split(":");
   const meta = { reference_only: true, registryVersion: registry.registryVersion, sha256: PIECES_REGISTRY_SHA256 };
+  if (host === "find") {
+    const task = extra.join(":").trim();
+    if ((verb !== "autocad" && verb !== "archicad" && verb !== "revit") || !task || task.length > 256)
+      return { ...meta, error: "Use sdk:find:<autocad|archicad|revit>:<task up to 256 characters>." };
+    return { ...meta, host: verb, results: findReferences(verb, task) };
+  }
   if ((host !== "autocad" && host !== "archicad" && host !== "revit") || extra.length || verb === "") {
     return { ...meta, error: "Use sdk:<autocad|archicad|revit> optionally followed by :<operation>." };
   }
