@@ -872,3 +872,41 @@ it("reports a queued storey edit without claiming a finished or launchable revis
   expect(pendingHeightNotice(edit, { ...job, target: "branch" })).toBeUndefined();
   expect(pendingHeightNotice(edit, { ...job, toolName: "different" })).toBeUndefined();
 });
+
+it("carries the original Revit height through permission once, only for an explicit matching named call", async () => {
+  const description = "Change the lower storey height to 3.8 m.";
+  const named = { target: "revit", target_tool_name: "footprint-building" };
+  const edit = storeyEdit({ sessionId: "s", tenantId: "t", text: description, contextPacket: {
+    inline_authoring: { studio_direct: true }, classifier_hint: { ...named, mode: "revise" },
+  } });
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const executor = loop["buildExecutor"]({ tenant_id: "t", session_id: "s" } as never,
+    "turn", {} as never, async () => {}, { studioDirect: true, planMode: false, planApproved: false,
+      projectWithoutDrawing: false, selectionBuild: false, storeyEdit: edit });
+  const requests: any[] = [];
+  const calls = [{}, { target: "revit" }, { ...named, target: "branch" }, { ...named, target_tool_name: "other" },
+    { ...named, confirmation_id: "invented" }, { ...named, description: "Set the upper floor to 4 m." }, named, named, named];
+  const runner = new OpenAiConverseRunner({
+    grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+    identity: { provider: "openai_compatible" },
+    fetchImpl: async (_, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({ status: "completed", output: requests.length === 1
+        ? calls.map((args, i) => ({ type: "function_call", name: "author_tool", call_id: String(i), arguments: JSON.stringify(args) }))
+        : [{ type: "message", content: [{ type: "output_text", text: "done" }] }] });
+    },
+  });
+  const checked: unknown[] = [], ran: unknown[] = [];
+  const input = { directStudio: true, systemPrompt: "Test", userMessage: description,
+    tools: { ...executor, execute: async (_: string, args: unknown) => { ran.push(args); return { content: "queued" }; } },
+    canUseTool: async (_: string, args: unknown) => {
+      checked.push(args);
+      return checked.length === 1 ? { behavior: "deny", message: "denied" } : { behavior: "allow", updatedInput: args };
+    } } as unknown as ConverseRunInput;
+  for await (const _ of runner.run(input)) { /* drain */ }
+  const shape = requests[0].tools.find((t: { name: string }) => t.name === "author_tool").parameters;
+  expect(Object.keys(shape.properties).sort()).toEqual(["target", "target_tool_name"]);
+  const exact = { ...named, mode: "build", description };
+  expect(checked).toEqual([exact, exact]);
+  expect(ran).toEqual([exact]);
+});

@@ -108,7 +108,8 @@ export function converseProviderFromEnv(env: NodeJS.ProcessEnv):
 }
 
 type Args = Record<string, unknown>;
-type BoundRecipe = { target: "revit" | "archicad"; description: string };
+type BoundRecipe = { target: "revit" | "archicad"; description: string; revisionName?: string };
+const revisionInstructions = "For this height edit, call author_tool with only target revit and the exact active target_tool_name. Studio supplies the requested height and build mode.";
 interface Tool {
   boundRecipe?: BoundRecipe;
   name: string;
@@ -241,11 +242,17 @@ async function functionOutput(call: FunctionCall, catalog: Map<string, QueryEntr
     return { output: "Invalid tool arguments" };
   }
   if (entry.tool.boundRecipe) {
-    // Never take revision, confirmation or host authority from a recipe call.
-    if (Object.keys(args).length) return { output: "This recipe takes no arguments. Call author_tool with {}." };
+    const recipe = entry.tool.boundRecipe;
+    // The hint restricts the requested edit. Never infer the named target from it.
+    if (recipe.revisionName !== undefined) {
+      if (recipe.target !== "revit" || args.target !== "revit" || args.target_tool_name !== recipe.revisionName ||
+          Object.keys(args).length !== 2) return { output: revisionInstructions };
+    } else if (Object.keys(args).length) {
+      return { output: "This recipe takes no arguments. Call author_tool with {}." };
+    }
     // Calls are awaited in order, even when a model returns a parallel batch.
     if (entry.recipeSucceeded) return { output: "No additional build started. Use the earlier author_tool result for this recipe." };
-    args = { description: entry.tool.boundRecipe.description, target: entry.tool.boundRecipe.target, mode: "build" };
+    args = { ...args, description: recipe.description, target: recipe.target, mode: "build" };
   }
   const permission = await canUseTool(entry.qualified, args);
   if (permission.behavior !== "allow") return { output: permission.message };
@@ -416,8 +423,10 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
           const qualified = `mcp__${server.name}__${tool.name}`;
           const bind = boundRecipe && !opts.direct && qualified === "mcp__spine__author_tool";
           catalog.set(tool.name, { qualified, tool: bind ? {
-            ...tool, shape: {}, boundRecipe,
-            description: "Build the requested standalone recipe. Call with {}. Studio supplies the original request and host.",
+            ...tool, boundRecipe,
+            shape: boundRecipe.revisionName !== undefined ? { target: z.literal("revit"), target_tool_name: z.string() } : {},
+            description: boundRecipe.revisionName !== undefined ? revisionInstructions
+              : "Build the requested standalone recipe. Call with {}. Studio supplies the original request and host.",
           } : tool });
         }
       }
@@ -716,6 +725,7 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
         ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
       }, request),
     }).run(request ? { ...input, systemPrompt: input.systemPrompt +
-      "\nFor this standalone recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields." } : input);
+      (request.revisionName !== undefined ? "\n" + revisionInstructions
+        : "\nFor this standalone recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields.") } : input);
   }
 }
