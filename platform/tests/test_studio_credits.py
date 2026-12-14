@@ -985,3 +985,57 @@ def test_admission_email_pause_claim_and_daily_retry_limit(waitlist, ledger):
         row = conn.execute("SELECT email_attempts, email_status FROM studio_free_grant_waitlist "
                            "WHERE org_id = %s", (org,)).fetchone()
         assert row == {"email_attempts": 1, "email_status": "no_address"}
+
+
+@pytest.mark.parametrize(("address", "masked"), [
+    ("alice@example.org", "a***@example.org"), ("x@example.org", "x***@example.org"),
+    (None, None), ("", None), ("bad@alice@example.org", None),
+])
+def test_trial_admin_email_mask(address, masked):
+    from leaf_platform import studio_free_grants as grants
+
+    assert grants._masked_email(address) == masked
+
+
+def test_trial_admin_waitlist_redacts_identity_and_pages_by_position(waitlist, ledger):
+    g, conn = waitlist.grants, waitlist.conn
+    first, second = waitlist.org(), waitlist.org()
+    subject = f"auth0|{ledger.tag}-private"
+    g.admit_or_queue(conn, first, subject, daily_cap_usd=D("0.5"))
+    g.admit_or_queue(conn, second, subject + "-2", daily_cap_usd=D("0.5"))
+    with conn.transaction(force_rollback=True):
+        # Shadow the binding source only in this transaction, without real identities.
+        conn.execute("CREATE TEMP TABLE identity_bindings (platform_tenant_id uuid, "
+                     "external_authority text, external_subject text, status text, email text) "
+                     "ON COMMIT DROP")
+        conn.execute("INSERT INTO identity_bindings VALUES (%s, 'auth0', %s, 'active', %s)",
+                     (first, subject, "private@example.org"))
+        page = g.admin_waitlist(conn, limit=1)
+        row, = page["rows"]
+        assert set(row) == {"org_id", "position", "email_masked", "queued_at", "admitted_at",
+                            "emailed_at", "email_status"}
+        assert (row["org_id"], row["position"], row["email_masked"]) == (
+            first, 1, "p***@example.org")
+        assert subject not in repr(page) and "private@example.org" not in repr(page)
+        row, = g.admin_waitlist(conn, limit=1, cursor=page["next_cursor"])["rows"]
+        assert (row["org_id"], row["position"], row["email_masked"]) == (second, 2, None)
+
+
+def test_trial_admin_resend_once_per_utc_day_even_after_delivery(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    assert g.resend_admission_email(conn, org) is None
+    g.admit_or_queue(conn, org, f"auth0|{ledger.tag}-resend", daily_cap_usd=D("0.5"))
+    assert g.resend_admission_email(conn, org) is None
+    assert g.admit_waitlisted(conn, daily_cap_usd=D("2")) == 1
+    assert g.mark_emailed(conn, org)
+    with conn.transaction(force_rollback=True):
+        assert g.resend_admission_email(conn, org) is True
+        g.set_admission_emails_paused(conn, False)
+        assert g.claim_admission_email(conn, org) is not None
+        conn.execute("UPDATE studio_free_grant_waitlist SET email_status = 'sent', emailed_at = now() "
+                     "WHERE org_id = %s", (org,))
+        assert g.resend_admission_email(conn, org) is False
+        assert g.claim_admission_email(conn, org) is None
+        conn.execute("UPDATE studio_credit_counters SET updated_at = now() - interval '24 hours' "
+                     "WHERE namespace = 'studio_trial_resend' AND counter_key = %s", (str(org),))
+        assert g.resend_admission_email(conn, org) is True

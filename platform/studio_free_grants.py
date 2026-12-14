@@ -40,11 +40,12 @@ carries another ``key_id``, :func:`ensure_free_grant` fails closed and grants
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -614,6 +615,14 @@ _EMAIL_DUE = (
 )
 
 
+# Like project_lifecycle, support bindings predating the optional email field.
+_BINDING_EMAIL = (
+    "(SELECT NULLIF(btrim(to_jsonb(b)->>'email'), '') FROM identity_bindings b "
+    "WHERE b.platform_tenant_id = w.org_id AND b.external_authority = 'auth0' "
+    "AND b.external_subject = w.subject_ref AND b.status = 'active')"
+)
+
+
 def claim_admission_email(conn: Any, org_id: Any) -> Optional[Dict[str, Any]]:
     """Commit one attempt before network I/O. Only the winning worker gets a row."""
     with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
@@ -623,11 +632,7 @@ def claim_admission_email(conn: Any, org_id: Any) -> Optional[Dict[str, Any]]:
             "email_attempted_at = now(), email_http_status = NULL "
             f"WHERE org_id = %s AND {_EMAIL_DUE} AND EXISTS ("
             "SELECT 1 FROM studio_free_grant_email_settings WHERE id AND NOT admission_emails_paused) "
-            # Like project_lifecycle, support bindings predating the optional email field.
-            "RETURNING email_attempted_at, (SELECT NULLIF(btrim(to_jsonb(b)->>'email'), '') "
-            "FROM identity_bindings b WHERE b.platform_tenant_id = w.org_id "
-            "AND b.external_authority = 'auth0' AND b.external_subject = w.subject_ref "
-            "AND b.status = 'active') AS email",
+            f"RETURNING email_attempted_at, {_BINDING_EMAIL} AS email",
             (_org_uuid(org_id),),
         ).fetchone()
 
@@ -685,3 +690,182 @@ def mark_emailed(
             return updated.rowcount == 1
 
     return studio_credits._serializable(conn, operation, max_attempts=attempts)
+
+
+def _usd(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.01")))
+
+
+def admin_summary(conn: Any, ceiling: Optional[Decimal]) -> Dict[str, Any]:
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        day, reset, spent = _today(cur)
+        accounts = cur.execute(
+            "SELECT count(*) AS accounts_total, count(*) FILTER (WHERE "
+            "(created_at AT TIME ZONE 'UTC')::date = %s::date) AS accounts_started_today "
+            "FROM studio_credit_accounts WHERE principal_kind = 'org' AND principal_id LIKE %s",
+            (day, PRINCIPAL_PREFIX + "%"),
+        ).fetchone()
+        # The cap counter includes open holds. Attribute them to the charged
+        # day even if settlement happens after midnight.
+        held = cur.execute(
+            "SELECT coalesce(sum(c.charged_micro), 0) AS micro "
+            "FROM studio_credit_holds h JOIN studio_credit_hold_caps c USING (hold_id) "
+            "WHERE h.settled_at IS NULL AND c.counter_key = %s", (f"{day}:{DAILY_CAP_KEY}",),
+        ).fetchone()["micro"]
+        return {
+            **accounts, "day_utc": day, "resets_at": reset.astimezone(timezone.utc),
+            "ceiling_usd": None if ceiling is None else _usd(ceiling),
+            "spent_usd": _usd(spent), "held_usd": _usd(Decimal(held).scaleb(-6)),
+            "waitlist_open": _waitlist_count(cur),
+            "admission_emails_paused": email_settings(conn)["admission_emails_paused"],
+        }
+
+
+def _masked_email(address: Optional[str]) -> Optional[str]:
+    local, _, domain = (address or "").strip().partition("@")
+    if not local or not domain or "@" in domain or any(c.isspace() for c in local + domain):
+        return None
+    return f"{local[0]}***@{domain}"
+
+
+class InvalidWaitlistCursor(ValueError):
+    pass
+
+
+def _page_key(cursor: str) -> Tuple[bool, datetime, uuid.UUID]:
+    try:
+        raw = base64.b64decode(cursor, altchars=b"-_", validate=True).decode("ascii")
+        phase, stamp, org = raw.split("|")
+        when = datetime.fromisoformat(stamp)
+        if phase not in ("open", "admitted") or when.tzinfo is None:
+            raise ValueError
+        return phase == "admitted", when.astimezone(timezone.utc), _org_uuid(org)
+    except (ValueError, OverflowError):
+        raise InvalidWaitlistCursor from None
+
+
+def admin_waitlist(conn: Any, limit: int = 50, cursor: str = "") -> Dict[str, Any]:
+    if not 1 <= limit <= 200:
+        raise ValueError("invalid waitlist limit")
+    key = _page_key(cursor) if cursor else None
+    rows = []
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        for admitted in (False, True):
+            if key and key[0] and not admitted:
+                continue
+            stamp = "admitted_at" if admitted else "queued_at"
+            direction, comparison = ("DESC", "<") if admitted else ("ASC", ">")
+            predicate = "admitted_at IS NOT NULL" if admitted else "admitted_at IS NULL"
+            params = []
+            if key and key[0] == admitted:
+                predicate += f" AND ({stamp}, org_id) {comparison} (%s, %s)"
+                params.extend(key[1:])
+            page = cur.execute(
+                f"SELECT org_id, queued_at, admitted_at, emailed_at, email_status, "
+                f"{_BINDING_EMAIL} AS email FROM {WAITLIST_TABLE} w WHERE {predicate} "
+                f"ORDER BY {stamp} {direction}, org_id {direction} LIMIT %s",
+                (*params, limit + 1 - len(rows)),
+            ).fetchall()
+            if not page:
+                continue
+            first = None if admitted else _position(cur, page[0]["org_id"], page[0]["queued_at"])
+            for index, row in enumerate(page):
+                row["email_masked"] = _masked_email(row.pop("email"))
+                row["position"] = None if admitted else first + index
+                for field in ("queued_at", "admitted_at", "emailed_at"):
+                    if row[field] is not None:
+                        row[field] = row[field].astimezone(timezone.utc)
+                rows.append(row)
+            if len(rows) > limit:
+                break
+    next_cursor = None
+    if len(rows) > limit:
+        rows.pop()
+        last = rows[-1]
+        phase = "admitted" if last["admitted_at"] else "open"
+        when = last["admitted_at"] or last["queued_at"]
+        raw = f"{phase}|{when.isoformat()}|{last['org_id']}"
+        next_cursor = base64.urlsafe_b64encode(raw.encode("ascii")).decode("ascii")
+    return {"rows": rows, "next_cursor": next_cursor}
+
+
+def admin_daily(conn: Any, days: int = 30) -> List[Dict[str, Any]]:
+    """Email counts reflect the latest delivery state retained on each row."""
+    if not 1 <= days <= 90:
+        raise ValueError("invalid day count")
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(
+            f"""
+            WITH calendar AS (
+                SELECT (now() AT TIME ZONE 'UTC')::date - i AS day
+                FROM generate_series(0, %s::int - 1) AS i
+            ), events AS (
+                SELECT created_at AS stamp, 'start' AS kind FROM studio_credit_accounts
+                WHERE principal_kind = 'org' AND principal_id LIKE %s
+                UNION ALL SELECT admitted_at, 'admit' FROM {WAITLIST_TABLE}
+                UNION ALL SELECT emailed_at, 'sent' FROM {WAITLIST_TABLE}
+                UNION ALL SELECT email_attempted_at, 'failed' FROM {WAITLIST_TABLE}
+                    WHERE email_status IN ('failed', 'no_address')
+            ), totals AS (
+                SELECT (stamp AT TIME ZONE 'UTC')::date AS day,
+                    count(*) FILTER (WHERE kind = 'start') AS trials_started,
+                    count(*) FILTER (WHERE kind = 'admit') AS admissions,
+                    count(*) FILTER (WHERE kind = 'sent') AS emails_sent,
+                    count(*) FILTER (WHERE kind = 'failed') AS emails_failed
+                FROM events WHERE stamp >= ((SELECT min(day) FROM calendar)::timestamp AT TIME ZONE 'UTC')
+                GROUP BY 1
+            )
+            SELECT d.day, coalesce(trials_started, 0) AS trials_started,
+                coalesce(admissions, 0) AS admissions, coalesce(emails_sent, 0) AS emails_sent,
+                coalesce(emails_failed, 0) AS emails_failed, coalesce(c.value, 0) AS micro
+            FROM calendar d LEFT JOIN totals USING (day)
+            LEFT JOIN {studio_credits.COUNTER_TABLE} c ON c.namespace = %s
+                AND c.counter_key = to_char(d.day, 'YYYY-MM-DD') || %s
+            ORDER BY d.day
+            """, (days, PRINCIPAL_PREFIX + "%", studio_credits.COUNTER_NAMESPACE, ":" + DAILY_CAP_KEY),
+        ).fetchall()
+    for row in rows:
+        row["spend_usd"] = _usd(Decimal(row.pop("micro")).scaleb(-6))
+    return rows
+
+
+def admin_notices(conn: Any, ceiling: Optional[Decimal]) -> List[Dict[str, Any]]:
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(
+            f"SELECT d.day, d.reached_at, coalesce(c.value, 0) AS micro FROM {CAP_DAYS_TABLE} d "
+            f"LEFT JOIN {studio_credits.COUNTER_TABLE} c ON c.namespace = %s "
+            "AND c.counter_key = d.day || %s ORDER BY d.day DESC LIMIT 90",
+            (studio_credits.COUNTER_NAMESPACE, ":" + DAILY_CAP_KEY),
+        ).fetchall()
+    for row in rows:
+        row["reached_at"] = row["reached_at"].astimezone(timezone.utc)
+        row["spent_usd"] = _usd(Decimal(row.pop("micro")).scaleb(-6))
+        row["ceiling_usd"] = None if ceiling is None else _usd(ceiling)
+    return rows
+
+
+def resend_admission_email(conn: Any, org_id: Any) -> Optional[bool]:
+    """None for missing/unadmitted, False for a repeat request today."""
+    org = _org_uuid(org_id)
+    with conn.transaction(), conn.cursor() as cur:
+        if cur.execute(
+            f"SELECT 1 FROM {WAITLIST_TABLE} WHERE org_id = %s AND admitted_at IS NOT NULL FOR UPDATE",
+            (org,),
+        ).fetchone() is None:
+            return None
+        # One marker per org, independent of sender retries and successful delivery.
+        marker = cur.execute(
+            f"INSERT INTO {studio_credits.COUNTER_TABLE} AS c (namespace, counter_key, value, updated_at) "
+            "VALUES ('studio_trial_resend', %s, 1, now()) ON CONFLICT (namespace, counter_key) "
+            "DO UPDATE SET updated_at = excluded.updated_at "
+            "WHERE (c.updated_at AT TIME ZONE 'UTC')::date < (now() AT TIME ZONE 'UTC')::date "
+            "RETURNING 1", (str(org),),
+        ).fetchone()
+        if marker is None:
+            return False
+        cur.execute(
+            f"UPDATE {WAITLIST_TABLE} SET emailed_at = NULL, email_status = NULL, "
+            "email_attempts = 0, email_attempted_at = NULL, email_http_status = NULL WHERE org_id = %s",
+            (org,),
+        )
+        return True

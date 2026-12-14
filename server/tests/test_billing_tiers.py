@@ -774,3 +774,54 @@ def test_trial_mail_failure_keeps_only_status(trial_mail, failure, caplog):
     assert grants.record_admission_email_failure.call_args.kwargs == {
         "no_address": failure == "no_address", "http_status": 429 if failure == "http" else None}
     assert all(token not in caplog.text for token in sensitive.split())
+
+
+@pytest.fixture
+def trial_admin_app():
+    from fastapi import FastAPI
+    from routers import studio_trial_admin
+
+    app = FastAPI()
+    app.include_router(studio_trial_admin.router)
+    return app
+
+
+@pytest.mark.parametrize("resource", ["summary", "waitlist", "daily", "notices"])
+def test_trial_admin_reads_require_ops_secret(trial_admin_app, monkeypatch, resource):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_OPS_SECRET", "test-ops")
+    path = "/api/admin/studio-trial/" + resource
+    with TestClient(trial_admin_app) as client:
+        assert client.get(path).status_code == 403
+        assert client.get(path, headers={"X-Ops-Secret": "wrong"}).status_code == 403
+        monkeypatch.delenv("LEAF_OPS_SECRET")
+        assert client.get(path).status_code == 503
+
+
+def test_trial_admin_ops_secret_cannot_write(trial_admin_app, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    monkeypatch.setenv("LEAF_OPS_SECRET", "test-ops")
+    with TestClient(trial_admin_app, headers={"X-Ops-Secret": "test-ops"}) as client:
+        for response in (
+            client.post("/api/admin/studio-trial/admission-emails", json={"paused": False}),
+            client.post(f"/api/admin/studio-trial/waitlist/{uuid4()}/resend-email"),
+        ):
+            assert response.status_code == 404
+            assert response.json()["detail"] == "operator_not_found"
+
+
+def test_trial_admin_resend_requires_admitted_org(trial_admin_app, grant_ledger):
+    from fastapi.testclient import TestClient
+    import operator_deps
+
+    trial_admin_app.dependency_overrides[operator_deps.require_operator] = lambda: object()
+    grant_ledger.grants.resend_admission_email.side_effect = [None, True, False]
+    path = f"/api/admin/studio-trial/waitlist/{grant_ledger.org}/resend-email"
+    with TestClient(trial_admin_app) as client:
+        assert client.post(path).status_code == 404
+        assert client.post(path).json()["queued"] is True
+        assert client.post(path).json()["queued"] is False
