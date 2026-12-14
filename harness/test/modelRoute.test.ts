@@ -1167,6 +1167,28 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("builds a read-only Archicad staggered grid from a complete request", async () => {
+    const description = "Build an Archicad plugin to preview a 7 m by 5 m grid with 2 m by 1 m tiles, 0.5 m margins, 0 mm gaps, stagger alternate rows by 1 m, exclude [[0.5,0.5,1,1],[0.6,0.6,1,1]], add 10% spare.";
+    expect(selectionBuild({ sessionId:"s", tenantId:"t", text:description,
+      contextPacket:{ classifier_hint:{target:"archicad"}, inline_authoring:{studio_direct:true} } })).toBe(true);
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "grid-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual([]);
+    expect(pkg.files["main.csx"]).not.toContain("Ctx.Ac");
+    expect(pkg.manifest.params).toMatchObject({ properties: {
+      shift_mm: { default: 1000 }, spare_percent: { default: 10 },
+    } });
+    expect(preserveSelectionRequest(args, { ...turn, selectionRequest: description + " Draw walls." })).toBe(args);
+    expect(preserveSelectionRequest(args, { ...turn, planMode: true })).toBe(args);
+  });
+
   it("builds a read-only Archicad route takeoff from a complete request", async () => {
     const description = "Build an Archicad plugin to measure a route through [[1,2],[5,2],[5,5]] in metres with markers every 1.5 m and count 2 m stock lengths per segment.";
     expect(selectionBuild({ sessionId:"s", tenantId:"t", text:description,

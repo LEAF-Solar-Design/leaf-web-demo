@@ -339,3 +339,29 @@ test("G08 closes the loop once and skips ambiguous requests",()=>{
     text.replace("[0,0]","[0,0.0001]"),text.replace("[0,0]","[10001,0]")])
     assert.equal(routeProposal(bad),undefined,bad);
 });
+
+import { gridProposal } from "../src/agent/archicadGrid.ts";
+const gridText="Build an Archicad plugin to preview a 7 m by 5 m grid with 2 m by 1 m tiles, 0.5 m margins, 0 mm gaps, stagger alternate rows by 1 m, exclude [[0.5,0.5,1,1],[0.6,0.6,1,1]], add 10% spare.";
+test("G04 counts overlapping exclusions once, shifts rows and rounds spare up",()=>{
+  const pkg=gridProposal(gridText);
+  const run=execute(pkg,[]);
+  assert.equal(run.archicad_calls,0);
+  assert.deepEqual(run.returned,{pieces:9,skipped:1,area_m2:18,order_quantity:10,boxes_m:[
+    [2.5,.5,4.5,1.5],[4.5,.5,6.5,1.5],
+    [1.5,1.5,3.5,2.5],[3.5,1.5,5.5,2.5],
+    [.5,2.5,2.5,3.5],[2.5,2.5,4.5,3.5],[4.5,2.5,6.5,3.5],
+    [1.5,3.5,3.5,4.5],[3.5,3.5,5.5,4.5],
+  ]});
+  const edit=execute(pkg,[],{gap_mm:500,shift_mm:0,spare_percent:0});
+  assert.equal(edit.returned.order_quantity,5);
+  for(const bad of [{shift_mm:2000},{margin_mm:3000},{width_mm:1,depth_mm:1,shift_mm:0},{gap_mm:-1}])
+    assert.equal(execute(pkg,[],bad,[],false).archicad_calls,0);
+});
+test("G04 permits edge contact and rejects extra instructions and invalid geometry",()=>{
+  const simple="Create an Archicad tool to preview a 3 m by 1 m grid with 1 m by 1 m tiles, 0 m margins, 0 mm gaps";
+  const run=execute(gridProposal(simple+", exclude [[1,0,2,1]]"),[]);
+  assert.deepEqual(run.returned.boxes_m,[[0,0,1,1],[2,0,3,1]]);
+  for(const bad of [simple+". Draw it.",simple+", exclude [[0,0,4,1]]",simple+", add 101% spare",
+    simple.replace("3 m","3000 m"),simple.replace("0 mm","0.1 mm"),simple+", stagger alternate rows by 1 m"])
+    assert.equal(gridProposal(bad),undefined,bad);
+});
