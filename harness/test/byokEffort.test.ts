@@ -19,7 +19,7 @@ import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
 import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
-import { ConverseLoop, storeyEdit, pendingHeightNotice } from "../src/agent/converseLoop.js";
+import { ConverseLoop, namedHeightRequest, runNamedHeight, storeyEdit, pendingHeightNotice } from "../src/agent/converseLoop.js";
 import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
@@ -909,4 +909,79 @@ it("carries the original Revit height through permission once, only for an expli
   const exact = { ...named, mode: "build", description };
   expect(checked).toEqual([exact, exact]);
   expect(ran).toEqual([exact]);
+});
+
+it("requires a named Revit edit and routes it once through permission and the executor", async () => {
+  const hint = { target: "revit", mode: "revise", target_tool_name: "footprint-building" };
+  const description = "Change the lower storey height to 3.8 m.";
+  const text = "For Revit plugin footprint-building, " + description;
+  const turn = { sessionId: "s", tenantId: "t", text,
+    contextPacket: { inline_authoring: { studio_direct: true }, classifier_hint: hint } };
+  const command = namedHeightRequest(turn)!;
+  expect(namedHeightRequest({ ...turn, text: text.replace("For ", "For  \t") })).toEqual(command);
+  expect(namedHeightRequest({ ...turn, text: text.replace("For ", "For\\s") })).toBeUndefined();
+  expect(command.edit).toEqual({ name: hint.target_tool_name, description });
+  for (const other of [description, text + " Add doors.", text.replace("Revit", "Archicad")])
+    expect(namedHeightRequest({ ...turn, text: other })).toBeUndefined();
+  expect(namedHeightRequest({ ...turn, contextPacket: { ...turn.contextPacket,
+    inline_authoring: { studio_direct: true, plan_mode: true } } })).toBeUndefined();
+  const calls: unknown[] = [], checks: unknown[] = [];
+  async function run(request: typeof command, allow: boolean) {
+    const events = [];
+    for await (const ev of runNamedHeight(request, {
+      canUseTool: async (name, args) => {
+        checks.push([name, args]);
+        return allow ? { behavior: "allow", updatedInput: args } : { behavior: "deny", message: "no" };
+      },
+      tools: { list: () => ["author_tool"], execute: async (name, args) => {
+        calls.push([name, args]); return { content: "queued" };
+      } },
+    }, null, () => "pending")) events.push(ev);
+    return events;
+  }
+  for (const wrong of [text.replace("footprint-building", "another"), text.replace("3.8", "1.2")]) {
+    expect((await run(namedHeightRequest({ ...turn, text: wrong })!, true))[0].type).toBe("text_delta");
+  }
+  expect(checks).toHaveLength(0);
+  expect((await run(command, false))[0].type).toBe("text_delta");
+  expect(calls).toHaveLength(0);
+  expect((await run(command, true)).map(e => e.type)).toEqual(["usage", "done"]);
+  const args = { target: "revit", target_tool_name: hint.target_tool_name, mode: "build", description };
+  expect(checks).toEqual([["mcp__spine__author_tool", args], ["mcp__spine__author_tool", args]]);
+  expect(calls).toEqual([["author_tool", args]]);
+});
+
+it("sends a named edit through the actual turn gate without a conversation call", async () => {
+  for (const decision of ["allow", "deny", "awaiting_approval"]) {
+    const events: Array<[string, Record<string, unknown>]> = [];
+    const gated: unknown[] = [], submitted: unknown[] = [];
+    let model = false;
+    const loop = new ConverseLoop({
+      store: { updateSession: async () => {}, appendUsage: async () => {}, endTurn: async () => {},
+        putConfirmation: async () => {},
+        appendEvent: async (_s: string, _t: string, type: string, data: Record<string, unknown>) => {
+          events.push([type, data]); return { seq: events.length };
+        } },
+      gate: { check: async (...args: unknown[]) => {
+        gated.push(args); return { decision, confirmation_id: "confirm" };
+      } },
+      runner: { run() { model = true; throw Error("unexpected model"); } },
+      appRun: { authorTool: async (...args: unknown[]) => {
+        submitted.push(args);
+        return { contract: "leaf.customization-stage-job.v1", change_set_id: "job", status: "queued",
+          target: "revit", target_tool_name: "footprint-building" };
+      } },
+    } as unknown as ConstructorParameters<typeof ConverseLoop>[0]);
+    await loop["runTurn"]({ session_id: "s", tenant_id: "t" } as never, "turn", {
+      sessionId: "s", tenantId: "t", text: "In Revit plugin footprint-building, set upper floor to 4 m.",
+      contextPacket: { inline_authoring: { studio_direct: true },
+        classifier_hint: { target: "revit", mode: "revise", target_tool_name: "footprint-building" } },
+    }, "prompt", null);
+    expect(model).toBe(false);
+    expect(gated).toHaveLength(1);
+    expect(submitted).toHaveLength(decision === "allow" ? 1 : 0);
+    expect(events.at(-1)).toEqual(["turn_complete", { stop_reason: decision === "awaiting_approval" ? "awaiting_approval" : "end_turn" }]);
+    expect(events.filter(([type]) => type === "text_delta").map(([, d]) => d.text).join(" ")).toContain(
+      decision === "allow" ? "queued a request" : decision === "deny" ? "not allowed" : "before approving");
+  }
 });
