@@ -1090,6 +1090,21 @@ it("checks literal grid inputs across libraries and leaves indirect access to ru
   const code = "var cells = Leaf_RectGrid(tr, ms, \"ROOF\", 3, 4, 2);";
   const check = (source: string) => checkGridInputs(params, withLeafStd({ "main.csx": code, "lib/settings.csx": source }));
   expect(() => check("var width = 4;")).toThrow('Leaf_Num("width", fallback)');
+  for (const ignored of [
+    '// Leaf_Num("width", 4)\nvar width = 4;',
+    '/* Ctx.Args and Leaf_Num(name, 4) */ var width = 4;',
+    'var note = "Use Ctx.Args"; var width = 4;',
+    'var note = "Args"; var width = 4;',
+    'var note = @"See // Leaf_Num(""width"", 4)";',
+  ]) expect(() => check(ignored)).toThrow('Leaf_Num("width", fallback)');
+  for (const valid of [
+    'var url = "https://leafdesign.ai"; var width = Leaf_Num("width", 4);',
+    'var width = Leaf_Num(/* setting */ "width", 4);',
+    'var width = Leaf_Num(@"width", 4);',
+    'var width = Leaf_Num("width", 4); // Ctx.Args',
+  ]) expect(() => check(valid)).not.toThrow();
+  for (const prose of ['// Leaf_Grid(1, 2)', 'return "Leaf_RectGrid(";'])
+    expect(() => checkGridInputs(params, withLeafStd({ "main.csx": prose }))).not.toThrow();
   for (const read of ['Leaf_Num("width", 4)', 'Leaf_Num(name, 4)', 'Ctx.Args.Value<double>("width")', 'Read(Ctx)'])
     expect(() => check(read)).not.toThrow();
   expect(() => checkGridInputs(params, withLeafStd({ "main.csx": "return 4;" }))).not.toThrow();
