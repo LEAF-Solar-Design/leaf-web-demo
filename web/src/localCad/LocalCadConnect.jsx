@@ -22,9 +22,10 @@ export default function LocalCadConnect({ status = 'stopped', drawing, summary, 
     return () => { live = false; permission?.removeEventListener?.('change', update) }
   }, [status])
   const connect = status === 'stopped'
-  // The authoring demo profile takes Connect AutoCAD away with its note (an
-  // empty object everywhere else, so the button is untouched). Disconnect stays.
-  const connectLock = availabilityProps('profile.cad.connect-autocad')
+  // Live view is locked everywhere until a Branch build serves the 8126 live
+  // intake endpoint; the authoring demo profile keeps its own note. Disconnect stays.
+  const profileLock = availabilityProps('profile.cad.connect-autocad')
+  const connectLock = profileLock['aria-disabled'] === true ? profileLock : availabilityProps('cad.connect-autocad')
   const connectLocked = connectLock['aria-disabled'] === true
   const label = status === 'connected' ? `Connected to AutoCAD · ${drawing ?? ''}`
     : status === 'connecting' ? 'AutoCAD: connecting'
