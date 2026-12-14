@@ -528,3 +528,199 @@ def test_openrouter_pkce_http_routes_enforce_tls_no_store_and_metadata_only(monk
             for response in (client.get(path), client.post(path + "/exchange"), client.delete(path)):
                 assert response.status_code == 404
                 assert response.headers["cache-control"] == "no-store"
+
+
+# --- OpenRouter usage on the main screen (key_usage + GET .../openrouter/usage) ---
+
+_USAGE_KEY_A = "sk-or-v1-" + "7" * 36 + "LEAK"
+_USAGE_KEY_B = "sk-or-v1-" + "8" * 36 + "LEAK"
+
+
+class _UsageFakeConn(_OrbFakeConn):
+    def execute(self, sql: str, params: tuple):
+        text = " ".join(sql.split())
+        if text.startswith(
+            "SELECT ciphertext, nonce, encrypted_data_key, kms_key_id, fingerprint_hmac, updated_at "
+            "FROM studio_openrouter_keys"
+        ):
+            return _OrbFakeResult(self.rows.get(params[0]))
+        return super().execute(sql, params)
+
+
+class _UsageFakeHttp:
+    """Answers GET /api/v1/key with a fixed response, or raises."""
+
+    def __init__(self, response) -> None:
+        self._response = response
+        self.calls: list[dict] = []
+
+    def get(self, url: str, **kwargs):
+        self.calls.append({"url": url, **kwargs})
+        if isinstance(self._response, Exception):
+            raise self._response
+        return self._response
+
+    def post(self, *_a, **_kw):  # pragma: no cover - usage must never POST
+        raise AssertionError("usage must never POST")
+
+
+def _usage_body(usage=1.234567, limit=None, remaining=None, free=False):
+    return {"data": {"label": "sk-or-v1-abc...", "usage": usage, "limit": limit,
+                     "limit_remaining": remaining, "is_free_tier": free}}
+
+
+@pytest.fixture
+def openrouter_usage_env(monkeypatch):
+    from collections import OrderedDict
+
+    from leaf_platform import studio_openrouter_byok as orb
+
+    monkeypatch.setattr(orb, "_usage_cache", OrderedDict())
+    conn, kms = _UsageFakeConn(), _OrbFakeKms()
+
+    def connect(org_id, key):
+        exchange = _OrbFakeHttp(_OrbFakeResp(200, {"key": key}))
+        orb.connect_pkce(conn, org_id, "auth_code", "a" * 64, kms=kms, hmac_key=b"k" * 32, http=exchange)
+
+    return orb, conn, kms, connect
+
+
+def test_openrouter_usage_no_key_is_not_connected(openrouter_usage_env):
+    orb, conn, kms, _connect = openrouter_usage_env
+    http = _UsageFakeHttp(_OrbFakeResp(200, _usage_body()))
+    assert orb.key_usage(conn, uuid.uuid4(), kms=kms, http=http) == {"connected": False}
+    assert http.calls == []
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    (_usage_body(usage=1.234567, limit=None, remaining=None, free=False),
+     {"usage_usd": 1.2346, "limit_usd": None, "limit_remaining_usd": None, "is_free_tier": False}),
+    (_usage_body(usage=2, limit=None, remaining=0, free=True),
+     {"usage_usd": 2.0, "limit_usd": None, "limit_remaining_usd": 0.0, "is_free_tier": True}),
+    (_usage_body(usage=0.5, limit=10, remaining=9.49999, free=False),
+     {"usage_usd": 0.5, "limit_usd": 10.0, "limit_remaining_usd": 9.5, "is_free_tier": False}),
+])
+def test_openrouter_usage_maps_every_field(openrouter_usage_env, body, expected):
+    from datetime import datetime
+
+    orb, conn, kms, connect = openrouter_usage_env
+    org = uuid.uuid4()
+    connect(org, _USAGE_KEY_A)
+    http = _UsageFakeHttp(_OrbFakeResp(200, body))
+    result = orb.key_usage(conn, org, kms=kms, http=http)
+    fetched_at = result.pop("fetched_at")
+    assert result == {"connected": True, "available": True, **expected}
+    assert datetime.fromisoformat(fetched_at).utcoffset().total_seconds() == 0
+    assert http.calls == [{
+        "url": "https://openrouter.ai/api/v1/key",
+        "headers": {"Authorization": f"Bearer {_USAGE_KEY_A}", "Accept": "application/json"},
+        "timeout": 5,
+        "allow_redirects": False,
+    }]
+
+
+@pytest.mark.parametrize("response", [
+    TimeoutError(f"read timed out for {_USAGE_KEY_A}"),
+    _OrbFakeResp(500, {"error": f"boom {_USAGE_KEY_A}"}),
+    _OrbFakeResp(302, _usage_body()),
+    _OrbFakeResp(200, ValueError(f"not json {_USAGE_KEY_A}")),
+    _OrbFakeResp(200, ["not", "a", "dict"]),
+    _OrbFakeResp(200, {"usage": 1.0}),
+    _OrbFakeResp(200, _usage_body(usage=-1)),
+    _OrbFakeResp(200, _usage_body(usage=True)),
+    _OrbFakeResp(200, _usage_body(usage=float("nan"))),
+    _OrbFakeResp(200, _usage_body(usage="1.0")),
+    _OrbFakeResp(200, _usage_body(limit=10, remaining=None)),
+    _OrbFakeResp(200, _usage_body(limit=float("inf"), remaining=1)),
+    _OrbFakeResp(200, _usage_body(free="false")),
+])
+def test_openrouter_usage_upstream_failure_is_unavailable_and_never_leaks(openrouter_usage_env, caplog, response):
+    import logging
+
+    orb, conn, kms, connect = openrouter_usage_env
+    org = uuid.uuid4()
+    connect(org, _USAGE_KEY_A)
+    caplog.set_level(logging.DEBUG)
+    result = orb.key_usage(conn, org, kms=kms, http=_UsageFakeHttp(response))
+    assert set(result) == {"connected", "available", "fetched_at"}
+    assert result["connected"] is True and result["available"] is False
+    for text in (caplog.text, str(result)):
+        assert _USAGE_KEY_A not in text and "Bearer" not in text and "LEAK" not in text
+        assert "boom" not in text and "not json" not in text and "timed out" not in text
+
+
+def test_openrouter_usage_cache_hits_expires_and_bypasses_on_reconnect(openrouter_usage_env, monkeypatch):
+    orb, conn, kms, connect = openrouter_usage_env
+    now = [1000.0]
+    monkeypatch.setattr(orb, "_clock", lambda: now[0])
+    org = uuid.uuid4()
+    connect(org, _USAGE_KEY_A)
+    http = _UsageFakeHttp(_OrbFakeResp(200, _usage_body(usage=1)))
+
+    first = orb.key_usage(conn, org, kms=kms, http=http)
+    now[0] += 29.0
+    assert orb.key_usage(conn, org, kms=kms, http=http) == first
+    assert len(http.calls) == 1
+
+    connect(org, _USAGE_KEY_B)
+    orb.key_usage(conn, org, kms=kms, http=http)
+    assert len(http.calls) == 2
+    assert http.calls[-1]["headers"]["Authorization"] == f"Bearer {_USAGE_KEY_B}"
+
+    now[0] += 31.0
+    orb.key_usage(conn, org, kms=kms, http=http)
+    assert len(http.calls) == 3
+
+    # Bounded: the cache never holds more than USAGE_CACHE_MAX_ORGS orgs.
+    monkeypatch.setattr(orb, "USAGE_CACHE_MAX_ORGS", 2)
+    for _ in range(3):
+        extra = uuid.uuid4()
+        connect(extra, _USAGE_KEY_A)
+        orb.key_usage(conn, extra, kms=kms, http=http)
+    assert len(orb._usage_cache) == 2
+
+
+def test_openrouter_usage_route_returns_numbers_only_and_404s_when_disabled(openrouter_usage_env, monkeypatch, caplog):
+    import logging
+    from contextlib import contextmanager
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from leaf_platform import studio_byok, studio_byok_api
+
+    orb, conn, kms, connect = openrouter_usage_env
+    org_id = uuid.uuid4()
+    http = _UsageFakeHttp(_OrbFakeResp(200, _usage_body(usage=3, limit=5, remaining=2)))
+
+    @contextmanager
+    def _fake_connect():
+        yield conn
+
+    monkeypatch.setattr(studio_byok_api, "_connect", _fake_connect)
+    monkeypatch.setattr(studio_byok, "_default_kms", lambda: kms)
+    monkeypatch.setattr(studio_byok, "_default_http", lambda: http)
+    app = FastAPI()
+    app.include_router(studio_byok_api.router, prefix="/api")
+    app.dependency_overrides[studio_byok_api.get_org_id] = lambda: org_id
+    app.dependency_overrides[studio_byok_api.require_auth_when_live] = lambda: None
+    client = TestClient(app, base_url="https://testserver")
+    path = "/api/studio/byok/openrouter/usage"
+    caplog.set_level(logging.DEBUG)
+
+    monkeypatch.setenv("LEAF_STUDIO_OPENROUTER_BYOK", "1")
+    assert client.get(path).json() == {"connected": False}
+    connect(org_id, _USAGE_KEY_A)
+    res = client.get(path)
+    assert res.status_code == 200 and res.headers["cache-control"] == "no-store"
+    body = res.json()
+    assert body["available"] is True and body["usage_usd"] == 3.0
+    assert body["limit_usd"] == 5.0 and body["limit_remaining_usd"] == 2.0
+    assert _USAGE_KEY_A not in res.text and _USAGE_KEY_A not in caplog.text
+
+    def forbidden(*_a, **_kw):
+        pytest.fail("disabled BYOK reached the database or OpenRouter")
+
+    monkeypatch.setattr(studio_byok_api, "_connect", forbidden)
+    monkeypatch.setenv("LEAF_STUDIO_OPENROUTER_BYOK", "0")
+    disabled = client.get(path)
+    assert disabled.status_code == 404 and disabled.headers["cache-control"] == "no-store"
+    assert len(http.calls) == 1

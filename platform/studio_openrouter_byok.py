@@ -12,15 +12,23 @@ envelope encryption contract as ``studio_byok.py``:
   ``leaf-studio-openrouter:v1:<org>``.
 * Fixed error messages only; no exception, log line, or HTTP reply carries the
   authorization code, PKCE verifier, API key, data key, or upstream body.
-* No HTTP route calls :func:`decrypt_for_turn`.
+* No HTTP route calls :func:`decrypt_for_turn`. The usage route
+  (:func:`key_usage`) unseals the key only to send it to OpenRouter's
+  ``GET /api/v1/key`` and returns numbers, never the key.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import math
 import os
 import re
+import threading
+import time
 import uuid
+from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
 from cryptography.exceptions import InvalidTag
@@ -36,6 +44,13 @@ MAX_KEY_LEN = 512
 
 OPENROUTER_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys"
 EXCHANGE_TIMEOUT = (3, 10)
+
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+USAGE_TIMEOUT = 5
+USAGE_CACHE_TTL_S = 30.0
+USAGE_CACHE_MAX_ORGS = 1000
+
+LOGGER = logging.getLogger(__name__)
 
 # RFC 7636 PKCE verifier: 43..128 unreserved URL characters.
 _VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
@@ -301,3 +316,164 @@ def decrypt_for_turn(conn: Any, org_id: uuid.UUID, *, kms: Any = None) -> Option
         return None
     kms_client = kms if kms is not None else studio_byok._default_kms()
     return _open(org_id, row, kms_client)
+
+
+# --- OpenRouter usage for the Studio Lite main screen ------------------------
+#
+# Contract: never raises for upstream trouble, never logs or returns the key,
+# the Authorization header or OpenRouter's body. Bounded per-process cache:
+# at most USAGE_CACHE_MAX_ORGS entries, oldest evicted, USAGE_CACHE_TTL_S each,
+# keyed by org and the stored key's fingerprint and version so a reconnected
+# key is never served a stale reading.
+
+_usage_cache: "OrderedDict[uuid.UUID, tuple]" = OrderedDict()
+_usage_lock = threading.Lock()
+_clock = time.monotonic  # test seam
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _amount(value: Any) -> Optional[float]:
+    """A finite number >= 0 rounded to 4 decimals, else None. Bools are refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return round(number, 4)
+
+
+def _parse_key_info(payload: Any) -> Optional[Dict[str, Any]]:
+    """Map OpenRouter's ``{"data": {...}}`` to our fields, or None on any mismatch."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    usage = _amount(data.get("usage"))
+    if usage is None:
+        return None
+    is_free_tier = data.get("is_free_tier")
+    if not isinstance(is_free_tier, bool):
+        return None
+    raw_limit = data.get("limit")
+    raw_remaining = data.get("limit_remaining")
+    if raw_limit is None:
+        limit = None
+        # OpenRouter reports limit_remaining as null for an unlimited key.
+        if raw_remaining is None:
+            remaining = None
+        else:
+            remaining = _amount(raw_remaining)
+            if remaining is None:
+                return None
+    else:
+        limit = _amount(raw_limit)
+        remaining = _amount(raw_remaining)
+        if limit is None or remaining is None:
+            return None
+    return {
+        "usage_usd": usage,
+        "limit_usd": limit,
+        "limit_remaining_usd": remaining,
+        "is_free_tier": is_free_tier,
+    }
+
+
+def _fetch_key_info(api_key: str, http: Any) -> Optional[Dict[str, Any]]:
+    """One GET /api/v1/key. None on any failure; logs class name and status only."""
+    client = http if http is not None else studio_byok._default_http()
+    status: Optional[int] = None
+    try:
+        response = client.get(
+            OPENROUTER_KEY_URL,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=USAGE_TIMEOUT,
+            allow_redirects=False,
+        )
+        status = int(getattr(response, "status_code", 0))
+    except Exception as exc:  # noqa: BLE001 - class name only, never the message
+        LOGGER.warning("openrouter usage fetch failed: %s", type(exc).__name__)
+        return None
+    if status != 200:
+        LOGGER.warning("openrouter usage fetch failed: http_status=%s", status)
+        return None
+    try:
+        payload = response.json()
+    except Exception as exc:  # noqa: BLE001 - never echo the upstream body
+        LOGGER.warning("openrouter usage fetch failed: %s http_status=%s", type(exc).__name__, status)
+        return None
+    parsed = _parse_key_info(payload)
+    if parsed is None:
+        LOGGER.warning("openrouter usage fetch failed: shape_mismatch http_status=%s", status)
+    return parsed
+
+
+def _cache_get(org_id: uuid.UUID, version: tuple) -> Optional[Dict[str, Any]]:
+    with _usage_lock:
+        entry = _usage_cache.get(org_id)
+        if entry is None:
+            return None
+        cached_version, expires_at, result = entry
+        if cached_version != version or _clock() >= expires_at:
+            _usage_cache.pop(org_id, None)
+            return None
+        return dict(result)
+
+
+def _cache_put(org_id: uuid.UUID, version: tuple, result: Dict[str, Any]) -> None:
+    with _usage_lock:
+        _usage_cache.pop(org_id, None)
+        _usage_cache[org_id] = (version, _clock() + USAGE_CACHE_TTL_S, dict(result))
+        while len(_usage_cache) > USAGE_CACHE_MAX_ORGS:
+            _usage_cache.popitem(last=False)
+
+
+def key_usage(conn: Any, org_id: uuid.UUID, *, kms: Any = None, http: Any = None) -> Dict[str, Any]:
+    """The org's OpenRouter usage and remaining limit. Never returns the key.
+
+    ``{"connected": False}`` with no stored key; otherwise ``connected: True``
+    and either the usage fields with ``available: True`` or ``available: False``
+    when OpenRouter or KMS cannot answer. Upstream failures never raise.
+    """
+    studio_byok._require_idle(conn)
+    with conn.transaction():
+        row = studio_byok._row(
+            conn.execute(
+                """
+                SELECT ciphertext, nonce, encrypted_data_key, kms_key_id,
+                       fingerprint_hmac, updated_at
+                  FROM studio_openrouter_keys
+                 WHERE org_id = %s
+                """,
+                (org_id,),
+            )
+        )
+    if row is None:
+        return {"connected": False}
+
+    version = (row.get("fingerprint_hmac"), studio_byok._iso(row.get("updated_at")))
+    cached = _cache_get(org_id, version)
+    if cached is not None:
+        return cached
+
+    kms_client = kms if kms is not None else studio_byok._default_kms()
+    try:
+        api_key = _open(org_id, row, kms_client)
+    except studio_byok.ByokError as exc:
+        # KMS trouble is transient; report unavailable and do not cache it.
+        LOGGER.warning("openrouter usage unseal failed: %s", type(exc).__name__)
+        return {"connected": True, "available": False, "fetched_at": _utc_now_iso()}
+
+    parsed = _fetch_key_info(api_key, http)
+    api_key = None
+    if parsed is None:
+        result: Dict[str, Any] = {"connected": True, "available": False, "fetched_at": _utc_now_iso()}
+    else:
+        result = {"connected": True, "available": True, **parsed, "fetched_at": _utc_now_iso()}
+    # Failures are cached too, so an OpenRouter outage costs one 5 s call per
+    # org per TTL instead of one per main-screen poll.
+    _cache_put(org_id, version, result)
+    return result
