@@ -363,7 +363,7 @@ def test_preview_package_identity_tracks_the_exact_staged_files(monkeypatch):
     from branch_tools.vendor.cad_tool_package.runner import package_digest
 
     files = {"tool.json": b'{"name":"grid"}', "main.csx": b"return 1;",
-             "lib/leaf-std.csx": "// cafÃ©".encode("utf-8")}
+             "lib/leaf-std.csx": "// café".encode("utf-8")}
 
     def source(*, package, **kwargs):
         assert package

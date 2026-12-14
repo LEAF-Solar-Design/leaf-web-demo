@@ -624,7 +624,7 @@ def _secret(name: str) -> bytes:
 def _tenant_id(value: Any) -> str:
     """Return the one canonical tenant identity used by flags, stores and paths.
 
-    Inline LITERAL restatement of tenant_id_validator.TENANT_ID_PATTERN â€” a
+    Inline LITERAL restatement of tenant_id_validator.TENANT_ID_PATTERN — a
     literal fullmatch is a taint barrier static analysis proves, and every
     tenant-derived path in this module flows through here. Pinned equal to the
     canonical rule by server/tests/test_codeql_barrier_literals.py.
@@ -636,7 +636,7 @@ def _tenant_id(value: Any) -> str:
 
 
 def _harness_config() -> tuple[str, str]:
-    """The (url, secret) pair exactly as the stage dispatch will use them â€”
+    """The (url, secret) pair exactly as the stage dispatch will use them —
     one normalization, shared by the pre-charge guard and ``_harness_stage``,
     so the two can never diverge on what "configured" means."""
     return (os.environ.get("LEAF_AUTHOR_HARNESS_URL", "").strip().rstrip("/"),
@@ -711,15 +711,15 @@ def _harness_misconfigured() -> bool:
     Deterministic, so ``stage()`` refuses BEFORE charging the daily authoring
     quota. Total by construction rather than shape-by-shape: it PREPARES the
     same request ``_harness_stage`` will send, so everything the HTTP client
-    refuses without any network I/O â€” a URL that is not an http(s) origin, an
+    refuses without any network I/O — a URL that is not an http(s) origin, an
     invalid port, a malformed IPv6 literal, a secret that is not a valid
-    header value â€” refuses here first, as does a blank secret (the harness's
+    header value — refuses here first, as does a blank secret (the harness's
     caller gate 401s every dispatch; same definition of "configured" as the
     repo-preparation fallback). The boundary: this guard owns the app's own
     harness configuration as validated client-side at prepare time. Anything
     past prepare (proxy/DNS/TLS/connect, a secret the harness REJECTS) is
     transport or harness state whose outcome is ambiguous or external, and
-    such an attempt is charged like any other refused-in-flight attempt â€” a
+    such an attempt is charged like any other refused-in-flight attempt — a
     timed-out dispatch may well have reached the harness and spent.
     """
     url, secret = _harness_config()
@@ -1917,11 +1917,11 @@ class CustomizationService:
         try:
             # The daily authoring cap is charged HERE, at the last point before
             # authoring spends money, and never refunded. Everything deterministic
-            # has already refused above â€” a disabled rollout, an invalid mode or
+            # has already refused above — a disabled rollout, an invalid mode or
             # blank description, a missing binding, a tier without Build, a role
             # `authorize_stage` denies, an already-STAGED replay that returns its
             # durable receipt without calling the harness, and a harness this
-            # deployment never configured â€” so none of those spends a slot. A retry
+            # deployment never configured — so none of those spends a slot. A retry
             # that DOES reach here re-invokes the harness and so counts again,
             # which is why the unit is an attempt and not a change-set row.
             author_quota.enforce(tenant_id, tier)
@@ -3236,7 +3236,7 @@ class CustomizationService:
     # The only harness failure messages that may cross the boundary VERBATIM.
     # The harness's catch-all 500 serializes raw exception messages (only its
     # stderr copy is token-redacted), so an arbitrary message can carry a
-    # credential fragment, internal URL, or path â€” length and printable-char
+    # credential fragment, internal URL, or path — length and printable-char
     # filtering are not secret redaction (sol-critic, PR #553). These full-match
     # patterns pin the deliberate, authored Agent SDK terminal failures
     # (agentSdkRunner.ts); anything else surfaces as reason_code only, and the
@@ -3291,7 +3291,7 @@ class CustomizationService:
         DETECTION and SURFACING are deliberately separate (sol-critic round 2,
         PR #553). A parseable JSON error body carrying a string message means
         the harness was reachable and ANSWERED: the authoring job itself
-        failed, terminally â€” regardless of whether its message is safe to
+        failed, terminally — regardless of whether its message is safe to
         show. That is distinct from a transport failure, where nothing about
         the job is known and retrying is honest.
 
