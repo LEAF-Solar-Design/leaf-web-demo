@@ -176,3 +176,74 @@ test("reads the drawing width and draws seven boxed labels with leaders", () => 
   seed.texts = [note(400), { ...note(600), position: [1.9, 5.58] }];
   unchanged(execute(seed, { review_copy: true }, false));
 });
+
+test("main follows tee through-ports, seams span the local width, and repeat protects every port", () => {
+  const seed = drawing();
+  seed.layers.push({ name: "A-SIZE" });
+  seed.texts = [{ layer: "A-SIZE", position: [0.8, 5.58], height: 0.2, text: "400 mm" }];
+  const opts = { main_width_mm: 600, fitting_seams: true };
+  const preview = execute(seed, opts);
+  unchanged(preview);
+  assert.equal(preview.returned.seams, 17);
+  const args = { ...opts, review_copy: true };
+  const first = execute(seed, args);
+  const result = first.returned;
+  fittings(result);
+  assert.equal(result.width_source, "inferred");
+  assert.equal(result.width_mm, 400);
+  assert.equal(result.main_width_mm, 600);
+  assert.equal(result.main_segments, 5);
+  assert.equal(result.edges, 24);
+  assert.equal(result.seams, 3 * result.tees + 2 * result.elbows);
+  assert.equal(result.added, 62);
+  const duct = first.elements.filter(e => e.layer === "A-DUCT");
+  const outline = duct.slice(0, result.edges);
+  const seams = duct.slice(result.edges);
+  perimeter(outline);
+  // Through the final elbow the main stays 600 mm. All three takeoffs stay 400 mm.
+  for (const p of [[[0,4.7],[0,5.3]], [[17.7,2],[18.3,2]],
+    [[2,7.8],[2,8.2]], [[11,1.8],[11,2.2]], [[16,7.8],[16,8.2]]])
+    assert.ok(outline.some(e => JSON.stringify(e.points) === JSON.stringify(p)));
+  const touches = ([x,y], [[a,b],[c,d]]) =>
+    x >= Math.min(a,c) && x <= Math.max(a,c) && y >= Math.min(b,d) && y <= Math.max(b,d);
+  const widths = [];
+  for (const { points: [a,b] } of seams) {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    assert.equal(dx * dy, 0);
+    for (const end of [a,b]) {
+      const contacts = outline.filter(e => touches(end, e.points));
+      assert.equal(contacts.length, 1);
+      const [p,q] = contacts[0].points;
+      assert.equal(dx * (q[0]-p[0]) + dy * (q[1]-p[1]), 0);
+    }
+    widths.push(Math.round(Math.hypot(dx,dy) * 1000));
+  }
+  assert.deepEqual(widths.sort(), [...Array(9).fill(400), ...Array(8).fill(600)]);
+  const labels = first.elements.filter(e => e.layer === "A-TAG");
+  assert.equal(labels.filter(e => e.closed).length, 7);
+  const leaders = labels.filter(e => e.points?.length === 2);
+  assert.equal(leaders.length, 7);
+  assert.ok(leaders.every(e => outline.some(p => touches(e.points[0], p.points))));
+  assert.deepEqual(labels.filter(e => e.type === "DBText").map(t => t.text).sort(),
+    ["E-01","E-02","E-03","E-04","T-01","T-02","T-03"]);
+
+  seed.layers.push({ name: "A-DUCT" }, { name: "A-TAG" });
+  for (const { type, layer, points, closed, position, text, height } of first.elements) {
+    if (type === "DBText") seed.texts.push({ layer, position, text, height });
+    else seed.polylines.push({ layer, points, closed: !!closed });
+  }
+  const second = execute(seed, args);
+  assert.equal(second.returned.reused_existing, true);
+  unchanged(second);
+  seams[0].points[0][0] += 0.05;
+  unchanged(execute(seed, args, false));
+});
+
+test("refuses an ambiguous main or insufficient seam clearance before writing", () => {
+  const nested = drawing();
+  nested.polylines.push(centerline([[4,6.5],[6,6.5]]));
+  unchanged(execute(nested, { ...review, main_width_mm: 600 }, false));
+  const short = drawing();
+  short.polylines[1].points[2] = [3.75,8];
+  unchanged(execute(short, { ...review, fitting_seams: true }, false));
+});
