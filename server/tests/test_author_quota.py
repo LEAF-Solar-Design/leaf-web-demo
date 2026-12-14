@@ -703,6 +703,51 @@ def test_enforce_is_a_no_op_without_a_configured_quota(monkeypatch, allow_memory
         assert author_quota.enforce("tenant-a", "hosted_starter") is None
 
 
+def test_staging_cad_allocation_shares_a_daily_ceiling_and_expires(monkeypatch, allow_memory):
+    import hashlib
+    from datetime import datetime, timezone
+
+    def fp(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    monkeypatch.setenv("LEAF_DAILY_AUTHOR_QUOTA", "10")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.setattr(author_quota, "_STAGING_CAD_TENANT", fp("tenant"))
+    monkeypatch.setattr(author_quota, "_STAGING_CAD_SESSIONS",
+                        {fp("a"): "archicad", fp("b"): "branch", fp("c"): "archicad"})
+    end = datetime(2026, 12, 15, tzinfo=timezone.utc).timestamp()
+
+    def charge(session=None, target=None, key=None, tenant="tenant", ts=end - 1):
+        author_quota.enforce(tenant, "hosted_starter", now_ts=ts, idempotency_key=key,
+                             authority_session_id=session, tool_target=target)
+
+    for _ in range(10):
+        charge()
+        charge(tenant="other")
+    for args in [(), ("a", "branch"), ("b", "revit"), ("unknown", "archicad")]:
+        with pytest.raises(author_quota.AuthorQuotaExceeded):
+            charge(*args)
+    with pytest.raises(author_quota.AuthorQuotaExceeded):
+        charge("a", "archicad", tenant="other")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "production")
+    with pytest.raises(author_quota.AuthorQuotaExceeded):
+        charge("a", "archicad")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    for i in range(10):
+        session = "abc"[i % 3]
+        target = "branch" if session == "b" else "archicad"
+        charge(session, target, f"job-{i}")
+        charge(session, target, f"job-{i}")
+    with pytest.raises(author_quota.AuthorQuotaExceeded) as full:
+        charge("b", "branch")
+    assert (full.value.used, full.value.limit) == (20, 20)
+    for _ in range(10):
+        charge(ts=end)
+    with pytest.raises(author_quota.AuthorQuotaExceeded) as reset:
+        charge("a", "archicad", ts=end)
+    assert reset.value.limit == 10
+
+
 def test_enforce_raises_with_the_facts_the_envelope_reports(monkeypatch, allow_memory):
     monkeypatch.setenv("LEAF_DAILY_AUTHOR_QUOTA", "2")
     author_quota.enforce("tenant-a", "hosted_starter")
@@ -800,7 +845,13 @@ def test_service_charges_immediately_before_the_harness_call():
     assert charge < harness
     # Nothing but the assignment sits between them; #4189 added one non-refusing
     # dispatch guard (the budgeted harness call is its else branch), still no refusal.
-    between = source[source.index("\n", charge):harness]
+    call = (
+        "author_quota.enforce( tenant_id, tier, authority_session_id=change.authority_session_id, "
+        "tool_target=change.tool_target, )"
+    )
+    chunk = " ".join(source[charge:harness].split())
+    assert chunk.startswith(call)
+    between = chunk[len(call):]
     assert " ".join(between.split()) in (
         "body =", "if budget_usd is None and credential_grant is None: body ="), between
 
