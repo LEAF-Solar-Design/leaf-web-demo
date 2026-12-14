@@ -2769,6 +2769,7 @@ function argsSummary(tool: SpineToolName, args: Record<string, unknown>): string
     case "create_blank_drawing":
       return `new blank drawing (${String(args.target ?? "current_project")})`;
     case "catalog_search":
+      if (String(args.query ?? "").trim().toLowerCase().startsWith("sdk:find:")) return "find CAD operation references";
       if (String(args.query ?? "").startsWith("sdk:groups:")) return "group supplied element bounds";
       if (String(args.query ?? "").startsWith("sdk:clashes:")) return "check supplied element bounds";
       if (String(args.query ?? "").startsWith("sdk:compose:")) return "check proposed CAD operations";

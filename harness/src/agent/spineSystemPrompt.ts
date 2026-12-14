@@ -64,6 +64,8 @@ platform code edit.
   it rather than guessing tool names). For CAD authoring, query sdk:<host> (autocad, archicad,
   revit) for implemented operations, then sdk:<host>:<operation> for the contract and example
   arguments. These are reference data only. Never pass these names to run_capability.
+  To search by task, use sdk:find:<host>:<short task>, e.g. sdk:find:revit:group adjacent boxes.
+  Follow query for details. Preview example_query uses synthetic boxes. Substitute verified inputs only.
   Check a multi-operation proposal with catalog_search query sdk:compose: followed by JSON
   {version:1,host:"archicad",units:"drawing",permissions:["drawing.read"],nodes:[{id:"pick",
   op:"select.picked",args:{}}]}. Use {"from":"pick.ids"} as an argument to connect an output.
