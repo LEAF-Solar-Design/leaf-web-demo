@@ -1,3 +1,14 @@
+# Source line endings: LF in the index and the working tree, so a Windows executor
+# cannot flip a whole file (the converseLoop.ts CRLF/LF race of #4231 and #4236).
+# These sit ABOVE the -text fixture rules below, which must keep winning.
+harness/**/*.ts text eol=lf
+harness/**/*.tsx text eol=lf
+web/**/*.ts text eol=lf
+web/**/*.tsx text eol=lf
+server/**/*.py text eol=lf
+# lab_worker.py is still CRLF while #3857 is open: drop this line and renormalize
+# the file once that PR lands.
+server/lab_worker.py -text
 server/tests/fixtures/cat_oracle/* -text -diff
 harness/scripts/start-harness.sh text eol=lf
 server/start-app.sh text eol=lf

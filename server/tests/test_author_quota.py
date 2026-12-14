@@ -1468,3 +1468,212 @@ def test_local_model_offline_reports_safe_reason_only_for_typed_failure():
         True, "The local model went offline. Retry the same request when it is back online.")
     assert failure(_HarnessFailure(500, body)) == (True, None)
     assert failure(_HarnessFailure(503, {"message": body["message"]})) == (True, None)
+
+
+# --------------------------------------------------------------------------- #
+# F126 (money and data integrity): the guest-to-account trial claim and the free
+# allowance. Compact re-homing of the retired test_studio_trial_claim /
+# test_free_allowance invariants; the real ledger runs against a scripted cursor.
+# --------------------------------------------------------------------------- #
+GUEST = "guest-0123456789abcdef"
+ORG_A, ORG_B = str(uuid4()), str(uuid4())
+CLAIMED_PROJECT = str(uuid4())
+
+
+class _ScriptedCursor:
+    def __init__(self, conn):
+        self.conn, self.out, self.rowcount = conn, None, 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def execute(self, sql, _params=()):
+        self.conn.statements.append(sql)
+        self.out = self.conn.respond(sql)
+        if sql.lstrip().startswith("UPDATE"):
+            self.rowcount = self.conn.update_rowcount
+        return self
+
+    def fetchone(self):
+        return self.out
+
+    def fetchall(self):
+        return self.out
+
+
+class _ScriptedConn:
+    """A psycopg-shaped connection: it is its own transaction and cursor context."""
+
+    def __init__(self, respond, update_rowcount=1):
+        self.respond, self.update_rowcount, self.statements = respond, update_rowcount, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def transaction(self):
+        return self
+
+    def cursor(self, **_kw):
+        return _ScriptedCursor(self)
+
+    def writes(self):
+        return [s for s in self.statements if s.lstrip().startswith(("INSERT", "UPDATE", "DELETE"))]
+
+
+def _claim_ledger(monkeypatch, claimed_by=None, tools=None, update_rowcount=1):
+    guest = {"guest_id": GUEST, "expires_at": None, "claimed_by_org_id": claimed_by,
+             "claimed_at": "t" if claimed_by else None,
+             "claimed_project_id": CLAIMED_PROJECT if claimed_by else None,
+             "claimed_versions_copied": 3 if claimed_by else 0, "expired": False}
+    binding = {"guest_id": GUEST, "project_id": str(uuid4()), "drawing_id": "rooftop_demo",
+               "session_id": "s-1"}
+
+    def respond(sql):
+        if "FROM studio_guests" in sql:
+            return guest
+        if "FROM studio_guest_projects" in sql:
+            return binding
+        if "FROM projects WHERE org_id" in sql:
+            return {"name": "Kept project"}
+        if "INSERT INTO projects" in sql:
+            return {"project_id": "new"}
+        if "FROM built_tools" in sql:
+            return tools or []
+        return None
+
+    conn = _ScriptedConn(respond, update_rowcount)
+    return studio_trial.PostgresTrialLedger(connect=lambda: conn), conn
+
+
+def _trial_cfg(org_id=None):
+    return studio_trial.TrialConfig(Decimal("1"), Decimal("0.05"), Decimal("20"), Decimal("0.5"),
+                                    3, "claude-haiku-5-5", org_id or str(uuid4()), "rooftop_demo")
+
+
+def test_trial_claim_replay_is_a_no_op_and_another_org_cannot_take_it(monkeypatch):
+    ledger, conn = _claim_ledger(monkeypatch, claimed_by=ORG_A)
+    replay = ledger.claim(_trial_cfg(), GUEST, org_id=ORG_A, binding_id=None, project_name=None)
+    assert (replay.already_claimed, replay.project_id, replay.versions_copied) == (
+        True, CLAIMED_PROJECT, 3)
+    assert conn.writes() == []
+
+    ledger, conn = _claim_ledger(monkeypatch, claimed_by=ORG_A)
+    with pytest.raises(studio_trial.TrialError) as refused:
+        ledger.claim(_trial_cfg(), GUEST, org_id=ORG_B, binding_id=None, project_name=None)
+    assert (refused.value.status_code, refused.value.code) == (409, "trial_already_claimed")
+    assert ORG_A not in refused.value.message and CLAIMED_PROJECT not in refused.value.message
+    assert conn.writes() == []
+
+
+@pytest.mark.parametrize("rowcount,outcome", [(1, "claimed"), (0, "trial_claim_conflict")])
+def test_trial_claim_marks_the_guest_exactly_once_or_conflicts(monkeypatch, rowcount, outcome):
+    monkeypatch.setattr(studio_trial, "copy_trial_workspace_to_org",
+                        lambda *_a, **_k: ("proj-1", "Free trial project", 2, "draw-1"))
+    ledger, conn = _claim_ledger(monkeypatch, update_rowcount=rowcount)
+    call = lambda: ledger.claim(_trial_cfg(), GUEST, org_id=ORG_A, binding_id=None,  # noqa: E731
+                                project_name=None)
+    if outcome == "claimed":
+        assert call().already_claimed is False
+    else:
+        with pytest.raises(studio_trial.TrialError) as lost:
+            call()
+        assert (lost.value.status_code, lost.value.code, lost.value.retryable) == (
+            409, outcome, True)
+    # The mark is conditional on the guest still being unclaimed (the double-claim guard).
+    marks = [s for s in conn.writes() if s.startswith("UPDATE studio_guests")]
+    assert len(marks) == 1 and "claimed_at IS NULL" in marks[0]
+
+
+def test_trial_claim_over_the_plugin_bound_is_refused_and_never_marks_the_guest(monkeypatch):
+    import platform_link
+
+    monkeypatch.setattr(platform_link, "platform_store", lambda: SimpleNamespace())
+    monkeypatch.setattr(studio_trial, "publish_claimed_drawing", lambda *_a, **_k: "draw-1")
+    tools = [{"tool_id": uuid4()}] * (studio_trial.MAX_CLAIM_TOOLS + 1)
+    ledger, conn = _claim_ledger(monkeypatch, tools=tools)
+    with pytest.raises(studio_trial.TrialError) as refused:
+        ledger.claim(_trial_cfg(), GUEST, org_id=ORG_A, binding_id=None, project_name=None)
+    assert (refused.value.status_code, refused.value.code) == (409, "trial_claim_too_large")
+    assert not any(s.startswith("UPDATE studio_guests") for s in conn.writes())
+
+
+class _ClaimSeam:
+    def __init__(self, fail_close=False, already=False):
+        self.fail_close, self.already = fail_close, already
+        self.claims, self.closes, self.bootstraps = [], [], []
+
+    def claim(self, cfg, guest_id, **kw):
+        self.claims.append((guest_id, kw["org_id"]))
+        return studio_trial.ClaimResult(guest_id, self.already, "proj-1", "Free trial project",
+                                        "draw-1", 2)
+
+    def close_open_hold(self, guest_id):
+        self.closes.append(guest_id)
+        if self.fail_close:
+            raise RuntimeError("db down")
+        return 1
+
+
+@pytest.mark.parametrize("fail_close,already", [(False, False), (False, True), (True, False)])
+def test_claim_never_returns_ok_while_a_hold_is_open_and_never_claims_the_service_org(
+        monkeypatch, fail_close, already):
+    import time
+
+    monkeypatch.setenv("LEAF_TRIAL_COOKIE_SECRET", "claim-test-secret")
+    seam = _ClaimSeam(fail_close, already)
+    monkeypatch.setattr(studio_trial, "_SERVICES", studio_trial.TrialServices(
+        ledger=seam, provision_workspace=None, verify_turnstile=None, start_turn=None,
+        read_versions=None, read_drawing=None,
+        ensure_drawing=lambda org_id, drawing_id: seam.bootstraps.append(org_id)))
+    cfg = _trial_cfg()
+    token = studio_trial.sign_cookie(GUEST, int(time.time()) + 600)
+
+    with pytest.raises(studio_trial.TrialError) as service_org:
+        studio_trial.claim_trial(cfg, token, org_id=cfg.org_id, binding_id=None, project_name=None)
+    assert service_org.value.status_code == 403 and seam.claims == []
+    for bad in (None, "", token[:-1] + ("0" if token[-1] != "0" else "1")):
+        with pytest.raises(studio_trial.TrialError) as unauth:
+            studio_trial.claim_trial(cfg, bad, org_id=ORG_A, binding_id=None, project_name=None)
+        assert unauth.value.status_code == 401
+    assert seam.claims == []
+
+    if fail_close:
+        with pytest.raises(studio_trial.TrialError) as retry:
+            studio_trial.claim_trial(cfg, token, org_id=ORG_A, binding_id=None, project_name=None)
+        assert (retry.value.status_code, retry.value.retryable) == (503, True)
+    else:
+        result = studio_trial.claim_trial(cfg, token, org_id=ORG_A, binding_id=None,
+                                          project_name=None)
+        assert result.already_claimed is already
+    assert seam.closes == [GUEST]
+    # A replay never re-bootstraps the drawing; a failed close never reaches it.
+    assert seam.bootstraps == ([ORG_A] if not (fail_close or already) else [])
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, "3", None])
+def test_free_allowance_limit_fails_closed_unless_a_non_negative_integer(tmp_path, value):
+    import free_allowance
+
+    book = tmp_path / "pricebook.json"
+    book.write_text(json.dumps({"plans": {"free": {"runs_per_month": value}}}))
+    with pytest.raises(free_allowance.AllowanceConfigError):
+        free_allowance.load_monthly_limit(book)
+    book = tmp_path / "missing.json"
+    with pytest.raises(free_allowance.AllowanceConfigError):
+        free_allowance.load_monthly_limit(book)
+
+
+def test_free_allowance_accepts_zero_and_is_dark_unless_enforced(tmp_path):
+    import free_allowance
+
+    book = tmp_path / "pricebook.json"
+    book.write_text(json.dumps({"plans": {"free": {"runs_per_month": 0}}}))
+    assert free_allowance.load_monthly_limit(book) == 0
+    assert free_allowance.enforcement_enabled({}) is False
+    assert free_allowance.enforcement_enabled({"LEAF_FREE_ALLOWANCE_ENFORCE": "1"}) is True
