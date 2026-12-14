@@ -52,6 +52,12 @@ export function withGatewayKey<T>(key: string | undefined, fn: () => Promise<T>)
   return gatewayKeyStore.run(trimmed, fn);
 }
 
+/** True when the current call carries a usable per-turn gateway key (X-Leaf-Gateway-Key). */
+export function hasRequestGatewayKey(): boolean {
+  const key = gatewayKeyStore.getStore();
+  return !!key && key !== UNAVAILABLE_GATEWAY_KEY;
+}
+
 function binding(tenant: string, id: Preset, env: NodeJS.ProcessEnv) {
   if (!preset.safeParse(id).success) return;
   const override = gatewayKeyStore.getStore();
@@ -178,16 +184,26 @@ export async function resolveGateway(tenant: string, route: Pick<GatewayRecord,"
   const pin = author ? model.author : undefined;
   const { rate } = model;
   const { chat, routing, version } = gatewayPolicy;
+  // A reviewed model (policy row, looked up by id so catalog price drift cannot drop it) pins chat and builds alike
+  // to its reviewed providers and prices: privacy (data_collection deny) fails closed, never to unnamed providers.
+  const reviewed = pin ?? gatewayPolicy.authors.find(a => a.id === model.id);
   const max_price = {
-    prompt: pin?.prompt ?? Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin),
-    completion: pin?.completion ?? Math.min(chat.completion, rate.reservePrice.completion * chat.margin),
+    prompt: reviewed?.prompt ?? Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin),
+    completion: reviewed?.completion ?? Math.min(chat.completion, rate.reservePrice.completion * chat.margin),
     request: 0,
   };
-  const provider = { ...routing, ...(pin ? { order: pin.order } : {}), max_price };
+  const provider = { ...routing, ...(reviewed ? { order: reviewed.order } : {}), max_price };
   const window = Math.min(rate.window, pin?.context ?? rate.window);
+  // Chat keeps the full catalog window, so it reserves at least the catalog's top-tier price: a reviewed price that
+  // only holds up to the policy context must never under-reserve a long-context chat turn. Builds keep the pin.
+  const reservePrice = pin ? max_price : {
+    prompt: Math.max(max_price.prompt, Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin)),
+    completion: Math.max(max_price.completion, Math.min(chat.completion, rate.reservePrice.completion * chat.margin)),
+    request: 0,
+  };
   return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort, provider,
     authorInputLimit: pin ? window : undefined,
-    rate: { ...rate, window, version, reservePrice: max_price,
-      maxOutput: Math.min(rate.maxOutput, pin?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
+    rate: { ...rate, window, version, reservePrice,
+      maxOutput: Math.min(rate.maxOutput, reviewed?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
 }
 export type Gateway = Awaited<ReturnType<typeof resolveGateway>>;
