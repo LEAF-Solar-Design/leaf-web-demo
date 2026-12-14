@@ -402,3 +402,26 @@ def test_real_rename_receipt_migration_is_the_recognized_widening():
 def test_a_table_reshaped_in_between_forgets_its_constraints(tmp_path, between):
     root = _dir(tmp_path, {"0038_receipts.sql": _BASE, "0050_between.sql": between, "0103_change.sql": _WIDEN})
     assert [v.split(":")[0] for v in gate.check_migrations(root)] == ["0103_change.sql"]
+
+
+# --- forward-only leading lock_timeout (0141+) -------------------------------
+
+_ALTER = "ALTER TABLE widgets ADD COLUMN x INT;\n"
+
+
+@pytest.mark.parametrize("name,sql,expected", [
+    ("0141_x.sql", _ALTER, ["lock_timeout"]),
+    ("0141_x.sql", "-- note\nSET lock_timeout = '5s';\n" + _ALTER, []),
+    ("0141_x.sql", "SET LOCAL lock_timeout = '5s';\n" + _ALTER, []),
+    ("0141_x.sql", "SET lock_timeout = '0';\n" + _ALTER, ["lock_timeout"]),
+    ("0141_x.sql", _ALTER + "SET lock_timeout = '5s';\n", ["lock_timeout"]),
+    ("0141_x.sql", "CREATE TABLE widgets (id INT);\n" + _ALTER, []),
+    ("0141_x.sql", "CREATE TABLE widgets (id INT);\n", []),
+    ("0140_x.sql", _ALTER, []),
+    ("0141_x.sql", "ALTER TABLE widgets DROP COLUMN x;\n", ["lock_timeout", "expand-contract"]),
+])
+def test_alter_table_on_existing_table_needs_leading_lock_timeout(tmp_path, name, sql, expected):
+    violations = gate.check_migrations(_dir(tmp_path, {name: sql}))
+    assert len(violations) == len(expected), violations
+    for violation, needle in zip(violations, expected):
+        assert violation.startswith(name + ":") and needle in violation
