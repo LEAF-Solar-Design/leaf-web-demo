@@ -109,6 +109,7 @@ export function converseProviderFromEnv(env: NodeJS.ProcessEnv):
 
 type Args = Record<string, unknown>;
 interface Tool {
+  boundRevitRequest?: string;
   name: string;
   description: string;
   shape: z.ZodRawShape;
@@ -235,6 +236,11 @@ async function functionOutput(call: FunctionCall, catalog: Map<string, { tool: T
   } catch {
     return { output: "Invalid tool arguments" };
   }
+  if (entry.tool.boundRevitRequest) {
+    // Never take revision, confirmation or host authority from a recipe call.
+    if (Object.keys(args).length) return { output: "This recipe takes no arguments. Call author_tool with {}." };
+    args = { description: entry.tool.boundRevitRequest, target: "revit", mode: "build" };
+  }
   const permission = await canUseTool(entry.qualified, args);
   if (permission.behavior !== "allow") return { output: permission.message };
   const result = await entry.tool.handler(permission.updatedInput ?? args);
@@ -322,7 +328,7 @@ function sanitizeSchemaNode(node: unknown, depth: number): unknown {
   return out;
 }
 
-export function createOpenAiSdkFacade(opts: OpenAiOptions) {
+export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRevitRequest?: string) {
   const endpoint = (opts.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "") + "/responses";
   return {
     tool(name: string, description: string, shape: Tool["shape"], handler: Tool["handler"]): Tool {
@@ -339,7 +345,12 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions) {
         for (const tool of server.tools) {
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)) continue;
           if (catalog.has(tool.name)) throw new Error("Duplicate OpenAI function name");
-          catalog.set(tool.name, { tool, qualified: `mcp__${server.name}__${tool.name}` });
+          const qualified = `mcp__${server.name}__${tool.name}`;
+          const bind = boundRevitRequest && !opts.direct && qualified === "mcp__spine__author_tool";
+          catalog.set(tool.name, { qualified, tool: bind ? {
+            ...tool, shape: {}, boundRevitRequest,
+            description: "Build the requested Revit recipe. Call with {}. Studio supplies the original request and host.",
+          } : tool });
         }
       }
       const tools = Array.from(catalog.values(), ({ tool }) => ({
@@ -597,13 +608,16 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
     }
   }
 
-  private async *runInner(input: ConverseRunInput) {
+  private async *runInner(input: ConverseRunInput & { directStudio?: boolean }) {
     const { apiKey, model, fetchImpl, baseUrl, direct, requestTimeoutMs: explicitTimeoutMs, identity: _identity,
       promptBudgetChars: budget, ...hostOptions } = this.options;
     // A configured turn deadline also bounds each model request, so a long turn is never cut by
     // the shorter default request deadline. Unset keeps both defaults exactly.
     const requestTimeoutMs = explicitTimeoutMs
       ?? (hostOptions.turnTimeoutS !== undefined ? hostOptions.turnTimeoutS * 1000 : undefined);
+    const binding = input.tools as typeof input.tools & { boundRevitRequest?: string };
+    const request = !direct && input.directStudio && _identity?.provider === "openai_compatible"
+      ? binding.boundRevitRequest : undefined;
     yield* new ConverseSdkRunner({
       ...hostOptions,
       // The vendor's schema factory uses the one-argument record(value) signature.
@@ -615,7 +629,8 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
         // Use the small-context history allowance as a conservative UTF-8 byte target for catalog replay.
         ...(budget ? { catalogHistoryBytes: budget } : {}),
         ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
-      }),
-    }).run(input);
+      }, request),
+    }).run(request ? { ...input, systemPrompt: input.systemPrompt +
+      "\nFor this standalone Revit recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields." } : input);
   }
 }

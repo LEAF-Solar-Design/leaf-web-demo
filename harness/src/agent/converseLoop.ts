@@ -1879,7 +1879,10 @@ export class ConverseLoop {
       (instant.planMode || name !== "propose_plan") &&
       (!instant.planMode || instant.planApproved ||
         (name !== "finish_project" && name !== "integration_import_original")));
-    return { list: () => names, execute };
+    const executor = { list: () => names, execute,
+      boundRevitRequest: instant.selectionBuild && instant.studioDirect && !instant.planMode
+        ? instant.revitRecipeRequest : undefined };
+    return executor;
   }
 
   /** Gate said allow — perform the tool's read/dispatch behavior. */
