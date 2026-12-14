@@ -507,6 +507,22 @@ def _checkout_customer(cur: Any, org: Any) -> Optional[str]:
     return row["stripe_customer"]
 
 
+def _checkout_generation(cur: Any, org: Any) -> int:
+    # Use a transaction lock, never a session lock on a pooled connection.
+    # The immutable checkout count also catches a winner that committed
+    # while this request was provisioning its Stripe customer.
+    locked = cur.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
+        (f"studio-checkout:{org}",)).fetchone()
+    if not locked["acquired"]:
+        raise SubscriptionConflict("Checkout is already starting for this workspace. "
+                                   "Check your other tabs or try again shortly.")
+    return cur.execute(
+        "SELECT count(*) AS sessions FROM studio_terms_acceptances "
+        "WHERE principal_kind = 'org' AND principal_id = %s AND context = 'checkout'",
+        (str(org),)).fetchone()["sessions"]
+
+
 def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: str,
                             cancel_url: str, terms_accepted: Any, auto_renew_accepted: Any,
                             terms_version: Optional[str] = None,
@@ -529,6 +545,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
             conn, principal_kind="org", principal_id=str(org)):
         raise studio_legal.TermsRequiredError(CHECKOUT_TERMS_REQUIRED_MESSAGE)
     with _Tx(conn) as cur:
+        generation = _checkout_generation(cur, org)
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
         customer = _checkout_customer(cur, org)
@@ -544,31 +561,36 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
             customer = _checkout_customer(cur, org)
         if customer is None:
             raise LedgerInconsistent("studio account lost its stripe customer")
-    session = _stripe_post("/v1/checkout/sessions", [
-        ("mode", "subscription"),
-        ("customer", customer),
-        ("line_items[0][price]", price),
-        ("line_items[0][quantity]", "1"),
-        ("success_url", success_url),
-        ("cancel_url", cancel_url),
-        ("metadata[org_id]", str(org)),
-        ("metadata[plan]", plan),
-        ("subscription_data[metadata][org_id]", str(org)),
-        ("subscription_data[metadata][plan]", plan),
-        ("metadata[terms_version]", terms),
-        ("metadata[privacy_version]", privacy),
-        ("metadata[auto_renew_accepted]", "true"),
-        ("subscription_data[metadata][terms_version]", terms),
-        ("subscription_data[metadata][privacy_version]", privacy),
-        ("subscription_data[metadata][auto_renew_accepted]", "true"),
-        ("subscription_data[description]", _SUBSCRIPTION_DESCRIPTIONS[plan]),
-    ], api_key=key, http=http)
-    url = session.get("url")
-    session_id = _stripe_id(session.get("id"))
-    if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
-        raise StripeUnavailable("stripe checkout response is incomplete")
-    # Committed before the URL leaves this function; a failure here returns none.
     with _Tx(conn) as cur:
+        if _checkout_generation(cur, org) != generation:
+            raise SubscriptionConflict("Another checkout just opened for this workspace. "
+                                       "Check your other tabs before trying again.")
+        customer = _checkout_customer(cur, org)
+        if customer is None:
+            raise LedgerInconsistent("studio account lost its stripe customer")
+        session = _stripe_post("/v1/checkout/sessions", [
+            ("mode", "subscription"),
+            ("customer", customer),
+            ("line_items[0][price]", price),
+            ("line_items[0][quantity]", "1"),
+            ("success_url", success_url),
+            ("cancel_url", cancel_url),
+            ("metadata[org_id]", str(org)),
+            ("metadata[plan]", plan),
+            ("subscription_data[metadata][org_id]", str(org)),
+            ("subscription_data[metadata][plan]", plan),
+            ("metadata[terms_version]", terms),
+            ("metadata[privacy_version]", privacy),
+            ("metadata[auto_renew_accepted]", "true"),
+            ("subscription_data[metadata][terms_version]", terms),
+            ("subscription_data[metadata][privacy_version]", privacy),
+            ("subscription_data[metadata][auto_renew_accepted]", "true"),
+            ("subscription_data[description]", _SUBSCRIPTION_DESCRIPTIONS[plan]),
+        ], api_key=key, http=http)
+        url = session.get("url")
+        session_id = _stripe_id(session.get("id"))
+        if not isinstance(url, str) or not url.startswith("https://") or session_id is None:
+            raise StripeUnavailable("stripe checkout response is incomplete")
         studio_legal.record_acceptance(
             cur, principal_kind="org", principal_id=str(org), context="checkout",
             terms_version=terms, privacy_version=privacy, auto_renew_accepted=True,
