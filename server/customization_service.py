@@ -6112,12 +6112,14 @@ def _host_run_envelope(body: Mapping[str, Any], slug: str, units_per_m: float,
                 "error": error_obj(ErrorCode.BAD_PARAMS,
                                    guidance[code] + " No drawing objects changed.", retryable=False),
             }
+        prompt = body.get("prompt") if code == "prompt_required" and isinstance(body.get("prompt"), dict) else None
         return {
             "ok": False, "tool": slug, "version": version or "", "timing_ms": timing_ms,
             "result": {"host": host, "emulated": True, "error_code": code,
                        "diagnostics": _host_run_diagnostics(body.get("diagnostics")),
                        "fidelity": fidelity,
-                       "log": _host_run_log(body.get("log"))},
+                       "log": _host_run_log(body.get("log")),
+                       **({"prompt": prompt} if prompt is not None else {})},
             "overlay": None,
             "error": error_obj(ErrorCode.WORKITEM_FAILED,
                                f"The tool did not finish in Studio's {_HOST_RUN_LABELS.get(host, host)} "

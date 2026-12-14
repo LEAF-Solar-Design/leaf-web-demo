@@ -18,6 +18,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -25,10 +27,12 @@ using System.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.Runtime;
 using Leaf.AutoCAD.Emulator;
 using LeafSolarDesign.ScriptHost;
 using LeafSolarDesign.ScriptHost.Compile;
 using LeafSolarDesign.ScriptHost.Package;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -39,6 +43,7 @@ namespace LeafAutomation.BranchEmulate
     {
         private const string EmulateFlag = "--emulate";
         private const string SeedFlag = "--seed";
+        private const string CommandFlag = "--command";
         private const string ArgsFile = "_args.json";
         private const string SeedFile = "_seed.json";
         private const int MaxFiles = 64;
@@ -191,9 +196,10 @@ namespace LeafAutomation.BranchEmulate
             ReferenceSet refs = null, LinkedList<string> lru = null,
             Dictionary<string, (LinkedListNode<string> Node, CompiledScript Script)> cache = null)
         {
-            const string usage = "usage: check <pkgdir> | run <pkgdir> [args.json] [--seed <seed.json>] --emulate";
+            const string usage = "usage: check <pkgdir> | run <pkgdir> [args.json] [--seed <seed.json>] [--command <name>] --emulate";
             bool emulate = false;
             string seedPath = null;
+            string commandName = null;
             var pos = new List<string>();
             for (int i = 0; i < argv.Length; i++)
             {
@@ -203,14 +209,21 @@ namespace LeafAutomation.BranchEmulate
                     if (seedPath != null || i + 1 >= argv.Length) throw new UsageException(usage);
                     seedPath = argv[++i];
                 }
+                else if (argv[i] == CommandFlag)
+                {
+                    if (commandName != null || i + 1 >= argv.Length) throw new UsageException(usage);
+                    commandName = argv[++i];
+                }
                 else pos.Add(argv[i]);
             }
             if (pos.Count < 2 || pos.Count > 3) throw new UsageException(usage);
             var mode = pos[0];
-            if (mode == "check" ? (emulate || seedPath != null || pos.Count != 2) : (mode != "run" || !emulate))
+            if (mode == "check" ? (emulate || seedPath != null || commandName != null || pos.Count != 2) : (mode != "run" || !emulate))
                 throw new UsageException(usage);
             result["ok"] = false;
             result["mode"] = mode == "run" ? "emulate" : "check";
+            if (commandName != null)
+                return RunCommand(Path.GetFullPath(pos[1]), commandName, pos.Count > 2 ? pos[2] : null, seedPath, new AutoCadEmulator(), result);
 
             // ---- package ---------------------------------------------------------------------------------------
             ToolPackage package;
@@ -308,16 +321,18 @@ namespace LeafAutomation.BranchEmulate
                     if (System.Threading.Tasks.Task.WhenAny(read, System.Threading.Tasks.Task.Delay(idleMs)).GetAwaiter().GetResult() != read) return 0;
                     var line = read.GetAwaiter().GetResult();
                     if (line == null) return 0;
-                    string dir, argsPath, seedPath;
+                    string dir, argsPath, seedPath, command = null;
                     try
                     {
                         if (line.Length > 65_536) throw new FormatException();
                         var doc = JObject.Parse(line);
-                        if (doc.Properties().Any(p => p.Name != "dir" && p.Name != "argsPath" && p.Name != "seedPath")
+                        if (doc.Properties().Any(p => p.Name != "dir" && p.Name != "argsPath" && p.Name != "seedPath" && p.Name != "command")
                             || doc["dir"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)doc["dir"])
                             || (doc["argsPath"] != null && doc["argsPath"].Type != JTokenType.String && doc["argsPath"].Type != JTokenType.Null)
-                            || (doc["seedPath"] != null && doc["seedPath"].Type != JTokenType.String && doc["seedPath"].Type != JTokenType.Null)) throw new FormatException();
+                            || (doc["seedPath"] != null && doc["seedPath"].Type != JTokenType.String && doc["seedPath"].Type != JTokenType.Null)
+                            || (doc["command"] != null && doc["command"].Type != JTokenType.String && doc["command"].Type != JTokenType.Null)) throw new FormatException();
                         dir = (string)doc["dir"]; argsPath = (string)doc["argsPath"]; seedPath = (string)doc["seedPath"];
+                        command = (string)doc["command"];
                     }
                     catch
                     {
@@ -330,6 +345,8 @@ namespace LeafAutomation.BranchEmulate
                         var runArgs = new List<string> { "run", dir };
                         if (argsPath != null) runArgs.Add(argsPath);
                         if (seedPath != null) { runArgs.Add("--seed"); runArgs.Add(seedPath); }
+                        if (!string.IsNullOrWhiteSpace(command))
+                        { runArgs.Add(CommandFlag); runArgs.Add(command); }
                         runArgs.Add("--emulate");
                         Run(runArgs.ToArray(), result, compiler, refs, lru, cache);
                     }
@@ -373,6 +390,8 @@ namespace LeafAutomation.BranchEmulate
             var sw = Stopwatch.StartNew();
             string error = null;
             object returned = null;
+            JsonNode promptsNode = args["__prompts"] != null ? JsonNode.Parse(args["__prompts"].ToString(Formatting.None)) : null;
+            using (emulator.BindSession(log.Info, promptsNode))
             using (var cts = new CancellationTokenSource(timeoutMs))
             {
                 var context = new EmulatedToolContext(emulator, args, log, cts.Token);
@@ -392,6 +411,10 @@ namespace LeafAutomation.BranchEmulate
                     {
                         case EmulatorCapExceededException _:
                             error = "emulator_cap_exceeded";
+                            break;
+                        case EmulatorPromptRequiredException promptEx:
+                            error = "prompt_required";
+                            result["prompt"] = PromptJson(promptEx);
                             break;
                         case EmulatorUnsupportedApiException unsupported:
                             error = "unsupported_api";
@@ -436,6 +459,197 @@ namespace LeafAutomation.BranchEmulate
             result["delta"] = delta;
             result["plan_lines"] = planLines;
             result["returned"] = Returned(returned, emulator);
+            result["log"] = log.ToJson();
+            result["fidelity"] = emulator.SnapshotFidelity();
+            if (error != null)
+            {
+                result["error"] = error;
+                return 1;
+            }
+            result["ok"] = true;
+            return 0;
+        }
+
+        private static JsonObject PromptJson(EmulatorPromptRequiredException ex)
+        {
+            var obj = new JsonObject
+            {
+                ["kind"] = ex.PromptKind,
+                ["message"] = Clip(ex.PromptMessage, 300),
+                ["index"] = ex.PromptIndex,
+                ["keywords"] = new JsonArray(ex.Keywords.Take(20).Select(k => (JsonNode)Clip(k, 80)).ToArray()),
+            };
+            if (ex.DefaultValue is string s) obj["default"] = Clip(s, 200);
+            else if (ex.DefaultValue is double d && double.IsFinite(d)) obj["default"] = d;
+            else if (ex.DefaultValue is int n) obj["default"] = n;
+            return obj;
+        }
+
+        private static readonly string[] BlockedCommandNamespaces =
+        {
+            "System.IO", "System.Net", "System.Diagnostics", "System.Runtime.InteropServices",
+            "System.Reflection", "Microsoft.Win32", "System.Security.Cryptography",
+        };
+
+        private static int RunCommand(string sourceDir, string commandName, string argsPath, string seedPath,
+            AutoCadEmulator emulator, JsonObject result)
+        {
+            result["tool"] = Clip(commandName, 128);
+            result["version"] = "1.0.0";
+            JObject args;
+            try { args = argsPath == null ? new JObject() : ReadArgs(argsPath); }
+            catch (Exception ex) when (IsInputError(ex))
+            {
+                return Fail(result, "malformed", "invalid_args", new[] { ex.Message });
+            }
+            try { if (seedPath != null) emulator.Seed(ReadSeed(seedPath)); }
+            catch (EmulatorCapExceededException)
+            {
+                return Fail(result, "malformed", "emulator_cap_exceeded", new[] { "drawing_seed exceeds the emulator caps" }, emulator);
+            }
+            catch (Exception ex) when (IsInputError(ex))
+            {
+                return Fail(result, "malformed", "invalid_drawing_seed", new[] { ex.Message });
+            }
+
+            List<SyntaxTree> trees = new List<SyntaxTree>();
+            try
+            {
+                var files = File.Exists(sourceDir)
+                    ? new[] { sourceDir }
+                    : Directory.GetFiles(sourceDir, "*.cs", SearchOption.AllDirectories);
+                if (files.Length == 0 || files.Length > MaxFiles)
+                    return Fail(result, "malformed", "package_unreadable", new[] { "Expected 1..64 .cs source files." });
+                long totalBytes = 0;
+                foreach (var file in files)
+                {
+                    var fi = new FileInfo(file);
+                    totalBytes += fi.Length;
+                    if (totalBytes > MaxPackageBytes)
+                        return Fail(result, "malformed", "package_unreadable", new[] { "Source exceeds 4 MiB cap." });
+                    var text = File.ReadAllText(file, new UTF8Encoding(false, true));
+                    trees.Add(CSharpSyntaxTree.ParseText(text, path: Path.GetFileName(file)));
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is DecoderFallbackException)
+            {
+                return Fail(result, "malformed", "package_unreadable", new[] { ex.Message });
+            }
+
+            var refs = new List<MetadataReference>();
+            if (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") is string tpa)
+            {
+                foreach (var path in tpa.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                    if (File.Exists(path)) refs.Add(MetadataReference.CreateFromFile(path));
+            }
+            else
+            {
+                refs.Add(MetadataReference.CreateFromFile(typeof(object).Assembly.Location));
+                refs.Add(MetadataReference.CreateFromFile(typeof(Enumerable).Assembly.Location));
+                refs.Add(MetadataReference.CreateFromFile(typeof(Database).Assembly.Location));
+            }
+            var compilation = CSharpCompilation.Create(
+                "LeafCommand_" + Guid.NewGuid().ToString("N"),
+                trees,
+                refs,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+
+            // Fail closed on forbidden host namespaces (IO, Net, Diagnostics, Interop, Reflection).
+            foreach (var tree in trees)
+            {
+                var model = compilation.GetSemanticModel(tree);
+                foreach (var node in tree.GetRoot().DescendantNodes())
+                {
+                    var sym = model.GetSymbolInfo(node).Symbol;
+                    var ns = sym?.ContainingNamespace?.ToDisplayString() ?? "";
+                    if (BlockedCommandNamespaces.Any(b => ns == b || ns.StartsWith(b + ".", StringComparison.Ordinal)))
+                        return Fail(result, "rejected", "unsupported_api", new[] { $"Blocked API namespace: {ns}" });
+                }
+            }
+
+            using var peStream = new MemoryStream();
+            var emit = compilation.Emit(peStream);
+            if (!emit.Success)
+            {
+                var diags = emit.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(MaxDiagnostics)
+                    .Select(d => d.ToString()).ToArray();
+                return Fail(result, "compile_failed", "compile_failed", diags);
+            }
+            peStream.Position = 0;
+            result["decision"] = "compiled";
+            result["diagnostics"] = new JsonArray();
+
+            var log = new BoundedLog();
+            var sw = Stopwatch.StartNew();
+            string error = null;
+            var alc = new AssemblyLoadContext("branch-emulate-cmd", isCollectible: true);
+            try
+            {
+                var asm = alc.LoadFromStream(peStream);
+                MethodInfo targetMethod = null;
+                foreach (var type in asm.GetTypes())
+                {
+                    foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+                    {
+                        var attrs = method.GetCustomAttributes<CommandMethodAttribute>(false);
+                        if (attrs.Any(a => string.Equals(a.GlobalName, commandName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            targetMethod = method;
+                            break;
+                        }
+                    }
+                    if (targetMethod != null) break;
+                }
+                if (targetMethod == null)
+                    return Fail(result, "compiled", "command_not_found", new[] { $"No [CommandMethod(\"{commandName}\")] method found." }, emulator, log);
+
+                JsonNode promptsNode = args["__prompts"] != null ? JsonNode.Parse(args["__prompts"].ToString(Formatting.None)) : null;
+                using (emulator.BindSession(log.Info, promptsNode))
+                using (LeafSolarDesign.ScriptHost.Run.ToolBudget.Begin(sw, TimeSpan.FromMilliseconds(DefaultTimeoutMs)))
+                {
+                    var instance = targetMethod.IsStatic ? null : Activator.CreateInstance(targetMethod.DeclaringType);
+                    targetMethod.Invoke(instance, null);
+                }
+            }
+            catch (Exception raw)
+            {
+                var ex = raw is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : raw;
+                switch (ex)
+                {
+                    case EmulatorCapExceededException _:
+                        error = "emulator_cap_exceeded";
+                        break;
+                    case EmulatorPromptRequiredException promptEx:
+                        error = "prompt_required";
+                        result["prompt"] = PromptJson(promptEx);
+                        break;
+                    case EmulatorUnsupportedApiException unsupported:
+                        error = "unsupported_api";
+                        emulator.Note("unsupported_api", "Studio's AutoCAD emulator does not provide " + unsupported.Member + ".");
+                        break;
+                    case OperationCanceledException _:
+                    case LeafSolarDesign.ScriptHost.Run.ToolBudgetExceededException _:
+                        error = "timeout";
+                        break;
+                    default:
+                        error = "script_error";
+                        log.Error(ex.GetType().Name + ": " + ex.Message);
+                        break;
+                }
+            }
+            finally { alc.Unload(); }
+
+            sw.Stop();
+            if (emulator.CapExceeded) error = "emulator_cap_exceeded";
+            result["ms"] = sw.ElapsedMilliseconds;
+            var (elements, delta) = emulator.Snapshot();
+            var planLines = emulator.PlanLines();
+            if (error == "emulator_cap_exceeded")
+                return Fail(result, "compiled", error, Array.Empty<string>(), emulator, log);
+            result["elements"] = elements;
+            result["delta"] = delta;
+            result["plan_lines"] = planLines;
+            result["returned"] = null;
             result["log"] = log.ToJson();
             result["fidelity"] = emulator.SnapshotFidelity();
             if (error != null)

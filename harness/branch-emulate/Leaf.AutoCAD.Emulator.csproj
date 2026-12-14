@@ -22,6 +22,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Emulator/AutoCadEmulator.cs" />
+    <Compile Include="Emulator/EditorAndCommandShim.cs" />
     <Compile Include="Emulator/Geometry/Tolerance.cs" />
     <Compile Include="Emulator/Geometry/Geometry2d.cs" />
     <Compile Include="Emulator/Geometry/Geometry3d.cs" />

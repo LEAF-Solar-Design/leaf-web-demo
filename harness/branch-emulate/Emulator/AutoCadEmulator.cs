@@ -87,6 +87,12 @@ namespace Leaf.AutoCAD.Emulator
         public Document Document { get; }
         public bool CapExceeded => Budget.Latched;
 
+        public IDisposable BindSession(Action<string> logWriter, JsonNode promptsNode = null, IEnumerable<string> implied = null)
+        {
+            Document.Editor.Bind(logWriter, promptsNode, implied);
+            return Application.BindActiveDocument(Document);
+        }
+
         public void Note(string code, string message)
         {
             if (fidelity.Count >= MaxFidelity || !fidelityKeys.Add(code + "\n" + message)) return;
@@ -577,16 +583,7 @@ namespace Autodesk.AutoCAD.ApplicationServices
         public Database Database { get; }
         public string Name => "Studio test drawing.dwg";
         public Editor Editor { get; }
-    }
-}
-
-namespace Autodesk.AutoCAD.EditorInput
-{
-    /// Identity only: Branch's allowlist permits no Editor member, so the emulator provides none.
-    public sealed class Editor
-    {
-        internal Editor(Document document) { Owner = document; }
-        internal Document Owner { get; }
+        public DocumentLock LockDocument() => new DocumentLock();
     }
 }
 

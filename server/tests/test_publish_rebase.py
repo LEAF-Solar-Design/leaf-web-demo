@@ -512,3 +512,24 @@ def test_branch_host_run_emits_intake_patch_and_forwards_log():
     assert len(env["overlay"]["polylines"]) >= 1
     assert len(env["overlay"]["markers"]) == 2
 
+
+def test_branch_host_run_forwards_prompt_required():
+    body = {
+        "ok": False,
+        "mode": "emulate",
+        "tool": "label-panels",
+        "version": "1.0.0",
+        "error": "prompt_required",
+        "prompt": {"kind": "point", "message": "Pick label origin:", "index": 0, "keywords": []},
+        "log": ["info: scanning panels"],
+        "fidelity": [],
+        "diagnostics": [],
+    }
+    env = customization_service._host_run_envelope(body, "label-panels", 1.0, 9, host="branch")
+    assert env["ok"] is False
+    assert env["result"]["error_code"] == "prompt_required"
+    assert env["result"]["prompt"]["kind"] == "point"
+    assert env["result"]["prompt"]["message"] == "Pick label origin:"
+    assert env["result"]["log"] == ["info: scanning panels"]
+
+
