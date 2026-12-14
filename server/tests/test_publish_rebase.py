@@ -582,7 +582,7 @@ def test_revit_revision_requires_current_published_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(customization_service.tenant_catalog, "list_tool_versions", lambda *a, **kw: catalog)
     monkeypatch.setattr(customization_service.tenant_publish, "read_publication", lambda *args:
                         SimpleNamespace(name=name, version="1.0.0", package_digest=checked.package_digest))
-    change = SimpleNamespace(**common, staged_commit=staged, change_set_id="revision", change_kind="revise",
+    change = SimpleNamespace(**common, staged_commit=staged, change_set_id="revision", change_kind="revise", state=ChangeState.STAGED,
                              target_tool_name=name, desired_platform_release="test", workspace_contract_digest="a"*64,
                              idempotency_key="test", stage_prompt=None, prompt=None)
     receipt = dict(contract=customization_service.CONTRACT, tenant_id="tenant", change_set_id="revision",
@@ -591,6 +591,24 @@ def test_revit_revision_requires_current_published_tree(tmp_path, monkeypatch):
                    catalog_digest=hashlib.sha256(b"{}").hexdigest(), **api._branch_receipt_fields(change))
     assert api._verify_branch_stage_policy(change, receipt)[1]["main.csx"] == files["main.csx"]
     store.list_published_branch_change_sets.assert_called_with(tenant_id="tenant", tool_name=name, target="revit")
+    # Publication advances the catalog to the revision itself. Its parent still
+    # describes 1.0.0, while the author's test and download now read 1.0.1.
+    revised = {**files, "tool.json": (folder / "tool.json").read_bytes()}
+    _, released = customization_service.tenant_publish.reviewed_package(revised, name, target="revit")
+    newest = dict(version="1.0.1", package_digest=released.package_digest)
+    catalog["versions"] = [newest, current]
+    store.list_published_branch_change_sets.return_value = [change, row]
+    monkeypatch.setattr(customization_service.tenant_publish, "read_publication", lambda *args:
+                        SimpleNamespace(name=name, **(newest if args[-1] == "1.0.1" else current)))
+    with pytest.raises(customization_service.CustomizationServiceError, match="stale_base"):
+        api._verify_branch_stage_policy(change, receipt)
+    change.state = ChangeState.PUBLISHED
+    assert api._verify_branch_stage_policy(change, receipt)[1] == revised
+    alias = SimpleNamespace(**{**vars(change), "change_set_id": "another"})
+    store.list_published_branch_change_sets.return_value = [alias, row]
+    with pytest.raises(customization_service.CustomizationServiceError, match="stale_base"):
+        api._verify_branch_stage_policy(change, receipt)
+    store.list_published_branch_change_sets.return_value = [change, row]
     for overrides in (dict(pinned_version="0.9.0"), dict(versions=[]),
                       dict(versions=[dict(current, package_digest="b"*64)])):
         with pytest.raises(customization_service.CustomizationServiceError):
