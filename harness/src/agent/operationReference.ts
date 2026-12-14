@@ -84,7 +84,7 @@ function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
   const boxes = [{ id: "A", min: [0, 0], max: [2, 2] }, { id: "B", min: [1, 1], max: [3, 3] }];
   const tools = previews.map(p => ({
     hits: score(p.terms), card: {
-      kind: "preview", summary: p.summary,
+      kind: "preview", prefix: p.prefix, summary: p.summary,
       example_query: p.prefix + JSON.stringify({ version: 1, units: "drawing", boxes,
         ...(p.prefix === "sdk:groups:" ? { gap: 0 } : {}) }),
     },
@@ -100,12 +100,11 @@ export function taskReference(host: "archicad" | "autocad" | "revit", text: stri
   if (task.match(/\b(?:archicad|autocad|revit)\b/g)?.some(name => name !== host)) return "";
   const card = findReferences(host, task)[0];
   if (!card) return "";
-  const example = "query" in card
-    ? { ...card, example_args: examples.get(card.query.split(":")[2]) } : card;
-  const hint = "\n\n=== CAD REFERENCE (optional, synthetic example only) ===\n" +
-    "For " + host + ". Use catalog_search for lookup. No execution or permission is implied.\n" +
-    JSON.stringify(example);
-  return Buffer.byteLength(hint) <= 640 ? hint : "";
+  // Full examples remain available on explicit lookup. Automatic hints should
+  // not suggest synthetic geometry as a substitute for missing user input.
+  const lookup = "query" in card ? card.query : card.prefix + "<verified JSON>";
+  const hint = "\n\nCAD REFERENCE (advisory only, " + host + ")\ncatalog_search " + lookup + "\n" + card.summary;
+  return Buffer.byteLength(hint) <= 256 ? hint : "";
 }
 
 /** Static authoring documentation only. Never register these verbs as executable tools. */
