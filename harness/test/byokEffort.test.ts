@@ -19,7 +19,7 @@ import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
 import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
-import { ConverseLoop, storeyEdit } from "../src/agent/converseLoop.js";
+import { ConverseLoop, storeyEdit, pendingHeightNotice } from "../src/agent/converseLoop.js";
 import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
@@ -858,4 +858,17 @@ it("keeps direct Revit height edits on the active tool with the exact requested 
   expect(calls).toHaveLength(0);
   await expect(tools.execute("author_tool", args)).rejects.toThrow("stop before gate");
   expect(calls).toHaveLength(1);
+});
+
+it("reports a queued storey edit without claiming a finished or launchable revision", () => {
+  const edit = { name: "footprint-building", description: "Change the lower storey height to 3.8 m." };
+  const job = { target: "revit" as const, toolName: edit.name, changeSetId: "queued-id" };
+  const notice = pendingHeightNotice(edit, job);
+  expect(notice).toContain("queued a request to set the lower storey height to 3.8 m in footprint-building");
+  expect(notice).not.toMatch(/revised|launch|success|finished/i);
+  expect(pendingHeightNotice({ ...edit, description: "Set upper floor to 4 m" }, job)).toContain("upper storey height to 4 m");
+  expect(pendingHeightNotice(edit, null)).toBeUndefined();
+  expect(pendingHeightNotice(undefined, job)).toBeUndefined();
+  expect(pendingHeightNotice(edit, { ...job, target: "branch" })).toBeUndefined();
+  expect(pendingHeightNotice(edit, { ...job, toolName: "different" })).toBeUndefined();
 });
