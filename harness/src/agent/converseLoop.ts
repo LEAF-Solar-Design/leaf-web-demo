@@ -52,6 +52,7 @@ import type {
   ConverseEventType,
   SpineConverseRunner,
   ConverseRunInput,
+  ConverseRunnerEvent,
   ConverseStopReason,
   ConverseTurnUsage,
   ToolUseStartObserver,
@@ -241,6 +242,52 @@ export function storeyEdit(input: PreparedInput) {
   if (hint.mode !== "revise" || typeof name !== "string" || name.length > 64 ||
       !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) return;
   return { name, description: input.text.trim().replace(/\s+/g, " ") };
+}
+
+// A hint alone never dispatches an edit. Require the host and exact package
+// name in the user's own single instruction as well as the active revision.
+export function namedHeightRequest(input: PreparedInput) {
+  if (input.instantAssignment || input.projectExecution || !input.text) return;
+  const command = /^(?:for|in) (?:the )?revit (?:plugin|tool) ([a-z0-9-]{1,64}), (.+)$/i
+    .exec(input.text.trim().replace(/\\s+/g, " "));
+  if (!command || !standaloneBuild(input, "revit") || !matchStoreyEdit(command[2])) return;
+  const edit = storeyEdit({ ...input, text: command[2] });
+  const hint = input.classifierHint;
+  if (!edit || edit.name !== command[1] ||
+      (hint?.target_tool_name !== undefined && hint.target_tool_name !== edit.name) ||
+      (hint?.mode !== undefined && hint.mode !== "revise")) {
+    return { error: "Select the named Revit plugin before changing its heights." } as const;
+  }
+  const height = Number(matchStoreyEdit(edit.description)![2]);
+  if (height < 2.4 || height > 100) return { error: "Use a storey height from 2.4 to 100 m." } as const;
+  return { edit } as const;
+}
+
+export async function* runNamedHeight(
+  command: NonNullable<ReturnType<typeof namedHeightRequest>>,
+  input: Pick<ConverseRunInput, "tools" | "canUseTool">,
+  meter: UsdBudgetMeter | null,
+  status: () => "pending" | "approval" | "other",
+): AsyncGenerator<ConverseRunnerEvent> {
+  let message: string | undefined = command.error;
+  if (command.edit) {
+    const { name, description } = command.edit;
+    const args = { target: "revit", target_tool_name: name, mode: "build", description };
+    const permission = await input.canUseTool("mcp__spine__author_tool", args);
+    if (permission.behavior !== "allow" || !input.tools.list().includes("author_tool")) {
+      message = "The workspace did not allow this Revit revision.";
+    } else {
+      const result = await input.tools.execute("author_tool", permission.updatedInput);
+      if (result.isError) message = authorBuildFailureText(result.content);
+      else if (status() === "approval") message = "Review the requested height change before approving this revision.";
+      else if (status() !== "pending") message = "Check the build result for " + name + " before testing or publishing.";
+    }
+  }
+  if (message) yield { type: "text_delta", text: message };
+  // No conversation model ran. Preserve the executor's separate author charge.
+  yield { type: "usage", usage: { turns: 0, models: [], input_tokens: 0, output_tokens: 0,
+    cost_tokens: 0, total_cost_usd: meter?.settleUsd() ?? 0 } };
+  yield { type: "done", stopReason: meter?.hit ? "cap_hit" : "end_turn", sdkSessionId: null };
 }
 
 export function selectionBuild(input: PreparedInput): boolean {
@@ -531,7 +578,7 @@ export class ConverseLoop {
     // action. Advisory and fail-open: a null verdict (or a classifier that
     // throws) leaves the prompt byte-identical to what it was before.
     const intentStartedAtMs = Date.now();
-    const intent = hasConfirm ? null : await this.synthesizeIntent(input.text);
+    const intent = hasConfirm || namedHeightRequest(prepared) ? null : await this.synthesizeIntent(input.text);
     const intentMs = Date.now() - intentStartedAtMs;
 
     const userMessage = this.buildTurnPrompt(prepared, resolvedConfirmation, input.contextPacket, intent);
@@ -819,7 +866,8 @@ export class ConverseLoop {
       authorToolUseSeen: false,
     };
     let emittedText = false;
-    const heightEdit = !planMode ? storeyEdit(input) : undefined;
+    const namedHeight = !planMode && !approvedPlanId ? namedHeightRequest(input) : undefined;
+    const heightEdit = namedHeight?.edit ?? (!planMode ? storeyEdit(input) : undefined);
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
     // Money path (F13): hoisted so the catch below can settle observed model spend.
@@ -956,7 +1004,9 @@ export class ConverseLoop {
         tools,
         canUseTool,
       };
-      const run = this.ports.runner.run(runInput);
+      const run = namedHeight && (input.budgetUsd === undefined || budgetMeter)
+        ? runNamedHeight(namedHeight, runInput, budgetMeter, () => state.pendingBuild ? "pending" : state.proposalMade ? "approval" : "other")
+        : this.ports.runner.run(runInput);
 
       for await (const ev of run) {
         if (ev.type === "text_delta") {
