@@ -164,6 +164,14 @@ def _alarm(event: str, **fields: Any) -> None:
     log.error(json.dumps({"event": event, **fields}, sort_keys=True, default=str))
 
 
+def _grant_skipped(org: Any, reason: str) -> None:
+    """One INFO line: the grant is on but this turn did not use it (walk G1).
+    The org id (or raw tenant, bounded) and the reason only, never the
+    subject, session contents, keys or tokens."""
+    log.info(json.dumps({"event": "free_grant_skipped", "org": str(org)[:128],
+                         "reason": reason}, sort_keys=True))
+
+
 def _usd_number(value: Any) -> float:
     """A USD amount as a JSON number with two places, rounded down; 0 on junk."""
     try:
@@ -540,10 +548,15 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
                         account: Optional[Dict[str, Any]] = None):
     from leaf_platform import studio_credits, studio_free_grants  # noqa: PLC0415
 
-    if str(session.get("org_id") or org) != str(org) or not _bound_member(subject, org):
+    if str(session.get("org_id") or org) != str(org):
+        _grant_skipped(org, "session_org_mismatch")
+        return None
+    if not _bound_member(subject, org):
+        _grant_skipped(org, "not_bound_member")
         return None
     try:
         if _own_key_connected(conn, org, account=account):
+            _grant_skipped(org, "own_openrouter_key")
             return None  # its own key rides the existing header path
     except Exception as exc:  # noqa: BLE001 - unknown precedence: refuse uncharged
         log.warning("free grant precedence unreadable: %s", type(exc).__name__)
@@ -600,12 +613,21 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
 
 
 def reserve_turn(tenant, subject, session, turn_id, budget, grant):
-    if (grant is not None or not deps.auth_live() or getattr(tenant, "verified_demo", False)
-            or getattr(tenant, "verified_trial", False)):
+    # Same checks, same order and short-circuit as before; only the reason is named.
+    skip = ("credential_grant" if grant is not None
+            else "auth_off" if not deps.auth_live()
+            else "demo_session" if getattr(tenant, "verified_demo", False)
+            else "trial_guest" if getattr(tenant, "verified_trial", False)
+            else None)
+    if skip is not None:
+        if free_grant_enabled():
+            _grant_skipped(tenant, skip)
         return None
     try:
         org = uuid.UUID(str(tenant))
     except ValueError:
+        if free_grant_enabled():
+            _grant_skipped(tenant, "non_uuid_tenant")
         return None  # Standalone demo namespaces have no platform billing account.
     db = platform_link.platform_db()
     from leaf_platform import studio_credits, studio_stripe

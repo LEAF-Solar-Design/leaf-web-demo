@@ -941,3 +941,63 @@ def test_trial_admin_non_ascii_waitlist_cursor_returns_422(trial_admin_app, monk
         response = client.get("/api/admin/studio-trial/waitlist", params={"cursor": "_w=="})
     assert response.status_code == 422
     assert "Invalid waitlist cursor" in response.text
+
+
+# --------------------------------------------------------------------------- #
+# Free grant skip diagnostics: one INFO line per unused grant, no subject
+# --------------------------------------------------------------------------- #
+def _grant_skips(caplog):
+    lines = [json.loads(r.getMessage()) for r in caplog.records
+             if r.name == paid.log.name and "free_grant_skipped" in r.getMessage()]
+    assert all(r.levelname == "INFO" for r in caplog.records
+               if "free_grant_skipped" in r.getMessage())
+    return lines
+
+
+@pytest.mark.parametrize("reason", [
+    "credential_grant", "auth_off", "demo_session", "trial_guest", "non_uuid_tenant",
+    "session_org_mismatch", "not_bound_member", "own_openrouter_key",
+])
+def test_free_grant_skip_names_its_reason_once_without_the_subject(grant_ledger, start_grant,
+                                                                   caplog, monkeypatch, reason):
+    g = grant_ledger
+    tenant, subject, session, grant = g.org, SUBJECT, {}, None
+    if reason == "credential_grant":
+        grant = object()
+    elif reason == "auth_off":
+        monkeypatch.setattr(paid.deps, "auth_live", lambda: False)
+    elif reason == "demo_session":
+        tenant = SimpleNamespace(verified_demo=True)
+    elif reason == "trial_guest":
+        tenant = SimpleNamespace(verified_trial=True)
+    elif reason == "non_uuid_tenant":
+        tenant = "demo-namespace"
+    elif reason == "session_org_mismatch":
+        session = {"org_id": str(uuid4())}
+    elif reason == "not_bound_member":
+        subject = "guest-0123456789abcdef"
+    else:
+        g.openrouter.get_key_status.return_value = {"configured": True}
+    with caplog.at_level("INFO", logger=paid.log.name):
+        assert paid.reserve_turn(tenant, subject, session, "turn-1", Decimal("2"), grant) is None
+    skips = _grant_skips(caplog)
+    assert [s["reason"] for s in skips] == [reason]
+    assert set(skips[0]) == {"event", "org", "reason"}
+    if reason in ("credential_grant", "auth_off", "session_org_mismatch",
+                  "not_bound_member", "own_openrouter_key"):
+        assert skips[0]["org"] == g.org
+    if reason == "non_uuid_tenant":
+        assert skips[0]["org"] == "demo-namespace"
+    assert SUBJECT not in caplog.text and "guest-0123456789abcdef" not in caplog.text
+    g.grants.reserve_grant_turn.assert_not_called()
+
+
+def test_granted_or_disabled_grant_turn_logs_no_skip(grant_ledger, start_grant, caplog,
+                                                     monkeypatch):
+    with caplog.at_level("INFO", logger=paid.log.name):
+        assert isinstance(start_grant(), paid.GrantTurn)
+        monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ENABLED")
+        assert start_grant() is None
+        assert start_grant(grant=object()) is None
+        assert paid.reserve_turn("demo-namespace", SUBJECT, {}, "t", Decimal("2"), None) is None
+    assert _grant_skips(caplog) == []
