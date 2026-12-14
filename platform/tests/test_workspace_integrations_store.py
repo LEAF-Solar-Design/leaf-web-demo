@@ -69,7 +69,7 @@ class FakeConn:
             self.info.transaction_status = pq.TransactionStatus.IDLE
 
     def execute(self, sql, params=()):
-        sql = sql.replace("%s", "?").replace(" FOR UPDATE", "").replace("::jsonb", "")
+        sql = sql.replace("%s", "?").replace(" FOR UPDATE", "").replace(" FOR SHARE", "").replace("::jsonb", "")
         if " USING workspace_integrations i " in sql:
             sql = ("DELETE FROM workspace_integration_oauth_pending WHERE state=? AND expires_at>now() "
                    "RETURNING *, (SELECT updated_at FROM workspace_integrations WHERE id=integration_id) AS updated_at")
@@ -217,3 +217,30 @@ def test_postgres_concurrent_admission_and_consumption(make_org):
         vault.delete_integration(conn, org, row["id"])
         with pytest.raises(vault.Missing):
             vault.pop_pending(conn, state, kms)
+
+
+def test_executor_read_requires_current_connected_revision(setup):
+    conn, org, kms = setup
+    row = create(*setup)
+    iid, version = row["id"], row["updated_at"]
+    assert vault.open_credential(conn, org, iid, kms, expected=version) == SECRET
+    for wrong in (None, "stale"):
+        with pytest.raises(vault.Missing):
+            vault.open_credential(conn, org, iid, kms, expected=wrong)
+    with pytest.raises(vault.Missing):
+        vault.open_credential(conn, uuid4(), iid, kms, expected=version)
+    changed = vault.update_integration(conn, org, iid, expected=version, state="error")
+    with pytest.raises(vault.Missing):
+        vault.open_credential(conn, org, iid, kms, expected=changed["updated_at"])
+    assert vault.open_credential(conn, org, iid, kms) == SECRET
+
+
+def test_public_connector_still_checks_revision_without_decrypting(setup):
+    conn, org, kms = setup
+    row = vault.create_integration(conn, org, slug="docs", label="Docs", kind="mcp_remote",
+                                   auth_type="none", host="learn.microsoft.com",
+                                   config_json={}, created_by="user", kms=kms)
+    assert vault.open_credential(conn, org, row["id"], kms, expected=row["updated_at"]) is None
+    assert not kms.keys
+    with pytest.raises(vault.Missing):
+        vault.open_credential(conn, org, row["id"], kms, expected="stale")
