@@ -1469,9 +1469,11 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
     reports ai_budget {source, granted_usd, remaining_usd, exhausted}. Own
     keys and the paid plan win over the grant; the grant is created only for
     the VERIFIED subject's bound org; never exhausted while a hold is open;
-    any failure answers source none without failing the identity."""
+    any failure answers source none without failing the identity. S4: a new
+    account past the daily cap reads waitlisted, a started one paused_until."""
     import contextlib
     import sys
+    from datetime import datetime, timezone
     from decimal import Decimal
     from types import SimpleNamespace
 
@@ -1488,8 +1490,16 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
              "status": "active",
              "summary": {"granted_usd": Decimal("1.000000"),
                          "remaining_usd": Decimal("0.437900"), "exhausted": False},
-             "open": False, "fail": False}
+             "open": False, "fail": False, "admission": None}
     ensured = []
+    reset = datetime(2026, 12, 15, tzinfo=timezone.utc)
+
+    def admit_or_queue(_c, o, subject, *, daily_cap_usd):
+        assert daily_cap_usd == Decimal("25")
+        ensured.append((str(o), subject))
+        return state["admission"] or SimpleNamespace(
+            state="granted", granted_usd=Decimal("1"), headroom_usd=Decimal("25"),
+            resets_at=reset, position=None, queued_at=None, admits_at=None, notice=None)
 
     def summary(_conn, _org):
         if state["fail"]:
@@ -1497,9 +1507,8 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
         return dict(state["summary"])
 
     monkeypatch.setitem(sys.modules, "leaf_platform", SimpleNamespace(
-        studio_free_grants=SimpleNamespace(
-            ensure_free_grant=lambda _c, o, subject: ensured.append((str(o), subject)),
-            budget_summary=summary),
+        studio_free_grants=SimpleNamespace(admit_or_queue=admit_or_queue,
+                                           budget_summary=summary),
         studio_stripe=SimpleNamespace(account_summary=lambda _c, _o: {
             "plan": state["plan"], "status": state["status"]}),
         studio_byok=SimpleNamespace(
@@ -1540,6 +1549,25 @@ def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
     state["open"] = False
     assert budget() == {"source": "free_grant", "granted_usd": 1.0, "remaining_usd": 0.01,
                         "exhausted": True}
+    # S4 daily cap: a started account on a spent day adds paused_until (next reset).
+    state["summary"] = {"granted_usd": Decimal("1.000000"),
+                        "remaining_usd": Decimal("0.437900"), "exhausted": False}
+    state["admission"] = SimpleNamespace(
+        state="granted", granted_usd=Decimal("1"), headroom_usd=Decimal("0.01"),
+        resets_at=reset, position=None, queued_at=None, admits_at=None, notice=None)
+    assert budget() == {"source": "free_grant", "granted_usd": 1.0, "remaining_usd": 0.43,
+                        "exhausted": False, "paused_until": "2026-12-15T00:00:00Z"}
+    # A new account past the cap is waitlisted: no grant, the frozen waitlist object.
+    state["admission"] = SimpleNamespace(
+        state="waitlisted", granted_usd=Decimal("0"), headroom_usd=Decimal("0.4"),
+        resets_at=reset, position=2,
+        queued_at=datetime(2026, 12, 14, 20, 25, 7, 5, tzinfo=timezone.utc),
+        admits_at=reset, notice=None)
+    assert budget() == {"source": "waitlisted", "granted_usd": 0.0, "remaining_usd": 0.0,
+                        "exhausted": False, "waitlist": {
+                            "position": 2, "queued_at": "2026-12-14T20:25:07Z",
+                            "admits_at": "2026-12-15T00:00:00Z"}}
+    state["admission"] = None
     # One own-key rule: a stored Anthropic key counts only when it would be
     # mounted (plan studio_byok, status active). On plan none it is not an own
     # key, so the org reports the free grant its turns actually spend.

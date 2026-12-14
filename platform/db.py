@@ -534,6 +534,11 @@ _REQUIRED_COLUMNS = {
     "studio_free_grant_claims": {
         "identity_hmac", "org_id", "granted_usd", "key_id", "created_at",
     },
+    # Studio Lite free AI grant daily-cap waitlist (0142, platform/studio_free_grants.py).
+    "studio_free_grant_waitlist": {
+        "org_id", "identity_hmac", "subject_ref", "queued_at", "admitted_at", "emailed_at",
+    },
+    "studio_free_grant_cap_days": {"day", "reached_at"},
     # New Studio guest trial and tenancy wall (0126, server/studio_trial.py).
     "studio_guests": {
         "guest_id", "ip_hash", "created_at", "expires_at", "claimed_by_org_id",
@@ -1444,6 +1449,16 @@ _REQUIRED_CONSTRAINTS = {
         "granted_usd <> 'NaN'::numeric"),
     "studio_free_grant_claims_key_id_check": _catalog_contract(
         "studio_free_grant_claims", "CHECK", "key_id ~ '^[0-9a-f]{16}$'"),
+    # 0142 free AI grant daily-cap waitlist: one queue row per org and one
+    # cap-reached row per UTC day (the once-a-day alarm guarantee).
+    "studio_free_grant_waitlist_pkey": _catalog_contract(
+        "studio_free_grant_waitlist", "PRIMARY KEY (org_id)"),
+    "studio_free_grant_waitlist_identity_check": _catalog_contract(
+        "studio_free_grant_waitlist", "CHECK", "identity_hmac ~ '^[0-9a-f]{64}$'"),
+    "studio_free_grant_cap_days_pkey": _catalog_contract(
+        "studio_free_grant_cap_days", "PRIMARY KEY (day)"),
+    "studio_free_grant_cap_days_day_check": _catalog_contract(
+        "studio_free_grant_cap_days", "CHECK", "day ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'"),
     # 0127 Studio Stripe billing.
     "studio_accounts_pkey": _catalog_contract("studio_accounts", "PRIMARY KEY (org_id)"),
     "studio_accounts_org_fkey": _catalog_contract(
@@ -1531,6 +1546,9 @@ _REQUIRED_INDEXES = {
     # 0141: the free-grant key-rotation check reads min/max(key_id) through it.
     "studio_free_grant_claims_key_id_idx": _catalog_contract(
         "studio_free_grant_claims", "(key_id)"),
+    # 0142: waitlist FIFO order (position, head of queue, admission sweep).
+    "studio_free_grant_waitlist_queue_idx": _catalog_contract(
+        "studio_free_grant_waitlist", "(queued_at, org_id)", "WHERE", "admitted_at IS NULL"),
     "org_invitations_pending_org_idx": _catalog_contract(
         "org_invitations", "(org_id)", "WHERE", "accepted_at IS NULL", "revoked_at IS NULL"),
     "idx_tenant_cost_events_org_period": _catalog_contract(
