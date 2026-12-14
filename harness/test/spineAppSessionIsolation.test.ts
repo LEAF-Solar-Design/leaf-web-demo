@@ -379,6 +379,25 @@ describe("library registry scope", () => {
   const top = (result: unknown) => (result as Page).results?.[0]?.ref;
   const UNAVAILABLE = '{"error":"unavailable","message":"No accessible library entry matches that reference."}';
 
+  it("returns the required operations in the first five suggestions for known design tasks", () => {
+    for (const [host,goal,ids] of [
+      ["studio","group nearby elements in a saved selection",["geometry.adjacent-selection"]],
+      ["studio","inset a polygon with holes and fit angled panels",["geometry.inset-boundary","geometry.angled-panels"]],
+      ["studio","edit a quantity schedule and export CSV",["ui.quantity-schedule","data.quantity-csv"]],
+      ["archicad","group selection by type and check possible clashes",["recipe.archicad.selection-count","recipe.archicad.clash-report"]],
+      ["archicad","irregular solar layout with rotated panels",["recipe.archicad.angled-solar"]],
+      ["autocad","place blocks from a CSV file",["recipe.autocad.csv-placement"]],
+      ["revit","build storeys from a footprint and check clashes",["recipe.revit.footprint-storeys","recipe.revit.footprint-clashes"]],
+    ] as const) {
+      const page = tenantA.find({host,goal}) as Page;
+      const found = page.results.slice(0,5).map(hit=>hit.ref.split("@")[0]);
+      for(const id of ids) expect(found,goal).toContain("leaf."+id);
+    }
+    const query = {goal:"group adjacent elements",output:{type:"ElementGroup[]"}};
+    expect(top(tenantA.find({...query,host:"studio"}))).toBe("leaf.geometry.adjacent-selection@1.0.0");
+    expect(JSON.stringify(tenantA.find({...query,host:"archicad"}))).not.toContain("leaf.geometry.adjacent-selection");
+  });
+
   it("finds the schedule reader, editable table and CSV formatter as separate references", () => {
     for (const [host, goal, id, permissions] of [
       ["archicad", "validated selection schedule by type", "leaf.recipe.archicad.selection-schedule", ["drawing.read"]],
