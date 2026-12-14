@@ -7,6 +7,7 @@
 // stage-root's data-scene attribute.
 
 import { useEffect, useState } from 'react'
+import { PricingContact } from './PricingContact.jsx'
 import { navigate } from './router.js'
 import { loadDemoSolve } from './intakeCache.js'
 import { humanizeError } from '../errorHumanize.js'
@@ -116,6 +117,7 @@ export default function LandingCast({ onTryTool = enterWorkspace, onTryDemo = en
             <span className="lp-price">Sign in with Google or email. Your workspace is set up for you.</span>
           </div>
         )}
+        <PricingContact />
         <div className="lp-stats">
           <div>
             <div className="lp-stat-big">25 hrs <span className="lp-stat-accent">→ 3 min</span></div>

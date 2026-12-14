@@ -422,6 +422,10 @@
 .lp-headline-accent { color: var(--leaf-accent); font-weight: 500; }
 .lp-sub { font: 400 var(--leaf-size-body)/1.6 'Inter Tight', sans-serif; color: var(--leaf-ink-muted); max-width: 470px; }
 .lp-cta-row { display: flex; gap: 14px; align-items: center; }
+.studio-pricing-contact { font-size: 14px; overflow-wrap: anywhere; }
+.studio-pricing-contact > div { display: flex; flex-wrap: wrap; gap: 0 20px; }
+.studio-pricing-contact a { display: inline-flex; align-items: center; min-height: 44px; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.studio-pricing-contact > span { user-select: text; }
 .lp-account-row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
 .lp-cta {
   display: inline-flex; align-items: center; border: 0; border-radius: var(--leaf-radius-card);
