@@ -955,3 +955,33 @@ def test_free_grant_daily_cap_notice_fires_once_per_day(waitlist, ledger):
     assert g.note_daily_cap_reached(conn) == {"day": day, "spent_usd": D("0"),
                                               "waitlist_count": 2}
     assert g.note_daily_cap_reached(conn) is None
+
+
+def test_admission_email_pause_claim_and_daily_retry_limit(waitlist, ledger):
+    g, conn, org = waitlist.grants, waitlist.conn, waitlist.org()
+    subject = f"auth0|{ledger.tag}-mail"
+    g.admit_or_queue(conn, org, subject, daily_cap_usd=D("0.5"))
+    g.admit_waitlisted(conn, daily_cap_usd=D("2"))
+    assert g.email_settings(conn)["admission_emails_paused"] is True
+    assert g.claim_admission_email(conn, org) is None
+    # Never commit an unpause in the shared test database.
+    with conn.transaction(force_rollback=True):
+        g.set_admission_emails_paused(conn, False)
+        for _ in range(3):
+            attempt = g.claim_admission_email(conn, org)
+            assert attempt["email"] is None
+            assert g.claim_admission_email(conn, org) is None
+            g.record_admission_email_failure(conn, org, attempt["email_attempted_at"],
+                                             http_status=429)
+        assert g.claim_admission_email(conn, org) is None
+        row = conn.execute("SELECT email_attempts, email_status, email_http_status "
+                           "FROM studio_free_grant_waitlist WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"email_attempts": 3, "email_status": "failed", "email_http_status": 429}
+        conn.execute("UPDATE studio_free_grant_waitlist SET email_attempted_at = now() - "
+                     "interval '24 hours' WHERE org_id = %s", (org,))
+        attempt = g.claim_admission_email(conn, org)
+        g.record_admission_email_failure(conn, org, attempt["email_attempted_at"], no_address=True)
+        assert g.claim_admission_email(conn, org) is None
+        row = conn.execute("SELECT email_attempts, email_status FROM studio_free_grant_waitlist "
+                           "WHERE org_id = %s", (org,)).fetchone()
+        assert row == {"email_attempts": 1, "email_status": "no_address"}
