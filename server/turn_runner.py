@@ -887,25 +887,14 @@ def _safe_json(resp: "requests.Response") -> Optional[Dict[str, Any]]:
         return None
 
 
-PROVIDER_UNAVAILABLE = "provider_temporarily_unavailable"
-_SPEND_FIELDS = ("total_cost_usd", "author_cost_usd", "reported_cost_usd")
+PROVIDER_UNAVAILABLE = studio_paid_turns.PROVIDER_UNAVAILABLE
 
 
 def _reports_no_spend(body: Any) -> bool:
-    """True unless a harness refusal body reports model spend: any nonzero or
-    non-finite cost field, or ``author_spend_unknown``. Only then may a
-    free-grant hold settle at 0 (fails toward the full hold)."""
-    if not isinstance(body, dict):
-        return True
-    if body.get("author_spend_unknown") is True:
-        return False
-    for key in _SPEND_FIELDS:
-        value = body.get(key)
-        if value is None:
-            continue
-        if type(value) not in (int, float) or not math.isfinite(value) or value != 0:
-            return False
-    return True
+    """True unless a harness refusal body reports model spend. The one rule
+    lives in :func:`studio_paid_turns.reports_no_spend` (fails toward the full
+    hold)."""
+    return studio_paid_turns.reports_no_spend(body)
 
 
 def _terminal_error_code(data: Any) -> Optional[str]:

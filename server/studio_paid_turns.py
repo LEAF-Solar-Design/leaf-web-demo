@@ -224,21 +224,46 @@ def _finite_cost(value: Any) -> bool:
         isinstance(value, Decimal) and value.is_finite() and value >= 0)
 
 
+SPEND_FIELDS = ("total_cost_usd", "author_cost_usd", "reported_cost_usd")
+
+
+def reports_no_spend(body: Any) -> bool:
+    """True unless ``body`` reports model spend: any present cost field that is
+    not a finite int/float equal to 0, or ``author_spend_unknown`` True. The
+    single rule for settling a grant hold at 0 (fails toward the full hold)."""
+    if not isinstance(body, dict):
+        return True
+    if body.get("author_spend_unknown") is True:
+        return False
+    for key in SPEND_FIELDS:
+        value = body.get(key)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value != 0:
+            return False
+    return True
+
+
 def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
                   no_model: bool = False) -> Tuple[str, Any]:
     """``(outcome, cost_usd)`` for one grant turn.
 
     ``no_model``: the turn failed before any model call (pre-harness
     rejection, TurnBusy, the harness's pre-model refusals, or a terminal
-    ``provider_temporarily_unavailable`` that reported exactly 0). ``metered``:
+    ``provider_temporarily_unavailable`` whose total is exactly 0 and that
+    reports no other spend, per :func:`reports_no_spend`). ``metered``:
     a finite ``total_cost_usd`` >= 0, ``usage_incomplete`` not True and
-    ``cost_source`` "provider" or "estimated". Anything else is ``unknown``
+    ``cost_source`` "provider" or "estimated", and never a 0 total beside
+    another reported spend (a contradiction). Anything else is ``unknown``
     with ``cost_usd=None`` (the ledger charges the full hold), never 0."""
     if no_model:
         return "no_model", 0
     usage = usage if isinstance(usage, dict) else {}
     cost = usage.get("total_cost_usd")
-    if (error_code == PROVIDER_UNAVAILABLE and _finite_cost(cost) and cost == 0):
+    zero_total = _finite_cost(cost) and cost == 0
+    if zero_total and not reports_no_spend(usage):
+        return "unknown", None  # author or reported spend the total omits
+    if error_code == PROVIDER_UNAVAILABLE and zero_total:
         return "no_model", 0
     if (_finite_cost(cost) and usage.get("usage_incomplete") is not True
             and usage.get("cost_source") in ("provider", "estimated")):

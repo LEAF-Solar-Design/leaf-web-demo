@@ -517,6 +517,17 @@ def test_free_grant_failures_refuse_uncharged_and_never_402(grant_ledger, start_
     ({"total_cost_usd": 0}, "provider_temporarily_unavailable", False, "no_model", 0),
     ({"total_cost_usd": 0.02, "cost_source": "provider"}, "provider_temporarily_unavailable",
      False, "metered", 0.02),
+    # Authoring spend on a provider-unavailable turn is never settled at 0.
+    ({"total_cost_usd": 0, "author_cost_usd": 0.02}, "provider_temporarily_unavailable",
+     False, "unknown", None),
+    ({"total_cost_usd": 0, "author_cost_usd": 0.02, "cost_source": "provider"},
+     "provider_temporarily_unavailable", False, "unknown", None),
+    ({"total_cost_usd": 0, "author_spend_unknown": True}, "provider_temporarily_unavailable",
+     False, "unknown", None),
+    ({"total_cost_usd": 0, "reported_cost_usd": float("nan")},
+     "provider_temporarily_unavailable", False, "unknown", None),
+    ({"total_cost_usd": 0, "author_cost_usd": 0, "reported_cost_usd": 0.0,
+      "author_spend_unknown": False}, "provider_temporarily_unavailable", False, "no_model", 0),
     ({}, None, True, "no_model", 0),
 ])
 def test_grant_turn_finish_settles_by_outcome(grant_ledger, start_grant, caplog,
