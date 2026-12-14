@@ -19,7 +19,7 @@ function execute(request, selection, args = {}, others = [], ok = true) {
   if (typeof request === "string") assert.deepEqual(lib, {});
   const elements = [...selection, ...others];
   const seed = { archicad: { version: 1, elements, selectedIds: selection.map(e => e.elementId.guid).reverse(),
-    coveredTypes: [...new Set(["PolyLine", ...elements.map(e => e.type)])] } };
+    coveredTypes: [...new Set(["PolyLine", ...(request?.name === "slab-array" ? ["Slab"] : []), ...elements.map(e => e.type)])] } };
   const dir = mkdtempSync(join(tmpdir(), "studio-construction-"));
   try {
     const put = (file, value) => {
@@ -219,4 +219,20 @@ test("drawing requires a confirmed story and creates one closed review cloud wit
   const repeat = execute(SLEEVE_REQUEST, selected, args, [prior]);
   assert.equal(repeat.non_read_calls, 0);
   assert.equal(repeat.returned.rows[0].cloud_id, guid(20));
+});
+import { slabProposal } from "../src/agent/archicadSlabs.ts";
+const brief = "Build an editable Archicad slab array tool using Studio R02 v1. All dimensions are in metres. Boundary from (0,0) to (12,8). Start each slab at its lower left, beginning at (1,1). Size 2 by 1, pitch X 3, pitch Y 2, thickness 0.2, level 0. Keep full footprints inside the boundary. Enumerate rows then columns in increasing Y then X. Skip positive-area overlap with opening [left,bottom,right,top] [4.5,3.25,5.5,3.75]. Edge contact is allowed. Check the defaults against 15 slabs, 1 skipped and 30 square metres before writing. Use Leaf.Archicad.Pt and CreateSlabs(outlines, level, thickness) with closed outlines. Preview first. Require approval before changes.";
+test("R02 verifies the full brief and binds approval to the preview dimensions", () => {
+  for (const bad of [brief+" Also draw walls.", brief.replace("15 slabs","16 slabs"), brief.replace("30 square","31 square"), brief.replace("pitch X 3","pitch X 0")])
+    assert.equal(slabProposal(bad), undefined);
+  const pkg = slabProposal(brief);
+  const preview = execute(pkg, []);
+  assert.equal(preview.non_read_calls, 0);
+  const plan = preview.returned.plan;
+  assert.deepEqual(preview.returned, { slabs:15, skipped:1, area_m2:30, volume_m3:6, created:0, plan });
+  const draw = { draw_on_review_copy:true, approved_plan:plan };
+  assert.equal(execute(pkg, [], {pitchX_mm:4000}).returned.slabs, 11);
+  assert.equal(execute(pkg, [], {...draw,pitchX_mm:4000}, [], false).non_read_calls, 0);
+  assert.equal(execute(pkg, [], draw, [row(1,"Slab",{})], false).non_read_calls, 0);
+  assert.equal(execute(pkg, [], draw).returned.created, 15);
 });

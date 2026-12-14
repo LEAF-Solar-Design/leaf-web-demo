@@ -19,6 +19,7 @@ import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRecipes.js";
+import { slabDefaults } from "./archicadSlabs.js";
 import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
 import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
@@ -731,6 +732,8 @@ export class ConverseLoop {
           `If this disagrees with the message itself, trust the message.`;
     const recipe = storeyBuild(input)
       ? "\n\nFor this Revit building recipe, use the original user message verbatim as author_tool.description. Do not add dimensions, levels, materials or extra work."
+      : selectionBuild(input) && slabDefaults((input.text ?? "").trim().replace(/\s+/g, " "))
+      ? "\n\nFor this slab recipe use the original message verbatim as author_tool.description. Build the preview tool only. Do not run or approve drawing."
       : selectionBuild(input) || clashBuild(input)
       ? "\n\nFor this read-only selection recipe, use the original user message verbatim as author_tool.description. Empty selection means zero results. Do not add extra measurements, other sources or drawing edits."
       : "";

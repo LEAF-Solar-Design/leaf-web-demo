@@ -1,6 +1,7 @@
 // Studio R01 v1.0.0, leaf-studio c72b327a. The source is a fixed package input.
 // Never interpolate a customer's request, drawing data or tool name into C#.
 import { constructionProposal, CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST } from "./archicadConstruction.js";
+import { slabProposal, slabDefaults } from "./archicadSlabs.js";
 import selection from "./selectionRecipe.json" with { type: "json" };
 
 const countOnly = /^(?:(?:build|create|make) (?:me )?an? (?:read-only )?(?:archicad )?(?:tool|plugin) (?:to |that )?)?count(?:s)? (?:the )?(?:(?:currently )?selected (?:elements|objects)|(?:current )?selection) by (?:element )?type[.!]?$/i;
@@ -41,7 +42,7 @@ function scheduleProposal(name?: string) {
 
 export function isSelectionRecipe(request?: string | null): boolean {
   const text = request?.trim().replace(/\s+/g, " ");
-  return !!text && (countOnly.test(text) || scheduleOnly.test(text) ||
+  return !!text && (!!slabDefaults(text) || countOnly.test(text) || scheduleOnly.test(text) ||
     [CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST].some(request => text.toLowerCase() === request.toLowerCase()));
 }
 
@@ -62,7 +63,7 @@ export function preserveSelectionRequest(
 export function selectionProposal(description: string, name?: string) {
   const text = description.trim().replace(/\s+/g, " ");
   if (scheduleOnly.test(text)) return scheduleProposal(name);
-  if (!countOnly.test(text)) return constructionProposal(text, name);
+  if (!countOnly.test(text)) return slabProposal(text, name) ?? constructionProposal(text, name);
   return {
     name: name ?? "selection-counts", version: selection.version,
     description: selection.description,
