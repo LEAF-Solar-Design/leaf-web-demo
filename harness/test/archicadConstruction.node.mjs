@@ -287,3 +287,28 @@ test("R06 returns footprints and recomputes edited capacity without host access"
   assert.equal(edit.returned.capacity_kw_dc,2.5);
   assert.equal(execute(pkg,[],{panel_width_mm:1,panel_depth_mm:1},[],false).non_read_calls,0);
 });
+
+const natural = "Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps.";
+test("R06 complete metric descriptions preserve every input and stay preview-only", () => {
+  const pkg=solarProposal(natural);
+  assert.deepEqual(pkg.capabilities,[]);
+  const run=execute(pkg,[]);
+  assert.equal(run.archicad_calls,0);
+  assert.equal(run.returned.panels,68);
+  assert.equal(run.returned.capacity_kw_dc,30.6);
+  assert.deepEqual(run.returned.boxes_m.at(-1),[17.8,8.5,18.8,10.5]);
+  const mixed="Create a tool to preview a PV array for a 2000cm x 12m site using 50cm row gaps, 5cm column gaps, 1m x 2000mm panels at 450 watts each, and a 100cm edge setback.";
+  assert.deepEqual(solarProposal(mixed),pkg);
+  const aisle=solarProposal(natural.slice(0,-1)+", and a 2m wide full-depth aisle starting at X=9m.");
+  const result=execute(aisle,[]).returned;
+  assert.equal(result.panels,56);
+  assert.ok(result.boxes_m.every(([l,,r])=>r<=9||l>=11));
+});
+test("R06 leaves missing, ambiguous, unsafe and additional instructions to the model",()=>{
+  for(const bad of [natural+" Draw everything.",natural.replace("preview","install"),
+    natural.replace("20 m","20"),natural.replace("1 m setbacks, ",""),natural.replace("50 mm","0.1 mm"),
+    natural.replace("50 mm","50 ft"),natural.replace("50 mm","0.0001m"),natural.replace("1 m setbacks","2 m setbacks, 1 m setbacks"),
+    natural.replace("500 mm row gaps","500 mm column gaps"),natural.replace("450 W","450 kW"),
+    natural.replace("1 m setbacks","1 m setbacks, a 2m full-depth aisle starting at x=19m")])
+    assert.equal(solarProposal(bad),undefined,bad);
+});
