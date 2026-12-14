@@ -1,3 +1,4 @@
+import { selectionProposal as fixedSelection } from "../src/agent/archicadRecipes.js";
 // BYOK model and effort: the harness side of "bring your own key" settings. Covers the wire
 // allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
 // exact SDK options produced (effort + adaptive thinking, never a token budget), and the
@@ -1053,6 +1054,12 @@ it("limits direct takeoffs to complete standalone Archicad requests",()=>{
     expect(explicitTakeoff({...turn,text:invalid})).toBeUndefined();
   expect(explicitTakeoff(turn)).toEqual({description:text});
   for(const change of [
+    {text:"Check selected elements for possible clashes using 3D bounding boxes."},
+    {text:"Group selected glass panels by mark and actual size."},
+    {text:"Build an Archicad tool to compare selected sleeves and risers and preview review clouds."},
+    {text:"Create an Archicad tool to count selected elements by type?"},
+    {text:"Do not build an Archicad tool to count selected elements by type."},
+    {text:"Build an Archicad plugin to group selected glass panels by mark and actual size. Delete duplicates."},
     {text:"Quantity schedule of selected elements by type."},
     {text:"Create a quantity schedule of selected elements by type?"},
     {text:"Create a quantity schedule of selected elements by type. Include owner names."},
@@ -1073,6 +1080,9 @@ it.each([
   "Build an editable Archicad solar preview. Fixed even-odd inset rings in mm [[[1000,1000],[19000,1000],[19000,11000],[1000,11000]],[[4000,3000],[4000,7000],[9000,7000],[9000,3000]]]. Panel width, depth, column gap, row gap in mm, watts and counterclockwise millidegrees [1000,2000,50,500,450,37000]. Fit whole panels from the rotated lower left. Read only.",
   "Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps, and a 2 m wide full-depth aisle starting at X=9 m.",
   "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.",
+  "Create a read-only Archicad plugin to count selected elements by type.",
+  "Build an Archicad tool to check selected elements for possible clashes using 3D bounding boxes.",
+  "Make me an Archicad plugin to group selected glass panels by mark and actual size.",
   "Create a quantity schedule of selected elements by type.",
   "Build a read-only Archicad validated quantity schedule for the current selection by element type.",
   "Make an Archicad route tool. From (1,2) to (3,5) in metres. Markers every 75 cm.",
@@ -1182,4 +1192,14 @@ it("bounds accumulated ranked names while preserving the latest catalog result a
       expect(outputs.reduce((n,o) => n + Buffer.byteLength(JSON.stringify(o.output)), 0)).toBeLessThanOrEqual(16000);
   });
   expect(JSON.parse(history[12]![0]!.output).omitted).toContain("catalog_search");
+});
+
+
+it("keeps explicit read-only selection builds identical to their fixed packages",()=>{
+  for(const body of ["count selected elements by type.","check selected elements for possible clashes using 3D bounding boxes.",
+    "group selected glass panels by mark and actual size."]){
+    const proposal=fixedSelection("Build an Archicad tool to "+body);
+    expect(proposal?.capabilities).toEqual(["drawing.read"]);
+    expect(proposal).toEqual(fixedSelection(body));
+  }
 });

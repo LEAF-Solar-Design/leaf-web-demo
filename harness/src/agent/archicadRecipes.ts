@@ -14,6 +14,19 @@ const countOnly = /^(?:(?:build|create|make) (?:me )?an? (?:read-only )?(?:archi
 
 const scheduleOnly = /^(?:(?:build|create|make|generate) (?:me )?an? )?(?:read-only )?(?:archicad )?(?:validated )?quantity schedule (?:of|for) (?:the )?(?:(?:currently )?selected (?:elements|objects)|(?:current )?selection) by (?:element )?type[.!]?$/i;
 
+// Keep requests to inspect the current drawing distinct from requests to build
+// a new tool. Only these two complete read-only construction recipes can unwrap.
+function readOnlyConstruction(text:string) {
+  const prefix=/^(?:build|create|make) (?:me )?an? (?:read-only )?(?:archicad )?(?:tool|plugin) to /i.exec(text);
+  if (!prefix) return;
+  const body=text.slice(prefix[0].length).toLowerCase();
+  return [CLASH_REQUEST,GLASS_REQUEST].find(request=>request.toLowerCase()===body);
+}
+
+export function explicitSelectionBuild(text:string) {
+  return /^(?:build|create|make) /i.test(text) && (countOnly.test(text) || !!readOnlyConstruction(text));
+}
+
 // Reuse the selection reader and batching policy. Only scalar type labels may
 // enter the report. Never stringify nested properties from the details response.
 function scheduleProposal(name?: string) {
@@ -56,7 +69,7 @@ export function isArchicadGeometry(request?:string|null) {
 
 export function isSelectionRecipe(request?: string | null): boolean {
   const text = request?.trim().replace(/\s+/g, " ");
-  return !!text && (isArchicadGeometry(text) || countOnly.test(text) || scheduleOnly.test(text) ||
+  return !!text && (isArchicadGeometry(text) || explicitSelectionBuild(text) || countOnly.test(text) || scheduleOnly.test(text) ||
     [CLASH_REQUEST, GLASS_REQUEST, SLEEVE_REQUEST].some(request => text.toLowerCase() === request.toLowerCase()));
 }
 
@@ -82,6 +95,8 @@ function takeoffProposal(text:string, name?:string) {
 export function selectionProposal(description: string, name?: string) {
   const text = description.trim().replace(/\s+/g, " ");
   if (scheduleOnly.test(text)) return scheduleProposal(name);
+  const fixed=readOnlyConstruction(text);
+  if (fixed) return constructionProposal(fixed,name);
   if (!countOnly.test(text)) return takeoffProposal(text, name) ?? solarProposal(text, name) ?? angledProposal(text, name) ?? wallProposal(text, name) ?? slabProposal(text, name) ?? constructionProposal(text, name);
   return {
     name: name ?? "selection-counts", version: selection.version,
