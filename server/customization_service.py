@@ -5871,10 +5871,15 @@ def _host_run_diagnostics(value: Any) -> list[dict[str, Any]]:
             continue
         code, file, line = item.get("code"), item.get("file"), item.get("line")
         message = item.get("message")
+        column, severity = item.get("column"), item.get("severity")
+        valid_line = type(line) is int and 0 < line <= 10_000_000
         diagnostics.append({
             "code": code if isinstance(code, str) and _ARCHICAD_DIAGNOSTIC_CODE.fullmatch(code) else "unparsed",
             "file": file if isinstance(file, str) and _DIAGNOSTIC_FILE.fullmatch(file) else "unknown",
-            "line": line if type(line) is int and 0 <= line <= 10_000_000 else 0,
+            "line": line if valid_line else 0,
+            **({"column": column} if valid_line and type(column) is int and 0 < column <= 10_000_000 else {}),
+            **({"severity": severity.lower()} if isinstance(severity, str) and len(severity) <= 7
+               and severity.lower() in {"error", "fatal", "warning", "info", "note", "hint"} else {}),
             **({"message": message[:300]} if isinstance(message, str) else {}),
         })
     return diagnostics
