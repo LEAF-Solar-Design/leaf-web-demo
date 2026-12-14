@@ -1,4 +1,4 @@
-"""Tapir 2.2 emulator contracts through the compiled Archicad ScriptHost.
+"""Archicad emulator contracts and the shared Archicad and Revit script gate.
 
 Copy build inputs outside the repository so restore and build leave the worktree clean.
 """
@@ -25,15 +25,15 @@ def _run(cmd: list[str], cwd: Path = REPO) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT_S)
 
 
-@pytest.fixture(scope="session")
-def checker_dll() -> Iterator[Path]:
+def _build_checker(host: str) -> Iterator[Path]:
     if shutil.which("dotnet") is None:
         pytest.skip("dotnet is not on PATH")
-    tmp = Path(tempfile.mkdtemp(prefix="archicad-check-"))
+    tmp = Path(tempfile.mkdtemp(prefix=f"{host}-check-"))
     try:
-        src = tmp / "src"
-        shutil.copytree(HERE, src, ignore=_IGNORE)
-        project = src / "Leaf.Archicad.ScriptHost.csproj"
+        src = tmp / f"{host}-src"
+        shutil.copytree(HERE.parent / f"{host}-compile", src, ignore=_IGNORE)
+        shutil.copytree(HERE.parent / "script-host-gate", tmp / "script-host-gate", ignore=_IGNORE)
+        project = src / f"Leaf.{host.capitalize()}.ScriptHost.csproj"
         restore = _run(["dotnet", "restore", str(project), "--locked-mode"], cwd=src)
         assert restore.returncode == 0, restore.stdout + restore.stderr
         out = tmp / "bin"
@@ -42,11 +42,25 @@ def checker_dll() -> Iterator[Path]:
             "-p:SelfContained=false", "-p:UseAppHost=false", "-p:RollForward=Major",
         ], cwd=src)
         assert build.returncode == 0, build.stdout + build.stderr
-        dll = out / "archicad-check.dll"
+        dll = out / f"{host}-check.dll"
         assert dll.is_file(), f"missing {dll}"
         yield dll
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.fixture(scope="session")
+def checker_dll() -> Iterator[Path]:
+    yield from _build_checker("archicad")
+
+
+@pytest.fixture(scope="session", params=["archicad", "revit"])
+def gate_host(request: pytest.FixtureRequest, checker_dll: Path) -> Iterator[tuple[Path, Path]]:
+    if request.param == "archicad":
+        yield checker_dll, FIXTURES
+    else:
+        for dll in _build_checker("revit"):
+            yield dll, HERE.parent / "revit-compile" / "fixtures"
 
 
 def _invoke(dll: Path, mode: str, package: Path, tmp_path: Path | None = None,
@@ -68,12 +82,49 @@ def _invoke(dll: Path, mode: str, package: Path, tmp_path: Path | None = None,
     return proc.returncode, json.loads(lines[0])
 
 
-def _package(tmp_path: Path, source: str) -> Path:
+def _package(tmp_path: Path, source: str, fixtures: Path = FIXTURES) -> Path:
     package = tmp_path / "package"
     package.mkdir(parents=True)
-    shutil.copyfile(FIXTURES / "good" / "tool.json", package / "tool.json")
+    shutil.copyfile(fixtures / "good" / "tool.json", package / "tool.json")
     (package / "main.csx").write_text(source, encoding="utf-8")
     return package
+
+
+@pytest.mark.parametrize("source", [  # perf-allow: one dotnet process start per case
+    pytest.param('System . IO . File . ReadAllText("/proc/self/environ");', id="spacing"),
+    pytest.param('System/**/.IO.File.ReadAllText("/proc/self/environ");', id="comment"),
+    pytest.param(r'Syst\u0065m.I\u004f.F\u0069le.ReadAllText("/proc/self/environ");', id="escapes"),
+    pytest.param('Type.GetType("System." + "IO.Fi" + "le").GetMethod("ReadAllText", new[]{typeof(string)})'
+                 '.Invoke(null, new object[]{"/proc/self/environ"});', id="reflection"),
+    pytest.param("var e = Environment.GetEnvironmentVariables();", id="environment"),
+    pytest.param('[System.Runtime.InteropServices.DllImport("libc")] static extern int getpid(); getpid();',
+                 id="extern"),
+    pytest.param('dynamic d = "x"; var t = d.GetType();', id="dynamic"),
+    pytest.param('#r "/usr/lib/dotnet/shared/Microsoft.NETCore.App/8.0.0/System.Diagnostics.Process.dll"',
+                 id="reference"),
+    pytest.param('#load "/etc/passwd"', id="absolute"),
+    pytest.param('#load "../outside.csx"', id="parent"),
+    pytest.param('var t = "x".GetType();', id="get-type"),
+])
+def test_v18_gate_refuses_bypasses(gate_host: tuple[Path, Path], tmp_path: Path, source: str) -> None:
+    dll, fixtures = gate_host
+    rc, doc = _invoke(dll, "check", _package(tmp_path, source, fixtures))
+    assert rc == 1 and doc["ok"] is False and doc["decision"] == "compile_failed", doc
+    assert any(d["code"] == "V18" and d["file"] == "main.csx" and d["line"] == 1
+               for d in doc["diagnostics"]), doc
+
+
+def test_v18_gate_permits_normal_scripts(gate_host: tuple[Path, Path], tmp_path: Path) -> None:
+    dll, fixtures = gate_host
+    source = """var numbers = new List<int> { 1, -2 };
+foreach (var n in numbers) Ctx.Log($"value {Math.Abs(n)}");
+var slot = new Slot { X = Kind.Wide.GetHashCode() };
+return numbers.Select(n => Math.Abs(n)).Sum() + slot.X;
+class Slot { public int X; }
+enum Kind { Wide }"""
+    for package in (fixtures / "good", _package(tmp_path, source, fixtures)):
+        rc, doc = _invoke(dll, "check", package)
+        assert rc == 0 and doc["ok"] is True and doc["decision"] == "compiled", doc
 
 
 def verify_slab_preview(doc: dict, boxes: list[tuple[float, float, float, float]], *,

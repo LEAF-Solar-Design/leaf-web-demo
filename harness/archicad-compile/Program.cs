@@ -8,7 +8,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
+using Gate = Leaf.ScriptHostGate.ScriptHostGate;
 using Leaf.Archicad;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Scripting;
@@ -101,18 +101,13 @@ try
     if (runner == null)
     {
     var source = File.ReadAllText(Path.Combine(dir, "main.csx"));
-    // Deny list: an authored tool may only talk to Archicad through Ctx.Ac (fails closed).
-    var banned = new Regex(@"\b(System\.IO|System\.Net|System\.Diagnostics\.Process|System\.Reflection|Process\.Start|File\.|Directory\.|HttpClient|Assembly\.|#r\b)");
-    foreach (var f in Directory.EnumerateFiles(dir, "*.csx", SearchOption.AllDirectories))
-    {
-        var m = banned.Match(File.ReadAllText(f));
-        if (m.Success) throw new InvalidOperationException($"V18 allowlist: '{m.Value}' in {Path.GetRelativePath(dir, f)}");
-    }
     var options = ScriptOptions.Default
         // System.Text.Json: Ctx.Ac.Call and GetDetails return System.Text.Json.Nodes types.
         .WithReferences(typeof(Archicad).Assembly, typeof(JObject).Assembly, typeof(Enumerable).Assembly, typeof(System.Text.Json.Nodes.JsonNode).Assembly)
         .WithImports("System", "System.Linq", "System.Collections.Generic", "Leaf.Archicad", "Newtonsoft.Json.Linq")
-        .WithSourceResolver(new SourceFileResolver(ImmutableArrayOf(dir), dir))
+        .AddReferences(Gate.FrameworkReferences)
+        .WithMetadataResolver(Gate.NoReferences)
+        .WithSourceResolver(Gate.LibOnly(dir))
         .WithFilePath(Path.Combine(dir, "main.csx"));
     var script = CSharpScript.Create<object>(source, options, typeof(ToolGlobals));
     var diags = script.Compile().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
@@ -121,6 +116,19 @@ try
         ["code"] = d.Id, ["file"] = Path.GetFileName(d.Location.SourceTree?.FilePath ?? "main.csx"),
         ["line"] = d.Location.GetLineSpan().StartLinePosition.Line + 1, ["message"] = d.GetMessage(),
     }));
+    var findings = diags.Count == 0
+        ? Gate.Scan(script.GetCompilation(), CancellationToken.None)
+        : Gate.SyntaxFindings(script.GetCompilation(), CancellationToken.None);
+    if (findings.Count > 0)
+    {
+        result["ok"] = false; result["decision"] = "compile_failed";
+        result["diagnostics"] = new JArray(findings.Select(f => new JObject
+        {
+            ["code"] = "V18", ["file"] = f.File, ["line"] = f.Line, ["message"] = f.Message,
+        }));
+        result["error"] = $"{findings[0].Message} in {findings[0].File}";
+        return result;
+    }
     if (diags.Count > 0) { result["ok"] = false; result["decision"] = "compile_failed"; return result; }
     runner = script.CreateDelegate();
     if (digest != null) cache!.Put(digest, runner);
@@ -195,7 +203,6 @@ void AttachEmulator()
     result["fidelity"] = JToken.Parse(emulator.SnapshotFidelity().ToJsonString());
 }
 
-static System.Collections.Immutable.ImmutableArray<string> ImmutableArrayOf(string s) => System.Collections.Immutable.ImmutableArray.Create(s);
 }
 
 static string PackageDigest(string dir)

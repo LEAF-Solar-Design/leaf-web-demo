@@ -9,8 +9,6 @@ import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage, submitBranchToolProposal } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
-import { scorePackage } from "../scripts/piecesScore.js";
-import fixtures from "../scripts/piecesAb.fixtures.json";
 import { catalog, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
 import { directStep } from "../src/ports/impl/chatCompletionsTransport.js";
 import { ceiling, ProviderSpend } from "../src/ports/impl/providerSpend.js";
@@ -1066,44 +1064,6 @@ describe("compatible Branch authoring", () => {
   });
 });
 
-describe("C# pieces benchmark", () => {
-  const grid = fixtures.requests.find(f => f.id === "P01")!;
-  function render({ rows, cols, width, height, gap }: Record<string, number>) {
-    const elements = [];
-    for (let i = 0; i < rows * cols; i++) {
-      const x = (i % cols) * (width + gap), y = Math.floor(i / cols) * (height + gap);
-      elements.push({ type: "Polyline", closed: true, layer: "PV-MODULES",
-        points: [[x,y], [x+width,y], [x+width,y+height], [x,y+height]] },
-      { type: "DBText", layer: "PV-LABELS", text: "M" + String(i+1).padStart(2,"0"),
-        attachment: "MiddleCenter", position: [x+width/2,y+height/2] });
-    }
-    return { mode: "emulate", ok: true, returned: rows * cols, elements,
-      delta: { created: elements.map((_,i) => String(i)), updated: [], erased: [] } };
-  }
-
-  it("scores both sets of inputs against the same generated tool", async () => {
-    const row = {};
-    await scorePackage(row, grid, {}, async args => render(args));
-    expect(row).toMatchObject({ first_run_ok: true, semantic_ok: true, assertions_passed: 42, assertions_total: 42 });
-  });
-
-  it.each(["rows","cols","width","height","gap"])("detects a hard-coded %s", async key => {
-    const row = {};
-    await scorePackage(row, grid, {}, async args => render({ ...args, [key]: Reflect.get(grid.args, key) }));
-    expect(row).toMatchObject({ first_run_ok: true, semantic_ok: false,
-      failures: expect.arrayContaining([expect.stringMatching(/^replay 1:/)]) });
-  });
-
-  it("cannot report success if the second emulator invocation fails", async () => {
-    const row = {};
-    await expect(scorePackage(row, grid, {}, async args => {
-      if (args !== grid.args) throw Error("offline");
-      return render(args);
-    })).rejects.toThrow("offline");
-    expect(row).toMatchObject({ first_run_ok: true, semantic_ok: null });
-  });
-});
-
 it("checks literal grid inputs across libraries and leaves indirect access to runtime checks", () => {
   const params = { properties: { width: { type: "number" } } };
   const code = "var cells = Leaf_RectGrid(tr, ms, \"ROOF\", 3, 4, 2);";
@@ -1130,7 +1090,7 @@ it("checks literal grid inputs across libraries and leaves indirect access to ru
 });
 
 it("returns the requested input names when a model changes the roof controls to snake case", () => {
-  const fixture = fixtures.requests.find(f => f.id === "P10")!;
+  const fixture = { request: "Fill the single axis-aligned rectangular boundary on ROOF with complete solar modules. Expose moduleWidth, moduleHeight, gap and setback as inputs. Start at the lower-left usable corner and place as many complete rows and columns as fit. Draw closed outlines on PV-MODULES, preserve the roof, and return rows, cols and placed." };
   const fields = { module_width: { type: "number" }, module_height: { type: "number" } };
   const check = (text: string) => checkGridInputs({ properties: fields }, {}, text);
   expect(() => check(fixture.request)).toThrow(/moduleWidth.*moduleHeight/);

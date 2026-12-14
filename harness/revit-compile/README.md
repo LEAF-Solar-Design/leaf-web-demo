@@ -1,5 +1,12 @@
 # Revit ScriptHost checker
 
+V18 uses the shared Roslyn semantic allowlist in `harness/script-host-gate/ScriptHostGate.cs`.
+It permits the host SDK, script helpers, JSON nodes, LINQ, generic collections and selected .NET types.
+Only package libraries named `lib/<name>.csx` can load. External references are disabled.
+A refusal returns `compile_failed` with a V18 diagnostic naming the file, line and denied symbol.
+This static gate leaves OS isolation to a separate sandbox follow-up.
+The emulator child still shares the harness UID and container.
+
 `revit-check check <package-dir>` compiles `main.csx` and `lib/*.csx` against `Leaf.Revit.Sdk` and emits one JSON line. `revit-check run <package-dir> [args.json] --emulate [--seed seed.json]` runs against the bounded Studio emulator and includes elements, delta, fidelity and `revit_calls` in that line. Without `--emulate`, the SDK transport requires a Revit host.
 
 The harness image builds the checker from `deploy/Dockerfile.harness` using locked NuGet restore and smoke checks both fixtures. To regenerate lock files, run `dotnet restore harness/revit-compile/Leaf.Revit.ScriptHost.csproj --use-lock-file --force-evaluate` and remove generated `obj/` and `bin/` directories afterward.
