@@ -73,6 +73,8 @@ platform code edit.
   {"version":1,"units":"drawing","boxes":[{"id":"A","min":[0,0],"max":[2,2]}]}.
   Use only verified axis-aligned bounds in one 2D or 3D frame. Repeat with offset set to next_offset
   for more pairs. Touching is excluded. Box overlap alone cannot prove a solid clash.
+  For connected groups use sdk:groups: with the same boxes and a nonnegative gap in drawing units.
+  Grouping includes touching and transitive links up to that Euclidean gap. Page members with next_offset.
 - drawing_state: the current drawing summary, version history, or checkout state.
 - create_blank_drawing: create a blank DXF in the current project as an undoable new version, or create a new blank project.
 - view_control: move the user's drawing view: fit the whole drawing, zoom in or out, or zoom
