@@ -39,6 +39,14 @@ RULES (per ``NNNN_name.sql`` in ``platform/migrations``):
     file's sha256, so retro-editing an applied file to add a marker would
     break ``assert_schema_current``). The grandfather set is frozen below —
     never grow it; new work gets markers instead.
+  * FORWARD-ONLY lock_timeout (migrations numbered 0141 and above): a file
+    that runs ALTER TABLE on a table it did not create itself must begin
+    with ``SET lock_timeout = '5s';`` (``SET LOCAL`` and ``TO`` also pass; any
+    non-zero duration; comments before it are fine). Migrations run at app
+    startup under the global advisory lock while the old task set serves
+    traffic, so an ALTER queued behind a long transaction would block every
+    reader and writer of that table. 0140 and below are grandfathered by
+    number (applied files are hash-pinned).
 
 Comments (``--`` and ``/* */``) and string literals are stripped before
 matching, so prose about dropping a column never trips the gate.
@@ -64,6 +72,11 @@ MARKER_RE = re.compile(r"^\s*--\s*expand-contract:\s*contract-of=(\d{4})\s*$",
 # ledger pins each file's sha256, so these can never be edited to carry
 # markers. FROZEN: new numbers are never added here.
 GRANDFATHERED = frozenset(range(1, 23))
+
+# First migration number held to the leading-lock_timeout rule. Numbers below
+# it are grandfathered by number: applied files are hash-pinned by the ledger
+# and cannot be edited. FROZEN: never lower it.
+LOCK_TIMEOUT_FROM = 141
 
 # CONTRACT-phase statement detectors, applied to comment-and-string-stripped
 # SQL. Each is (label, compiled regex).
@@ -309,6 +322,52 @@ def initial_trigger_replaces(stripped: str, prior_tables: set[str]) -> set[int]:
     return allowed
 
 
+# Quoted identifiers strip to "" and are always treated as pre-existing tables
+# (fails closed: a quoted name never matches a same-file CREATE TABLE).
+_LT_TARGET = rf'(?:{_IDENT}|"")(?:\.(?:{_IDENT}|""))?'
+_LT_ALTER_TABLE = re.compile(
+    rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({_LT_TARGET})",
+    re.IGNORECASE)
+_LT_CREATE_TABLE = re.compile(
+    rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_IDENT}(?:\.{_IDENT})?)",
+    re.IGNORECASE)
+_LT_LEADING_SET = re.compile(
+    r"SET\s+(?:LOCAL\s+)?lock_timeout\s*(?:=|\bTO\b)\s*('')\s*;", re.IGNORECASE)
+_LT_DURATION = re.compile(r"[1-9]\d*\s*(?:ms|s|min)?")
+_LT_REQUIRED = "SET lock_timeout = '5s';"
+
+
+def _lt_table(name: str) -> str:
+    name = name.lower()
+    return name[len("public."):] if name.startswith("public.") else name
+
+
+def lock_timeout_violations(name: str, stripped: str, literals: dict[int, str],
+                            prior_tables: set[str] = frozenset()) -> list[str]:
+    """One violation if the file ALTERs a pre-existing table without a leading
+    non-zero ``SET [LOCAL] lock_timeout``; empty otherwise.
+
+    A table counts as new only when this file CREATE TABLEs it and no earlier
+    migration created it (a repeated CREATE TABLE IF NOT EXISTS is a no-op).
+    """
+    created = {_lt_table(m[1]) for m in _LT_CREATE_TABLE.finditer(stripped)}
+    created -= {_lt_table(t) for t in prior_tables}
+    existing = sorted({_lt_table(m[1]) for m in _LT_ALTER_TABLE.finditer(stripped)}
+                      - created)
+    if not existing:
+        return []
+    body = stripped.lstrip()
+    lead = _LT_LEADING_SET.match(body)
+    if lead:
+        value = literals.get(len(stripped) - len(body) + lead.start(1))
+        if value is not None and _LT_DURATION.fullmatch(value):
+            return []
+    return [f"{name}: ALTER TABLE on existing table(s) [{', '.join(existing)}] "
+            f"must begin with `{_LT_REQUIRED}` as its first statement (any "
+            f"non-zero lock_timeout; migrations run at startup under the "
+            f"advisory lock while the old tasks serve traffic)"]
+
+
 def check_migrations(migrations_dir: Path) -> list[str]:
     """Return violation strings (empty = pass)."""
     violations: list[str] = []
@@ -336,8 +395,9 @@ def check_migrations(migrations_dir: Path) -> list[str]:
         name = path.name
         text = path.read_text(encoding="utf-8")
         stripped, literals = _strip_sql_noise(text)
+        prior_tables = set(created_tables)
         initial_revokes = initial_table_revokes(stripped)
-        trigger_replaces = initial_trigger_replaces(stripped, set(created_tables))
+        trigger_replaces = initial_trigger_replaces(stripped, prior_tables)
         widening_drops = check_widening_drops(
             stripped, literals, check_definitions, created_tables)
         exempt = {"REVOKE": initial_revokes, "DROP": widening_drops | trigger_replaces}
@@ -346,6 +406,10 @@ def check_migrations(migrations_dir: Path) -> list[str]:
                        for match in pattern.finditer(stripped))]
         if number in GRANDFATHERED:
             continue  # applied before the gate; ledger-pinned bytes
+        if number >= LOCK_TIMEOUT_FROM:
+            # No `continue`: the contract-phase check below still runs.
+            violations.extend(lock_timeout_violations(
+                name, stripped, literals, prior_tables))
         if not hits:
             continue
         markers = MARKER_RE.findall(text)
