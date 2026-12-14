@@ -1,19 +1,128 @@
-"""Reserve workspace credit at dispatch. Only SDK-reported cost is billable."""
+"""Reserve workspace credit at dispatch. Only SDK-reported cost is billable.
+
+Money path. Precedence in :func:`reserve_turn` (operator 2026-12-14):
+
+1. An Anthropic BYOK credential grant: no Leaf money (``None``).
+2. A Stripe ``studio_usage`` or ``studio_byok`` account: the existing paid
+   path, unchanged.
+3. ``plan == "none"`` with the Studio Lite free AI grant disabled: ``None``,
+   exactly as before the grant existed.
+4. ``plan == "none"`` with ``LEAF_STUDIO_FREE_GRANT_ENABLED=1``: an org with
+   an own key (:func:`_own_key_connected`; on plan none that is only a
+   connected OpenRouter BYOK key) keeps it (``None``); otherwise a
+   signed-in member of this org draws on its one $1 lifetime grant through a
+   :class:`GrantTurn`, whose hold is the only thing that ever sends Leaf's
+   platform OpenRouter key to the harness.
+
+The platform key is loaded from Secrets Manager per call (``load_secret``
+caches it at most 300 s), kept in memory only, never logged, returned or
+persisted. A key, config or ledger failure refuses the turn uncharged with a
+retryable 503; only a ledger ``insufficient_credit`` refusal answers 402
+``ai_free_credit_used``.
+"""
+import json
 import logging
 import math
+import os
+import re
+import threading
 import uuid
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from typing import Any, Dict, Optional, Tuple
 
 import deps
 import platform_link
+from envelopes import ErrorCode
 
 log = logging.getLogger(__name__)
 MICRO = Decimal("0.000001")
+CENT = Decimal("0.01")
+
+FREE_GRANT_ENABLED_ENV = "LEAF_STUDIO_FREE_GRANT_ENABLED"
+FREE_GRANT_DAILY_ENV = "LEAF_STUDIO_FREE_GRANT_DAILY_USD"
+FREE_GRANT_MODEL_ENV = "LEAF_STUDIO_FREE_GRANT_MODEL"
+FREE_GRANT_SECRET_ENV = "LEAF_STUDIO_FREE_GRANT_OPENROUTER_SECRET_ID"
+PROVIDER_MAX_ENV = "LEAF_STUDIO_PROVIDER_MAX_USD"
+DEFAULT_FREE_GRANT_MODEL = "deepseek/deepseek-v4.1-flash"
+# R4: budget_summary calls a grant exhausted below 0.05, so every reserve cap
+# must be at least that much or the two would disagree on exhaustion.
+MIN_GRANT_CAP_USD = Decimal("0.05")
+MAX_CONFIG_USD = Decimal("100000")
+GATEWAY_KEY_HEADER = "X-Leaf-Gateway-Key"
+GRANT_TURN_REF_PREFIX = "free_grant:"
+PROVIDER_UNAVAILABLE = "provider_temporarily_unavailable"
+ROUTE_PUT_TIMEOUT_S = 10.0
+_GATEWAY_MODEL_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._:-]{0,63}")
+_PLATFORM_KEY_RE = re.compile(r"sk-or-[\x21-\x7e]{14,506}")
+# No route cache: every grant turn PUTs its route. This empty dict is never read
+# or written here; it remains only because test_studio_byok_redaction.py still
+# clears it. Delete both together.
+_route_ok_until: Dict[Tuple[str, str], float] = {}
+
+FREE_CREDIT_USED_MESSAGE = (
+    "Your free AI credit is used up. Connect your own AI in Account to keep building.")
+FREE_GRANT_UNAVAILABLE_MESSAGE = "The free AI credit is unavailable right now. Try again."
 
 
 class PaymentRequired(Exception):
     pass
+
+
+class GrantRefused(Exception):
+    """A free-grant refusal that maps to one HTTP answer. Nothing was charged.
+
+    ``extra`` is merged top-level into the error body; the 402 carries
+    ``granted_usd`` and ``connect_ai_required: true``."""
+
+    def __init__(self, status_code: int, error_code: str, message: str, *,
+                 retryable: bool, extra: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.message = message
+        self.retryable = retryable
+        self.extra = dict(extra or {})
+
+
+def _unavailable() -> GrantRefused:
+    return GrantRefused(503, ErrorCode.INTERNAL, FREE_GRANT_UNAVAILABLE_MESSAGE, retryable=True)
+
+
+def free_credit_used(granted_usd: Any) -> GrantRefused:
+    """The 402 ``ai_free_credit_used`` refusal: never retryable, never a 429."""
+    return GrantRefused(402, ErrorCode.AI_FREE_CREDIT_USED, FREE_CREDIT_USED_MESSAGE,
+                        retryable=False,
+                        extra={"granted_usd": _usd_number(granted_usd),
+                               "connect_ai_required": True})
+
+
+def free_credit_used_response(refusal: GrantRefused):
+    """The refusal as a section-10 JSON response (extra fields top-level)."""
+    from fastapi.responses import JSONResponse  # noqa: PLC0415
+    from envelopes import error_obj, with_envelope_fields  # noqa: PLC0415
+
+    body = with_envelope_fields({
+        **refusal.extra,
+        "error": error_obj(refusal.error_code, refusal.message, retryable=refusal.retryable),
+    })
+    return JSONResponse(status_code=refusal.status_code, content=body)
+
+
+def _alarm(event: str, **fields: Any) -> None:
+    """One structured line. Callers pass ids and types only, never secrets."""
+    log.error(json.dumps({"event": event, **fields}, sort_keys=True, default=str))
+
+
+def _usd_number(value: Any) -> float:
+    """A USD amount as a JSON number with two places, rounded down; 0 on junk."""
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return 0.0
+    if not amount.is_finite() or amount <= 0:
+        return 0.0
+    return float(amount.quantize(CENT, rounding=ROUND_DOWN))
 
 
 def measured_cost(usage):
@@ -45,6 +154,308 @@ class PaidTurn:
                       self.hold_id, type(exc).__name__)
 
 
+# --------------------------------------------------------------------------- #
+# Free AI grant configuration (read per call; disabled unless explicitly on)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class FreeGrantConfig:
+    daily_usd: Decimal
+    provider_max_usd: Decimal
+    model: str
+    secret_id: str
+
+
+def _config_usd(name: str, *, minimum: Decimal) -> Decimal:
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        raise _unavailable() from None
+    if (not value.is_finite() or value < minimum or value > MAX_CONFIG_USD
+            or value.quantize(MICRO) != value):
+        raise _unavailable()
+    return value.quantize(MICRO)
+
+
+def free_grant_enabled() -> bool:
+    return (os.environ.get(FREE_GRANT_ENABLED_ENV) or "").strip() == "1"
+
+
+def free_grant_config() -> Optional[FreeGrantConfig]:
+    """``None`` when the grant is disabled (the default). Enabled but
+    misconfigured raises a retryable 503 :class:`GrantRefused`; R4: a provider
+    ceiling below 0.05 refuses to enable the grant."""
+    if not free_grant_enabled():
+        return None
+    model = (os.environ.get(FREE_GRANT_MODEL_ENV) or "").strip() or DEFAULT_FREE_GRANT_MODEL
+    if len(model) > 128 or not _GATEWAY_MODEL_RE.fullmatch(model):
+        raise _unavailable()
+    secret_id = (os.environ.get(FREE_GRANT_SECRET_ENV) or "").strip()
+    if not secret_id or len(secret_id) > 512 or any(c.isspace() for c in secret_id):
+        raise _unavailable()
+    return FreeGrantConfig(
+        daily_usd=_config_usd(FREE_GRANT_DAILY_ENV, minimum=MIN_GRANT_CAP_USD),
+        provider_max_usd=_config_usd(PROVIDER_MAX_ENV, minimum=MIN_GRANT_CAP_USD),
+        model=model, secret_id=secret_id)
+
+
+def platform_gateway_key(cfg: FreeGrantConfig) -> str:
+    """Leaf's OpenRouter key, in memory only. Fails closed (retryable 503)."""
+    try:
+        from leaf_platform import studio_stripe  # noqa: PLC0415
+        key = studio_stripe.load_secret(cfg.secret_id)
+    except Exception as exc:  # noqa: BLE001 - class name only, never the value
+        log.warning("free grant key unavailable: %s", type(exc).__name__)
+        raise _unavailable() from None
+    if not isinstance(key, str) or not _PLATFORM_KEY_RE.fullmatch(key):
+        raise _unavailable()
+    return key
+
+
+# --------------------------------------------------------------------------- #
+# Grant turn: one hold, settled exactly once, the only carrier of the key
+# --------------------------------------------------------------------------- #
+def grant_turn_ref(org: Any, turn_id: Any) -> str:
+    return f"{GRANT_TURN_REF_PREFIX}{org}:{turn_id}"
+
+
+def _finite_cost(value: Any) -> bool:
+    return (type(value) in (int, float) and math.isfinite(value) and value >= 0) or (
+        isinstance(value, Decimal) and value.is_finite() and value >= 0)
+
+
+SPEND_FIELDS = ("total_cost_usd", "author_cost_usd", "reported_cost_usd")
+
+
+def reports_no_spend(body: Any) -> bool:
+    """True unless ``body`` reports model spend: any present cost field that is
+    not a finite int/float equal to 0, or ``author_spend_unknown`` True. The
+    single rule for settling a grant hold at 0 (fails toward the full hold)."""
+    if not isinstance(body, dict):
+        return True
+    if body.get("author_spend_unknown") is True:
+        return False
+    for key in SPEND_FIELDS:
+        value = body.get(key)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value != 0:
+            return False
+    return True
+
+
+def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
+                  no_model: bool = False) -> Tuple[str, Any]:
+    """``(outcome, cost_usd)`` for one grant turn.
+
+    ``no_model``: the turn failed before any model call (pre-harness
+    rejection, TurnBusy, the harness's pre-model refusals, or a terminal
+    ``provider_temporarily_unavailable`` whose total is exactly 0 and that
+    reports no other spend, per :func:`reports_no_spend`). ``metered``:
+    a finite ``total_cost_usd`` >= 0, ``usage_incomplete`` not True and
+    ``cost_source`` "provider" or "estimated", and never a 0 total beside
+    another reported spend (a contradiction). Anything else is ``unknown``
+    with ``cost_usd=None`` (the ledger charges the full hold), never 0."""
+    if no_model:
+        return "no_model", 0
+    usage = usage if isinstance(usage, dict) else {}
+    cost = usage.get("total_cost_usd")
+    zero_total = _finite_cost(cost) and cost == 0
+    if zero_total and not reports_no_spend(usage):
+        return "unknown", None  # author or reported spend the total omits
+    if error_code == PROVIDER_UNAVAILABLE and zero_total:
+        return "no_model", 0
+    if (_finite_cost(cost) and usage.get("usage_incomplete") is not True
+            and usage.get("cost_source") in ("provider", "estimated")):
+        return "metered", cost
+    return "unknown", None
+
+
+class GrantTurn:
+    """A turn holding a free AI grant hold (sibling of :class:`PaidTurn`).
+
+    While active it is the ONLY source of Leaf's platform key header. The key
+    never appears in ``repr`` and the header is gone the moment ``finish``
+    starts. ``finish`` never raises: a ledger failure is logged and the open
+    hold is left to the stale-hold sweeper, which charges grant holds in full."""
+
+    __slots__ = ("org", "hold_id", "budget", "model", "_key", "_lock", "_active")
+
+    def __init__(self, org: uuid.UUID, hold_id: uuid.UUID, budget: Decimal,
+                 gateway_key: str, model: str) -> None:
+        self.org = org
+        self.hold_id = hold_id
+        self.budget = budget
+        self.model = model
+        self._key = gateway_key
+        self._lock = threading.Lock()
+        self._active = True
+
+    def __repr__(self) -> str:
+        return f"GrantTurn(org={self.org}, hold_id={self.hold_id}, budget={self.budget})"
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def gateway_headers(self) -> Dict[str, str]:
+        with self._lock:
+            return {GATEWAY_KEY_HEADER: self._key} if self._active else {}
+
+    def finish(self, usage: Any, error_code: Optional[str] = None, *,
+               no_model: bool = False) -> None:
+        with self._lock:
+            if not self._active:
+                return
+            self._active = False
+            self._key = ""
+        try:
+            outcome, cost = grant_outcome(usage, error_code, no_model=no_model)
+        except Exception:  # noqa: BLE001 - an unreadable usage is unknown
+            outcome, cost = "unknown", None
+        try:
+            db = platform_link.platform_db()
+            from leaf_platform import studio_free_grants  # noqa: PLC0415
+            with db.connection() as conn:
+                settlement = studio_free_grants.settle_grant_turn(
+                    conn, self.hold_id, outcome=outcome, cost_usd=cost)
+        except Exception as exc:  # noqa: BLE001 - the sweeper charges the hold
+            log.error("Studio free grant settlement needs review for hold %s (%s)",
+                      self.hold_id, type(exc).__name__)
+            return
+        if outcome == "unknown":
+            _alarm("free_grant_usage_unknown", hold_id=self.hold_id)
+        try:
+            if (outcome == "metered" and getattr(settlement, "replayed", False)
+                    and Decimal(str(cost)) > Decimal(str(settlement.charged_usd))):
+                # R1: the sweeper charged the hold first; the overshoot is lost.
+                _alarm("free_grant_settle_replayed", hold_id=self.hold_id)
+        except Exception:  # noqa: BLE001 - the alarm never fails the settle
+            pass
+
+
+def ensure_grant_route(harness_url: str, org: Any, turn: GrantTurn) -> None:
+    """PUT the server-owned OpenRouter gateway preset for this org, carrying
+    the platform key only while ``turn`` holds its grant. Never cached: a grant
+    turn always runs on the route it just pinned, never one the owner switched
+    since. A failure raises a retryable 503 refusal (the caller settles the
+    turn at 0, because no model was called)."""
+    import requests  # noqa: PLC0415
+    import urllib.parse  # noqa: PLC0415
+    import broker_client  # noqa: PLC0415
+
+    headers ={**broker_client.harness_headers(), **turn.gateway_headers()}
+    if GATEWAY_KEY_HEADER not in headers:
+        raise _unavailable()
+    url = f"{harness_url.rstrip('/')}/model-route/{urllib.parse.quote(str(org), safe='')}"
+    try:
+        response = requests.put(
+            url, json={"choice": "gateway", "preset": "openrouter", "model": turn.model},
+            headers=headers, timeout=ROUTE_PUT_TIMEOUT_S)
+        ok = response.status_code == 200 and response.json().get("choice") == "gateway"
+    except Exception:  # noqa: BLE001 - never echo a transport message
+        ok = False
+    if not ok:
+        raise _unavailable()
+
+
+# --------------------------------------------------------------------------- #
+# Precedence and reserve
+# --------------------------------------------------------------------------- #
+def _bound_member(subject: Any, org: uuid.UUID) -> bool:
+    """The verified subject is an Auth0 identity whose ACTIVE binding is this org."""
+    import trial_actor  # noqa: PLC0415
+
+    if not isinstance(subject, str) or not subject.strip() or trial_actor.is_guest_subject(subject):
+        return False
+    try:
+        bound_org, _ = deps.resolve_active_platform_tenant_authority(subject)
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status_code", None) == 403:
+            return False  # no active binding: not a member, no Leaf money
+        raise _unavailable() from None
+    return bound_org == str(org)
+
+
+def _openrouter_byok_connected(conn: Any, org: uuid.UUID) -> bool:
+    from leaf_platform import studio_openrouter_byok  # noqa: PLC0415
+
+    if not studio_openrouter_byok.byok_enabled():
+        return False
+    return studio_openrouter_byok.get_key_status(conn, org).get("configured") is True
+
+
+def _anthropic_byok_connected(conn: Any, org: uuid.UUID) -> bool:
+    from leaf_platform import studio_byok  # noqa: PLC0415
+
+    return studio_byok.get_key_status(conn, org).get("configured") is True
+
+
+def _own_key_connected(conn: Any, org: uuid.UUID, *,
+                       account: Optional[Dict[str, Any]] = None) -> bool:
+    """The ONE "own key" rule for turns, author calls and ``ai_budget``.
+
+    True when the org's OpenRouter BYOK key is connected, or its stored
+    Anthropic key would actually be mounted on a turn: plan ``studio_byok`` with
+    status ``active`` (the gate ``studio_byok.decrypt_for_turn`` applies). A
+    stored Anthropic key on any other plan is NOT an own key, so that org's AI
+    comes from the free grant. ``account`` is the caller's
+    ``studio_stripe.account_summary`` row when it already holds one. Raises on
+    an unreadable vault or account; callers decide fail-closed behaviour."""
+    if _openrouter_byok_connected(conn, org):
+        return True
+    if account is None:
+        from leaf_platform import studio_stripe  # noqa: PLC0415
+        account = studio_stripe.account_summary(conn, org)
+    if account.get("plan") != "studio_byok" or account.get("status") != "active":
+        return False
+    return _anthropic_byok_connected(conn, org)
+
+
+def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject: Any,
+                        session: Dict[str, Any], turn_id: Any, budget: Decimal,
+                        account: Optional[Dict[str, Any]] = None):
+    from leaf_platform import studio_credits, studio_free_grants  # noqa: PLC0415
+
+    if str(session.get("org_id") or org) != str(org) or not _bound_member(subject, org):
+        return None
+    try:
+        if _own_key_connected(conn, org, account=account):
+            return None  # its own key rides the existing header path
+    except Exception as exc:  # noqa: BLE001 - unknown precedence: refuse uncharged
+        log.warning("free grant precedence unreadable: %s", type(exc).__name__)
+        raise _unavailable() from None
+    cap = min(Decimal(budget), cfg.provider_max_usd).quantize(MICRO, rounding=ROUND_DOWN)
+    if cap < MIN_GRANT_CAP_USD:
+        raise GrantRefused(422, ErrorCode.BAD_PARAMS,
+                           "budget_usd must be at least 0.05 for a free AI credit turn",
+                           retryable=False)
+    key = platform_gateway_key(cfg)  # before the hold: a key failure is uncharged
+    turn_ref = grant_turn_ref(org, turn_id)
+    try:
+        granted = studio_free_grants.ensure_free_grant(conn, org, subject)
+        hold = studio_free_grants.reserve_grant_turn(
+            conn, org, turn_ref=turn_ref, cap_usd=cap, daily_cap_usd=cfg.daily_usd)
+    except Exception as exc:  # noqa: BLE001 - R2: contention is a 503, never a 402
+        log.warning("free grant reserve unavailable: %s", type(exc).__name__)
+        raise _unavailable() from None
+    if isinstance(hold, studio_credits.Refusal):
+        reason = getattr(hold, "reason", None)
+        if reason == "insufficient_credit":
+            raise free_credit_used(granted)
+        if reason == "turn_in_progress":
+            raise GrantRefused(409, ErrorCode.TURN_IN_PROGRESS,
+                               "Wait for the current workspace run to finish and try again.",
+                               retryable=True)
+        if reason == "turn_ref_used":
+            raise GrantRefused(409, ErrorCode.BAD_PARAMS,
+                               "This run was already settled. Send a new message.",
+                               retryable=False)
+        raise _unavailable()  # daily_cap and anything unexpected: retry later
+    return GrantTurn(org, hold.hold_id, hold.amount_usd, key, cfg.model)
+
+
 def reserve_turn(tenant, subject, session, turn_id, budget, grant):
     if (grant is not None or not deps.auth_live() or getattr(tenant, "verified_demo", False)
             or getattr(tenant, "verified_trial", False)):
@@ -58,7 +469,11 @@ def reserve_turn(tenant, subject, session, turn_id, budget, grant):
     with db.connection() as conn:
         account = studio_stripe.account_summary(conn, org)
         if account["plan"] == "none":
-            return None
+            cfg = free_grant_config()
+            if cfg is None:
+                return None
+            return _reserve_free_grant(conn, cfg, org, subject, session, turn_id, budget,
+                                       account=account)
         bound_org, _ = deps.resolve_active_platform_tenant_authority(subject)
         if bound_org != str(org) or str(session.get("org_id") or org) != str(org):
             raise PaymentRequired("Reopen this project in its billing workspace.")
@@ -80,3 +495,175 @@ def reserve_turn(tenant, subject, session, turn_id, budget, grant):
                 raise PaymentRequired("Wait for the current workspace run to finish and try again.")
             raise PaymentRequired("Check the remaining Studio usage budget in Account.")
         return PaidTurn(org, hold.hold_id, hold.amount_usd)
+
+
+# --------------------------------------------------------------------------- #
+# Author calls: Leaf money only through the authority turn's grant hold
+# --------------------------------------------------------------------------- #
+def _row_value(row: Any, key: str, index: int = 0) -> Any:
+    if row is None:
+        return None
+    return row[key] if isinstance(row, dict) else row[index]
+
+
+def _open_grant_hold(conn: Any, org: uuid.UUID, turn_id: str) -> Optional[Decimal]:
+    """The open grant hold amount of the org's authority turn, else None.
+    Read from the ledger so any app worker answers the same."""
+    from leaf_platform import studio_free_grants  # noqa: PLC0415
+
+    grant = studio_free_grants.principal(org)
+    with conn.transaction():
+        row = conn.execute(
+            "SELECT amount_usd FROM studio_credit_holds WHERE principal_kind = %s "
+            "AND principal_id = %s AND turn_ref = %s AND settled_at IS NULL",
+            (grant.kind, grant.id, grant_turn_ref(org, turn_id))).fetchone()
+    amount = _row_value(row, "amount_usd")
+    return None if amount is None else Decimal(str(amount))
+
+
+def _any_open_grant_hold(conn: Any, org: uuid.UUID) -> bool:
+    from leaf_platform import studio_free_grants  # noqa: PLC0415
+
+    grant = studio_free_grants.principal(org)
+    with conn.transaction():
+        row = conn.execute(
+            "SELECT 1 AS open FROM studio_credit_holds WHERE principal_kind = %s "
+            "AND principal_id = %s AND settled_at IS NULL LIMIT 1",
+            (grant.kind, grant.id)).fetchone()
+    return row is not None
+
+
+def _free_grant_org(conn: Any, org: uuid.UUID) -> bool:
+    """True when the org's AI would come from the free grant: plan none and
+    no own key under :func:`_own_key_connected`."""
+    from leaf_platform import studio_stripe  # noqa: PLC0415
+
+    account = studio_stripe.account_summary(conn, org)
+    if account["plan"] != "none":
+        return False
+    return not _own_key_connected(conn, org, account=account)
+
+
+@dataclass(frozen=True)
+class AuthorGrant:
+    """An author call inside a turn that holds an open grant hold."""
+
+    org: uuid.UUID
+    hold_usd: Decimal
+
+
+def author_grant(tenant: Any, session_id: Optional[str],
+                 turn_id: Optional[str]) -> Optional[AuthorGrant]:
+    """Gate one ``/api/author`` or ``/api/author/stage`` call.
+
+    ``None``: not a free-grant org, or no authority turn hold (the call runs
+    exactly as before and never receives the platform key). An
+    :class:`AuthorGrant` when the authority turn holds an open grant hold (the
+    author spend is part of that turn). Raises 402 ``ai_free_credit_used``
+    when a free-grant org with no open hold has used its grant, and a
+    retryable 503 when the ledger cannot be read."""
+    cfg_enabled = free_grant_enabled()
+    if (not cfg_enabled or not deps.auth_live() or getattr(tenant, "verified_demo", False)
+            or getattr(tenant, "verified_trial", False)):
+        return None
+    try:
+        org = uuid.UUID(str(tenant).strip())
+    except ValueError:
+        return None
+    try:
+        db = platform_link.platform_db()
+        with db.connection() as conn:
+            if not _free_grant_org(conn, org):
+                return None
+            if session_id and turn_id:
+                held = _open_grant_hold(conn, org, turn_id)
+                if held is not None:
+                    return AuthorGrant(org, held)
+            from leaf_platform import studio_free_grants  # noqa: PLC0415
+            summary = studio_free_grants.budget_summary(conn, org)
+            if summary["exhausted"] and not _any_open_grant_hold(conn, org):
+                raise free_credit_used(summary["granted_usd"])
+    except GrantRefused:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("free grant author gate unreadable: %s", type(exc).__name__)
+        raise _unavailable() from None
+    return None
+
+
+def author_gateway_headers(tenant_id: Any, session_id: Optional[str],
+                           turn_id: Optional[str]) -> Dict[str, str]:
+    """Gateway header for an author stage harness call: the platform key ONLY
+    while the authority turn holds an open grant hold, else the org's own
+    OpenRouter BYOK header exactly as before."""
+    import broker_client  # noqa: PLC0415
+
+    if free_grant_enabled() and session_id and turn_id:
+        try:
+            held = author_grant(tenant_id, session_id, turn_id)
+        except GrantRefused:
+            held = None
+        if held is not None:
+            cfg = free_grant_config()
+            if cfg is not None:
+                return {GATEWAY_KEY_HEADER: platform_gateway_key(cfg)}
+    return broker_client.openrouter_gateway_headers(tenant_id)
+
+
+# --------------------------------------------------------------------------- #
+# GET /api/session/identity ai_budget
+# --------------------------------------------------------------------------- #
+def _budget(source: str, granted: Any = 0, remaining: Any = 0, exhausted: bool = False,
+            **extra: Any) -> Dict[str, Any]:
+    return {"source": source, "granted_usd": _usd_number(granted),
+            "remaining_usd": _usd_number(remaining), "exhausted": bool(exhausted), **extra}
+
+
+def ai_budget(tenant: Any) -> Dict[str, Any]:
+    """``{source, granted_usd, remaining_usd, exhausted}`` for the caller.
+
+    ``own_key`` (:func:`_own_key_connected`: an OpenRouter key, or an Anthropic
+    key on an active ``studio_byok`` plan; the grant is ignored), ``paid`` (Stripe usage plan), ``free_grant`` (the grant account
+    exists or was just created for this verified subject), else ``none``
+    (grant disabled, or not a signed-in member of this org). Never raises; an
+    unreadable ledger answers ``none`` with ``unavailable: true``. Exhaustion
+    is never reported while a grant hold is open."""
+    none = _budget("none")
+    if not free_grant_enabled() or not deps.auth_live() or not isinstance(tenant, deps.TenantContext):
+        return none
+    if (getattr(tenant, "verified_demo", False) or getattr(tenant, "backedge", False)
+            or getattr(tenant, "verified_trial", False)):
+        return none
+    subject, org_id = tenant.subject, tenant.org_id
+    try:
+        org = uuid.UUID(str(org_id))
+    except (ValueError, TypeError):
+        return none
+    try:
+        cfg = free_grant_config()
+    except GrantRefused:
+        return none  # misconfigured reads as disabled; turns answer 503
+    if cfg is None:
+        return none
+    try:
+        if not _bound_member(subject, org):
+            return none
+        db = platform_link.platform_db()
+        from leaf_platform import studio_free_grants, studio_stripe  # noqa: PLC0415
+        with db.connection() as conn:
+            account = studio_stripe.account_summary(conn, org)
+            if _own_key_connected(conn, org, account=account):
+                return _budget("own_key")
+            plan = account["plan"]
+            if plan == "studio_usage":
+                return _budget("paid")
+            if plan != "none":
+                return none
+            studio_free_grants.ensure_free_grant(conn, org, subject)
+            summary = studio_free_grants.budget_summary(conn, org)
+            exhausted = bool(summary["exhausted"]) and not _any_open_grant_hold(conn, org)
+            return _budget("free_grant", summary["granted_usd"], summary["remaining_usd"],
+                           exhausted)
+    except Exception as exc:  # noqa: BLE001 - identity must never fail on the budget
+        log.warning("free grant budget unreadable: %s", type(exc).__name__)
+        return _budget("none", unavailable=True)

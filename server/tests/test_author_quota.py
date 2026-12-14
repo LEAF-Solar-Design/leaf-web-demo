@@ -1915,3 +1915,112 @@ def test_check_cap_over_cap_decision_propagates_quota_kind_spend():
     assert decision["ok"] is False
     assert decision["quota_kind"] == "spend"
     assert decision["error"]["quota_kind"] == "spend"
+
+
+# --------------------------------------------------------------------------- #
+# Studio Lite free AI grant (money): the 402 contract on the turn route, and
+# author calls spending Leaf money only inside the authority turn's grant hold
+# --------------------------------------------------------------------------- #
+from contextlib import nullcontext  # noqa: E402
+
+import studio_paid_turns  # noqa: E402
+
+FREE_GRANT_KEY = "sk-or-v1-" + "f" * 48
+
+
+@pytest.mark.parametrize("status,code,retryable,extra", [
+    (402, "ai_free_credit_used", False, {"granted_usd": 1.0, "connect_ai_required": True}),
+    (503, "INTERNAL", True, {}),
+    (409, "turn_in_progress", True, {}),
+])
+def test_free_grant_turn_refusals_reach_the_client_as_contracted(status, code, retryable, extra):
+    exc = turn_runner.TurnRejected(status, code, "refused", extra=extra, pre_harness=True,
+                                   retryable=retryable)
+    response = sessions_router._turn_rejected_response(exc)
+    assert response.status_code == status
+    body = json.loads(response.body)
+    assert body["error"]["error_code"] == code
+    assert body["error"]["retryable"] is retryable
+    for key, value in extra.items():
+        assert body[key] == value
+    assert status != 429
+
+
+@pytest.fixture
+def free_grant_gate(monkeypatch):
+    from routers import author as author_router
+
+    state = {"free_org": True, "held": None, "exhausted": False, "open": False,
+             "fail": False}
+    for name, value in {"LEAF_AUTH_LIVE": "1", "LEAF_STUDIO_FREE_GRANT_ENABLED": "1",
+                        "LEAF_STUDIO_FREE_GRANT_DAILY_USD": "25",
+                        "LEAF_STUDIO_PROVIDER_MAX_USD": "0.5",
+                        "LEAF_STUDIO_FREE_GRANT_OPENROUTER_SECRET_ID": "leaf-staging/k"}.items():
+        monkeypatch.setenv(name, value)
+
+    def connection():
+        if state["fail"]:
+            raise RuntimeError("database unreachable")
+        return nullcontext(object())
+
+    monkeypatch.setattr(studio_paid_turns.platform_link, "platform_db",
+                        lambda: SimpleNamespace(connection=connection))
+    monkeypatch.setattr(studio_paid_turns, "_free_grant_org", lambda _c, _o: state["free_org"])
+    monkeypatch.setattr(studio_paid_turns, "_open_grant_hold", lambda _c, _o, _t: state["held"])
+    monkeypatch.setattr(studio_paid_turns, "_any_open_grant_hold", lambda _c, _o: state["open"])
+    monkeypatch.setitem(sys.modules, "leaf_platform", SimpleNamespace(
+        studio_free_grants=SimpleNamespace(budget_summary=lambda _c, _o: {
+            "exhausted": state["exhausted"], "granted_usd": Decimal("1.000000")}),
+        studio_stripe=SimpleNamespace(load_secret=lambda _id: FREE_GRANT_KEY)))
+    import broker_client
+
+    monkeypatch.setattr(broker_client, "openrouter_gateway_headers",
+                        lambda _org: {"X-Leaf-Gateway-Key": "own"})
+    tenant = deps.TenantContext(str(uuid4()), subject="auth0|member", authority_resolved=True)
+    return state, tenant, author_router._free_grant_author_gate
+
+
+def test_free_grant_author_budget_never_exceeds_the_turn_hold(free_grant_gate):
+    state, tenant, gate = free_grant_gate
+    state["held"] = Decimal("0.4")
+    assert gate(tenant, "s1", "t1", None) == Decimal("0.4")  # synchronous, capped
+    assert gate(tenant, "s1", "t1", Decimal("1")) == Decimal("0.4")
+    assert gate(tenant, "s1", "t1", Decimal("0.1")) == Decimal("0.1")
+    headers = studio_paid_turns.author_gateway_headers(str(tenant), "s1", "t1")
+    assert headers == {"X-Leaf-Gateway-Key": FREE_GRANT_KEY}
+    # No hold for this turn: no platform key, the org's own header path.
+    state["held"] = None
+    assert gate(tenant, "s1", "t1", None) is None
+    assert studio_paid_turns.author_gateway_headers(str(tenant), "s1", "t1") == {
+        "X-Leaf-Gateway-Key": "own"}
+
+
+def test_free_grant_author_answers_402_only_when_used_up_with_no_open_hold(free_grant_gate):
+    state, tenant, gate = free_grant_gate
+    state["exhausted"] = True
+    refused = gate(tenant, None, None, None)
+    assert refused.status_code == 402
+    body = json.loads(refused.body)
+    assert body["error"]["error_code"] == "ai_free_credit_used"
+    assert body["error"]["retryable"] is False
+    assert body["granted_usd"] == 1.0 and body["connect_ai_required"] is True
+    state["open"] = True  # a hold is open: never send the user to connect their AI yet
+    assert gate(tenant, None, None, None) is None
+    state["open"] = False
+    state["free_org"] = False  # paid or own key: no grant gate at all
+    assert gate(tenant, None, None, Decimal("0.3")) == Decimal("0.3")
+    state["free_org"] = True
+    state["fail"] = True
+    unavailable = gate(tenant, None, None, None)
+    assert unavailable.status_code == 503
+    assert json.loads(unavailable.body)["error"]["retryable"] is True
+
+
+def test_free_grant_author_gate_is_inert_when_disabled(free_grant_gate, monkeypatch):
+    state, tenant, gate = free_grant_gate
+    state["exhausted"] = True
+    state["fail"] = True
+    monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ENABLED")
+    assert gate(tenant, "s1", "t1", None) is None
+    assert studio_paid_turns.author_gateway_headers(str(tenant), "s1", "t1") == {
+        "X-Leaf-Gateway-Key": "own"}

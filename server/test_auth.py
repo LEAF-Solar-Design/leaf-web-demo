@@ -1462,3 +1462,122 @@ def test_identity_terms_binding_comes_from_the_verified_subject_not_a_header(mon
     assert terms["needs_acceptance"] is True
     assert terms["accepted_terms_version"] is None and "unavailable" not in terms
     assert lookups == [("auth0", "auth0|alice"), ("auth0", "auth0|bob")]
+
+
+def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
+    """Studio Lite $1 free AI grant (money + tenancy): /api/session/identity
+    reports ai_budget {source, granted_usd, remaining_usd, exhausted}. Own
+    keys and the paid plan win over the grant; the grant is created only for
+    the VERIFIED subject's bound org; never exhausted while a hold is open;
+    any failure answers source none without failing the identity."""
+    import contextlib
+    import sys
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import studio_paid_turns
+    from routers import session
+
+    org = PLATFORM_TENANT_ID
+    state = {"tenant": deps.TenantContext(org, org_id=org, subject="auth0|tester",
+                                          authority_resolved=True),
+             "bound": org, "anthropic": False, "openrouter": False, "plan": "none",
+             "status": "active",
+             "summary": {"granted_usd": Decimal("1.000000"),
+                         "remaining_usd": Decimal("0.437900"), "exhausted": False},
+             "open": False, "fail": False}
+    ensured = []
+
+    def summary(_conn, _org):
+        if state["fail"]:
+            raise RuntimeError("ledger down")
+        return dict(state["summary"])
+
+    monkeypatch.setitem(sys.modules, "leaf_platform", SimpleNamespace(
+        studio_free_grants=SimpleNamespace(
+            ensure_free_grant=lambda _c, o, subject: ensured.append((str(o), subject)),
+            budget_summary=summary),
+        studio_stripe=SimpleNamespace(account_summary=lambda _c, _o: {
+            "plan": state["plan"], "status": state["status"]}),
+        studio_byok=SimpleNamespace(
+            get_key_status=lambda _c, _o: {"configured": state["anthropic"]}),
+        studio_openrouter_byok=SimpleNamespace(
+            byok_enabled=lambda: True,
+            get_key_status=lambda _c, _o: {"configured": state["openrouter"]})))
+    monkeypatch.setattr(studio_paid_turns.platform_link, "platform_db",
+                        lambda: SimpleNamespace(connection=lambda: contextlib.nullcontext(object())))
+    monkeypatch.setattr(studio_paid_turns, "_any_open_grant_hold", lambda _c, _o: state["open"])
+    monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority",
+                        lambda subject: (state["bound"], "hosted_free"))
+    monkeypatch.setattr(deps, "workspace_view", lambda _: None)
+    monkeypatch.setattr(session, "_terms_status", lambda _t: None)
+    for name, value in {"LEAF_STUDIO_FREE_GRANT_ENABLED": "1",
+                        "LEAF_STUDIO_FREE_GRANT_DAILY_USD": "25",
+                        "LEAF_STUDIO_PROVIDER_MAX_USD": "0.5",
+                        "LEAF_STUDIO_FREE_GRANT_OPENROUTER_SECRET_ID": "leaf-staging/k"}.items():
+        monkeypatch.setenv(name, value)
+    app = FastAPI()
+    app.include_router(session.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: state["tenant"]
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def budget():
+        response = client.get("/api/session/identity")
+        assert response.status_code == 200
+        return response.json()["ai_budget"]
+
+    none = {"source": "none", "granted_usd": 0.0, "remaining_usd": 0.0, "exhausted": False}
+    assert budget() == {"source": "free_grant", "granted_usd": 1.0, "remaining_usd": 0.43,
+                        "exhausted": False}
+    assert ensured == [(org, "auth0|tester")]  # the verified subject, never request input
+    state["summary"] = {"granted_usd": Decimal("1"), "remaining_usd": Decimal("0.01"),
+                        "exhausted": True}
+    state["open"] = True  # a hold is open: never "connect your AI" yet
+    assert budget()["exhausted"] is False
+    state["open"] = False
+    assert budget() == {"source": "free_grant", "granted_usd": 1.0, "remaining_usd": 0.01,
+                        "exhausted": True}
+    # One own-key rule: a stored Anthropic key counts only when it would be
+    # mounted (plan studio_byok, status active). On plan none it is not an own
+    # key, so the org reports the free grant its turns actually spend.
+    state["anthropic"] = True
+    assert budget()["source"] == "free_grant"
+    state["plan"] = "studio_byok"
+    assert budget() == dict(none, source="own_key")
+    state["status"] = "past_due"  # not mounted: not an own key, and not plan none
+    assert budget() == none
+    state["plan"], state["status"] = "none", "active"
+    state["anthropic"], state["openrouter"] = False, True
+    assert budget() == dict(none, source="own_key")
+    state["openrouter"] = False
+    state["plan"] = "studio_usage"
+    assert budget() == dict(none, source="paid")
+    state["plan"] = "none"
+    ensured.clear()
+    # Not a member of this org (binding moved), a guest, a demo: none, no grant.
+    state["bound"] = "00000000-0000-0000-0000-000000000001"
+    assert budget() == none
+    state["bound"] = org
+    for tenant in (deps.TenantContext(org, org_id=org, subject="guest-0123456789abcdef",
+                                      authority_resolved=True),
+                   deps.TenantContext(org, org_id=org, subject="auth0|tester",
+                                      authority_resolved=True, verified_demo=True),
+                   deps.TenantContext("org", subject="auth0|tester", authority_resolved=True)):
+        state["tenant"] = tenant
+        assert budget() == none
+    assert ensured == []
+    state["tenant"] = deps.TenantContext(org, org_id=org, subject="auth0|tester",
+                                         authority_resolved=True)
+    state["fail"] = True
+    assert budget() == dict(none, unavailable=True)
+    state["fail"] = False
+    ensured.clear()
+    # Disabled (the default) or misconfigured: none, exactly as before the grant.
+    monkeypatch.setenv("LEAF_STUDIO_PROVIDER_MAX_USD", "0.04")
+    assert budget() == none
+    monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_ENABLED")
+    assert budget() == none
+    assert ensured == []

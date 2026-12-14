@@ -172,6 +172,26 @@ def _server_credential_grant(tenant_id: str, authority_session_id: str | None,
     return dict(grant) if isinstance(grant, dict) else None
 
 
+def _free_grant_author_gate(tenant: Any, authority_session_id: str | None,
+                            authority_turn_id: str | None,
+                            effective_budget: Decimal | None) -> Decimal | None | JSONResponse:
+    """Studio Lite free AI grant (money path): an author call spends Leaf
+    money only inside its authority turn's open grant hold, and then runs
+    synchronously under a budget no wider than that hold. A free-grant org
+    whose grant is used up gets 402 ``ai_free_credit_used``. Returns the
+    (possibly narrowed) budget, or the refusal response."""
+    import studio_paid_turns  # noqa: PLC0415 - lazy money-path import
+
+    try:
+        held = studio_paid_turns.author_grant(
+            tenant, authority_session_id, authority_turn_id)
+    except studio_paid_turns.GrantRefused as refusal:
+        return studio_paid_turns.free_credit_used_response(refusal)
+    if held is None:
+        return effective_budget
+    return held.hold_usd if effective_budget is None else min(effective_budget, held.hold_usd)
+
+
 def _finite_cost(value: Any) -> float | None:
     """A reported USD spend: a finite JSON number >= 0 (never bool), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1088,6 +1108,11 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         return _customization_error(
             CustomizationServiceError("idempotency_key_required", 422), route="author",
         )
+    gated = _free_grant_author_gate(tenant, authority_session_id, authority_turn_id,
+                                    effective_budget)
+    if isinstance(gated, JSONResponse):
+        return gated
+    effective_budget = gated
     try:
         service = CustomizationService.configured()
         if effective_budget is None:
@@ -1187,6 +1212,11 @@ def stage(
         # Never wider than the authority turn's durable budget (P4-S2c).
         effective_budget = _effective_author_budget(
             req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
+        gated = _free_grant_author_gate(tenant, authority_session_id, authority_turn_id,
+                                        effective_budget)
+        if isinstance(gated, JSONResponse):
+            return gated
+        effective_budget = gated
         service = CustomizationService.configured()
         if effective_budget is None:
             enqueue = getattr(service, "enqueue_stage", service.stage)

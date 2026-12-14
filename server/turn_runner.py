@@ -668,7 +668,8 @@ class TurnRejected(Exception):
     def __init__(self, status_code: int, error_code: str, message: str,
                  extra: Optional[Dict[str, Any]] = None,
                  pre_harness: bool = False,
-                 approval_unredeemed: bool = False) -> None:
+                 approval_unredeemed: bool = False,
+                 retryable: Optional[bool] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
@@ -676,6 +677,9 @@ class TurnRejected(Exception):
         self.extra = extra or {}
         self.pre_harness = pre_harness
         self._approval_unredeemed = approval_unredeemed
+        # Additive: an explicit retry answer (free AI grant refusals). None
+        # keeps the router's per-code default.
+        self.retryable = retryable
 
     @property
     def approval_unredeemed(self) -> bool:
@@ -881,6 +885,30 @@ def _safe_json(resp: "requests.Response") -> Optional[Dict[str, Any]]:
         return body if isinstance(body, dict) else None
     except ValueError:
         return None
+
+
+PROVIDER_UNAVAILABLE = studio_paid_turns.PROVIDER_UNAVAILABLE
+
+
+def _reports_no_spend(body: Any) -> bool:
+    """True unless a harness refusal body reports model spend. The one rule
+    lives in :func:`studio_paid_turns.reports_no_spend` (fails toward the full
+    hold)."""
+    return studio_paid_turns.reports_no_spend(body)
+
+
+def _terminal_error_code(data: Any) -> Optional[str]:
+    """The error code of a terminal event, from either wire shape, else None."""
+    if not isinstance(data, dict):
+        return None
+    error = data.get("error")
+    candidates = [data.get("errorCode"), data.get("error_code")]
+    if isinstance(error, dict):
+        candidates = [error.get("error_code"), error.get("errorCode"), error.get("code")] + candidates
+    for code in candidates:
+        if isinstance(code, str) and code:
+            return code
+    return None
 
 
 def _safe_retry_after_s(raw: Any) -> Optional[float]:
@@ -1166,8 +1194,13 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
 
     paid = None
 
-    def _release_cas() -> None:
-        if paid is not None:
+    def _release_cas(no_model: bool = False) -> None:
+        # `no_model`: the harness provably never called a model (a pre-harness
+        # or approval-unredeemed refusal), so a free-grant hold settles at 0;
+        # every other synchronous failure settles a grant hold in full.
+        if isinstance(paid, studio_paid_turns.GrantTurn):
+            paid.finish({}, no_model=no_model)
+        elif paid is not None:
             paid.finish({})
         # Synchronous rejections release the CAS HERE, not through the relay's
         # _finalize_terminal — so without this kick, a DIRECT turn that wins
@@ -1319,7 +1352,20 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             project_principal, subject, sess, turn_id,
             clamp_turn_budget(budget_usd) or turn_budget_max_usd(), credential_grant,
         )
-        if paid is not None:
+        if isinstance(paid, studio_paid_turns.GrantTurn):
+            # R1: the hold is the harness ceiling, so spend stops at the hold.
+            payload["budget_usd"] = float(paid.budget)
+            grant_terminal = on_terminal
+            grant_turn = paid
+
+            def finish_grant(completed_id, usage, reason, error_code=None):
+                grant_turn.finish(usage, error_code)
+                if grant_terminal is not None:
+                    grant_terminal(completed_id, usage, reason)
+
+            finish_grant.accepts_error_code = True  # type: ignore[attr-defined]
+            on_terminal = finish_grant
+        elif paid is not None:
             payload["budget_usd"] = float(paid.budget)
             previous_terminal = on_terminal
 
@@ -1330,24 +1376,38 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
 
             on_terminal = finish_paid
         body = _encode_turn_body(payload)
+    except studio_paid_turns.GrantRefused as exc:
+        _release_cas(no_model=True)
+        raise _rejected(exc.status_code, exc.error_code, exc.message, extra=exc.extra,
+                        pre_harness=True, retryable=exc.retryable) from None
     except studio_paid_turns.PaymentRequired as exc:
         _release_cas()
         raise _rejected(402, ErrorCode.LLM_QUOTA_EXHAUSTED, str(exc),
                         pre_harness=True) from None
     except Exception:
-        _release_cas()
+        _release_cas(no_model=True)
         raise _rejected(503, ErrorCode.INTERNAL, "Studio could not verify the run budget. Try again.",
                         pre_harness=True) from None
+    grant_hold = paid if isinstance(paid, studio_paid_turns.GrantTurn) else None
     harness_headers["content-type"] = "application/json"
     if len(body) > MAX_FORWARD_BYTES:
         # Nothing left to trim: the user's own message does not fit. Answer here
         # rather than posting a body the harness will refuse — same status and
         # code the harness would have produced, minus a pointless round trip,
         # and provably before anything could redeem a confirmation.
-        _release_cas()
+        _release_cas(no_model=True)
         raise _rejected(413, ErrorCode.BAD_PARAMS,
                         "the turn payload exceeded the harness body ceiling",
                         pre_harness=True)
+    if grant_hold is not None:
+        # Pin the server-owned free-grant model for this org before the turn.
+        # The platform key rides this PUT only because the hold is active.
+        try:
+            studio_paid_turns.ensure_grant_route(harness_url, tenant_id, grant_hold)
+        except studio_paid_turns.GrantRefused as exc:
+            _release_cas(no_model=True)
+            raise _rejected(exc.status_code, exc.error_code, exc.message, extra=exc.extra,
+                            pre_harness=True, retryable=exc.retryable) from None
     try:
         if integration_capture is not None:
             integration_capture(session_id, turn_id, max_s)
@@ -1358,7 +1418,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # Ephemeral, for author sub-calls during THIS turn only; every exit below
     # drops it (_release_cas, or the relay's _finalize_terminal).
     _register_turn_grant(tenant_id, session_id, turn_id, credential_grant)
-    harness_headers.update(broker_client.openrouter_gateway_headers(sess.get("org_id") or tenant_id))
+    if grant_hold is not None:
+        # Leaf's platform key, ONLY while this turn holds its free-grant hold
+        # (a grant turn has no BYOK key: reserve_turn checked precedence).
+        harness_headers.update(grant_hold.gateway_headers())
+    else:
+        harness_headers.update(broker_client.openrouter_gateway_headers(sess.get("org_id") or tenant_id))
     try:
         resp = requests.post(f"{harness_url}/turn", data=body,
                              headers=harness_headers,
@@ -1371,7 +1436,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # ConnectTimeout subclasses BOTH ConnectionError and Timeout, and
         # Python takes the FIRST matching handler — so this clause must stay
         # ABOVE both clauses below. Order is load-bearing.
-        _release_cas()
+        _release_cas(no_model=True)
         raise _rejected(502, ErrorCode.BROKER_UNREACHABLE,
                         f"harness at {harness_url} unreachable: {exc}",
                         pre_harness=True) from exc
@@ -1398,10 +1463,12 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     except BaseException:
         # Never strand the ephemeral grant on an unexpected failure.
         _drop_turn_grant(tenant_id, session_id, turn_id)
+        if grant_hold is not None:
+            grant_hold.finish({})  # outcome unknown: the full hold, key gone
         raise
 
     if resp.status_code == 401:
-        _release_cas()
+        _release_cas(no_model=True)
         body = _safe_json(resp) or {}
         msg = (body.get("message") or (body.get("error") or {}).get("message")
               or f"tenant {tenant_id!r} has no linked Claude grant")
@@ -1410,8 +1477,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                         approval_unredeemed=True)
 
     if resp.status_code == 429:
-        _release_cas()
         body = _safe_json(resp) or {}
+        _release_cas(no_model=_reports_no_spend(body))
         code = body.get("errorCode") or body.get("error_code")
         if code not in (ErrorCode.LLM_QUOTA_EXHAUSTED, ErrorCode.LLM_RATE_LIMITED):
             code = ErrorCode.LLM_RATE_LIMITED
@@ -1435,8 +1502,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # gives on this route. Folding it into the >= 400 branch below reported
         # "broker unreachable" for a broker that answered perfectly well, and
         # sent the caller looking for an outage instead of a smaller payload.
-        _release_cas()
         rejected = _safe_json(resp) or {}
+        _release_cas(no_model=_reports_no_spend(rejected))
         msg = (rejected.get("message") or (rejected.get("error") or {}).get("message")
                or "the turn payload exceeded the harness body ceiling")
         resp.close()
@@ -1454,8 +1521,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # all. The app bounds the one header it sends, so neither should be
         # reachable — but "should not be reachable" is not a reason to leave a
         # confirm turn burnable if it is.
-        _release_cas()
         body = _safe_json(resp) or {}
+        _release_cas(no_model=_reports_no_spend(body))
         msg = body.get("message") or (body.get("error") or {}).get("message") \
             or f"harness rejected the request (HTTP {resp.status_code})"
         resp.close()
@@ -1467,8 +1534,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # The harness decided nothing, so the approval is given back. 410 is the
         # expired case; 409 keeps the (409, BAD_PARAMS) shape converse.js reads as
         # 'approval_stale', instead of folding into "broker unreachable".
-        _release_cas()
         body = _safe_json(resp) or {}
+        _release_cas(no_model=_reports_no_spend(body))
         msg = body.get("message") or (body.get("error") or {}).get("message")             or f"harness refused the confirmation (HTTP {resp.status_code})"
         status = resp.status_code
         resp.close()
@@ -1486,8 +1553,20 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         # raised after ConverseLoop has already resolved a confirmation and
         # started acting on it, so un-spending the approval here is exactly the
         # double execution consume-once exists to prevent.
-        _release_cas()
         body = _safe_json(resp) or {}
+        if (resp.status_code == 503 and (grant_hold is not None or dispatch_source == "trial")
+                and (body.get("errorCode") or body.get("error_code")) == PROVIDER_UNAVAILABLE
+                and _reports_no_spend(body)):
+            # The 503 fold, for a turn holding a free-grant or guest-trial hold
+            # only: the provider refused before any model call, so the hold
+            # settles at 0 and the caller may retry. Every other caller keeps
+            # the generic 502 below.
+            _release_cas(no_model=True)
+            resp.close()
+            raise _rejected(503, ErrorCode.INTERNAL,
+                            "The AI model is temporarily unavailable. Try again.",
+                            approval_unredeemed=(dispatch_source == "trial"), retryable=True)
+        _release_cas()
         msg = body.get("message") or f"harness returned HTTP {resp.status_code}"
         resp.close()
         raise _rejected(502, ErrorCode.BROKER_UNREACHABLE, msg)
@@ -2632,7 +2711,12 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
             # Before end_turn, so a caller's settlement lands before the session
             # accepts its next turn. Never raises into the CAS release below.
             try:
-                on_terminal(turn_id, dict(usage), stop_reason)
+                if getattr(on_terminal, "accepts_error_code", False) is True:
+                    # A free-grant settler also needs the terminal error code.
+                    on_terminal(turn_id, dict(usage), stop_reason,
+                                _terminal_error_code(terminal_data))
+                else:
+                    on_terminal(turn_id, dict(usage), stop_reason)
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"[leaf-agent] terminal callback failed: {type(exc).__name__}",

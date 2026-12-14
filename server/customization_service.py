@@ -3465,12 +3465,17 @@ class CustomizationService:
                             wire_description = f"{wire_description}\n\n{facts}"
                 except Exception:  # noqa: BLE001 - drawing facts are additive context, never block staging
                     pass
-            import broker_client
+            import studio_paid_turns
+            # The org's own OpenRouter key, or Leaf's platform key ONLY while
+            # the authority turn holds an open free AI grant hold.
+            gateway_headers = studio_paid_turns.author_gateway_headers(
+                tenant_id, change.authority_session_id,
+                build_authority or change.authority_turn_id)
             response = requests.post(
                 f"{url}/author/stage", timeout=_harness_stage_timeout_s(),
                 headers={
                     "X-Harness-Secret": secret,
-                    **broker_client.openrouter_gateway_headers(tenant_id),
+                    **gateway_headers,
                     **({"X-Author-Services": "none"} if without_services else {
                         "X-Authority-Session-Id": change.authority_session_id,
                         "X-Authority-Turn-Id": build_authority or change.authority_turn_id,
