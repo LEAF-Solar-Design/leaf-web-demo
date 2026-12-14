@@ -1393,6 +1393,31 @@ def test_trial_gateway_sends_no_key_and_settles_metered_cost(monkeypatch, usage,
     assert ledger.settles == [("hold-1", charged)]
 
 
+@pytest.mark.parametrize("usage,charged", [
+    ({"total_cost_usd": 0.02, "usage_incomplete": True}, None),    # partial meter: full hold
+    ({"total_cost_usd": 0.02, "cost_source": "unknown"}, None),
+    ({"total_cost_usd": 0.02, "cost_source": "provider", "usage_incomplete": False}, Decimal("0.02")),
+])
+def test_trial_gateway_partial_metering_settles_the_full_hold(monkeypatch, usage, charged):
+    ledger, seen = _TrialLedger(), {}
+
+    def start_turn(*_a, on_terminal, **_k):
+        seen["done"] = on_terminal
+        return "turn-1"
+
+    _gateway_turn(monkeypatch, ledger, start_turn, lambda org_id, model: None)
+    seen["done"]("turn-1", usage, "end_turn")
+    assert ledger.settles == [("hold-1", charged)]
+
+
+def test_trial_gateway_turns_off_guest_authoring(monkeypatch):
+    monkeypatch.setenv("LEAF_TRIAL_AUTHORING_SANDBOX", "e2b")
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "gateway")
+    assert studio_trial.guest_authoring_allowed() is False
+    monkeypatch.setenv("LEAF_TRIAL_PROVIDER", "")
+    assert studio_trial.guest_authoring_allowed() is True
+
+
 def test_trial_gateway_route_refusal_is_uncharged(monkeypatch):
     ledger, calls = _TrialLedger(), []
 
@@ -1441,7 +1466,7 @@ def test_ensure_gateway_route_puts_the_server_preset(monkeypatch):
     studio_trial.ensure_gateway_route(org, _GATEWAY_MODEL)
     assert len(calls) == 1
     assert calls[0][0] == f"http://harness.test/model-route/{org}"
-    assert calls[0][1] == {"choice": {"preset": "openrouter", "model": _GATEWAY_MODEL}}
+    assert calls[0][1] == {"choice": "gateway", "preset": "openrouter", "model": _GATEWAY_MODEL}
 
     monkeypatch.setattr(studio_trial, "_gateway_route_ok_until", {})
     reply = {"choice": "claude"}

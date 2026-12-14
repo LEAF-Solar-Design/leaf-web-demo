@@ -263,7 +263,8 @@ def ensure_gateway_route(org_id: str, model: str) -> None:
 
     url = f"{base}/model-route/{urllib.parse.quote(str(org_id), safe='')}"
     try:
-        r = requests.put(url, json={"choice": {"preset": "openrouter", "model": model}},
+        # The harness reads a flat body: ``choice`` must be a string (server.ts).
+        r = requests.put(url, json={"choice": GATEWAY, "preset": "openrouter", "model": model},
                          headers=broker_client.harness_headers(), timeout=ROUTE_PUT_TIMEOUT_S)
         ok = r.status_code == 200 and r.json().get("choice") == GATEWAY
     except (requests.RequestException, ValueError, AttributeError):
@@ -284,7 +285,14 @@ def guest_authoring_allowed() -> bool:
     """Authored execution stays blocked for guests without a real sandbox.
 
     Tools run in the harness and broker, not in this app container, so the app
-    may attest the harness sandbox with LEAF_TRIAL_AUTHORING_SANDBOX=e2b."""
+    may attest the harness sandbox with LEAF_TRIAL_AUTHORING_SANDBOX=e2b.
+    Off on the gateway provider: its author policy does not cover the trial model,
+    so a guest build would fail mid-turn."""
+    try:
+        if trial_provider() == GATEWAY:
+            return False
+    except TrialError:
+        return False   # a misconfigured provider never widens the tier
     for name in ("LEAF_TOOL_SANDBOX_PROVIDER", "LEAF_TRIAL_AUTHORING_SANDBOX"):
         if (os.environ.get(name) or "").strip().lower() == "e2b":
             return True
@@ -1407,12 +1415,16 @@ def parse_usage_usd(raw: Any) -> Optional[Decimal]:
 
 
 def terminal_settler(ledger: Any, hold_id: Any, *,
-                     flat_usd: Optional[Decimal] = None) -> Callable[[str, Dict[str, Any], str], None]:
+                     flat_usd: Optional[Decimal] = None,
+                     metered_strict: bool = False) -> Callable[[str, Dict[str, Any], str], None]:
     """The ``on_terminal`` callback: settle once from ``total_cost_usd``.
 
     Reads the usage dict directly (never the ledger record's ``usd_est``, which
     defaults to 0.0). Missing or malformed usage settles the full hold and
-    alarms. Never raises: the session CAS release must always follow.
+    alarms. With ``metered_strict`` (gateway turns) a partial meter, reported as
+    ``usage_incomplete`` or ``cost_source == "unknown"``, also settles the full
+    hold, so lost step usage never under-charges. Never raises: the session CAS
+    release must always follow.
     """
     lock = threading.Lock()
     fired = [False]
@@ -1428,6 +1440,11 @@ def terminal_settler(ledger: Any, hold_id: Any, *,
             if flat_usd is not None:
                 # Local model: no provider cost. A turn that ended in error is free.
                 usage_usd = Decimal("0") if stop_reason == "error" else flat_usd
+            elif metered_strict and isinstance(usage, dict) and (
+                    usage.get("usage_incomplete") is True or usage.get("cost_source") == "unknown"):
+                _alarm("trial_turn_usage_incomplete", turn_id=turn_id, hold_id=hold_id,
+                       stop_reason=stop_reason)
+                usage_usd = None
             elif usage_usd is None:
                 _alarm("trial_turn_missing_usage", turn_id=turn_id, hold_id=hold_id,
                        stop_reason=stop_reason)
@@ -1565,7 +1582,8 @@ def start_trial_turn(cfg: TrialConfig, binding: Binding, *, text: str,
             project_execution_context=project_context,
             # The composer's selected CAD target, same hint a signed-in turn sends.
             **({"classifier_hint": {"target": target}} if target in TRIAL_BUILD_TARGETS else {}),
-            on_terminal=terminal_settler(ledger, hold.hold_id, flat_usd=flat_usd))
+            on_terminal=terminal_settler(ledger, hold.hold_id, flat_usd=flat_usd,
+                                         metered_strict=gateway))
     except turn_runner.TurnBusy:
         _settle_sync(ledger, hold.hold_id, Decimal("0"))
         raise TrialError(409, "turn_in_progress", TURN_IN_PROGRESS_MESSAGE) from None
