@@ -817,6 +817,7 @@ export class ConverseLoop {
       authorToolUseSeen: false,
     };
     let emittedText = false;
+    const heightEdit = !planMode ? storeyEdit(input) : undefined;
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
     // Money path (F13): hoisted so the catch below can settle observed model spend.
@@ -866,7 +867,7 @@ export class ConverseLoop {
         studioDirect: isStudioDirect(input.contextPacket),
         selectionBuild: !planMode && compactRecipeBuild(input),
         selectionRequest: input.text ?? undefined,
-        storeyEdit: !planMode ? storeyEdit(input) : undefined,
+        storeyEdit: heightEdit,
         revitRecipeRequest: !planMode && (storeyBuild(input) || clashBuild(input)) ? input.text ?? undefined : undefined,
         ductRequest: input.text && isDuctRequest(input.text) ? input.text : undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
@@ -957,6 +958,9 @@ export class ConverseLoop {
 
       for await (const ev of run) {
         if (ev.type === "text_delta") {
+          // A model can claim success before the async build even starts. For an
+          // exact height-only revision the build card owns the result.
+          if (pendingHeightNotice(heightEdit, state.pendingBuild)) continue;
           if (ev.text.trim()) {
             emittedText = true;
             if (state.authorToolFailure !== null) state.authorFailureExplained = true;
@@ -1114,7 +1118,7 @@ export class ConverseLoop {
     if (state.pendingBuild && (stopReason === "end_turn" || stopReason === "cap_hit")) {
       try {
         await emit("text_delta", {
-          text: pendingBuildNextStep(state.pendingBuild, {
+          text: pendingHeightNotice(heightEdit, state.pendingBuild) ?? pendingBuildNextStep(state.pendingBuild, {
             studioDirect: isStudioDirect(input.contextPacket),
             projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
           }),
@@ -3172,6 +3176,13 @@ function pendingBuildOf(authored: Record<string, unknown>, target?: "branch" | "
     .find((value): value is string => typeof value === "string" && PENDING_BUILD_TOOL_NAME.test(value));
   const resolvedTarget = stageTargetOf(authored, target);
   return { changeSetId, ...(name ? { toolName: name } : {}), ...(resolvedTarget ? { target: resolvedTarget } : {}) };
+}
+
+export function pendingHeightNotice(edit: ReturnType<typeof storeyEdit>, build: PendingBuild | null) {
+  if (!edit || build?.target !== "revit" || build.toolName !== edit.name) return;
+  const match = matchStoreyEdit(edit.description);
+  if (!match) return;
+  return `Studio queued a request to set the ${match[1].toLowerCase()} storey height to ${match[2]} m in ${edit.name}. Check the build card for the result before testing or publishing this revision.`;
 }
 
 /** The line a build turn ends with: how to run or send the tool once staged. */
