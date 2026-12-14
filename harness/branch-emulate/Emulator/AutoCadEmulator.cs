@@ -102,8 +102,18 @@ namespace Leaf.AutoCAD.Emulator
         public JsonArray SnapshotFidelity() =>
             new JsonArray(fidelity.Select(f => (JsonNode)new JsonObject { ["code"] = f.Code, ["message"] = f.Message }).ToArray());
 
+        /// Seed-only layer factory: an xref-dependent name (XREF|LAYER) skips user-name validation, as in AutoCAD.
+        private static LayerTableRecord NewSeedLayer(string name)
+        {
+            var rec = new LayerTableRecord();
+            if (name != null && name.Contains('|') && !name.StartsWith("*", StringComparison.Ordinal)) rec.SeedDependentName(name);
+            else rec.Name = name;
+            return rec;
+        }
+
         /// Pre-populates model space from the project's drawing intake. Shape (every key optional):
-        /// {"layers": [{"name", "color": aci | "#rrggbb"}], "polylines": [{"handle", "layer", "points": [[x, y]...],
+        /// {"layers": [{"name", "color": aci | "#rrggbb"}] (a name containing '|', like XREF|LAYER, seeds as an
+        ///  xref-dependent layer: IsDependent and IsResolved true), "polylines": [{"handle", "layer", "points": [[x, y]...],
         ///  "bulges"?, "closed"}], "lines": [{"handle", "layer", "start", "end"}], "circles": [{"handle", "layer",
         ///  "center", "radius"}], "inserts": [{"handle", "layer", "name", "position", "rotation"}],
         ///  "texts": [{"handle", "layer", "position", "text", "height"}]}. Handles are hex (as id.Handle.ToString()
@@ -126,7 +136,7 @@ namespace Leaf.AutoCAD.Emulator
                 {
                     var name = Str(layer, "name");
                     var rec = db.HasLayer(name) ? (LayerTableRecord)db.Lookup(db.LayerIdOf(name).H)
-                        : (LayerTableRecord)db.SeedObject(db.Layers(), new LayerTableRecord { Name = name }, null);
+                        : (LayerTableRecord)db.SeedObject(db.Layers(), NewSeedLayer(name), null);
                     var color = layer["color"];
                     if (color != null)
                     {
@@ -271,7 +281,7 @@ namespace Leaf.AutoCAD.Emulator
         {
             var db = Database;
             var layer = item["layer"] == null ? "0" : Str(item, "layer");
-            if (!db.HasLayer(layer)) db.SeedObject(db.Layers(), new LayerTableRecord { Name = layer }, null);
+            if (!db.HasLayer(layer)) db.SeedObject(db.Layers(), NewSeedLayer(layer), null);
             entity.Layer = layer;
             long? handle = null;
             if (item["handle"] != null)
@@ -1683,6 +1693,20 @@ namespace Autodesk.AutoCAD.DatabaseServices
     public abstract class SymbolTableRecord : DBObject
     {
         private string name = "";
+        private bool dependent;
+        /// True for an xref-dependent record (name like XREF|LAYER). Get-only for code under test; only Seed sets it.
+        public bool IsDependent => dependent;
+        /// Seeded xref records are always resolved (the emulator has no unresolved xrefs).
+        public bool IsResolved => dependent;
+        /// Seed only: names a record as xref-dependent. The public Name setter still rejects '|'.
+        internal void SeedDependentName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Length > 255 || value.IndexOfAny(new[] { '<', '>', '/', '\\', '"', ':', ';', '?', '*', ',', '=', '`' }) >= 0
+                || value.IndexOf('|') < 1 || value.IndexOf('|') == value.Length - 1)
+                throw new FormatException("drawing_seed: invalid xref-dependent layer name '" + value + "'");
+            name = value;
+            dependent = true;
+        }
         public string Name
         {
             get => name;
