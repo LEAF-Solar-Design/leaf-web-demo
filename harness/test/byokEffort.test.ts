@@ -19,7 +19,7 @@ import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
 import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
-import { ConverseLoop, namedHeightRequest, runNamedHeight, storeyEdit, pendingHeightNotice } from "../src/agent/converseLoop.js";
+import { ConverseLoop, explicitTakeoff, namedHeightRequest, runNamedHeight, storeyEdit, pendingHeightNotice } from "../src/agent/converseLoop.js";
 import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
@@ -981,6 +981,64 @@ it("requires a named Revit edit and routes it once through permission and the ex
   const args = { target: "revit", target_tool_name: hint.target_tool_name, mode: "build", description };
   expect(checks).toEqual([["mcp__spine__author_tool", args], ["mcp__spine__author_tool", args]]);
   expect(calls).toEqual([["author_tool", args]]);
+});
+
+it("limits direct takeoffs to complete standalone Archicad requests",()=>{
+  const text="Make an Archicad route tool. From (1,2) to (3,5) in metres. Markers every 75 cm.";
+  const hint={target:"archicad"};
+  const packet={inline_authoring:{studio_direct:true},classifier_hint:hint};
+  const turn={sessionId:"s",tenantId:"t",text,contextPacket:packet};
+  expect(explicitTakeoff(turn)).toEqual({description:text});
+  for(const change of [
+    {text:text+" Draw the route."}, {text:text.replace("75 cm","75")}, {text:"Count selected elements by type."},
+    {images:[{}]}, {answers:{}}, {confirm:{}}, {standardServicesContext:{}}, {instantAssignment:{}},
+    {projectExecution:"canonical-read"}, {classifierHint:{...hint,mode:"revise"}},
+    {classifierHint:{...hint,target_tool_name:"old"}}, {contextPacket:{...packet,active_plugin:{name:"old"}}},
+    {contextPacket:{...packet,classifier_hint:{...hint,mode:"revise"}}},
+    {contextPacket:{...packet,classifier_hint:{target:"revit"}}},
+    {contextPacket:{...packet,inline_authoring:{studio_direct:true,plan_mode:true}}},
+    {contextPacket:{...packet,inline_authoring:{studio_direct:false}}},
+  ]) expect(explicitTakeoff({...turn,...change} as never)).toBeUndefined();
+});
+
+it.each([
+  "Make an Archicad route tool. From (1,2) to (3,5) in metres. Markers every 75 cm.",
+  "Build an Archicad plugin to preview a 5 m by 4 m grid with 1 m by 1 m tiles, 0 mm margins, 20 mm gaps.",
+])("routes a complete takeoff through the actual turn gate without model-generated arguments: %s", async text => {
+  for (const decision of ["allow", "deny", "awaiting_approval"]) {
+    const events: Array<[string, Record<string, unknown>]> = [];
+    const gated: unknown[] = [], submitted: unknown[] = [];
+    let model = false;
+    const loop = new ConverseLoop({
+      store: { updateSession: async () => {}, appendUsage: async () => {}, endTurn: async () => {},
+        putConfirmation: async () => {},
+        appendEvent: async (_s: string, _t: string, type: string, data: Record<string, unknown>) => {
+          events.push([type, data]); return { seq: events.length };
+        } },
+      gate: { check: async (...args: unknown[]) => {
+        gated.push(args); return { decision, confirmation_id: "confirm" };
+      } },
+      runner: { run() { model = true; throw Error("unexpected model"); } },
+      appRun: { authorTool: async (...args: unknown[]) => {
+        submitted.push(args);
+        return { contract: "leaf.customization-stage-job.v1", change_set_id: "job", status: "queued",
+          target: "archicad", target_tool_name: "takeoff" };
+      } },
+    } as unknown as ConstructorParameters<typeof ConverseLoop>[0]);
+    await loop["runTurn"]({ session_id: "s", tenant_id: "t" } as never, "turn", {
+      sessionId: "s", tenantId: "t", text,
+      contextPacket: { inline_authoring: { studio_direct: true },
+        classifier_hint: { target: "archicad", mode: "build" } },
+    }, "prompt", null);
+    expect(model).toBe(false);
+    expect(gated).toHaveLength(1);
+    expect(JSON.stringify(gated)).toContain(text);
+    if(decision==="allow") expect(JSON.stringify(submitted)).toContain(text);
+    expect(submitted).toHaveLength(decision === "allow" ? 1 : 0);
+    expect(events.at(-1)).toEqual(["turn_complete", { stop_reason: decision === "awaiting_approval" ? "awaiting_approval" : "end_turn" }]);
+    expect(events.filter(([type]) => type === "text_delta").map(([, d]) => d.text).join(" ")).toContain(
+      decision === "allow" ? "Studio is building and checking this Archicad tool" : decision === "deny" ? "not allowed" : "before approving");
+  }
 });
 
 it("sends a named edit through the actual turn gate without a conversation call", async () => {
