@@ -622,3 +622,48 @@ it("bounds oversized current catalog batches without truncating a retained schem
   expect(parsed[2].matches).toEqual([{name:"beam",capabilities:["drawing.read"],params_schema:schema}]);
   expect(parsed.map(p=>p.ranked_names[0])).toEqual(["slab","roof","beam","column","level"]);
 });
+
+it.each(["context_length_exceeded", "local", "invalid_request", "persistent", "denied"])(
+  "shrinks only confirmed context rejections once after catalog reads (%s)", async kind => {
+    let calls = 0;
+    const bodies: string[] = [];
+    const runner = new OpenAiConverseRunner({
+      grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+      identity: { provider: "openai_compatible" }, promptBudgetChars: 16000,
+      fetchImpl: async (_, init) => {
+        bodies.push(String(init?.body));
+        if (bodies.length === 1) return Response.json({ status: "completed", output: [{
+          type: "function_call", name: "catalog_search", call_id: "a", arguments: '{"query":"wall"}',
+        }, ...(kind === "denied" ? [{ type: "function_call", name: "catalog_search", call_id: "b", arguments: JSON.stringify({ query: "deny" }) }] : [])] });
+        if (bodies.length === 2 || kind === "persistent") return Response.json({ error: kind === "local"
+          ? { message: "request (85547 tokens) exceeds the available context size (81920 tokens), try increasing it" }
+          : { code: kind === "persistent" || kind === "denied" ? "context_length_exceeded" : kind } }, { status: 400 });
+        return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "done" }] }] });
+      },
+    });
+    const input = {
+      directStudio: true, userMessage: "Find walls", systemPrompt: "Search only",
+      tools: { list: () => ["catalog_search"], execute: async () => {
+        calls++;
+        return { content: JSON.stringify({ matches: [{ name: "wall", description: "x".repeat(8000) }] }) };
+      } },
+      canUseTool: async (_: string, args: { query: string }) => args.query === "deny"
+        ? { behavior: "deny", message: "Denied" } : { behavior: "allow", updatedInput: args },
+    } as unknown as ConverseRunInput;
+    const drain = async () => { for await (const _ of runner.run(input)) { /* drain */ } };
+    if (kind === "persistent" || (kind === "invalid_request" || kind === "denied")) {
+      await drain().catch(() => undefined);
+    } else await drain();
+    expect(calls).toBe(1);
+    expect(bodies).toHaveLength((kind === "invalid_request" || kind === "denied") ? 2 : 3);
+    if (bodies.length === 3) {
+      const original = JSON.parse(bodies[1]!);
+      const retry = JSON.parse(bodies[2]!);
+      expect(bodies[2]!.length).toBeLessThan(bodies[1]!.length);
+      const last = retry.input.at(-1);
+      expect(last.call_id).toBe("a");
+      expect(JSON.parse(last.output).ranked_names).toEqual(["wall"]);
+      original.input.at(-1).output = last.output;
+      expect(retry).toEqual(original);
+    }
+  });
