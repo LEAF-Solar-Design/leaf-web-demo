@@ -541,3 +541,47 @@ def test_dxf_intake_linetypes_bg_mask_multiline_and_libredwg_attrib():
     attr = parsed["inserts"][0]["attribs"][0]
     assert attr["tag"] == "REV" and attr["text"] == "3"
     assert not attr.get("invisible")
+
+
+def test_aps_dxfout_activity_spec_and_guest_vs_auth_routing(monkeypatch, tmp_path):
+    import sys as _sys
+    from pathlib import Path as _Path
+    da_dir = str(_Path(__file__).resolve().parents[2] / "da")
+    if da_dir not in _sys.path:
+        _sys.path.insert(0, da_dir)
+    import client as da_client
+    import broker
+    import deps
+    import dwg_convert
+    import guest_uploads
+
+    spec = da_client.dxfout_activity_spec()
+    assert spec["id"] == da_client.DXFOUT_ACTIVITY
+    assert spec["parameters"]["HostDwg"]["localName"] == "input.dwg"
+    assert spec["parameters"]["Result"]["localName"] == "output.dxf"
+    assert "DXFOUT" in spec["settings"]["script"]["value"]
+    assert "2018" in spec["settings"]["script"]["value"]
+
+    monkeypatch.setattr(deps, "APS_LIVE", True)
+    monkeypatch.setattr(dwg_convert, "available", lambda: True)
+    monkeypatch.delenv("LEAF_GUEST_DWG_EXTRACT", raising=False)
+    monkeypatch.delenv("LEAF_AUTH_DWG_EXTRACT", raising=False)
+
+    # Permanent invariant: unauthenticated guest uploads NEVER route to paid APS.
+    assert guest_uploads._resolved_dwg_engine({}, tenant_id="guest-abcdef123456") == "local"
+    # Authenticated Studio uploads default to AutoCAD-native aps_dxfout.
+    assert guest_uploads._resolved_dwg_engine({}, tenant_id="org-auth-1234") == "aps_dxfout"
+
+    monkeypatch.setenv("LEAF_AUTH_DWG_EXTRACT", "local")
+    assert guest_uploads._resolved_dwg_engine({}, tenant_id="org-auth-1234") == "local"
+
+    # Broker format="dxf" parses DXFOUT bytes through shared dxf_intake and stamps provenance.
+    sample_dxf = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nL1\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n"
+    class _FakeDA:
+        def dwg_to_dxf(self, path, *, tenant_id=None):
+            return sample_dxf
+    req = broker.BrokerExtractRequest(tenant_id="org-auth-1234", dwg="d1", upload=True, format="dxf")
+    intake = broker._run_da_extract(_FakeDA(), tmp_path / "roof.dwg", req)
+    assert intake["convert_engine"] == "aps_dxfout"
+    assert intake["degraded"] is False
+    assert len(intake["polylines"]) == 1

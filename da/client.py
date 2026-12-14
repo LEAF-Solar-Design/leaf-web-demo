@@ -68,11 +68,13 @@ EXTRACT_ACTIVITY = os.environ.get("APS_EXTRACT_ACTIVITY", "LeafExtract")
 # in the Activity definition and a WorkItem cannot override it, so one Activity
 # cannot serve both extensions — hence a second one rather than a flag.
 EXTRACT_DXF_ACTIVITY = os.environ.get("APS_EXTRACT_DXF_ACTIVITY", "LeafExtractDxf")
+DXFOUT_ACTIVITY = os.environ.get("APS_DXFOUT_ACTIVITY", "LeafDwgToDxf")
 TOOL_ACTIVITY_PREFIX = os.environ.get("APS_TOOL_PREFIX", "LeafTool_")
 ALIAS = os.environ.get("APS_ALIAS", "prod")
 
 # Result localName the extract Activity uploads (matches da/lisp.OUT_LOCALNAME).
 EXTRACT_RESULT_LOCALNAME = "result.txt"
+DXFOUT_RESULT_LOCALNAME = "output.dxf"
 TOOL_RESULT_LOCALNAME = "result.json"
 HOSTDWG_LOCALNAME = "input.dwg"
 # The extension is the WHOLE point: accoreconsole dispatches its reader on it.
@@ -1047,6 +1049,54 @@ def extract(dwg_local_path: str, dry_run: bool = False, *,
     return parse_text(families, dwg_local_path, source_bytes=download_object(input_key))
 
 
+def dwg_to_dxf(dwg_local_path: str, dry_run: bool = False, *,
+               tenant_id: str | None = None) -> bytes | dict:
+    """Convert a DWG to ASCII R2018 DXF via AutoCAD accoreconsole (LeafDwgToDxf).
+
+    Feeds the exact shared `dxf_intake` parser with full AutoCAD fidelity
+    (ACAD_TABLE, MTEXT, ATTRIB, LTYPE, dynamic blocks) without touching the
+    existing LeafExtract families.txt Activity.
+    """
+    activity_id = activity_qualified(DXFOUT_ACTIVITY)
+    dwg_name = os.path.basename(dwg_local_path)
+    nonce = run_nonce()
+    input_key = ephemeral_input_key(dwg_name, tenant_id, nonce=nonce)
+    output_key = ephemeral_output_key(dwg_name, tenant_id, nonce=nonce, suffix=".dxf")
+
+    if dry_run:
+        arguments = {
+            "HostDwg": _input_arg(input_key, live=False),
+            "Result": _output_arg(output_key, live=False),
+        }
+        wi = submit_workitem(activity_id, arguments, dry_run=True)
+        return {
+            "_dry_run": True,
+            "note": "dwg_to_dxf: no bucket/upload/workitem performed",
+            "engine": ENGINE,
+            "activityId": activity_id,
+            "input_object": input_key,
+            "output_object": output_key,
+            "workitem": wi,
+        }
+
+    upload_object(dwg_local_path, input_key)
+    in_url = signed_download_url(input_key)
+    up_key, out_url = signed_upload_url(output_key)
+    arguments = {
+        "HostDwg": {"url": in_url, "verb": "get"},
+        "Result": {"url": out_url, "verb": "put"},
+    }
+    status = submit_workitem(activity_id, arguments, dry_run=False, poll=True,
+                             tenant_id=tenant_id)
+    if status.get("status") != "success":
+        raise RuntimeError(
+            f"dwg_to_dxf WorkItem {status.get('id')} status={status.get('status')} "
+            f"report={redact.redact_url(status.get('reportUrl'))}"
+        )
+    finalize_upload(output_key, up_key)
+    return download_object(output_key)
+
+
 def run_tool(dwg_local_path: str, tool: dict, params: dict,
              dry_run: bool = False, *,
              tenant_id: str | None = None, drawing_id: str | None = None,
@@ -1225,6 +1275,33 @@ def extract_dxf_activity_spec() -> dict:
         },
         "settings": {"script": {"value": build_scr(quit_form=QUIT_SAVED)}},
         "description": "Leaf headless DXF intake extraction (LISP families dump).",
+    }
+
+
+def dxfout_activity_spec() -> dict:
+    """POST /activities body for AutoCAD-native DWG -> ASCII R2018 DXF conversion.
+
+    Pure-LISP via accoreconsole (no AppBundle). Emits `output.dxf` in ASCII R2018
+    format with 16-digit precision so the shared `server/dxf_intake.py` parser
+    receives AutoCAD-native ACAD_TABLE, MTEXT, ATTRIB, and LTYPE fidelity.
+    """
+    script = (
+        f'(command "_.DXFOUT" "{DXFOUT_RESULT_LOCALNAME}" "_V" "2018" 16)\n'
+        '(command "_.QUIT" "_Y")\n'
+    )
+    return {
+        "id": DXFOUT_ACTIVITY,
+        "engine": ENGINE,
+        "commandLine": [
+            r'$(engine.path)\accoreconsole.exe /i "$(args[HostDwg].path)" '
+            r'/s "$(settings[script].path)"'
+        ],
+        "parameters": {
+            "HostDwg": {"verb": "get", "required": True, "localName": HOSTDWG_LOCALNAME},
+            "Result": {"verb": "put", "required": True, "localName": DXFOUT_RESULT_LOCALNAME},
+        },
+        "settings": {"script": {"value": script}},
+        "description": "Leaf headless DWG to ASCII R2018 DXF conversion (AutoCAD DXFOUT).",
     }
 
 

@@ -153,14 +153,33 @@ def dwg_extract_mode() -> str:
     return "local" if dwg_convert.available() else "aps"
 
 
-def _resolved_dwg_engine(marker: Dict[str, Any]) -> str:
+def auth_dwg_extract_mode() -> str:
+    """Default DWG engine for authenticated Studio uploads.
+
+    Defaults to `aps_dxfout` (AutoCAD DXFOUT -> shared dxf_intake) when APS_LIVE
+    is enabled so commercial R2018 tables/MTEXT/blocks are preserved with full
+    AutoCAD fidelity; ops can override with `LEAF_AUTH_DWG_EXTRACT=local|aps`.
+    Guest tenants (`guest-*`) NEVER use this path — they stay on free `local`.
+    """
+    mode = os.environ.get("LEAF_AUTH_DWG_EXTRACT", "aps_dxfout").strip().lower()
+    if mode in {"aps_dxfout", "aps", "local"}:
+        return mode
+    return "aps_dxfout"
+
+
+def _resolved_dwg_engine(marker: Dict[str, Any], *, tenant_id: str | None = None) -> str:
     """The engine THIS extraction attempt runs: the marker's upload-time
     choice when it is a recognized value, else the server default resolved
-    now. A marker written before the engine field existed carries none and so
-    keeps following the deployment default — exactly what it did when it was
-    uploaded."""
+    now. Guest tenants never auto-route to APS when local dwg2dxf is available;
+    authenticated tenants default to `aps_dxfout` when APS_LIVE is enabled."""
     engine = marker.get("extract_engine")
-    return engine if engine in ("local", "aps") else dwg_extract_mode()
+    if engine in ("local", "aps", "aps_dxfout"):
+        return engine
+    if tenant_id is not None and not is_guest_tenant(tenant_id):
+        import deps
+        if deps.APS_LIVE:
+            return auth_dwg_extract_mode()
+    return dwg_extract_mode()
 
 
 def purge_interval_s() -> float:
@@ -1540,7 +1559,41 @@ def _run_extraction(tenant_id: str, drawing_id: str, ext: str) -> None:
             except dxf_extract_child.ParseLimitError as exc:
                 raise _ExtractError(exc.error_code, exc.message,
                                     exc.retryable) from exc
-        elif _resolved_dwg_engine(marker) == "local":
+        elif _resolved_dwg_engine(marker, tenant_id=tenant_id) == "aps_dxfout" and deps.APS_LIVE:
+            try:
+                intake = _extract_via_broker(
+                    tenant_id, drawing_id, str(marker.get("attempt") or ""), fmt="dxf")
+                intake.setdefault("convert_engine", "aps_dxfout")
+                intake.setdefault("degraded", False)
+            except Exception as aps_exc:  # noqa: BLE001
+                import dwg_convert
+                import dxf_intake
+                import dxf_extract_child
+                if not dwg_convert.available():
+                    raise
+                LOGGER.warning(
+                    "aps_dxfout failed for %s/%s (%s); falling back to degraded local LibreDWG",
+                    tenant_id, drawing_id, aps_exc,
+                )
+                try:
+                    with dwg_convert.converted_dxf(source_path) as dxf_path:
+                        intake = dxf_extract_child.parse_file(
+                            dxf_path,
+                            source_name=marker.get("filename") or drawing_id,
+                            include_model_entity_counts=True,
+                        )
+                    intake["convert_engine"] = "libredwg"
+                    intake["degraded"] = True
+                except dwg_convert.ConvertError as exc:
+                    raise _ExtractError(exc.error_code, exc.message, exc.retryable) from exc
+                except dxf_extract_child.ParseLimitError as exc:
+                    raise _ExtractError(exc.error_code, exc.message, exc.retryable) from exc
+                except dxf_intake.DxfParseError as exc:
+                    raise _ExtractError(
+                        "BAD_PARAMS",
+                        f"the converted DXF could not be parsed: {exc}",
+                        False) from exc
+        elif _resolved_dwg_engine(marker, tenant_id=tenant_id) == "local":
             # APS-FREE DWG READ: dwg2dxf (CAGED subprocess; GPL-3 note in
             # dwg_convert.py — subprocess only, never linked) converts THEIR
             # staged bytes to ASCII DXF, and the SAME dxf_intake parser the
@@ -1559,6 +1612,8 @@ def _run_extraction(tenant_id: str, drawing_id: str, ext: str) -> None:
                         source_name=marker.get("filename") or drawing_id,
                         include_model_entity_counts=True,
                     )
+                intake.setdefault("convert_engine", "libredwg")
+                intake.setdefault("degraded", True)
             except dwg_convert.ConvertError as exc:
                 raise _ExtractError(exc.error_code, exc.message,
                                     exc.retryable) from exc
@@ -1811,20 +1866,23 @@ class _ExtractError(Exception):
 
 
 def _extract_via_broker(
-    tenant_id: str, drawing_id: str, attempt: str
+    tenant_id: str, drawing_id: str, attempt: str, *, fmt: Optional[str] = None
 ) -> Dict[str, Any]:
     """POST /broker/extract {upload: true} — the SAME credential boundary as
     every other APS operation (the app process never reads the credential)."""
+    payload: Dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "dwg": drawing_id,
+        "upload": True,
+        "ledger_event_key": broker_client.extract_event_key(
+            tenant_id, drawing_id, upload=True, attempt=attempt),
+    }
+    if fmt:
+        payload["format"] = fmt
     try:
         resp = requests.post(
             f"{broker_client.broker_url()}/broker/extract",
-            json={
-                "tenant_id": tenant_id,
-                "dwg": drawing_id,
-                "upload": True,
-                "ledger_event_key": broker_client.extract_event_key(
-                    tenant_id, drawing_id, upload=True, attempt=attempt),
-            },
+            json=payload,
             headers=broker_client.broker_headers(),
             timeout=extract_timeout_s(),
         )
