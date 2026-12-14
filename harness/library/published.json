@@ -1,0 +1,28 @@
+{
+  "schema": "leaf.library-published.v1",
+  "doc": "Append-only: id@version -> entry digest for every library entry ever generated. scripts/library_gen.py --check fails when a published version's content changes; bump the version instead.",
+  "entries": {
+    "leaf.pieces.archicad.slab.create@1.0.0": "sha256:26e20f08cd1ecd3d29bde4c0cb9f738b230b1b8d1c96ded8e1f99811803e4a44",
+    "leaf.pieces.archicad.wall.create@1.0.0": "sha256:987da7f0dbcace4911b71523f47d5270ebb4336e8ca6538bc6d27ef5f85ac2f8",
+    "leaf.pieces.draw.arc@1.0.0": "sha256:6f3b66fc6a17ecfb9e46a7f3e6ee88e0d24c9371e47e6dc1e4b4de30ed2164ce",
+    "leaf.pieces.draw.circle@1.0.0": "sha256:b8054bfcd602c318d24bf31dccdf266d1d081d07913b483f3302b7ab10b75700",
+    "leaf.pieces.draw.line@1.0.0": "sha256:2d66df12a4b72c893fd82d30e1926fb06546a2e911d108c4e21dfc3694394a64",
+    "leaf.pieces.draw.lwpolyline@1.0.0": "sha256:fcbf1fe156b99e0cd7fc5af555471fe83a4b72053823475d31746628c06f89a5",
+    "leaf.pieces.draw.region@1.0.0": "sha256:bb6c05def5d050be26f5644790e5464f224b3d57c7add2560d45d9c1c6a933cb",
+    "leaf.pieces.draw.text@1.0.0": "sha256:f8fd4ed0ad447d88026052000eef73375d3e16c5bf54c8e88d79425beef5dbbe",
+    "leaf.pieces.entity.delete@1.0.0": "sha256:1a7fdcf1792dde39f009792a990cbd5991316390709e36e60297f5b84514b303",
+    "leaf.pieces.entity.move@1.0.0": "sha256:1bc7c1bf6ef323f5639d37e5ed60a69d6d54f0e6a1750e96198c203d453a82fb",
+    "leaf.pieces.entity.props@1.0.0": "sha256:587b9504c851d8404df2b6489f8ec6c1ed633595a04f1d375445900dfd5b9b17",
+    "leaf.pieces.entity.set@1.0.0": "sha256:f2d39d9e7699ce465b7500522ba81078fb4bd87aa2bdf9b57d6427694bb586bb",
+    "leaf.pieces.geom.area@1.0.0": "sha256:ae3c57ace640bd3e2de42db6d9ec9dcf936e01381262cde9ae95579f7d0f8abc",
+    "leaf.pieces.geom.center@1.0.0": "sha256:f1079a0b3705a7e75975f80c709222ae8f18879fb65ad98462aa329864a84229",
+    "leaf.pieces.geom.grid@1.0.0": "sha256:0075c3c2fe9540d0327c14707042486da4f3097856a0a14dc7cdf9d9fbba6a41",
+    "leaf.pieces.geom.offset@1.0.0": "sha256:7db8e0649b77448d7b5796bb84fda73d738da7fb44ccb63a91bb1d458dc1de0e",
+    "leaf.pieces.layer.ensure@1.0.0": "sha256:7d0dc9c869cceb2c16152c43be948f27010058223778aa25fc933c73d12f37e7",
+    "leaf.pieces.place.insert@1.0.0": "sha256:d4c5de127d25923227ab97302aa9b89f078db4fed44a7a754cfb365059d2f913",
+    "leaf.pieces.revit.floor.create@1.0.0": "sha256:7c87ff3c0a5bf527aa443f63c4919370ad575d9a5808c9cf3d656742d58b6352",
+    "leaf.pieces.select.by-kind@1.0.0": "sha256:118a52d6eb498d8db21cb54edd284ed4287c88f77b3554f591ac300a3a0fc1b9",
+    "leaf.pieces.select.by-layer@1.0.0": "sha256:d3d1594a4b803494454e2c91902b4af676190dbc69963950cac5681736ed968b",
+    "leaf.pieces.select.picked@1.0.0": "sha256:a03686b2baec08c48cdf9804e1e38392ced4398fd8a25b4e0ef1f416b3854618"
+  }
+}
