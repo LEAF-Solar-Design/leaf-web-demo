@@ -1376,6 +1376,12 @@ describe("Revit footprint storeys recipe", () => {
     const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("general route"); });
     const contextPacket = { classifier_hint: { target: "revit" }, inline_authoring: { studio_direct: true } };
     expect(storeyBuild({ sessionId: "s", tenantId: "t", text: request, contextPacket })).toBe(true);
+    const connected = { sessionId: "s", tenantId: "t", text: request, contextPacket,
+      standardServicesContext: { tenant_id: "t", session_id: "s", subscription_mount_id: "mount",
+        authority_session_id: "chat", authority_turn_id: "turn" } };
+    expect(storeyBuild(connected)).toBe(true);
+    expect(storeyBuild({ ...connected, text: request + " Use my project schedule." })).toBe(false);
+    expect(storeyBuild({ ...connected, contextPacket: { ...contextPacket, active_plugin: { tool_name: "previous" } } })).toBe(false);
     await runBranchTargetSession({ ...input, description: request, submitBranchToolProposal: submit }, { sdkImport });
     expect(sdkImport).not.toHaveBeenCalled();
     expect(submit).toHaveBeenCalledTimes(1);
