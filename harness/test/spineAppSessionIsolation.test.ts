@@ -390,6 +390,18 @@ describe("library registry scope", () => {
     }
   });
 
+  it("distinguishes local transforms and irregular panel previews from Archicad recipes", () => {
+    const regions = LIBRARY_INDEX.entries.find(e => e.id === "leaf.geometry.inset-boundary")!
+      .ports.outputs.find(p => p.name === "regions")!;
+    const inputs = [{type:regions.type, unit:regions.unit}];
+    expect(top(tenantA.find({goal:"rotate survey coordinates around local origin",host:"studio",
+      output:{type:"LocalFrame"}}))).toBe("leaf.geometry.local-frame@1.0.0");
+    expect(top(tenantA.find({goal:"angled solar panels across irregular regions",host:"studio",
+      inputs, output:{type:"Number",unit:"kW"}}))).toBe("leaf.geometry.angled-panels@1.0.0");
+    expect(JSON.stringify(tenantA.find({goal:"angled solar panels",host:"archicad",inputs})))
+      .not.toContain("leaf.geometry.angled-panels");
+  });
+
   it("finds the inset operation when a polygon must preserve holes and split regions", () => {
     const result = tenantB.find({host:"studio", goal:"inset a polygon boundary with holes",
       inputs:[{type:"Point[]", unit:"m"},{type:"Ring[]", unit:"m"}], output:{type:"Region[]", unit:"m"}});
