@@ -1075,3 +1075,38 @@ it("sends a named edit through the actual turn gate without a conversation call"
       decision === "allow" ? "queued a request" : decision === "deny" ? "not allowed" : "before approving");
   }
 });
+
+it("bounds accumulated ranked names while preserving the latest catalog result and call IDs", async () => {
+  const page = JSON.stringify({ matches: Array.from({length: 10}, (_, i) => ({
+    name: String(i) + "group".repeat(32), description: "details".repeat(50),
+  })) });
+  let turns = 0, calls = 0;
+  const history: {output:string; call_id:string}[][] = [];
+  const runner = new OpenAiConverseRunner({
+    grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+    identity: { provider: "openai_compatible" }, promptBudgetChars: 16000,
+    fetchImpl: async (_, init) => {
+      const items = JSON.parse(String(init?.body)).input as {type:string; output:string; call_id:string}[];
+      const outputs = items.filter(i => i.type === "function_call_output");
+      history.push(outputs);
+      if (turns === 12) {
+        return Response.json({status:"completed",output:[{type:"message",content:[{type:"output_text",text:"done"}]}]});
+      }
+      return Response.json({status:"completed",output:[{type:"function_call",name:"catalog_search",
+        call_id:String(turns++),arguments:JSON.stringify({query:"group"+turns})}]});
+    },
+  });
+  for await (const _ of runner.run({
+    directStudio:true,userMessage:"Find groups",systemPrompt:"Search",
+    tools:{list:()=>["catalog_search"],execute:async () => { calls++; return {content:page}; }},
+    canUseTool:async (_:string,args:unknown)=>({behavior:"allow",updatedInput:args}),
+  } as unknown as ConverseRunInput)) { /* drain */ }
+  expect(calls).toBe(12);
+  expect(history).toHaveLength(13);
+  history.forEach((outputs,index) => {
+      expect(outputs.map(o => o.call_id)).toEqual(Array.from({length: index}, (_,i) => String(i)));
+      if (index) expect(outputs.at(-1)?.output).toEqual(page);
+      expect(outputs.reduce((n,o) => n + Buffer.byteLength(JSON.stringify(o.output)), 0)).toBeLessThanOrEqual(16000);
+  });
+  expect(JSON.parse(history[12]![0]!.output).omitted).toContain("catalog_search");
+});
