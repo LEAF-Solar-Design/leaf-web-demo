@@ -227,6 +227,8 @@ it("supplies a bounded static reference before the user message without needing 
     runner: { promptBudgetChars },
   } as unknown as ConstructorParameters<typeof ConverseLoop>[0]);
   for (const [target, text, reference] of [
+    ["archicad", "I need a staggered tile layout with spare pieces", "sdk:recipe:archicad:grid-takeoff"],
+    ["archicad", "Measure a path with markers and stock cuts", "sdk:recipe:archicad:route-takeoff"],
     ["archicad", "In Archicad I need to cluster neighbouring objects even if a narrow gap separates them. What should I look up?", "sdk:groups:"],
     ["revit", "Which operation gives me the area inside a polygon in Revit?", "sdk:revit:geom.area"],
     ["branch", "Find a way to check for overlapping bounding boxes in AutoCAD.", "sdk:clashes:"],
@@ -297,6 +299,24 @@ it("finds host references and runnable preview examples without touching the ten
       expect(Buffer.byteLength(hint)).toBeLessThanOrEqual(256);
       expect(answer.results[0].query).toBe("sdk:" + host + ":" + v.name);
     }
+  }
+  for (const [task, name, output] of [
+    ["staggered grid with exclusions", "grid-takeoff", "area_m2"],
+    ["route markers and stock", "route-takeoff", "stock_lengths"],
+  ]) {
+    const page = await search("sdk:find:archicad:" + task + " PRIVATE_893");
+    expect(JSON.stringify(page)).not.toContain("PRIVATE_893");
+    const query = "sdk:recipe:archicad:" + name;
+    expect(page.results[0]).toMatchObject({ kind: "recipe", query });
+    const card = await search(query);
+    expect(card).toMatchObject({ reference_only: true, host: "archicad", version: "1.0.1" });
+    expect(card.guidance[0]).toContain("Build an Archicad plugin");
+    expect(card.ports.outputs.some((port: {name:string}) => port.name === output)).toBe(true);
+    expect(JSON.stringify(card)).not.toMatch(/selected elements|type counts only|main_csx|sources/);
+    expect(Buffer.byteLength(JSON.stringify(card))).toBeLessThan(3072);
+    expect(taskReference("revit", task)).not.toContain("sdk:recipe:");
+    expect(taskReference("archicad", "Draw " + task)).not.toContain("sdk:recipe:");
+    expect((await search(query + ":extra")).error).toBeTruthy();
   }
   expect((await search("sdk:find:revit:label text")).results).toEqual([]);
   expect((await search("sdk:find:autocad:arc")).results).toEqual([]);

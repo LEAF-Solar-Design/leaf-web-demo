@@ -47,6 +47,15 @@ const previews = [
     summary: "Find strictly overlapping supplied boxes. Excludes touching. Verify actual shapes separately." },
 ];
 
+// Only curated, public, read-only authoring templates. A search can suggest
+// a format, never construct an invocation or supply project dimensions.
+const takeoffs = LIBRARY_INDEX.entries.filter(e =>
+  ["leaf.recipe.archicad.grid-takeoff", "leaf.recipe.archicad.route-takeoff"].includes(e.id) &&
+  e.visibility === "public" && e.status === "active" && e.guidance?.length &&
+  e.hosts.some(h => h.host === "archicad" && h.status === "implemented") &&
+  !e.permissions.length && Object.values(e.side_effects).every(v => v === "none"));
+const recipeQuery = (id: string) => "sdk:recipe:archicad:" + id.split(".").at(-1);
+
 function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
   const terms = new Set(task.split(/[^a-z0-9]+/).filter(t => t.length > 1));
   const score = (words: string) => [...new Set(words.split(" "))].filter(t => terms.has(t)).length;
@@ -63,7 +72,15 @@ function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
         ...(p.prefix === "sdk:groups:" ? { gap: 0 } : {}) }),
     },
   })).filter(p => p.hits);
-  return [...tools, ...cards].sort((a, b) => b.hits - a.hits).slice(0, 5).map(p => p.card);
+  const recipes = host !== "archicad" || /\b(?:revit|autocad|draw|place|delete|move|modify|install)\b/.test(task)
+    ? [] : takeoffs.flatMap(e => {
+      const anchor = e.id.endsWith("grid-takeoff")
+        ? /\b(?:grid|tiles?|staggered|stagger)\b/ : /\b(?:route|stationing|polyline|path)\b/;
+      const hits = score((e.keywords ?? []).filter(k => k !== host).join(" "));
+      if (!anchor.test(task) || hits < 2) return [];
+      return [{ hits: hits + 2, card: { kind: "recipe", query: recipeQuery(e.id), summary: e.purpose } }];
+    });
+  return [...tools, ...cards, ...recipes].sort((a, b) => b.hits - a.hits).slice(0, 5).map(p => p.card);
 }
 
 // Match only against public SDK metadata. Do not put the search text, tenant
@@ -87,6 +104,13 @@ export function operationReference(query: string) {
   if (!key.startsWith("sdk:")) return undefined;
   const [, host, verb, ...extra] = key.split(":");
   const meta = { reference_only: true, registryVersion: registry.registryVersion, sha256: PIECES_REGISTRY_SHA256 };
+  if (host === "recipe") {
+    const entry = takeoffs.find(e => recipeQuery(e.id) === key);
+    if (!entry) return { reference_only: true, error: "Unknown recipe reference." };
+    const { id, version, digest, guidance, avoid_when, ports, verification, hosts } = entry;
+    return { reference_only: true, host: "archicad", id, version, digest, guidance, avoid_when,
+      ports, verification, hosts, usage: "Read-only author_tool description format. Use only supplied values. Ask for missing dimensions. Never omit extra requirements." };
+  }
   if (host === "find") {
     const task = extra.join(":").trim();
     if ((verb !== "autocad" && verb !== "archicad" && verb !== "revit") || !task || task.length > 256)
