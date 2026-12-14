@@ -450,6 +450,20 @@ it("returns versioned, host-filtered operation references without running tenant
     } as never);
     return JSON.parse(result.content);
   }
+  const found = await reference('library:find:{"host":"studio","goal":"group nearby elements"}');
+  expect(found.results[0].ref).toBe("leaf.geometry.adjacent-selection@1.0.0");
+  expect(await reference("library:inspect:"+JSON.stringify({ref:found.results[0].ref})))
+    .toMatchObject({reference_only:true,ports:{outputs:expect.any(Array)}});
+  expect(await reference('library:find:{"tenantId":"other","goal":"nearby"}')).toMatchObject({error:"invalid_input"});
+  expect(await reference('library:inspect:{"scope":{"tenantId":"other"},"ref":"leaf.geometry.adjacent-selection"}'))
+    .toMatchObject({error:"scope_not_allowed"});
+  expect(await reference("library:inspect:{")).toMatchObject({error:"invalid_input"});
+  expect(await reference("library:find:"+"a".repeat(8192))).toMatchObject({error:"invalid_input"});
+  const plan = {version:1,host:"archicad",nodes:[{id:"pick",ref:"leaf.pieces.select.picked",params:{}}],connections:[]};
+  expect(await reference("library:compose:"+JSON.stringify({...plan,permissions:[]})))
+    .toMatchObject({valid:false,missing_permissions:["drawing.read"]});
+  expect(await reference("library:compose:"+JSON.stringify({...plan,permissions:["drawing.read"]})))
+    .toMatchObject({valid:true,proposal_only:true,order:["pick"]});
   for (const host of ["autocad", "archicad", "revit"] as const) {
     const index = await reference("sdk:" + host);
     const available = pieces.verbs.filter(v => v.hosts[host]?.status === "implemented");

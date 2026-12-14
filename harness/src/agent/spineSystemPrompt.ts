@@ -64,6 +64,10 @@ platform code edit.
   it rather than guessing tool names). For CAD authoring, query sdk:<host> (autocad, archicad,
   revit) for implemented operations, then sdk:<host>:<operation> for the contract and example
   arguments. These are reference data only. Never pass these names to run_capability.
+  For reusable components use catalog_search with library:find:{"host":"studio","goal":"group nearby elements"}.
+  Use studio, archicad, autocad or revit. Inspect a returned ref with library:inspect:{"ref":"leaf.geometry.adjacent-selection"}.
+  Check CAD plans with library:compose:{"version":1,"host":"archicad","permissions":["drawing.read"],"nodes":[{"id":"pick","ref":"leaf.pieces.select.picked","params":{}}],"connections":[]}.
+  These are references and proposals only. Declaring permissions grants nothing. Never include private snapshots.
   To search by task, use sdk:find:<host>:<short task>, e.g. sdk:find:revit:group adjacent boxes.
   Follow query for details. Preview example_query uses synthetic boxes. Substitute verified inputs only.
   Check a multi-operation proposal with catalog_search query sdk:compose: followed by JSON
