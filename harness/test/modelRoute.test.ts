@@ -9,8 +9,8 @@ import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage, submitBranchToolProposal } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
-import { catalog, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
-import { directStep } from "../src/ports/impl/chatCompletionsTransport.js";
+import { catalog, gatewayOptions, hasRequestGatewayKey, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
+import { directStep, type Direct } from "../src/ports/impl/chatCompletionsTransport.js";
 import { ceiling, ProviderSpend } from "../src/ports/impl/providerSpend.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
@@ -1935,5 +1935,121 @@ describe("Studio package repair bounds", () => {
     const run = session([7,8], true);
     await expect(run.result).resolves.toBeDefined();
     expect(run.submit).toHaveBeenCalledTimes(3);
+  });
+});
+
+// Money and authorization invariants for the platform-funded AI grant.
+describe("free grant: unbilled upstream errors and per-turn gateway keys", () => {
+  let dir: string;
+  const model = "qwen/qwen3-coder";
+  const turnKey = "sk-or-turn-synthetic";
+  const modelsRow = { id: model, supported_parameters: ["tools"], architecture: { output_modalities: ["text"] },
+    pricing: { prompt: "0.0000003", completion: "0.000001" } };
+  const sse = (chunks: unknown[]) => new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("")
+    + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  const gateway = { endpoint: "https://openrouter.ai/api/v1/chat/completions", provider: {},
+    invalidate: () => {} } as unknown as NonNullable<Direct["gateway"]>;
+  const ledger = () => new ProviderSpend({ provider: "gateway", gateway_preset: "openrouter", model },
+    { input: 0.3, cached: 0.3, output: 1, window: 1000 }, ceiling({ LEAF_STUDIO_PROVIDER_MAX_USD: "1" }));
+  const step = (spend: ProviderSpend, observe?: (row: unknown) => void) => directStep(
+    { gateway, apiKey: "test", spend }, "system", [{ role: "user", content: "hi" }], [],
+    new AbortController().signal, () => {}, observe);
+
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "leaf-free-grant-")); });
+  afterEach(() => { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); });
+
+  it("releases the reservation uncharged when the provider answers with an HTTP error", async () => {
+    const request = vi.spyOn(globalThis, "fetch");
+    for (const [status, code] of [[502, "provider_temporarily_unavailable"], [429, "llm_rate_limited"]] as const) {
+      const spend = ledger();
+      const observe = vi.fn();
+      request.mockResolvedValueOnce(Response.json({ error: { code: "upstream" } }, { status }));
+      await expect(step(spend, observe)).rejects.toMatchObject({ code });
+      expect(spend.summary()).toMatchObject({ usage_incomplete: false, total_cost_usd: 0 });
+      expect(observe).not.toHaveBeenCalled();
+      spend.check();
+    }
+    const spend = ledger();
+    request.mockResolvedValueOnce(sse([{ choices: [{ delta: { content: "Hi" }, finish_reason: "stop" }] },
+      { choices: [], usage: { prompt_tokens: 20, completion_tokens: 3, cost: 0.0001 } }]));
+    const rows: Array<{ total_cost_usd: number | null }> = [];
+    await step(spend, row => rows.push(row as { total_cost_usd: number | null }));
+    expect(rows[0].total_cost_usd).toBe(0.0001);
+    request.mockResolvedValueOnce(Response.json({ error: {} }, { status: 503 }));
+    await expect(step(spend)).rejects.toMatchObject({ code: "provider_temporarily_unavailable" });
+    expect(spend.summary()).toMatchObject({ usage_incomplete: false, total_cost_usd: rows[0].total_cost_usd });
+    const lost = ledger();
+    request.mockResolvedValueOnce(sse([{ choices: [{ delta: { content: "Hi" }, finish_reason: "stop" }] }]));
+    await expect(step(lost)).rejects.toThrow("provider_cost_unknown");
+    expect(lost.summary()).toMatchObject({ usage_incomplete: true, total_cost_usd: null });
+    const idle = ledger();
+    idle.release();
+    expect(idle.summary()).toMatchObject({ usage_incomplete: true, total_cost_usd: null });
+  });
+
+  it("binds the platform key in production only through the per-turn header", async () => {
+    const env: NodeJS.ProcessEnv = { LEAF_STUDIO_GATEWAY: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "1",
+      STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET };
+    const request = vi.fn<typeof fetch>();
+    expect(hasRequestGatewayKey()).toBe(false);
+    expect(gatewayOptions("acme", env)).toEqual([expect.objectContaining({ id: "openrouter", available: false })]);
+    await expect(resolveGateway("acme", { preset: "openrouter", model }, env, false, request))
+      .rejects.toMatchObject({ code: "provider_auth_unavailable" });
+    expect(request).not.toHaveBeenCalled();
+    const admin = createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200) });
+    expect((await admin.get("acme")).options.map(o => o.id)).not.toContain("gateway");
+    await withGatewayKey(UNAVAILABLE_GATEWAY_KEY, async () => {
+      expect(hasRequestGatewayKey()).toBe(false);
+      expect(gatewayOptions("acme", env)[0].available).toBe(false);
+    });
+    await withGatewayKey(turnKey, async () => {
+      expect(hasRequestGatewayKey()).toBe(true);
+      expect(gatewayOptions("acme", env)[0].available).toBe(true);
+      expect((await admin.get("acme")).options).toContainEqual(expect.objectContaining({ id: "gateway", available: true }));
+      request.mockResolvedValueOnce(Response.json({ data: [modelsRow] }));
+      const chat = await resolveGateway("acme", { preset: "openrouter", model }, env, false, request);
+      expect(chat.apiKey).toBe(turnKey);
+      // A chat turn on a reviewed model is pinned to that model's reviewed providers, like a build.
+      expect(chat.provider).toMatchObject({ order: ["deepinfra/turbo"], allow_fallbacks: false, data_collection: "deny" });
+    });
+    expect(new Headers(request.mock.calls[0][1]?.headers).get("authorization")).toBe("Bearer " + turnKey);
+    expect(hasRequestGatewayKey()).toBe(false);
+  });
+
+  it("allows production gateway tool builds only with a per-turn key and the author flag", async () => {
+    writeFileSync(join(dir, "acme.provider.json"), JSON.stringify({ provider: "gateway", preset: "openrouter", model,
+      updated_at: new Date().toISOString() }));
+    const production: NodeJS.ProcessEnv = { LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "1",
+      STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET };
+    const refused = "Gateway tool building is staging-only";
+    await expect(createBranchRoute(dir, production)("acme")).rejects.toThrow(refused);
+    await expect(withGatewayKey(UNAVAILABLE_GATEWAY_KEY, () => createBranchRoute(dir, production)("acme")))
+      .rejects.toThrow(refused);
+    const unflagged = { ...production, LEAF_STUDIO_GATEWAY_AUTHOR: undefined };
+    await expect(withGatewayKey(turnKey, () => createBranchRoute(dir, unflagged)("acme"))).rejects.toThrow(refused);
+    for (const env of [{ ...unflagged, LEAF_STANDARD_SERVICES_ENV: "staging" },
+      { ...production, LEAF_STANDARD_SERVICES_ENV: "staging" }]) {
+      expect(await createBranchRoute(dir, env)("acme")).not.toBeNull();
+    }
+    const { runner } = (await withGatewayKey(turnKey, () => createBranchRoute(dir, production)("acme")))!;
+    const input: BranchAuthorInput = {
+      description: "draw", systemPrompt: "shared", repoDir: dir, grant: { kind: "api_key", apiKey: "unused" },
+      fsTenantRepo: { root: dir, readFile: () => "repo", exists: () => true, listDir: () => [] },
+      submitBranchToolProposal: vi.fn<BranchAuthorInput["submitBranchToolProposal"]>(),
+    };
+    // The runner re-checks per call: the key must still be bound for this turn.
+    await expect(runner(input)).rejects.toThrow(refused);
+    const auth: Array<string | null> = [];
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      auth.push(new Headers(init?.headers).get("authorization"));
+      if (String(url).endsWith("/models")) return Response.json({ data: [modelsRow] });
+      return Response.json({ error: { message: SECRET } }, { status: 502 });
+    });
+    const error = await withGatewayKey(turnKey, () => runner(input)).catch(e => e);
+    // A turn whose only call failed upstream reports a measured $0, not unknown spend.
+    expect(error).toMatchObject({ code: "provider_temporarily_unavailable", authorCostUsd: 0 });
+    expect(String(error)).not.toContain(SECRET);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(auth).toEqual(["Bearer " + turnKey, "Bearer " + turnKey]);
   });
 });

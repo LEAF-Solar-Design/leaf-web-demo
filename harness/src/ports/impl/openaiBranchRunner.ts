@@ -5,7 +5,7 @@ import { runBranchTargetSession, type BranchAuthorSdk } from "../../vendor/mushy
 import { withFailureCategory } from "../../vendor/mushy-author/agent/captureGuards.js";
 import { FileTenantProviderStore, isOpenAiChat, isStagingDeployment, openAiChatKey, TenantProviderConfigError } from "./tenantProviderStore.js";
 import { DEFAULT_OPENAI_REQUEST_TIMEOUT_MS } from "./openaiConverseRunner.js";
-import { gatewayRecord, resolveGateway, ProviderError } from "./gatewayProvider.js";
+import { gatewayRecord, hasRequestGatewayKey, resolveGateway, ProviderError } from "./gatewayProvider.js";
 import { ProviderSpend, rates, ceiling } from "./providerSpend.js";
 import { directStep, type Direct } from "./chatCompletionsTransport.js";
 import { functionsFor, executeCalls, type ToolCatalog } from "./openAiToolContract.js";
@@ -24,7 +24,10 @@ export function createBranchRoute(grantsDir: string,
     const route = gatewayRecord(raw);
     if (!route && !isOpenAiChat(raw)) return null;
     const checkRoute = () => {
-      if (!isStagingDeployment(env)) throw new BranchRouteError(route
+      // Outside staging only a gateway route with a per-turn key (the app's
+      // X-Leaf-Gateway-Key) and the explicit author flag may build tools.
+      const perTurnGateway = !!route && hasRequestGatewayKey() && env.LEAF_STUDIO_GATEWAY_AUTHOR === "1";
+      if (!isStagingDeployment(env) && !perTurnGateway) throw new BranchRouteError(route
         ? "Gateway tool building is staging-only" : "OpenAI tool building is staging-only");
       if (!route && !openAiChatKey(tenantId, env))
         throw new BranchRouteError("OpenAI tool building is unavailable for this workspace");

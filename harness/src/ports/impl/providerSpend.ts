@@ -114,6 +114,12 @@ export class ProviderSpend {
       cost_source: estimated ? "estimated" : "provider", pricing_version: this.rate.version ?? "studio-text-2026-12" };
   }
 
+  // Only for an HTTP error answered before any stream: the provider generated
+  // nothing, so drop the open reservation uncharged. Keeps every settled counter.
+  release() {
+    this.reserved = 0;
+  }
+
   check() {
     if (this.failed || this.reserved) throw new Error("provider_cost_unknown");
   }

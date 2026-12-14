@@ -1,4 +1,4 @@
-import { catalog, gatewayOptions, gatewayRecord, invalidate, preset, ProviderError,
+import { catalog, gatewayOptions, gatewayRecord, hasRequestGatewayKey, invalidate, preset, ProviderError,
   resolveGateway, selection, type GatewayRecord } from "./gatewayProvider.js";
 // Per-tenant converse provider override (default OFF for every tenant).
 //
@@ -388,7 +388,7 @@ export function createModelRouteAdmin(options: {
       state.options.push({ id: "openai", label: "OpenAI GPT-5 (chat and AutoCAD builds)", available: enabled });
     }
     const presets = gatewayOptions(tenantId, env);
-    if (choice === "gateway" || isStagingDeployment(env) && env.LEAF_STUDIO_GATEWAY === "1") {
+    if (choice === "gateway" || isStagingDeployment(env) && env.LEAF_STUDIO_GATEWAY === "1" || hasRequestGatewayKey()) {
       state.gateway_presets = presets;
       state.options.push({ id: "gateway", label: "Model gateway", available: presets.some(p => p.available) });
       // Keep settings editable for retired presets. Execution still requires a valid gatewayRecord.

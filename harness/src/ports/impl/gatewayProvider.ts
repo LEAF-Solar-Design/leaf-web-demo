@@ -52,6 +52,12 @@ export function withGatewayKey<T>(key: string | undefined, fn: () => Promise<T>)
   return gatewayKeyStore.run(trimmed, fn);
 }
 
+/** True when the current call carries a usable per-turn gateway key (X-Leaf-Gateway-Key). */
+export function hasRequestGatewayKey(): boolean {
+  const key = gatewayKeyStore.getStore();
+  return !!key && key !== UNAVAILABLE_GATEWAY_KEY;
+}
+
 function binding(tenant: string, id: Preset, env: NodeJS.ProcessEnv) {
   if (!preset.safeParse(id).success) return;
   const override = gatewayKeyStore.getStore();
@@ -183,7 +189,9 @@ export async function resolveGateway(tenant: string, route: Pick<GatewayRecord,"
     completion: pin?.completion ?? Math.min(chat.completion, rate.reservePrice.completion * chat.margin),
     request: 0,
   };
-  const provider = { ...routing, ...(pin ? { order: pin.order } : {}), max_price };
+  // Chat and build calls on a reviewed model both go only to its reviewed providers (privacy: data_collection deny).
+  const order = (pin ?? model.author)?.order;
+  const provider = { ...routing, ...(order ? { order } : {}), max_price };
   const window = Math.min(rate.window, pin?.context ?? rate.window);
   return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort, provider,
     authorInputLimit: pin ? window : undefined,

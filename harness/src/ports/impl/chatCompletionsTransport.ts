@@ -139,6 +139,8 @@ export async function directStep({ spend, gateway, apiKey }: Direct, instruction
     });
     if (!response.ok) {
       if ([401,403].includes(response.status)) gateway?.invalidate();
+      // An HTTP error before any stream generated nothing: release uncharged.
+      spend.release();
       await upstreamError(response);
     }
     const recordFailure = (usage: Step["usage"]) => {
