@@ -180,6 +180,56 @@ def vault(monkeypatch):
 # --------------------------------------------------------------------------- #
 # Vault routes
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("flag,runtime", [("0", "staging"), (None, None), (None, "production")])
+def test_disabled_openrouter_skips_connection(monkeypatch, flag, runtime):
+    import broker_client
+
+    for name, value in (("LEAF_STUDIO_OPENROUTER_BYOK", flag), ("LEAF_RUNTIME_ENV", runtime)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(platform_link, "_db_configured", lambda: True)
+    monkeypatch.setattr(platform_link, "platform_db", lambda: pytest.fail("unexpected DB access"))
+    assert broker_client.openrouter_gateway_headers(str(uuid.uuid4())) == {}
+
+
+@pytest.mark.parametrize("key", [None, SENTINEL, RuntimeError(SENTINEL)])
+def test_openrouter_gateway_key_lookup(monkeypatch, caplog, capsys, key):
+    import broker_client
+    from leaf_platform import studio_openrouter_byok
+
+    org_id = uuid.uuid4()
+    conn = FakeConn()
+
+    class PlatformDb:
+        @contextmanager
+        def connection(self):
+            yield conn
+
+    def decrypt(connection, org):
+        assert connection is conn and org == org_id
+        if isinstance(key, Exception):
+            raise key
+        return key
+
+    monkeypatch.setenv("LEAF_STUDIO_OPENROUTER_BYOK", "1")
+    monkeypatch.setattr(platform_link, "_db_configured", lambda: True)
+    monkeypatch.setattr(platform_link, "platform_db", PlatformDb)
+    monkeypatch.setattr(studio_openrouter_byok, "decrypt_for_turn", decrypt)
+    monkeypatch.setattr(broker_client, "_gateway_errors_seen", set())
+    headers = broker_client.openrouter_gateway_headers(str(org_id))
+    if isinstance(key, Exception):
+        assert headers == {"X-Leaf-Gateway-Key": broker_client.UNAVAILABLE_GATEWAY_KEY}
+        assert broker_client.openrouter_gateway_headers(str(org_id)) == headers
+        assert [r.getMessage() for r in caplog.records if r.name == broker_client.__name__] == ["RuntimeError"]
+    else:
+        assert headers == ({"X-Leaf-Gateway-Key": key} if key else {})
+    captured = capsys.readouterr()
+    for secret in (SENTINEL, broker_client.UNAVAILABLE_GATEWAY_KEY):
+        assert secret not in caplog.text + captured.err + captured.out
+
+
 def test_sentinel_never_leaves_the_vault_routes(vault, caplog, capsys, monkeypatch):
     client, conn, _kms, state, _org = vault
     caplog.set_level(logging.DEBUG)

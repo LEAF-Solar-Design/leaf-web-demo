@@ -176,6 +176,8 @@ async def _read_openrouter_exchange(request: Request) -> Any:
 
 @router.get("/studio/byok/openrouter")
 async def get_openrouter_key(org_id: uuid.UUID = Depends(get_org_id)):
+    if not studio_openrouter_byok.byok_enabled():
+        return _fail(404, "Not found")
     return await run_in_threadpool(_run, studio_openrouter_byok.get_key_status, org_id)
 
 
@@ -183,6 +185,8 @@ async def get_openrouter_key(org_id: uuid.UUID = Depends(get_org_id)):
 async def exchange_openrouter_pkce(request: Request,
                                    org_id: uuid.UUID = Depends(get_owner_write_org_id),
                                    _auth: Any = Depends(require_auth_when_live)):
+    if not studio_openrouter_byok.byok_enabled():
+        return _fail(404, "Not found")
     if _insecure_transport(request):
         return _fail(400, "OpenRouter authorization may only be sent over TLS (https)")
     parsed = await _read_openrouter_exchange(request)
@@ -197,4 +201,6 @@ async def exchange_openrouter_pkce(request: Request,
 @router.delete("/studio/byok/openrouter")
 async def delete_openrouter_key(org_id: uuid.UUID = Depends(get_owner_write_org_id),
                                 _auth: Any = Depends(require_auth_when_live)):
+    if not studio_openrouter_byok.byok_enabled():
+        return _fail(404, "Not found")
     return await run_in_threadpool(_run, studio_openrouter_byok.delete_key, org_id)
