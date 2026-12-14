@@ -377,6 +377,19 @@ describe("library registry scope", () => {
   const top = (result: unknown) => (result as Page).results?.[0]?.ref;
   const UNAVAILABLE = '{"error":"unavailable","message":"No accessible library entry matches that reference."}';
 
+  it("finds the schedule reader, editable table and CSV formatter as separate references", () => {
+    for (const [host, goal, id, permissions] of [
+      ["archicad", "validated selection schedule by type", "leaf.recipe.archicad.selection-schedule", ["drawing.read"]],
+      ["studio", "editable quantity schedule table", "leaf.ui.quantity-schedule", ["file.read","file.write"]],
+      ["studio", "export quantities as CSV", "leaf.data.quantity-csv", []],
+    ] as const) {
+      const result = tenantA.find({host, goal});
+      expect(top(result)).toBe(id + "@1.0.0");
+      expect(result).toMatchObject({reference_only:true});
+      expect(LIBRARY_INDEX.entries.find(e => e.id === id)?.permissions).toEqual(permissions);
+    }
+  });
+
   it("finds D01 for material takeoffs in either scope with the grid output port", () => {
     const grid = LIBRARY_INDEX.entries.find(e => e.id === "leaf.geometry.rect-grid")!;
     const {type, unit} = grid.ports.outputs.find(port => port.name === "boxes")!;
