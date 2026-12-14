@@ -551,6 +551,9 @@ export async function runBranchTargetSession(
       ...(isError ? { isError: true } : {}),
     });
     let submitted = false;
+    let validating = false;
+    let repairStop: "repeat" | "limit" | undefined;
+    const failures = new Set<string>();
     let sessionClosed = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     let finishGrace!: () => void;
@@ -590,10 +593,11 @@ export async function runBranchTargetSession(
         timeout_ms: z.number(), idempotent: z.boolean(), main_csx: z.string(),
         lib: z.record(z.string(), z.string()),
       }), async proposal => {
+        if (validating) return reply("V16: wait for the current submission result", true);
+        if (submitted || sessionClosed) return reply("V16: submission is closed", true);
+        validating = true;
         submitCalls++;
         try {
-          if (submitted) return reply("V16: only one successful package submission is allowed", true);
-          if (sessionClosed) return reply("V16: submission is closed", true);
           const result = await input.submitBranchToolProposal(
             offerPieces ? withConstructionPieces(proposal, target) : proposal);
           if (sessionClosed) return reply("V16: submission is closed", true);
@@ -607,7 +611,20 @@ export async function runBranchTargetSession(
           const rule = error instanceof BranchPackageError
             ? error.diagnostics[0]?.rule : /^(V-name|V\d{1,2}):/.exec(lastRefusal)?.[1];
           lastRefusalRule = rule && /^(V-name|V[1-9][0-9]?)$/.test(rule) ? rule : undefined;
+          // Retain only session-local identities. Never log compiler messages or paths.
+          const first = lastCompile?.diagnostics[0];
+          const key = first
+            ? JSON.stringify([first.file, first.line, first.column, first.code, first.message])
+            : lastRefusal;
+          if (failures.has(key) || submitCalls >= 3) {
+            repairStop = failures.has(key) ? "repeat" : "limit";
+            sessionClosed = true;
+            finishGrace();
+          }
+          failures.add(key);
           return reply(lastRefusal, true);
+        } finally {
+          validating = false;
         }
       }),
     ];
@@ -731,6 +748,14 @@ export async function runBranchTargetSession(
       : costUsd;
     if (budgetExhausted && !submitted) {
       throw markAuthorBudgetExhausted(withAuthorCost(new Error(AUTHOR_BUDGET_EXHAUSTED), settledCost ?? 0));
+    }
+    if (!submitted && repairStop) {
+      throw new BranchAuthorFailure(repairStop === "repeat"
+        ? "Package validation stopped because the same failure recurred."
+        : "Package validation failed after two repair attempts.", {
+        code: "branch_author_package_refused", ...(lastRefusalRule ? { rule: lastRefusalRule } : {}), turns,
+        submit_calls: submitCalls, repair_stop: repairStop,
+      }, lastCompile);
     }
     if (!submitted && (!final || final.is_error || final.subtype !== "success")) {
       throw new BranchAuthorFailure("branch author session did not finish successfully", {
