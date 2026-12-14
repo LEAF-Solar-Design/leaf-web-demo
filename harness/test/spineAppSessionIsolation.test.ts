@@ -425,7 +425,7 @@ describe("library registry scope", () => {
       ["studio", "export quantities as CSV", "leaf.data.quantity-csv", []],
     ] as const) {
       const result = tenantA.find({host, goal});
-      expect(top(result)).toBe(id + (id === "leaf.recipe.archicad.selection-schedule" ? "@1.0.1" : "@1.0.0"));
+      expect(top(result)).toBe(id + (id === "leaf.recipe.archicad.selection-schedule" ? "@1.0.2" : "@1.0.0"));
       expect(result).toMatchObject({reference_only:true});
       expect(LIBRARY_INDEX.entries.find(e => e.id === id)?.permissions).toEqual(permissions);
     }
