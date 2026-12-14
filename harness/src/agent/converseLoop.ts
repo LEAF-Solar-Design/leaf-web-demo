@@ -224,21 +224,23 @@ type PreparedInput = ConverseMessageInput & { answerLines?: string[] };
 function standaloneBuild(input: PreparedInput, target: "archicad" | "revit"): boolean {
   const packet = input.contextPacket;
   const hint = packet.classifier_hint as Record<string, unknown> | undefined;
-  return !input.images?.length && !input.confirm && !input.answers && !input.answerLines && !input.standardServicesContext
+  return !input.images?.length && !input.confirm && !input.answers && !input.answerLines
     && !packet.active_plugin && isStudioDirect(packet) && !planModeEnabled(packet)
     && hint?.target === target && (!input.classifierHint || input.classifierHint.target === target);
 }
 
 export function selectionBuild(input: PreparedInput): boolean {
-  return standaloneBuild(input, "archicad") && isSelectionRecipe(input.text);
+  return !input.standardServicesContext && standaloneBuild(input, "archicad") && isSelectionRecipe(input.text);
 }
 
 export function storeyBuild(input: PreparedInput): boolean {
+  // A service mount is available on ordinary Studio turns too. Unlike selection
+  // discovery, this match only preserves the exact description for the gated tool.
   return standaloneBuild(input, "revit") && isRevitStoreys(input.text);
 }
 
 export function clashBuild(input: PreparedInput): boolean {
-  return standaloneBuild(input, "revit") && isRevitClashPreview(input.text);
+  return !input.standardServicesContext && standaloneBuild(input, "revit") && isRevitClashPreview(input.text);
 }
 
 const selectionTools = new Set<string>([
