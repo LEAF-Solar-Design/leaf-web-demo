@@ -18,6 +18,7 @@ Vendored surfaces (upstream -> here):
 usage:
   python scripts/sync-mushy-code.py --from <mushy-code checkout>   # re-vendor
   python scripts/sync-mushy-code.py --verify                       # CI check
+  python scripts/sync-mushy-code.py --repin --reason "why" [--only REL ...]
 
 Exit 0 on success / verified; 1 on drift or damage (with a per-file report).
 
@@ -218,6 +219,59 @@ def do_sync(upstream: Path) -> int:
     return 0
 
 
+def do_repin(only: set[str], reason: str) -> int:
+    """Validate all surfaces before writing any downstream pins."""
+    pending = []
+    unknown = only.copy()
+    missing = []
+    needs_reason = []
+    for _, vendored, pin in SURFACES:
+        if not pin.is_file():
+            continue
+        manifest = json.loads(pin.read_text(encoding="utf-8"))
+        files = manifest["files"]
+        actual = tree_manifest(vendored)
+        unknown.difference_update(actual)
+        missing.extend(vendored / rel for rel in sorted(files.keys() - actual.keys()))
+        changed = []
+        for rel, digest in actual.items():
+            if (only and rel not in only) or files.get(rel) == digest:
+                continue
+            overlays = manifest.setdefault("downstream_overlays", {})
+            if rel not in overlays:
+                if not reason:
+                    needs_reason.append(rel)
+                overlays[rel] = {"reason": reason, "sha256": digest}
+            elif isinstance(overlays[rel], str):
+                overlays[rel] = digest
+            else:
+                overlays[rel]["sha256"] = digest
+            files[rel] = digest
+            changed.append(vendored / rel)
+        if changed:
+            pending.append((pin, manifest, changed))
+
+    for path in missing:
+        print(f"MISSING pinned file: {path.relative_to(REPO)}")
+    for rel in sorted(unknown):
+        print(f"unknown --only path: {rel}")
+    if missing or unknown:
+        return 1
+    if needs_reason:
+        print("A non-empty --reason is required for new overlays: " + ", ".join(needs_reason))
+        return 2
+
+    count = 0
+    for pin, manifest, changed in pending:
+        pin.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                       encoding="utf-8")
+        for path in changed:
+            print(f"repinned {path.relative_to(REPO)}")
+        count += len(changed)
+    print(f"vendor repin: {count} files in {len(pending)} manifests")
+    return 0
+
+
 def do_verify() -> int:
     bad = 0
     commits = []
@@ -272,8 +326,15 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--from", dest="upstream", help="path to a clean mushy-code checkout")
-    group.add_argument("--verify", action="store_true")
+    group.add_argument("--verify", action="store_true", help="CI check against vendored pins")
+    group.add_argument("--repin", action="store_true", help="record downstream edits")
+    ap.add_argument("--only", action="append", metavar="REL", help="vendor-relative path (repeatable)")
+    ap.add_argument("--reason", help="required for new downstream overlays")
     args = ap.parse_args()
+    if args.repin:
+        return do_repin(set(args.only or []), (args.reason or "").strip())
+    if args.only or args.reason is not None:
+        ap.error("--only and --reason require --repin")
     if args.verify:
         return do_verify()
     return do_sync(Path(args.upstream).resolve())

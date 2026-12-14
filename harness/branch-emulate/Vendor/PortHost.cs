@@ -1,3 +1,7 @@
+// Below this block is a byte-identical copy of LEAF-Solar-Design/utility-estimation
+// cshost/Ports/PortHost.cs at 65c4f76a2ad8b04a69cd9d16a1acddd760407ddb.
+// scripts/port_branch.py, ports.json and tools/branch_port are upstream paths
+// that do not exist in this repo. To refresh, copy the upstream file and keep this block.
 // Branch ports: registers every entry of ports.json as a host module, without generated code.
 //
 // ports.json is embedded at build time, every ported type is compiled from the repo, and

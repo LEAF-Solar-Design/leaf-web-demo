@@ -1,25 +1,45 @@
 {
   "contract": "leaf.vendor-pin.v1",
   "downstream_overlays": {
+    "agent/archicadTargetPrompt.ts": {
+      "reason": "SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
+      "sha256": "dbeb3bc6854fab95429e8939c87ae9d09f96fa3d14c8d845d5f244b9db03a388"
+    },
     "agent/authorLoop.ts": {
       "reason": "w22-d2b2: registered-base revision checks on every submission and final result; retire when upstream includes equivalent behavior. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553/#3554): Branch authoring target routing; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Bind the Studio and Branch sessions to the approved tool name. Retire when upstream includes equivalent behavior. SIA-W2-STATUS: Report bounded Branch compile attempts when staging finishes. Retire when upstream includes equivalent behavior. SCD-2: Revalidate and recompile decoded operators before binding and disclosing the accepted source; downstream only, retire when upstream includes equivalent behavior. SCD-3: report decoded-recheck diagnostics in the refusal message; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-G (#3921): with the composition flag trustRunnerAuthRefusals, a Studio build reads only the runner's exact oauth_org_not_allowed/authentication_failed refusal before the untrusted mark and settles the grant with it; upstream candidate, retire when upstream includes equivalent behavior. #4046: author job stage progress logs at info level, errors stay on stderr; upstream candidate, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. LQB: local_model_busy typed error when a routed local model times out at the edge; downstream only. Studio: add vetted C# signatures to Branch call errors until upstream provides equivalent repair hints.",
-      "sha256": "dbf4a7afee5e88c8dc87c691f971bbfae47591236dc25fe9d43ebb6f1b87fd90"
+      "sha256": "b9a6ac19fe7e4dcb4788d6e18ef423686205447c8fef6662970951f120ca5d9e"
+    },
+    "agent/branchTargetPrompt.ts": {
+      "reason": "Studio: route Revit footprint overlap previews and storeys through the validated package path. Filter and page repository tool replies within a session budget and assemble read-only Archicad selection counts and supply static recipe guidance. Assemble named roof grids and setbacks through the normal compiler until upstream supports them. SBT (#3553/#3554): Branch authoring target prompt; downstream-only file, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Report V-name when the final Branch proposal uses a different name. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. SCD: allowlist trap list and area-marks example; downstream only, retire when upstream includes equivalent behavior. SCD-2: Keep accepted submissions through bounded SDK shutdown with honest usage and clarify V15 and outlined area marks; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick object-pick declaration, corner-marks example and the pick host API floor; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Local Branch authoring: add model-independent submission and geometry hints on compatible endpoints. Retire when upstream includes equivalent behavior.",
+      "sha256": "b5bc74ffecb188c1c12ef4690bacbfd61c4de6c048708784b6a70f715080240d"
     },
     "agent/leafStd.ts": {
       "reason": "Studio AutoCAD C# pieces and rectangular fit. Retire after upstream includes this library.",
       "sha256": "733da757e69838edb68d4ab5100f291f33f7ee308f36d84fdc9b88498cc9bc43"
     },
+    "agent/revitTargetPrompt.ts": {
+      "reason": "Studio Revit authoring target and generated Leaf Pieces prompt. Retire when upstream includes equivalent behavior.",
+      "sha256": "7677818db9b0c61b7d5bb600cc403f025f58f6c34c1c008ebe5eabf8823bd2a0"
+    },
+    "agent/tools/branchCompileCheck.ts": {
+      "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
+      "sha256": "8b02eba9e46b16f4a0a72f5ca1662693adbb42480714cb5b645f200108174ef5"
+    },
+    "agent/tools/decodeHtmlEntities.ts": {
+      "reason": "SCD-2: Decode operator entities once with conservative C# literal and comment fidelity; downstream only, retire when upstream includes equivalent behavior.",
+      "sha256": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2"
+    },
+    "agent/tools/submitBranchToolProposal.ts": {
+      "reason": "SBT (#3553/#3554): Branch tool proposal submission; downstream-only file, retire when upstream includes equivalent behavior. SIA-W2-BIND: Check the approved package name before compiling and publishing. Retire when upstream includes equivalent behavior. SCD-2: Carry decoded-source disclosure in the model tool reply without changing package bytes; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
+      "sha256": "be97d8e4e3d0a3d376552b521ca5c6b8052c987df2b9690d8229083dda7b68e8"
+    },
     "agent/tools/submitToolProposal.ts": {
       "reason": "w22-d2b1: lossless server revision classification and exact version production; retire when upstream includes equivalent behavior. SIA-W2-BIND: Reject a proposal that differs from the approved name. Retire when upstream includes equivalent behavior.",
       "sha256": "1be5d22fe853f905e870846bfd2ab4406ebee9d5601bc9a24cdc7fb445589128"
     },
-    "ports/modelAllowlist.ts": {
-      "reason": "BYOK-MODEL (byok-model-effort-20261211): claude-opus-5-5 joins the per-turn model allowlist; the harness accepts it only with an api_key credential_grant (agent/byokEffort.ts, server.ts validateConverseTurnInput); downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "2f99b8dabd31d82663c0553b6abbb0e1a00614e9e24f3dabeeb16247606f0ef1"
-    },
     "ports/converse.ts": {
       "reason": "Optional app-built ContextPacket grounding on the live POST /turn wire; absent-safe downstream addition for platform-context-packet-live-caller.; plus the claude-sonnet-5-5 default from mushy-code 14334d8 (retire at the next re-pin past 14334d8)",
-      "sha256": "4f5fccd7162350df3fc151403633e890f7bdca05fab47a23813fcc62715b235e"
+      "sha256": "60ea2def2b216814696b3976bda4ecd8fc132bf9a5c067956df2da09b1805848"
     },
     "ports/fakes/fakeSessionStore.ts": {
       "reason": "Isolate SDK transcript bindings by authenticated app conversation in leaf-web-demo (rebased onto mushy-code ad209705 by AD4; upstream candidate)",
@@ -31,11 +51,15 @@
     },
     "ports/impl/agentSdkRunner.ts": {
       "reason": "claude-sonnet-5-5 default and allowlist from mushy-code 14334d8 carried ahead of a re-pin; retire at the next re-pin past 14334d8; w22-d2b2: model-visible additive-minor revision rule; retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. #4046: fail fast on a dead model provider instead of waiting out the turn; upstream candidate, retire when upstream includes equivalent behavior. NOTEXT-1207: tell the author text entities are unsupported in drawing.write; upstream candidate, retire when upstream includes equivalent behavior.",
-      "sha256": "4db713cd927ad5fb128d5a3b3c663e88174e65dc31e383bff0f09e3c18d3eaa9"
+      "sha256": "55f3a054a569dca3bec5cf1a16d6e7dce928ca2fadca18dec46aae20dcd1500e"
+    },
+    "ports/impl/agentSdkTurnRunner.ts": {
+      "reason": "Downstream edit re-pinned 2026-12-14 (audit F121): the file changed without a pin update; retire when upstream mushy-code includes equivalent behavior.",
+      "sha256": "2a0efe38cfc5c26bdeebfc8fccab9f5dae3c87bc7f7255db257452eb127cd02a"
     },
     "ports/impl/converseSdkRunner.ts": {
       "reason": "finish_project and project_completion_status spine tools plus the delivered-answer end_turn rule (rebased onto mushy-code ad209705 by AD4; upstream candidate); plus the claude-sonnet-5-5 default from mushy-code 14334d8 (retire at the next re-pin past 14334d8); three-way adopted integration tools from 9688808ab12645c21ced9b99fd4ee0f82016a6a1; three-way adopted inert action composition from 01c436437255ed81d30b2319552847395076d748; three-way adopted read-only action catalog from 5d1d63245ba8ea9f03e3a4f78fb89c1019a907f0 BSP47: three-way adopted canonical Solar solve transport from protected merged mushy-code 0bc80de1f37530aeb4cd0456643a3acffb2d9594. BSP52: incrementally adopted bounded platform source ranges from protected merged mushy-code 3a7ad5346ca6a97e0a26ef84fed5bfdd90b9d407 using prior protected adoption 0bc80de1f37530aeb4cd0456643a3acffb2d9594. SBT (#3553): Branch target on assistant author_tool. #3560: logs the redacted runner fault to stderr; downstream only, retire when upstream includes equivalent behavior. SIA-W2-HARNESS: session-gated build plan, question card and plan-bound authoring schemas shared by both converse transports; retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. S5 (dwg-inspect-tool): extend drawing_state schema with what=inspect and op/q/layer/limit filters; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "5ecd285afd7f9ab9eb63c5b0eb0189df099632fa7d9aefe8e5fe1321dc250144"
+      "sha256": "e90a5f4e235f82588d26c047e532af2412adb02b925b8203ea8ce7f2e6558642"
     },
     "ports/impl/envScrub.ts": {
       "reason": "R-H1-ANTHROPIC-COMPATIBLE: scrub named provider credentials including LEAF_PROVIDER_KEY_MINI from subprocess environments; retire when upstream includes equivalent behavior. HARDEN-ENVSCRUB (12-02): scrub database URLs, connection strings, DSNs and libpq PG* keys from subprocess environments; retire when upstream includes equivalent behavior.",
@@ -43,7 +67,7 @@
     },
     "ports/impl/forgeRemoteAuthority.ts": {
       "reason": "SEL-316d: initialize passes safe.directory for the bare cache when it sets the tenant origin (root-owned EFS cache under the harness uid); retire when upstream includes equivalent behavior.",
-      "sha256": "e6dfbced8cd35c6398edde1482405e9e4c1d710c05010279bf723ee5f357e3ee"
+      "sha256": "291a3cc9c98d6a655c3dbd20a79185ef5cb37e34f55c81654e3a69c525ce62ab"
     },
     "ports/impl/harnessSchema.ts": {
       "reason": "Held at mushy-code 52e8a36 bytes: ad209705 asserts harness_confirmations.consumed_at, consumed_by and a status CHECK including 'consumed', which no platform migration adds yet. Retired by slice AD4b (platform migration plus consumeApproved adoption).",
@@ -57,17 +81,29 @@
       "reason": "Isolate SDK transcript bindings by authenticated app conversation in leaf-web-demo (rebased onto mushy-code ad209705 by AD4; upstream candidate) #4046: survive a dropped Postgres connection (pool error handling and reconnect); upstream candidate, retire when upstream includes equivalent behavior.",
       "sha256": "a2683d207161a78581c94f2cebea4222c3b50bb24b5a166fff9c5b8297e9ae5b"
     },
+    "ports/impl/repoEditRunner.ts": {
+      "reason": "Downstream edit re-pinned 2026-12-14 (audit F121): the file changed without a pin update; retire when upstream mushy-code includes equivalent behavior.",
+      "sha256": "4d00b5387d2efcc7139263ed3fcc4834bab662af36d8d0ce3af5dddaf71fb6f0"
+    },
     "ports/impl/sessionStore.ts": {
       "reason": "Isolate SDK transcript bindings by authenticated app conversation in leaf-web-demo (rebased onto mushy-code ad209705 by AD4; upstream candidate)",
       "sha256": "27b54a1563833bc62c7f8a1e0a0b4d1d5990e0d31485b6abbef0d6893e32b1be"
     },
+    "ports/impl/standardServices.ts": {
+      "reason": "Downstream edit re-pinned 2026-12-14 (audit F121): the file changed without a pin update; retire when upstream mushy-code includes equivalent behavior.",
+      "sha256": "b3a14ced4e5a0d1a997528df60aab3ad7d356b6d5f701ab26d1e2bd1c90ebfdf"
+    },
+    "ports/impl/standardServicesFacade.ts": {
+      "reason": "Downstream edit re-pinned 2026-12-14 (audit F121): the file changed without a pin update; retire when upstream mushy-code includes equivalent behavior.",
+      "sha256": "dcb01c723e8685aab27bfa1933c21a949213c9062b7c220510a4a0a9cf54bf79"
+    },
     "ports/impl/tenantBrokerStandardServiceProvider.ts": {
       "reason": "Broker receipt replay: replayConfirm reads the journaled services_confirm outcome for an uncertain approval; the app route and the catalog filter are unchanged (studio-finish priorities-s1-s2-023; upstream candidate) ; mutate-tenant catalog lifted by broker-uncertain-retry",
-      "sha256": "32740d32b3dce694ec1c7f35a4191517da9d91cea6b23906438ba1a8624b5888"
+      "sha256": "3260ed3c91dc315a54a2553e85692dd6da3f3aa35d96a1e4c9ec5c255b75d5f9"
     },
     "ports/impl/tenantChangeRepo.ts": {
       "reason": "leaf-web-demo downstream patch not present upstream (upstream unchanged since 52e8a36; carried unchanged by AD4)",
-      "sha256": "58b125b5c4c4b7aecab3351031c951cbde849a38f5b263c674e9c41ef6b1d87f"
+      "sha256": "39f91d4e3cdfe764dda0829ae90157cfda6b787b9bc9bebe9f9e26b780d6aa14"
     },
     "ports/impl/tenantDocumentRepo.ts": {
       "reason": "SEL-316c: Lab document operations provision an absent tenant bare cache under the caller's lease, as first authoring does; retire when upstream includes equivalent behavior.",
@@ -77,25 +113,17 @@
       "reason": "Selective PR93 Forge publication with consumer leases and the durable effective catalog checkout (rebased onto mushy-code ad209705 by AD4; upstream candidate); P05: exact local transport trust in a temporary protected config plus no-local cloning for foreign-owned source repositories; retire when upstream includes equivalent behavior. X08 (#4002): registry-scoped backfill of missing tool entry files into existing local tenant repos on checkout; retire when upstream includes equivalent behavior. #4046: tenant repo lease survives a dropped Postgres connection; upstream candidate, retire when upstream includes equivalent behavior. Fence re-entry (#4002 regression): reuse the active fenced transaction for the same lease in one async context so fixture backfill cannot deadlock; upstream candidate, retire when upstream includes equivalent behavior.",
       "sha256": "33d306fee4e3506468b0494a2d6319a96da295c5c38563f8daf7e441fe5a8bfc"
     },
+    "ports/impl/usdBudget.ts": {
+      "reason": "Downstream-only file, absent from upstream mushy-code at upstream_commit. A re-vendor must keep it; retire if upstream adds it.",
+      "sha256": "f95379977d38264b8a81012d6697f27ef5f0ebbae7102749ca3c8dbdd2e3ed15"
+    },
     "ports/index.ts": {
       "reason": "Studio staging OpenAI chat route option. AppRunClient finishProject/projectCompletionStatus and app SDK session ports (rebased onto mushy-code ad209705 by AD4; upstream candidate); three-way adopted integration tools from 9688808ab12645c21ced9b99fd4ee0f82016a6a1; three-way adopted read-only action catalog from 5d1d63245ba8ea9f03e3a4f78fb89c1019a907f0 P-182: GrantDiagnostic.backend admits vault. BSP47: three-way adopted canonical Solar solve transport from protected merged mushy-code 0bc80de1f37530aeb4cd0456643a3acffb2d9594. BSP52: incrementally adopted bounded platform source ranges from protected merged mushy-code 3a7ad5346ca6a97e0a26ef84fed5bfdd90b9d407 using prior protected adoption 0bc80de1f37530aeb4cd0456643a3acffb2d9594. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553): author_tool target branch. #3560: SpineConverseRunner.promptBudgetChars for small-context runners; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SIA-W2-HARNESS: add propose_plan to the spine tool catalog and questions_required and plan_proposed to ConverseEventType for plan-mode sessions. Retire when upstream includes equivalent behavior. SIA-W2-BIND: Carry the approved toolName on stage requests. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. R2-G (#3921): HarnessPortsBase.trustRunnerAuthRefusals composition flag; upstream candidate, retire when upstream includes equivalent behavior. O02-F1: bounded project-original inspection and digest-bound material import ports; upstream candidate, retire when upstream includes equivalent behavior. O02-F1c: require a visible truncation flag on project-original inspection; retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. MSW (model-switch): ModelRouteAdmin port and api_key grant label for the staging workspace model switch; downstream only, retire when upstream includes equivalent behavior. S5 (dwg-inspect-tool): optional AppRunClient.inspectDrawing port for /api/drawings/{id}/inspect; downstream only, retire when upstream includes equivalent behavior.",
       "sha256": "deb4b739e11263e2485d9214d48358b64a0e0aa793ea6ac86ba5d3cc50621c72"
     },
-    "agent/branchTargetPrompt.ts": {
-      "reason": "Studio: route Revit footprint overlap previews and storeys through the validated package path. Filter and page repository tool replies within a session budget and assemble read-only Archicad selection counts and supply static recipe guidance. Assemble named roof grids and setbacks through the normal compiler until upstream supports them. SBT (#3553/#3554): Branch authoring target prompt; downstream-only file, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Report V-name when the final Branch proposal uses a different name. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. SCD: allowlist trap list and area-marks example; downstream only, retire when upstream includes equivalent behavior. SCD-2: Keep accepted submissions through bounded SDK shutdown with honest usage and clarify V15 and outlined area marks; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick object-pick declaration, corner-marks example and the pick host API floor; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Local Branch authoring: add model-independent submission and geometry hints on compatible endpoints. Retire when upstream includes equivalent behavior.",
-      "sha256": "e9b666c1d2fa930888cd3eda7b6ca7c4692d1c44e30fe827b7ab19236abca5ea"
-    },
-    "agent/archicadTargetPrompt.ts": {
-      "reason": "SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "dbeb3bc6854fab95429e8939c87ae9d09f96fa3d14c8d845d5f244b9db03a388"
-    },
-    "agent/revitTargetPrompt.ts": {
-      "reason": "Studio Revit authoring target and generated Leaf Pieces prompt. Retire when upstream includes equivalent behavior.",
-      "sha256": "7677818db9b0c61b7d5bb600cc403f025f58f6c34c1c008ebe5eabf8823bd2a0"
-    },
-    "agent/tools/submitBranchToolProposal.ts": {
-      "reason": "SBT (#3553/#3554): Branch tool proposal submission; downstream-only file, retire when upstream includes equivalent behavior. SIA-W2-BIND: Check the approved package name before compiling and publishing. Retire when upstream includes equivalent behavior. SCD-2: Carry decoded-source disclosure in the model tool reply without changing package bytes; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885"
+    "ports/modelAllowlist.ts": {
+      "reason": "BYOK-MODEL (byok-model-effort-20261211): claude-opus-5-5 joins the per-turn model allowlist; the harness accepts it only with an api_key credential_grant (agent/byokEffort.ts, server.ts validateConverseTurnInput); downstream only, retire when upstream includes equivalent behavior.",
+      "sha256": "2f99b8dabd31d82663c0553b6abbb0e1a00614e9e24f3dabeeb16247606f0ef1"
     },
     "registry/api-allowlist.json": {
       "reason": "Studio Branch authoring mirrors the ScriptHost policy for font path restrictions and integration.call. Retire when mushy-code includes the same policy.",
@@ -113,23 +141,25 @@
       "reason": "Leaf Pieces: scripts/pieces_gen.py generates the host prompts from the registry for Studio Branch authoring.",
       "sha256": "60fc7a2dd51f9b4b88cdff1fcd689dd37626a0bdb7879b7c1d071cbabec62cef"
     },
-    "agent/tools/branchCompileCheck.ts": {
-      "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "d48194615ed42dbffde91babc334c2e1cd8e00e1c8a74d2630fe5bc73c94bd2a"
-    },
-    "agent/tools/decodeHtmlEntities.ts": {
-      "reason": "SCD-2: Decode operator entities once with conservative C# literal and comment fidelity; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2"
+    "registry/ui-widget-catalog.json": {
+      "reason": "Downstream-only file, absent from upstream mushy-code at upstream_commit. A re-vendor must keep it; retire if upstream adds it.",
+      "sha256": "53bd9d7270fca63077800061ed80f5c71e89dceaa48e9303eb9707d740e92141"
     }
   },
   "files": {
-    "agent/authorLoop.ts": "dbf4a7afee5e88c8dc87c691f971bbfae47591236dc25fe9d43ebb6f1b87fd90",
+    "agent/archicadTargetPrompt.ts": "dbeb3bc6854fab95429e8939c87ae9d09f96fa3d14c8d845d5f244b9db03a388",
+    "agent/authorLoop.ts": "b9a6ac19fe7e4dcb4788d6e18ef423686205447c8fef6662970951f120ca5d9e",
+    "agent/branchTargetPrompt.ts": "b5bc74ffecb188c1c12ef4690bacbfd61c4de6c048708784b6a70f715080240d",
     "agent/captureGuards.ts": "ae3e2e735196115235678411a942a5a99eeec0d6f8769b920e034b9d1a73e911",
     "agent/leafStd.ts": "733da757e69838edb68d4ab5100f291f33f7ee308f36d84fdc9b88498cc9bc43",
+    "agent/revitTargetPrompt.ts": "7677818db9b0c61b7d5bb600cc403f025f58f6c34c1c008ebe5eabf8823bd2a0",
     "agent/systemPrompt.ts": "ada3c2609a728c252bad525d843b1d1901278407c0e1004342a7dcfa936b0813",
     "agent/tools/apsTestRun.ts": "4e4794a8ac035cff1a4237de827f3f6eee4d2540689a6ee9585fc24bd5031667",
+    "agent/tools/branchCompileCheck.ts": "8b02eba9e46b16f4a0a72f5ca1662693adbb42480714cb5b645f200108174ef5",
+    "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2",
     "agent/tools/fsTenantRepo.ts": "51d065a4394996e304463098205c341d4c42bebd438a1bc353ccda35a210db23",
     "agent/tools/repoPathSafety.ts": "e7883d6c9566923748759c036e2566b6e1dbd02388cc2851df639c7f62fb5673",
+    "agent/tools/submitBranchToolProposal.ts": "be97d8e4e3d0a3d376552b521ca5c6b8052c987df2b9690d8229083dda7b68e8",
     "agent/tools/submitSurfaceConfig.ts": "76d8b0bae5d2c91ef5d17c2e890555fb143ea6a4c5139f93cd8307c7a3bc14fb",
     "agent/tools/submitToolProposal.ts": "1be5d22fe853f905e870846bfd2ab4406ebee9d5601bc9a24cdc7fb445589128",
     "agent/tools/surfaceConfigSchema.ts": "f831bb081ce4e36a51595e16d785103a3142f83ee87a3b3b5db7249557677038",
@@ -139,7 +169,7 @@
     "browser/historyFeed.ts": "504c16d2a1b2deb923b6b5ef2e0d2c12311e3966ca7c62ef2472d311e3cfa816",
     "contracts/integration.ts": "17e64b862ea50fe3088702c1b2a6ec16fc6152deedd45bab8a42f8371b1e6b45",
     "index.ts": "b201a546958d8d25e8dd0b6e675484d564f9f716ad0baf668b7c15809b1d9d5d",
-    "ports/converse.ts": "4f5fccd7162350df3fc151403633e890f7bdca05fab47a23813fcc62715b235e",
+    "ports/converse.ts": "60ea2def2b216814696b3976bda4ecd8fc132bf9a5c067956df2da09b1805848",
     "ports/fakes/fakeAgentRunner.ts": "bcd81974277d1934dd6a6e5a660203b248b5b3caefb0a594d32f4905a449d3ef",
     "ports/fakes/fakeConverseRunner.ts": "8a7b076759ad4f7fea0c6ec4de078c32f3cc556252a9328668c41881b7f75f41",
     "ports/fakes/fakeIntentSynthesizer.ts": "c7d32cc3b6a677e17688ba768c660afde238778a4eba18eefab82852398a153c",
@@ -150,15 +180,15 @@
     "ports/fakes/fakeTenantRepo.ts": "d1c545d5fe141870e1ceabbbcc15794b92e8c4e2a22ea8138e7b9da4234a1a0d",
     "ports/fakes/fakeTurnRunner.ts": "92fdd20cc85dcdd5b5e7af064c6389fa92f0b83a0a1c8c049268f1c569ff1b4a",
     "ports/fakes/fakeUpstreamSink.ts": "ba55ed5b026a219ecf8f316af102638d7397a7d66363d1adafa53dd794c74d17",
-    "ports/impl/agentSdkRunner.ts": "4db713cd927ad5fb128d5a3b3c663e88174e65dc31e383bff0f09e3c18d3eaa9",
-    "ports/impl/agentSdkTurnRunner.ts": "d2c4098b4b6d836a6e86fa962b9d235c233879585a14df69f7db3e8f1bb9f2e6",
+    "ports/impl/agentSdkRunner.ts": "55f3a054a569dca3bec5cf1a16d6e7dce928ca2fadca18dec46aae20dcd1500e",
+    "ports/impl/agentSdkTurnRunner.ts": "2a0efe38cfc5c26bdeebfc8fccab9f5dae3c87bc7f7255db257452eb127cd02a",
     "ports/impl/capabilityApproval.ts": "2e0e833df4bcb5e6aa347fbd01d043ef546c486aad4ba0e2f126e6452b401372",
     "ports/impl/conversationManager.ts": "423899c87e552aef85fb8b4b14f78a25a8813284adff56fb0b32946b7032ce4e",
-    "ports/impl/converseSdkRunner.ts": "5ecd285afd7f9ab9eb63c5b0eb0189df099632fa7d9aefe8e5fe1321dc250144",
+    "ports/impl/converseSdkRunner.ts": "e90a5f4e235f82588d26c047e532af2412adb02b925b8203ea8ce7f2e6558642",
     "ports/impl/e2bAgentRunner.ts": "3d89898c95e45e366107a10faa4ea1396f6aaa74242c3c2bacf55cd1add53a94",
     "ports/impl/envScrub.ts": "5f2fcd87ea4a28207ce28def7da7029100222c3456077a31d62f8678874a5c05",
     "ports/impl/escalationOutbox.ts": "f5b33fd43b776574d1a90fdccc4adbc9dfc2d1e3f540f4f9ae07c2ba7eb4ec5b",
-    "ports/impl/forgeRemoteAuthority.ts": "e6dfbced8cd35c6398edde1482405e9e4c1d710c05010279bf723ee5f357e3ee",
+    "ports/impl/forgeRemoteAuthority.ts": "291a3cc9c98d6a655c3dbd20a79185ef5cb37e34f55c81654e3a69c525ce62ab",
     "ports/impl/gitWorker.ts": "efc5cdd3e199857fa6f40673091f6b56d1c398259c39f48270f03955867893e0",
     "ports/impl/harnessSchema.ts": "3c42381eee5aaee016ceb8c5d3d0f74d164dd2022e32610dc2fd5aea35c9cfb4",
     "ports/impl/httpUpstreamSink.ts": "ec12e8d499bbe9968f8df4cab181d752dad220e4f0e7a78c87c70dade4e5624e",
@@ -166,20 +196,21 @@
     "ports/impl/mcpProxy.ts": "62f34ba8837d0b90ea066b944c2b88f69920e92a9bc2376f95cc3eb9bdb4df1b",
     "ports/impl/oauthGrantProvider.ts": "59006af6f4f89e73a73df1d85bddcd4c1a45cf69a6682eed63d83fee54e21605",
     "ports/impl/pgSessionStore.ts": "a2683d207161a78581c94f2cebea4222c3b50bb24b5a166fff9c5b8297e9ae5b",
-    "ports/impl/repoEditRunner.ts": "d924a9f2cc131676a7b1aadd966c8176a6186b03d1c4b0caf05f9fbca10595bb",
+    "ports/impl/repoEditRunner.ts": "4d00b5387d2efcc7139263ed3fcc4834bab662af36d8d0ce3af5dddaf71fb6f0",
     "ports/impl/requestJournal.ts": "f17dbd7e7a9ce79a864034ba4a04a3b0ae276235ec2ead4f1b147497e72af1e6",
     "ports/impl/requestScheduler.ts": "9041c1f4e47eec185c30e46e10c16a6151541d378012050d7c5b891f3f6c7175",
     "ports/impl/runnerCapabilities.ts": "fa06d4730aaa442a5d7b2b585024aa00ed8dbda55e37b911547c6a0898ad6478",
     "ports/impl/sessionStore.ts": "27b54a1563833bc62c7f8a1e0a0b4d1d5990e0d31485b6abbef0d6893e32b1be",
     "ports/impl/sessionStoreFactory.ts": "b896d48b96f39ca6a3afcfbebc752cba155ef8d77762f5add0472ebcd9b39124",
     "ports/impl/skillBundle.ts": "e0a0f9b4e3a7eeaf37bdea16d0b2bd188096b0b30b18507d44beebacfd680e8f",
-    "ports/impl/standardServices.ts": "6a7293a33330e464341b09e0ea602ba527c8e9aa13fda7ae10bc819b4ea9a528",
-    "ports/impl/standardServicesFacade.ts": "57a7471551b029101aaae61f1dd36949577782ebf7ab7226b978fced0bc203a6",
+    "ports/impl/standardServices.ts": "b3a14ced4e5a0d1a997528df60aab3ad7d356b6d5f701ab26d1e2bd1c90ebfdf",
+    "ports/impl/standardServicesFacade.ts": "dcb01c723e8685aab27bfa1933c21a949213c9062b7c220510a4a0a9cf54bf79",
     "ports/impl/standardServicesRuntime.ts": "74925259f354b874d5ad5318701f4bc727d4a043939dfe8c995711daa7300e95",
-    "ports/impl/tenantBrokerStandardServiceProvider.ts": "32740d32b3dce694ec1c7f35a4191517da9d91cea6b23906438ba1a8624b5888",
-    "ports/impl/tenantChangeRepo.ts": "58b125b5c4c4b7aecab3351031c951cbde849a38f5b263c674e9c41ef6b1d87f",
+    "ports/impl/tenantBrokerStandardServiceProvider.ts": "3260ed3c91dc315a54a2553e85692dd6da3f3aa35d96a1e4c9ec5c255b75d5f9",
+    "ports/impl/tenantChangeRepo.ts": "39f91d4e3cdfe764dda0829ae90157cfda6b787b9bc9bebe9f9e26b780d6aa14",
     "ports/impl/tenantDocumentRepo.ts": "6a14af5fe958159b0dbf5594d1cb020481726c8128e4c88209be22af2527308a",
     "ports/impl/tenantRepoProvider.ts": "33d306fee4e3506468b0494a2d6319a96da295c5c38563f8daf7e441fe5a8bfc",
+    "ports/impl/usdBudget.ts": "f95379977d38264b8a81012d6697f27ef5f0ebbae7102749ca3c8dbdd2e3ed15",
     "ports/index.ts": "deb4b739e11263e2485d9214d48358b64a0e0aa793ea6ac86ba5d3cc50621c72",
     "ports/integrationTools.ts": "5dd38008c3abeae5b84235c84fa5f2465f85a78110f8ef79814251e0b6dc7735",
     "ports/labDocumentPort.ts": "5af5dd550c66eceffa5321bf32b9525eac26ee9350642977010fafa4420b3578",
@@ -187,21 +218,16 @@
     "ports/surfaceAnnotations.ts": "8fba9c1d4373c2e9600e29a68ee78c801dd75bc56411baf9a33570b65cd52e5b",
     "ports/wireGrant.ts": "ac9619a708b426ff3920c796497727497bc7e707d70a5a5503c759324e379904",
     "redact.ts": "1f0d0b8e7010b7789719c4a56c40fe0f61cfdc94fba06b5559b443f47cc14b2e",
-    "registry/pieces-registry.json": "3c0752e5bf67b5c4fa6f02e70e1ef651fb73ea7bb93cf39e85fe6cb626fea96d",
-    "registry/registerTool.ts": "43a291686f86b1a681488514b3400859429e766a3f4aca543436947621be09c0",
-    "registry/toolPackageSchema.ts": "9b1802e16d177b4a0ab3a7ee4434fe9657098fc0db0a1cf51eef39826c3660b4",
-    "registry/viewChecks.ts": "3857c4fc443dc77216e013122067fd7d95c1463fe6261e897e0c08931ee3fc38",
-    "testing/conformance.ts": "8cf4ee5c7433ebc281b4eb7d20a73da93845baa6d64f5402808de182e5050e0a",
-    "testing/index.ts": "c2435ab88514485bded5b3422be0b10945e36a3b3e43a96bedb63a4a63c6c3c5",
-    "agent/branchTargetPrompt.ts": "e9b666c1d2fa930888cd3eda7b6ca7c4692d1c44e30fe827b7ab19236abca5ea",
-    "agent/archicadTargetPrompt.ts": "dbeb3bc6854fab95429e8939c87ae9d09f96fa3d14c8d845d5f244b9db03a388",
-    "agent/revitTargetPrompt.ts": "7677818db9b0c61b7d5bb600cc403f025f58f6c34c1c008ebe5eabf8823bd2a0",
-    "agent/tools/submitBranchToolProposal.ts": "1eb7ee8e6b1e0bd15e6d9b81f85cb922cec0a85d0ab96e34d59a2491f6c37885",
     "registry/api-allowlist.json": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5",
     "registry/branchPackageSchema.ts": "28b94f356caf77e7adf1c3162388b33a8dccb8762c81adf616393a598ccab097",
+    "registry/pieces-registry.json": "3c0752e5bf67b5c4fa6f02e70e1ef651fb73ea7bb93cf39e85fe6cb626fea96d",
     "registry/pieces.generated.ts": "60fc7a2dd51f9b4b88cdff1fcd689dd37626a0bdb7879b7c1d071cbabec62cef",
-    "agent/tools/branchCompileCheck.ts": "d48194615ed42dbffde91babc334c2e1cd8e00e1c8a74d2630fe5bc73c94bd2a",
-    "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2"
+    "registry/registerTool.ts": "43a291686f86b1a681488514b3400859429e766a3f4aca543436947621be09c0",
+    "registry/toolPackageSchema.ts": "9b1802e16d177b4a0ab3a7ee4434fe9657098fc0db0a1cf51eef39826c3660b4",
+    "registry/ui-widget-catalog.json": "53bd9d7270fca63077800061ed80f5c71e89dceaa48e9303eb9707d740e92141",
+    "registry/viewChecks.ts": "3857c4fc443dc77216e013122067fd7d95c1463fe6261e897e0c08931ee3fc38",
+    "testing/conformance.ts": "8cf4ee5c7433ebc281b4eb7d20a73da93845baa6d64f5402808de182e5050e0a",
+    "testing/index.ts": "c2435ab88514485bded5b3422be0b10945e36a3b3e43a96bedb63a4a63c6c3c5"
   },
   "single_files": {
     "harness/scripts/git-worker.cjs": "0bf589a31f3231fee7304c4fd6e5b23389c827650fc740a2adb4ae3c2e595eac"

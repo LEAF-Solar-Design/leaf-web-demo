@@ -11,6 +11,9 @@ import { validateToolPackage } from "../src/vendor/mushy-author/registry/toolPac
 import { studioAuthorPrompt } from "../src/vendor/mushy-author/agent/systemPrompt.js";
 import { branchTargetPrompt } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
+import { ConverseLoop, type ConversePorts } from "../src/agent/converseLoop.js";
+import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
+import { usdToUnits, UsdBudgetMeter } from "../src/vendor/mushy-author/ports/impl/usdBudget.js";
 import { archicadTargetPrompt } from "../src/vendor/mushy-author/agent/archicadTargetPrompt.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
 import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
@@ -205,4 +208,133 @@ it("binds workspace approval to this turn, actor, exact effect and single execut
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+describe("per-turn USD budget", () => {
+  const model = "claude-sonnet-5-5";
+  const turn = (budget_usd: unknown) => ({
+    tenant_id: "demo-tenant", session_id: "app-budget", turn_id: "turn-budget",
+    drawing_id: "rooftop_demo", text: "Hello", messages: [], model, budget_usd,
+  });
+  const ports = () => ({
+    oauth: new FakeOAuthGrantProvider(), appRun: new FakeAppRunClient(),
+    gate: new FakeGateClient(), store: new FakeSessionStore(),
+  });
+  const input = (budgetUsd: number) => ({
+    systemPrompt: "Test", userMessage: "Hello", model, budgetUsd,
+    tools: { list: () => [], execute: vi.fn() }, canUseTool: vi.fn(),
+  });
+  const assistant = (input_tokens: number, output_tokens = 0) => ({
+    type: "assistant", session_id: "sdk-budget",
+    message: { content: [{ type: "text", text: "Hello" }], usage: { input_tokens, output_tokens } },
+  });
+  const RESULT = { type: "result", subtype: "success", num_turns: 1, total_cost_usd: 0.001 };
+  const fakeSdk = async () => ({
+    async *query({ options }: { options: { abortController: AbortController } }) {
+      for (const message of [assistant(10_000, 2_000), assistant(1), RESULT]) {
+        if (options.abortController.signal.aborted) return;
+        yield message;
+      }
+    },
+    tool: (name: string) => ({ name }),
+    createSdkMcpServer: () => ({}),
+  });
+  async function collect<T>(stream: AsyncIterable<T>) {
+    const events: T[] = [];
+    for await (const event of stream) events.push(event);
+    return events;
+  }
+
+  it("settles the first over-budget step before reporting cap_hit", async () => {
+    const grant = await new FakeOAuthGrantProvider().getGrant("demo-tenant");
+    const runner = new ConverseSdkRunner({ grant, sdkImport: fakeSdk });
+    const events = await collect(runner.run(input(0.05)));
+    expect(events.slice(-2)).toMatchObject([
+      { type: "usage", usage: { cost_tokens: 12_000, total_cost_usd: 0.06 } },
+      { type: "done", stopReason: "cap_hit", error: { error_code: "cap_hit" } },
+    ]);
+    const adapter = new SpineTurnAdapter({ ...ports(), runnerFor: () => runner }, { model });
+    const wire = await collect(adapter.runTurn(turn(0.05)));
+    expect(wire.slice(-3)).toMatchObject([
+      { type: "turn_usage", data: { total_cost_usd: 0.06 } },
+      { type: "error", data: { error: { error_code: "cap_hit" } } },
+      { type: "turn_complete", data: { stop_reason: "cap_hit" } },
+    ]);
+  });
+
+  it("rejects malformed budgets before importing the SDK or starting a turn", async () => {
+    const sdkImport = vi.fn(fakeSdk);
+    const grant = await new FakeOAuthGrantProvider().getGrant("demo-tenant");
+    const runner = new ConverseSdkRunner({ grant, sdkImport });
+    const runnerFor = vi.fn(() => runner);
+    const adapter = new SpineTurnAdapter({ ...ports(), runnerFor });
+    for (const value of [NaN, 0, -1, "5"]) {
+      await expect(collect(runner.run(input(value as number)))).rejects.toThrow("converse_turn_budget_invalid");
+      await expect(adapter.runTurn(turn(value)).next()).rejects.toThrow("converse_turn_budget_invalid");
+    }
+    expect(sdkImport).not.toHaveBeenCalled();
+    expect(runnerFor).not.toHaveBeenCalled();
+  });
+
+  it("rounds costs up and the budget down in integer units across sub-cent steps", () => {
+    expect(usdToUnits(0.1 + 0.2, "ceil")).toBe(30_000_001n);
+    expect(usdToUnits(0.000800009, "floor")).toBe(80_000n);
+    expect(usdToUnits(0.000000001, "ceil")).toBe(1n);
+    // A floating-point sum of 0.0003 and 0.0005 falls just below 0.0008.
+    const meter = new UsdBudgetMeter(0.000800009, "claude-haiku-5-5");
+    expect(meter.observe(assistant(300))).toBe(false);
+    expect(meter.remainingUsd()).toBe(0.0005);
+    expect(meter.observe(assistant(500))).toBe(true);
+    expect(meter.remainingUsd()).toBe(0);
+    expect(meter.settleUsd()).toBe(0.0008);
+  });
+
+  it("dispatches an approved plan's fallback author_tool only on normal completion", async () => {
+    for (const stopReason of ["cap_hit", "end_turn"] as const) {
+      const { store, appRun } = ports();
+      const authorToolFromPlan = vi.fn(async () => ({
+        contract: "leaf.customization-stage-job.v1", status: "queued", tool_target: "archicad",
+        change_set_id: "e37919b5-5ccc-4731-8a1c-7f381d5d0954",
+      }));
+      Object.assign(appRun, { authorToolFromPlan });
+      const check: ConversePorts["gate"]["check"] = async action => action === "propose_build_plan"
+        ? { decision: "awaiting_approval", confirmation_id: "budget-plan" } : { decision: "allow" };
+      let proposing = true;
+      const runner: ConversePorts["runner"] = {
+        async *run(request) {
+          if (proposing) {
+            await request.tools.execute("propose_plan", { plan: {
+              schema: "leaf.build-plan.v1", target: "archicad", change_kind: "create", tool_name: "test-archicad",
+              title: "Archicad tally", summary: "Count the current selection", behavior: ["Read the current selection"],
+              inputs: [], output: "Element count", capabilities: ["drawing.read"], undo: "",
+              assumptions: [], acceptance: [], answers: {},
+            } });
+          }
+          yield { type: "done", stopReason: proposing ? "end_turn" : stopReason, sdkSessionId: null };
+        },
+      };
+      const loop = new ConverseLoop({ store, appRun, runner, gate: { check } });
+      const session = await loop.createOrGetSession("demo-tenant", "rooftop_demo");
+      const base = { sessionId: session.session_id, tenantId: "demo-tenant", authoritySessionId: "app-budget",
+        contextPacket: { inline_authoring: { plan_mode: true } } };
+      await (await loop.handleMessage({ ...base, text: "Build a tally", authorityTurnId: "proposal" })).done;
+      proposing = false;
+      // Leave funds available so the meter cannot mask a missing stopReason guard.
+      const confirm = await loop.handleMessage({ ...base, authorityTurnId: "confirmation",
+        ...(stopReason === "cap_hit" ? { budgetUsd: 0.05 } : {}),
+        confirm: { confirmationId: "budget-plan", approved: true } });
+      await confirm.done;
+      const events = (await store.eventsAfter(session.session_id, 0)).filter(e => e.turn_id === confirm.turnId);
+      expect(events.find(e => e.type === "turn_complete")?.data).toMatchObject({ stop_reason: stopReason });
+      expect(authorToolFromPlan).toHaveBeenCalledTimes(stopReason === "cap_hit" ? 0 : 1);
+    }
+  });
+
+  it("refuses unmetered tenant providers before the first event or runner call", async () => {
+    const run = vi.fn();
+    const adapter = new SpineTurnAdapter({ ...ports(), runnerFor: () => ({ run }),
+      tenantRunnerFor: async () => ({ runner: { run }, secrets: [] }) });
+    await expect(adapter.runTurn(turn(0.25)).next()).rejects.toThrow("converse_turn_budget_unsupported_provider");
+    expect(run).not.toHaveBeenCalled();
+  });
 });

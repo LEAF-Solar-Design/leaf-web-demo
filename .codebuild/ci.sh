@@ -983,6 +983,11 @@ if [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
   (cd "$CODEBUILD_SRC_DIR" && python scripts/pieces_gen.py --check)
 fi
 
+# Advisory until vendor drift causes a real defect (rules/pre-ga-fast-lane.md, five facts).
+if [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
+  (cd "$CODEBUILD_SRC_DIR" && python scripts/sync-mushy-code.py --verify) || echo "ADVISORY: vendor drift, run python scripts/sync-mushy-code.py --repin --reason <why>"
+fi
+
 # Plan shard dependency needs before copying node_modules so non-web / non-harness
 # shards skip 600 MB+ node_modules seeds and avoid concurrent I/O storms on workers.
 setup_webdeps=1
