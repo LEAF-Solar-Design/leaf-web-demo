@@ -124,3 +124,16 @@ def test_retained_plugin_history(monkeypatch):
         assert read(**history) is None
         with pytest.raises(lifecycle.LifecycleConflict):
             save(1, expected_file_id=fid)
+        # Real revisions build history; byte-identical saves bump the revision only.
+        for rev in range(1, 4):
+            save(rev)
+        before = read()
+        assert before["prior_revisions"] == [3, 2, 1]
+        for offset in range(3):
+            saved = lifecycle.put_project_file(
+                org, project, actor, path=path, media_type="application/json",
+                content=before["content"], idempotency_key=str(uuid4()),
+                expected_revision=before["revision"] + offset,
+            )["file"]
+            assert saved["revision"] == before["revision"] + offset + 1
+        assert read()["prior_revisions"] == before["prior_revisions"]

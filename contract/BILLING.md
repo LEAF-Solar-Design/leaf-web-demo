@@ -50,6 +50,15 @@ organization tier and the login claim unchanged. Project roles, approval steps,
 usage budgets, external service permissions and admin access still apply.
 The login and sync table below covers website plans only.
 
+The personal Full Studio trial (`/studio/full/access`, `/activate`, `/events`)
+reports a status of eligible, trial, expired, paid or unavailable. The platform
+enforces nothing on that status itself: `require_full_studio` in
+`platform/studio_full.py` is an unused additional gate until a platform route
+adopts it, and leaf-studio reads the status to gate its own features. Read the
+status as informational on the platform side until a gated route lands. A grant
+is scoped to the pair (workspace, user), so a new workspace gets a new 14 day
+grant, and event posts are capped per subject per UTC day.
+
 ## 2. Plan vocabulary → tier
 
 Keys are leaf_website `app_metadata.leaf.plan` values. Today's Stripe glue

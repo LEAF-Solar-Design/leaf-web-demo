@@ -1226,6 +1226,41 @@ def test_dismissal_deduplicates_and_preserves_free_access(client, make_org, tria
         assert rows[0]["request_digest"] != event["request_id"]
 
 
+def test_event_cap_per_subject_per_day(client, make_org, trial_identity, monkeypatch):
+    org = trial_identity.platform_tenant_id = make_org().org_id
+    monkeypatch.setattr(full, "_EVENTS_PER_DAY", 3)
+
+    def post(request_id):
+        return client.post(
+            TRIAL_ROOT + "/events", headers=TRIAL_AUTH,
+            json={"event": "preview", "reason": "manual", "request_id": request_id},
+        )
+
+    def count():
+        with db.cursor() as cur:
+            return cur.execute(
+                "SELECT count(*) AS n FROM studio_full_events JOIN studio_full_access "
+                "USING (subject_digest) WHERE org_id=%s", (org,),
+            ).fetchone()["n"]
+
+    ids = [str(uuid4()) for _ in range(3)]
+    for request_id in ids:
+        response = post(request_id)
+        assert response.status_code == 200 and response.json() == {"accepted": True}
+    assert post(str(uuid4())).status_code == 429
+    assert count() == 3
+    replay = post(ids[0])
+    assert replay.status_code == 200 and replay.json() == {"accepted": True}
+    with db.cursor() as cur:
+        cur.execute(
+            "UPDATE studio_full_events SET occurred_at = occurred_at - interval '1 day' "
+            "WHERE subject_digest IN (SELECT subject_digest FROM studio_full_access WHERE org_id=%s)",
+            (org,),
+        )
+    assert post(str(uuid4())).status_code == 200
+    assert count() == 4
+
+
 def test_conversion_requires_workspace_payment(client, make_org, trial_identity):
     org = trial_identity.platform_tenant_id = make_org().org_id
     assert client.post(TRIAL_ROOT + "/activate", json={}, headers=TRIAL_AUTH).json()["status"] == "trial"

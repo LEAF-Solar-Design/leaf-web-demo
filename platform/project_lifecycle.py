@@ -941,7 +941,8 @@ def put_project_file(
                 "media_type = EXCLUDED.media_type, content = EXCLUDED.content, "
                 # Keep the outgoing source on the same row. Deletion erases its history
                 # and cloning copies only the current contents, never discarded code.
-                "plugin_history = CASE WHEN project_files.path = %(plugin_path)s THEN "
+                "plugin_history = CASE WHEN project_files.path = %(plugin_path)s "
+                "AND project_files.content_sha256 IS DISTINCT FROM EXCLUDED.content_sha256 THEN "
                 "array_prepend(jsonb_build_object('revision', project_files.revision, "
                 "'updated_at', project_files.updated_at, 'content', project_files.content, "
                 "'content_sha256', project_files.content_sha256), project_files.plugin_history[1:9]) "
