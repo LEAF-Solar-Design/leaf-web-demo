@@ -27,7 +27,87 @@ def session_identity(tenant=Depends(deps.require_active_tenant)):
     workspace = deps.workspace_view(tenant)
     if workspace is not None:
         body["workspace"] = workspace
+    terms = _terms_status(tenant)
+    if terms is not None:
+        body["terms"] = terms
     return deps.tenant_echo(body, tenant)
+
+
+_TERMS_KEYS = ("current_terms_version", "current_privacy_version", "accepted_terms_version",
+               "accepted_privacy_version", "accepted_at")
+
+
+def _legal():
+    import platform_link  # noqa: PLC0415 - collision-safe package alias
+
+    platform_link.platform_db()
+    from leaf_platform import studio_legal  # noqa: PLC0415
+
+    return studio_legal
+
+
+def _terms_binding(subject: str):
+    """The caller's active platform binding, resolved exactly as get_write_actor
+    resolves actor.binding_id: from the VERIFIED subject, never a client header."""
+    import platform_link  # noqa: PLC0415
+
+    return platform_link.platform_store().resolve_active_identity_binding("auth0", subject)
+
+
+def _terms_connection():
+    import platform_link  # noqa: PLC0415
+
+    return platform_link.platform_db().connection()
+
+
+def _terms_unavailable() -> dict:
+    out = dict.fromkeys(_TERMS_KEYS)
+    out.update(needs_acceptance=True, unavailable=True)
+    return out
+
+
+def _terms_status(tenant):
+    """Terms/Privacy acceptance for a signed-in org identity, else None (omitted).
+
+    Guests, demo, investor, back-edge and auth-off identities carry no terms.
+    Fails closed: any config, store or binding failure answers
+    needs_acceptance with unavailable, never a 500 and never a logged value."""
+    if not deps.auth_live() or not isinstance(tenant, deps.TenantContext):
+        return None
+    if (getattr(tenant, "verified_demo", False) or getattr(tenant, "backedge", False)
+            or getattr(tenant, "verified_trial", False)
+            or investor_demo.is_investor_context(tenant)):
+        return None
+    subject, org_id = tenant.subject, tenant.org_id
+    if not isinstance(subject, str) or not subject.strip() or not org_id:
+        return None
+    import trial_actor  # noqa: PLC0415
+
+    if trial_actor.is_guest_subject(subject):
+        return None
+    try:
+        legal = _legal()
+        current_terms, current_privacy = legal.current_versions()
+        binding = _terms_binding(subject)
+        if binding is None or str(binding.platform_tenant_id) != str(org_id):
+            return _terms_unavailable()
+        with _terms_connection() as conn:
+            latest = legal.latest_acceptance(
+                conn, principal_kind="org", principal_id=str(binding.platform_tenant_id),
+                actor_binding_id=binding.binding_id)
+    except Exception:  # noqa: BLE001 - terms status must never fail the identity
+        return _terms_unavailable()
+    accepted_terms = latest["terms_version"] if latest else None
+    accepted_privacy = latest["privacy_version"] if latest else None
+    return {
+        "current_terms_version": current_terms,
+        "current_privacy_version": current_privacy,
+        "accepted_terms_version": accepted_terms,
+        "accepted_privacy_version": accepted_privacy,
+        "accepted_at": latest["accepted_at"] if latest else None,
+        "needs_acceptance": not (accepted_terms == current_terms
+                                 and accepted_privacy == current_privacy),
+    }
 
 
 def _stored_drawing_intake(tenant: str, drawing_id: str):

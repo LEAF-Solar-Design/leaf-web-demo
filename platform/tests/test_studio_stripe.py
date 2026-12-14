@@ -724,6 +724,33 @@ def test_terms_acceptance_table_refuses_checkout_without_auto_renew(org):
     assert org.acceptances() == []
 
 
+def test_latest_acceptance_is_the_newest_row_for_that_binding_only(org):
+    mine, theirs = uuid.uuid4(), uuid.uuid4()
+    with pytest.raises(ValueError):  # refused before any SQL
+        studio_legal.latest_acceptance(None, principal_kind="org", principal_id=str(org.id),
+                                       actor_binding_id=None)
+    assert studio_legal.latest_acceptance(org.conn, principal_kind="org",
+                                          principal_id=str(org.id), actor_binding_id=mine) is None
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    for binding, version, at in ((mine, "2025-01-old", now - timedelta(days=2)),
+                                 (mine, VERSION, now - timedelta(days=1)),
+                                 (theirs, "2027-01-newer", now)):
+        org.q("INSERT INTO studio_terms_acceptances (principal_kind, principal_id, "
+              "actor_binding_id, terms_version, privacy_version, context, accepted_at) "
+              "VALUES ('org', %s, %s, %s, %s, 'signup', %s)",
+              (str(org.id), binding, version, version, at))
+    latest = studio_legal.latest_acceptance(org.conn, principal_kind="org",
+                                            principal_id=str(org.id), actor_binding_id=mine)
+    assert latest == {"terms_version": VERSION, "privacy_version": VERSION,
+                      "accepted_at": (now - timedelta(days=1)).isoformat()}
+    assert studio_legal.latest_acceptance(
+        org.conn, principal_kind="org", principal_id=str(org.id),
+        actor_binding_id=theirs)["terms_version"] == "2027-01-newer"
+    assert studio_legal.latest_acceptance(
+        org.conn, principal_kind="org", principal_id=str(uuid.uuid4()),
+        actor_binding_id=mine) is None
+
+
 def test_webhook_lifecycle_replay_and_payload_mismatch(org):
     org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
           (org.id, org.customer))

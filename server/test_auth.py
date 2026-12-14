@@ -1281,3 +1281,184 @@ def test_studio_ticket_account_and_roles(monkeypatch):
         response = client.get(endpoint, headers={"Authorization": "Bearer " + allowed})
         assert response.json() == []
         assert "no-store" in response.headers["Cache-Control"]
+
+
+def test_identity_terms_status_is_per_binding_and_fails_closed(monkeypatch):
+    """Studio Lite go-live: /api/session/identity reports Terms acceptance for
+    THIS binding in THIS org, fails closed, and omits terms for non-org callers.
+    No database: the binding resolver and connection are fakes."""
+    import contextlib
+    import uuid
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from routers import session
+
+    legal = session._legal()
+    current = legal.DEFAULT_TERMS_VERSION
+    monkeypatch.delenv(legal.TERMS_VERSION_ENV, raising=False)
+    monkeypatch.delenv(legal.PRIVACY_VERSION_ENV, raising=False)
+    monkeypatch.setattr(deps, "workspace_view", lambda _: None)
+    org = PLATFORM_TENANT_ID
+    alice, bob = uuid.uuid4(), uuid.uuid4()
+    state = {
+        "tenant": deps.TenantContext(org, org_id=org, subject="auth0|tester",
+                                     authority_resolved=True),
+        "binding": SimpleNamespace(binding_id=alice, platform_tenant_id=uuid.UUID(org)),
+    }
+    rows = []
+
+    class FakeConn:
+        def execute(self, sql, params):
+            kind, pid, binding = params
+            hits = sorted((r for r in rows if (r["principal_kind"], r["principal_id"],
+                                               r["actor_binding_id"]) == (kind, pid, binding)),
+                          key=lambda r: r["accepted_at"], reverse=True)
+            return SimpleNamespace(fetchone=lambda: hits[0] if hits else None)
+
+    def binding(subject):
+        assert subject == "auth0|tester"
+        value = state["binding"]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(session, "_terms_binding", binding)
+    monkeypatch.setattr(session, "_terms_connection", lambda: contextlib.nullcontext(FakeConn()))
+    app = FastAPI()
+    app.include_router(session.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: state["tenant"]
+    client = TestClient(app, raise_server_exceptions=False)
+
+    def terms():
+        response = client.get("/api/session/identity")
+        assert response.status_code == 200
+        return response.json().get("terms", "absent")
+
+    def accept(binding_id, version, when):
+        rows.append({"principal_kind": "org", "principal_id": org, "actor_binding_id": binding_id,
+                     "terms_version": version, "privacy_version": version, "accepted_at": when})
+
+    pending = {"current_terms_version": current, "current_privacy_version": current,
+               "accepted_terms_version": None, "accepted_privacy_version": None,
+               "accepted_at": None, "needs_acceptance": True}
+    assert terms() == pending
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    accept(alice, "2025-01-old", t0)
+    stale = terms()
+    assert stale["needs_acceptance"] is True and stale["accepted_terms_version"] == "2025-01-old"
+    accept(alice, current, t0 + timedelta(days=1))
+    accept(bob, "2025-01-old", t0 + timedelta(days=2))  # another binding's newer row
+    done = terms()
+    assert done == dict(pending, accepted_terms_version=current, accepted_privacy_version=current,
+                        accepted_at=(t0 + timedelta(days=1)).isoformat(), needs_acceptance=False)
+
+    # Another user (binding) in the same org still needs its own acceptance.
+    state["binding"] = SimpleNamespace(binding_id=uuid.uuid4(), platform_tenant_id=uuid.UUID(org))
+    assert terms() == pending
+    state["binding"] = SimpleNamespace(binding_id=bob, platform_tenant_id=uuid.UUID(org))
+    assert terms()["needs_acceptance"] is True
+
+    # Fail closed: config error, unresolved binding, a binding for another org, store down.
+    unavailable = dict.fromkeys(pending, None)
+    unavailable.update(needs_acceptance=True, unavailable=True)
+    state["binding"] = SimpleNamespace(binding_id=alice, platform_tenant_id=uuid.UUID(org))
+    monkeypatch.setenv(legal.TERMS_VERSION_ENV, "not a version")
+    assert terms() == unavailable
+    monkeypatch.delenv(legal.TERMS_VERSION_ENV)
+    assert terms()["needs_acceptance"] is False
+    for broken in (None, RuntimeError("store down"),
+                   SimpleNamespace(binding_id=alice, platform_tenant_id=uuid.uuid4())):
+        state["binding"] = broken
+        assert terms() == unavailable
+    state["binding"] = SimpleNamespace(binding_id=alice, platform_tenant_id=uuid.UUID(org))
+
+    def down():
+        raise RuntimeError("database unreachable")
+
+    monkeypatch.setattr(session, "_terms_connection", down)
+    assert terms() == unavailable
+
+    # No org, a guest, a demo or auth off: the terms key is absent.
+    for tenant in (deps.TenantContext("org", subject="alice", authority_resolved=True),
+                   deps.TenantContext(org, org_id=org, subject="guest-0123456789abcdef",
+                                      authority_resolved=True),
+                   deps.TenantContext(org, org_id=org, authority_resolved=True),
+                   deps.TenantContext(org, org_id=org, subject="auth0|tester",
+                                      authority_resolved=True, verified_demo=True)):
+        state["tenant"] = tenant
+        assert terms() == "absent"
+    state["tenant"] = deps.TenantContext(org, org_id=org, subject="auth0|tester",
+                                         authority_resolved=True)
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    assert terms() == "absent"
+
+
+def test_identity_terms_binding_comes_from_the_verified_subject_not_a_header(monkeypatch):
+    """Tenancy invariant: the REAL binding resolver keys on the verified subject.
+    Member B sends member A's binding id as a header and a query parameter and
+    still needs acceptance. Only the platform store lookup and the connection
+    are faked; _terms_binding runs as shipped."""
+    import contextlib
+    import uuid
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    import platform_link
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from routers import session
+
+    legal = session._legal()
+    current = legal.DEFAULT_TERMS_VERSION
+    monkeypatch.delenv(legal.TERMS_VERSION_ENV, raising=False)
+    monkeypatch.delenv(legal.PRIVACY_VERSION_ENV, raising=False)
+    monkeypatch.setattr(deps, "workspace_view", lambda _: None)
+    org = PLATFORM_TENANT_ID
+    alice, bob = uuid.uuid4(), uuid.uuid4()
+    bindings = {
+        "auth0|alice": SimpleNamespace(binding_id=alice, platform_tenant_id=uuid.UUID(org)),
+        "auth0|bob": SimpleNamespace(binding_id=bob, platform_tenant_id=uuid.UUID(org)),
+    }
+    lookups = []
+
+    def resolve(authority, subject):
+        lookups.append((authority, subject))
+        return bindings.get(subject)
+
+    monkeypatch.setattr(platform_link.platform_store(), "resolve_active_identity_binding", resolve)
+    rows = [{"principal_kind": "org", "principal_id": org, "actor_binding_id": alice,
+             "terms_version": current, "privacy_version": current,
+             "accepted_at": datetime(2026, 12, 2, tzinfo=timezone.utc)}]
+
+    class FakeConn:
+        def execute(self, sql, params):
+            hits = [r for r in rows if (r["principal_kind"], r["principal_id"],
+                                        r["actor_binding_id"]) == tuple(params)]
+            return SimpleNamespace(fetchone=lambda: hits[0] if hits else None)
+
+    monkeypatch.setattr(session, "_terms_connection", lambda: contextlib.nullcontext(FakeConn()))
+    caller = {"subject": "auth0|alice"}
+    app = FastAPI()
+    app.include_router(session.router)
+    app.dependency_overrides[deps.require_active_tenant] = lambda: deps.TenantContext(
+        org, org_id=org, subject=caller["subject"], authority_resolved=True)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/session/identity")
+    assert response.status_code == 200
+    assert response.json()["terms"]["needs_acceptance"] is False  # A accepted
+
+    caller["subject"] = "auth0|bob"
+    response = client.get("/api/session/identity",
+                          params={"actor_binding_id": str(alice), "binding_id": str(alice)},
+                          headers={"X-Actor-Binding-Id": str(alice)})
+    assert response.status_code == 200
+    terms = response.json()["terms"]
+    assert terms["needs_acceptance"] is True
+    assert terms["accepted_terms_version"] is None and "unavailable" not in terms
+    assert lookups == [("auth0", "auth0|alice"), ("auth0", "auth0|bob")]
