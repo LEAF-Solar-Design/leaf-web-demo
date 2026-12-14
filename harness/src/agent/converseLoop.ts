@@ -19,6 +19,9 @@ import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRecipes.js";
+import { metricDescription } from "./metricDescription.js";
+import { gridDefaults } from "./archicadGrid.js";
+import { routeDefaults } from "./archicadRoute.js";
 import { isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
 import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
@@ -260,24 +263,54 @@ export function namedHeightRequest(input: PreparedInput) {
   return { edit } as const;
 }
 
+// No model-supplied arguments. Only complete, read-only new tool requests
+// qualify. A classifier hint may narrow this path but cannot supply geometry.
+export function explicitTakeoff(input: PreparedInput) {
+  if (!input.text || input.text.length > 4096 || input.projectExecution || input.instantAssignment ||
+      input.standardServicesContext || !standaloneBuild(input, "archicad")) return;
+  const packetHint = input.contextPacket.classifier_hint as Record<string, unknown>;
+  for (const hint of [packetHint, input.classifierHint]) {
+    if (hint && (hint.target_tool_name !== undefined ||
+        (hint.mode !== undefined && hint.mode !== "build"))) return;
+  }
+  const description = input.text.trim().replace(/\s+/g, " ");
+  const metric = metricDescription(description) ?? description;
+  if (gridDefaults(metric) || routeDefaults(metric)) return { description };
+}
+
 export async function* runNamedHeight(
   command: NonNullable<ReturnType<typeof namedHeightRequest>>,
   input: Pick<ConverseRunInput, "tools" | "canUseTool">,
   meter: UsdBudgetMeter | null,
   status: () => "pending" | "approval" | "other",
 ): AsyncGenerator<ConverseRunnerEvent> {
-  let message: string | undefined = command.error;
-  if (command.edit) {
-    const { name, description } = command.edit;
-    const args = { target: "revit", target_tool_name: name, mode: "build", description };
+  yield* runExplicitBuild(command, input, meter, status);
+}
+
+async function* runExplicitBuild(
+  command: NonNullable<ReturnType<typeof namedHeightRequest>> | { takeoff: { description: string } },
+  input: Pick<ConverseRunInput, "tools" | "canUseTool">,
+  meter: UsdBudgetMeter | null,
+  status: () => "pending" | "approval" | "other",
+): AsyncGenerator<ConverseRunnerEvent> {
+  const takeoff = "takeoff" in command;
+  let message: string | undefined = !takeoff ? command.error : undefined;
+  if (takeoff || command.edit) {
+    const args = takeoff
+      ? { target: "archicad", mode: "build", description: command.takeoff.description }
+      : { target: "revit", target_tool_name: command.edit.name, mode: "build", description: command.edit.description };
     const permission = await input.canUseTool("mcp__spine__author_tool", args);
     if (permission.behavior !== "allow" || !input.tools.list().includes("author_tool")) {
-      message = "The workspace did not allow this Revit revision.";
+      message = takeoff ? "The workspace did not allow this takeoff." : "The workspace did not allow this Revit revision.";
     } else {
       const result = await input.tools.execute("author_tool", permission.updatedInput);
       if (result.isError) message = authorBuildFailureText(result.content);
-      else if (status() === "approval") message = "Review the requested height change before approving this revision.";
-      else if (status() !== "pending") message = "Check the build result for " + name + " before testing or publishing.";
+      else if (status() === "approval") message = takeoff
+        ? "Review the takeoff request before approving the build."
+        : "Review the requested height change before approving this revision.";
+      else if (status() !== "pending") message = takeoff
+        ? "Check the takeoff build result before testing or publishing."
+        : "Check the build result for " + command.edit.name + " before testing or publishing.";
     }
   }
   if (message) yield { type: "text_delta", text: message };
@@ -575,7 +608,7 @@ export class ConverseLoop {
     // action. Advisory and fail-open: a null verdict (or a classifier that
     // throws) leaves the prompt byte-identical to what it was before.
     const intentStartedAtMs = Date.now();
-    const intent = hasConfirm || namedHeightRequest(prepared) ? null : await this.synthesizeIntent(input.text);
+    const intent = hasConfirm || namedHeightRequest(prepared) || explicitTakeoff(prepared) ? null : await this.synthesizeIntent(input.text);
     const intentMs = Date.now() - intentStartedAtMs;
 
     const userMessage = this.buildTurnPrompt(prepared, resolvedConfirmation, input.contextPacket, intent);
@@ -872,6 +905,8 @@ export class ConverseLoop {
     };
     let emittedText = false;
     const namedHeight = !planMode && !approvedPlanId ? namedHeightRequest(input) : undefined;
+    const takeoff = !planMode && !confirmation && !approvedPlanId ? explicitTakeoff(input) : undefined;
+    const explicit = takeoff ? { takeoff } : namedHeight;
     const heightEdit = namedHeight?.edit ?? (!planMode ? storeyEdit(input) : undefined);
     let stopReason: ConverseStopReason = "error";
     let sdkSessionId: string | null = null;
@@ -1009,8 +1044,8 @@ export class ConverseLoop {
         tools,
         canUseTool,
       };
-      const run = namedHeight && (input.budgetUsd === undefined || budgetMeter)
-        ? runNamedHeight(namedHeight, runInput, budgetMeter, () => state.pendingBuild ? "pending" : state.proposalMade ? "approval" : "other")
+      const run = explicit && (input.budgetUsd === undefined || budgetMeter)
+        ? runExplicitBuild(explicit, runInput, budgetMeter, () => state.pendingBuild ? "pending" : state.proposalMade ? "approval" : "other")
         : this.ports.runner.run(runInput);
 
       for await (const ev of run) {
