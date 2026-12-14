@@ -175,10 +175,36 @@ namespace Leaf.AutoCAD.Emulator
                 }
                 foreach (var l in Items(seed, "lines")) Place(l, new Line(Pt(l["start"]), Pt(l["end"])));
                 foreach (var c in Items(seed, "circles"))
-                    Place(c, new Circle(Pt(c["center"]), Vector3d.ZAxis, Positive(c["radius"])));
+                    Place(c, new Circle(Pt(c["center"] ?? c["c"]), Vector3d.ZAxis, Positive(c["radius"] ?? c["r"])));
+                foreach (var a in Items(seed, "arcs"))
+                {
+                    var startAngle = a["startAngle"] != null ? Num(a["startAngle"])
+                        : a["start_angle"] != null ? Num(a["start_angle"])
+                        : a["start_deg"] != null ? Num(a["start_deg"]) * Math.PI / 180.0 : 0;
+                    var endAngle = a["endAngle"] != null ? Num(a["endAngle"])
+                        : a["end_angle"] != null ? Num(a["end_angle"])
+                        : a["end_deg"] != null ? Num(a["end_deg"]) * Math.PI / 180.0 : Math.PI;
+                    Place(a, new Arc(Pt(a["center"] ?? a["c"]), Vector3d.ZAxis, Positive(a["radius"] ?? a["r"]), startAngle, endAngle));
+                }
                 foreach (var t in Items(seed, "texts"))
-                    Place(t, new DBText { Position = Pt(t["position"]), TextString = Str(t, "text"),
-                        Height = t["height"] == null ? 1 : Positive(t["height"]) });
+                {
+                    var pos = Pt(t["position"] ?? t["pt"]);
+                    var txt = t["text"] == null ? "" : Str(t, "text");
+                    var h = t["height"] == null ? 1 : Positive(t["height"]);
+                    var rot = t["rotation"] != null ? Num(t["rotation"])
+                        : t["rot"] != null ? Num(t["rot"]) * Math.PI / 180.0 : 0;
+                    var kind = (string)(t["kind"] ?? t["type"]);
+                    if (string.Equals(kind, "MTEXT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var mt = new MText { Location = pos, Contents = txt, TextHeight = h, Rotation = rot };
+                        if (t["width"] != null && Num(t["width"]) > 0) mt.Width = Num(t["width"]);
+                        Place(t, mt);
+                    }
+                    else
+                    {
+                        Place(t, new DBText { Position = pos, TextString = txt, Height = h, Rotation = rot });
+                    }
+                }
                 foreach (var b in Items(seed, "inserts"))
                 {
                     if (b["name"] == null) continue;
@@ -190,7 +216,32 @@ namespace Leaf.AutoCAD.Emulator
                         : db.SeedObject(blocks, new BlockTableRecord { Name = name }, null).ObjectId;
                     var br = new BlockReference(Pt(b["position"] ?? b["pt"]), def);
                     if (b["rotation"] != null) br.Rotation = Num(b["rotation"]);
+                    else if (b["rot"] != null) br.Rotation = Num(b["rot"]) * Math.PI / 180.0;
+                    if (b["scale"] is JsonArray sc && sc.Count >= 2)
+                    {
+                        var sx = Num(sc[0]);
+                        var sy = Num(sc[1]);
+                        var sz = sc.Count >= 3 ? Num(sc[2]) : 1;
+                        if (sx != 0 && sy != 0 && sz != 0) br.ScaleFactors = new Scale3d(sx, sy, sz);
+                    }
                     Place(b, br);
+                    if (b["attribs"] is JsonArray attribs)
+                    {
+                        foreach (var rawAtt in attribs)
+                        {
+                            if (!(rawAtt is JsonObject att)) continue;
+                            var ar = new AttributeReference
+                            {
+                                Tag = att["tag"] == null ? "" : Str(att, "tag"),
+                                TextString = att["text"] == null ? "" : Str(att, "text"),
+                                Position = att["position"] != null || att["pt"] != null ? Pt(att["position"] ?? att["pt"]) : br.Position,
+                                Height = att["height"] == null ? 1 : Positive(att["height"]),
+                                Layer = br.Layer,
+                            };
+                            db.SeedObject(db.Model(), ar, null);
+                            br.AttributeCollection.SeedAppend(ar.ObjectId);
+                        }
+                    }
                 }
             }
             finally { db.Seeding = false; }
@@ -241,6 +292,8 @@ namespace Leaf.AutoCAD.Emulator
                 var record = new JsonObject { ["handle"] = e.Handle.ToString(), ["type"] = e.Kind, ["layer"] = e.Layer };
                 var color = db.ResolveHex(e);
                 if (color != null) record["color"] = color;
+                if (!string.IsNullOrEmpty(e.Linetype) && !string.Equals(e.Linetype, "ByLayer", StringComparison.OrdinalIgnoreCase))
+                    record["linetype"] = e.Linetype;
                 var outline = e.Outline();
                 if (outline != null && (!AllFinite(outline) || outline.Any(p => Math.Abs(p.X) > MaxCoordinate || Math.Abs(p.Y) > MaxCoordinate)))
                 {
@@ -1413,6 +1466,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
                     position.Y + height / 2, position.Z));
             record["text"] = Clip(text);
             record["height"] = R(height);
+            if (rotation != 0) record["rotation"] = R(rotation);
         }
         internal override void Transform(Matrix3d m) { position = m * (position); alignment = m * (alignment); height *= m.ScaleXY; rotation += m.RotationZ; }
         internal static string Clip(string s) => s.Length > 500 ? s.Substring(0, 500) : s;
@@ -1441,6 +1495,8 @@ namespace Autodesk.AutoCAD.DatabaseServices
             record["attachment"] = attachment.ToString();
             record["text"] = DBText.Clip(Text);
             record["height"] = R(textHeight);
+            if (rotation != 0) record["rotation"] = R(rotation);
+            if (width > 0) record["width"] = R(width);
         }
         internal override void Transform(Matrix3d m) { location = m * (location); textHeight *= m.ScaleXY; rotation += m.RotationZ; }
     }
@@ -1463,6 +1519,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private double rotation;
         private Scale3d scale = new Scale3d(1);
         private readonly long block;
+        public AttributeCollection AttributeCollection { get; } = new AttributeCollection();
         public BlockReference(Point3d position, ObjectId blockTableRecord)
         {
             Leaf.AutoCAD.Emulator.Budget.Points(1);
@@ -1483,8 +1540,38 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public string Name => (Definition.Lookup(block) as Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)?.Name ?? "";
         internal override string Kind => "BlockReference";
         internal override Point3d Anchor => position;
-        internal override void Describe(JsonObject record) { record["position"] = Xy(position); record["name"] = Name; record["rotation"] = R(rotation); }
+        internal override void Describe(JsonObject record)
+        {
+            record["position"] = Xy(position);
+            record["name"] = Name;
+            record["rotation"] = R(rotation);
+            if (scale.X != 1 || scale.Y != 1 || scale.Z != 1)
+                record["scale"] = new JsonArray(R(scale.X), R(scale.Y), R(scale.Z));
+        }
         internal override void Transform(Matrix3d m) { position = m * (position); rotation += m.RotationZ; }
+    }
+
+    public class AttributeReference : DBText
+    {
+        private string tag = "";
+        public string Tag { get => tag; set { W(); tag = value ?? ""; } }
+        internal override string Kind => "AttributeReference";
+    }
+
+    public sealed class AttributeCollection : IEnumerable<ObjectId>
+    {
+        private readonly List<ObjectId> ids = new List<ObjectId>();
+        public int Count => ids.Count;
+        public ObjectId this[int index] => ids[index];
+        public ObjectId AppendAttribute(AttributeReference att)
+        {
+            if (att == null) throw new ArgumentNullException(nameof(att));
+            ids.Add(att.ObjectId);
+            return att.ObjectId;
+        }
+        internal void SeedAppend(ObjectId id) => ids.Add(id);
+        public IEnumerator<ObjectId> GetEnumerator() => ids.GetEnumerator();
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     public abstract class Dimension : Entity
