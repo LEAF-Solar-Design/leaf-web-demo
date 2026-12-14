@@ -226,7 +226,10 @@ export async function readResponseStream(body: ReadableStream<Uint8Array>,
   }
 }
 
-async function functionOutput(call: FunctionCall, catalog: Map<string, { tool: Tool; qualified: string }>,
+// Entries belong to one query. Never put this state on the shared recipe or tool.
+type QueryEntry = { tool: Tool; qualified: string; recipeSucceeded?: boolean };
+
+async function functionOutput(call: FunctionCall, catalog: Map<string, QueryEntry>,
   canUseTool: QueryOptions["canUseTool"]): Promise<{ output: string; catalogSearch?: boolean }> {
   const entry = catalog.get(call.name);
   if (!entry || !canUseTool) return { output: "Tool unavailable" };
@@ -240,11 +243,14 @@ async function functionOutput(call: FunctionCall, catalog: Map<string, { tool: T
   if (entry.tool.boundRecipe) {
     // Never take revision, confirmation or host authority from a recipe call.
     if (Object.keys(args).length) return { output: "This recipe takes no arguments. Call author_tool with {}." };
+    // Calls are awaited in order, even when a model returns a parallel batch.
+    if (entry.recipeSucceeded) return { output: "No additional build started. Use the earlier author_tool result for this recipe." };
     args = { description: entry.tool.boundRecipe.description, target: entry.tool.boundRecipe.target, mode: "build" };
   }
   const permission = await canUseTool(entry.qualified, args);
   if (permission.behavior !== "allow") return { output: permission.message };
   const result = await entry.tool.handler(permission.updatedInput ?? args);
+  if (entry.tool.boundRecipe && !result.isError) entry.recipeSucceeded = true;
   const text = result.content.filter(block => block.type === "text").map(block => block.text).join("\n");
   return { output: text, catalogSearch: !result.isError && entry.qualified === "mcp__spine__catalog_search" };
 }
@@ -402,7 +408,7 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
     async *query({ prompt, options }: { prompt: Prompt; options: QueryOptions }) {
       if (options.resume !== undefined) throw new Error("No conversation found with session ID: " + options.resume);
       const session_id = `openai-${randomUUID()}`;
-      const catalog = new Map<string, { tool: Tool; qualified: string }>();
+      const catalog = new Map<string, QueryEntry>();
       for (const server of Object.values(options.mcpServers ?? {})) {
         for (const tool of server.tools) {
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)) continue;
