@@ -547,3 +547,31 @@ it("binds standalone Revit recipes before permission and rejects invented fields
   expect(props(0)).toEqual({});
   expect(props(requests.length-1)).toHaveProperty("description");
 });
+
+it("keeps the full tool list but binds an exact Revit building request before permission", async () => {
+  const description = "Build me a plugin that turns a selected footprint into two storeys of floors and exterior walls with configurable floor heights.";
+  const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
+  const tools = loop["buildExecutor"]({ tenant_id: "demo", session_id: "session" } as never,
+    "turn", {} as never, async () => {}, {
+      studioDirect: true, planMode: false, planApproved: false, projectWithoutDrawing: false,
+      selectionBuild: false, revitRecipeRequest: description,
+    });
+  expect(tools.list()).toContain("catalog_search");
+  const checked: unknown[] = [];
+  let turn = 0;
+  const runner = new OpenAiConverseRunner({
+    grant: { kind: "api_key", apiKey: "fixture" }, apiKey: "fixture", model: "fixture",
+    identity: { provider: "openai_compatible" },
+    fetchImpl: async () => Response.json({ status: "completed", output: turn++ === 0
+      ? [{ target_tool_name: "footprint-building", description: "add windows", target: "revit" }, {}]
+        .map((args, i) => ({ type: "function_call", name: "author_tool", call_id: String(i), arguments: JSON.stringify(args) }))
+      : [{ type: "message", content: [{ type: "output_text", text: "done" }] }] }),
+  });
+  const input = { directStudio: true, systemPrompt: "Test", userMessage: description, tools,
+    canUseTool: async (_: string, args: unknown) => {
+      checked.push(args);
+      return { behavior: "deny", message: "no" };
+    } } as unknown as ConverseRunInput;
+  for await (const _ of runner.run(input)) { /* drain */ }
+  expect(checked).toEqual([{ description, target: "revit", mode: "build" }]);
+});
