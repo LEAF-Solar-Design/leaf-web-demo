@@ -18,7 +18,7 @@ import { composeOperations } from "./composeOperations.js";
 import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { isRevitStoreys, isRevitClashPreview } from "./revitRecipes.js";
+import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRecipes.js";
 import { isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
 import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
@@ -228,6 +228,16 @@ function standaloneBuild(input: PreparedInput, target: "archicad" | "revit" | "b
   return !input.images?.length && !input.confirm && !input.answers && !input.answerLines
     && !packet.active_plugin && isStudioDirect(packet) && !planModeEnabled(packet)
     && hint?.target === target && (!input.classifierHint || input.classifierHint.target === target);
+}
+
+// A caller-supplied hint can constrain a call, never supply its authority or arguments.
+export function storeyEdit(input: PreparedInput) {
+  if (!standaloneBuild(input, "revit") || !input.text || !matchStoreyEdit(input.text)) return;
+  const hint = input.contextPacket.classifier_hint as Record<string, unknown>;
+  const name = hint.target_tool_name;
+  if (hint.mode !== "revise" || typeof name !== "string" || name.length > 64 ||
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) return;
+  return { name, description: input.text.trim().replace(/\s+/g, " ") };
 }
 
 export function selectionBuild(input: PreparedInput): boolean {
@@ -853,6 +863,7 @@ export class ConverseLoop {
         studioDirect: isStudioDirect(input.contextPacket),
         selectionBuild: !planMode && compactRecipeBuild(input),
         selectionRequest: input.text ?? undefined,
+        storeyEdit: !planMode ? storeyEdit(input) : undefined,
         revitRecipeRequest: !planMode && (storeyBuild(input) || clashBuild(input)) ? input.text ?? undefined : undefined,
         ductRequest: input.text && isDuctRequest(input.text) ? input.text : undefined,
         roofRequest: input.text && (roofGrid(input.text) || roofSetback(input.text)) ? input.text : undefined,
@@ -1185,6 +1196,7 @@ export class ConverseLoop {
       studioDirect?: boolean;
       selectionBuild?: boolean;
       selectionRequest?: string;
+      storeyEdit?: ReturnType<typeof storeyEdit>;
       revitRecipeRequest?: string;
       ductRequest?: string;
       roofRequest?: string;
@@ -1545,6 +1557,14 @@ export class ConverseLoop {
       }
       if ((tool === "finish_project" || tool === "integration_import_original") && instant.planMode && (!instant.planApproved || planProposed)) {
         return err("propose a plan first and wait for approval");
+      }
+      if (tool === "author_tool" && instant.storeyEdit) {
+        const edit = instant.storeyEdit;
+        if (args.target !== "revit" || args.target_tool_name !== edit.name ||
+            (args.mode !== undefined && args.mode !== "build") || args.plan_confirmation_id !== undefined ||
+            typeof args.description !== "string" || args.description.trim().replace(/\s+/g, " ") !== edit.description) {
+          return err("Retry author_tool with target revit, build mode, the exact active target_tool_name and the user's exact height request as description.");
+        }
       }
       // Preserve unambiguous dimensions before gate consultation and idempotency hashing.
       if (tool === "author_tool") args = preserveSelectionRequest(args, instant);
