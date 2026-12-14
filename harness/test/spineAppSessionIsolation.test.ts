@@ -377,6 +377,16 @@ describe("library registry scope", () => {
   const top = (result: unknown) => (result as Page).results?.[0]?.ref;
   const UNAVAILABLE = '{"error":"unavailable","message":"No accessible library entry matches that reference."}';
 
+  it("finds D01 for material takeoffs in either scope with the grid output port", () => {
+    const grid = LIBRARY_INDEX.entries.find(e => e.id === "leaf.geometry.rect-grid")!;
+    const {type, unit} = grid.ports.outputs.find(port => port.name === "boxes")!;
+    for (const registry of [tenantA, tenantB]) {
+      const result = registry.find({ goal: "count rectangles and total material area", host: "studio",
+        inputs: [{type, unit}], output: {type: "Number", unit: "m2"} });
+      expect(top(result)).toBe("leaf.data.rectangle-totals@1.0.0");
+    }
+  });
+
   it("(a) never shows another firm's id, title or aliases in Find", () => {
     const secrets = [A.id, A.title, ...(A.aliases as string[])].map(value => String(value).toLowerCase());
     for (const goal of [String(A.title), "quokka-zephyr-plan", String(A.id)]) {
