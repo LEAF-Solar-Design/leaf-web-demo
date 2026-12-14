@@ -22,7 +22,7 @@ import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRec
 import { metricDescription } from "./metricDescription.js";
 import { gridDefaults } from "./archicadGrid.js";
 import { routeDefaults } from "./archicadRoute.js";
-import { isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest } from "./archicadRecipes.js";
+import { isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest, selectionProposal } from "./archicadRecipes.js";
 import { isDuctRequest } from "./ductConstruction.js";
 import { roofGrid, roofSetback } from "./roofGrid.js";
 import { PLAN_MODE_PROMPT, SPINE_SYSTEM_PROMPT, inlineReviewPrompt, studioDirectPrompt } from "./spineSystemPrompt.js";
@@ -274,6 +274,10 @@ export function explicitTakeoff(input: PreparedInput) {
         (hint.mode !== undefined && hint.mode !== "build"))) return;
   }
   const description = input.text.trim().replace(/\s+/g, " ");
+  // A request to inspect a selection can be a question about the current
+  // drawing. Require an explicit creation verb and the complete fixed recipe.
+  if (/^(?:create|build|make|generate) .*quantity schedule /i.test(description) &&
+      selectionProposal(description)?.name === "selection-schedule") return { description };
   const metric = metricDescription(description) ?? description;
   if (gridDefaults(metric) || routeDefaults(metric)) return { description };
 }
