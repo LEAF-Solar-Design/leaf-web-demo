@@ -26,7 +26,7 @@ import { execFileSync } from "node:child_process";
 import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import { branchCompileCheck, setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
-import { runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
+import { BranchCompileRefusal, runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { withLeafStd, withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
 import { prepareBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
@@ -1879,5 +1879,61 @@ describe("Revit ground-floor entrance", () => {
     });
     expect(revise(main_csx)).toMatchObject({ version: "1.0.1", main_csx: main_csx.replace("?? 3.0 }", "?? 4.0 }") });
     expect(revise(main_csx.replace("0.9, 2.1", "1.0, 2.1"))).toBeUndefined();
+  });
+});
+
+
+describe("Studio package repair bounds", () => {
+  function session(lines: number[], parallel = false) {
+    let send!: Parameters<BranchAuthorSdk["tool"]>[3];
+    const close = vi.fn();
+    const sdk: BranchAuthorSdk = {
+      tool(name, _description, _shape, handler) {
+        if (name === "submitBranchToolProposal") send = handler;
+        return name;
+      },
+      createSdkMcpServer: options => options,
+      query: () => ({
+        close,
+        async *[Symbol.asyncIterator]() {
+          for (let i = 0; i < 5; i++) {
+            const first = send({});
+            if (parallel) await send({});
+            const response = await first;
+            if (!response.isError) break;
+          }
+          yield { type: "result", subtype: "success", usage: {} };
+        },
+      }),
+    };
+    const submit = vi.fn<BranchAuthorInput["submitBranchToolProposal"]>(async () => {
+      const line = lines.shift();
+      if (line) throw new BranchCompileRefusal("main.csx", "Invalid identifier", {
+        summary: { pass: false, decision: "compile_failed", errors: 1 },
+        diagnostics: [{ file: "main.csx", line, column: 4, code: "CS0103", message: "Unknown name" }],
+      });
+      return { manifest: {}, files: {}, package_digest: "ok" } as unknown as Awaited<ReturnType<BranchAuthorInput["submitBranchToolProposal"]>>;
+    });
+    const result = runBranchTargetSession({
+      description: "Create a custom panel inspector", systemPrompt: "", repoDir: process.cwd(),
+      grant: { kind: "api_key", apiKey: "unused" }, fsTenantRepo: {} as BranchAuthorInput["fsTenantRepo"],
+      submitBranchToolProposal: submit,
+    }, { sdkImport: async () => sdk });
+    return { result, submit, close };
+  }
+  it.each([[7,7], [7,8,9]])("stops with the final compiler feedback for %s and %s", async (...lines) => {
+    const count = lines.length, line = lines[count-1];
+    const run = session(lines);
+    await expect(run.result).rejects.toMatchObject({
+      reason: { repair_stop: count === 2 ? "repeat" : "limit", submit_calls: count },
+      compile: { diagnostics: [{ line }] },
+    });
+    expect(run.submit).toHaveBeenCalledTimes(count);
+    expect(run.close).toHaveBeenCalledOnce();
+  });
+  it("allows a successful second repair without overlapping validation", async () => {
+    const run = session([7,8], true);
+    await expect(run.result).resolves.toBeDefined();
+    expect(run.submit).toHaveBeenCalledTimes(3);
   });
 });
