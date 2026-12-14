@@ -481,6 +481,19 @@ it("returns versioned, host-filtered operation references without running tenant
     .toMatchObject({valid:false,missing_permissions:["drawing.read"]});
   expect(await reference("library:compose:"+JSON.stringify({...plan,permissions:["drawing.read"]})))
     .toMatchObject({valid:true,proposal_only:true,order:["pick"]});
+  const recipe = "leaf.recipe.archicad.selection-schedule";
+  const schedule = {id:"report",ref:recipe};
+  const check = (more:Record<string,unknown>) => reference("library:compose:"+JSON.stringify({
+    ...plan, nodes:[schedule], permissions:["drawing.read"], ...more,
+  }));
+  expect(await check({})).toMatchObject({valid:false,missing_permissions:["file.read","file.write"]});
+  expect(await check({required_only:"true"})).toMatchObject({error:"invalid_input"});
+  expect(await check({required_only:true,permissions:[]})).toMatchObject({valid:false,missing_permissions:["drawing.read"]});
+  const minimal=await check({required_only:true});
+  expect(minimal).toMatchObject({valid:true,proposal_only:true,required_permissions:["drawing.read"]});
+  expect(Object.keys(minimal.lock_proposal.entries)).toEqual([recipe]);
+  expect(await check({required_only:true,nodes:[schedule,{id:"table",ref:"leaf.ui.quantity-schedule"}]}))
+    .toMatchObject({valid:false,missing_permissions:["file.read","file.write"]});
   for (const host of ["autocad", "archicad", "revit"] as const) {
     const index = await reference("sdk:" + host);
     const available = pieces.verbs.filter(v => v.hosts[host]?.status === "implemented");
