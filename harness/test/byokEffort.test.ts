@@ -578,3 +578,47 @@ it("keeps the full tool list but binds an exact Revit building request before pe
   for await (const _ of runner.run(input)) { /* drain */ }
   expect(checked).toEqual([{ description, target: "revit", mode: "build" }]);
 });
+
+it("bounds oversized current catalog batches without truncating a retained schema or replaying calls", async () => {
+  const schema = { type:"object", properties:{ height:{ type:"number", minimum:0.1 } } };
+  const pages = [
+    {matches:[{name:"slab",params_schema:schema,description:"first"}, {name:"wall",description:"壁".repeat(85000)}]},
+    {matches:[{name:"roof",params_schema:{description:"x".repeat(90000)}}]},
+    {matches:[{name:"beam",description:"b".repeat(11500),capabilities:["drawing.read"],params_schema:schema}]},
+    {matches:[{name:"column",description:"c".repeat(11500)}]},
+    {matches:[{name:"level",description:"d".repeat(11500)}]},
+  ];
+  let turn=0;
+  const results: string[] = [];
+  const runner = new OpenAiConverseRunner({
+    grant:{kind:"api_key",apiKey:"fixture"}, apiKey:"fixture", model:"fixture",
+    identity:{provider:"openai_compatible"},promptBudgetChars:16000,
+    fetchImpl:async (_,init)=>{
+      if (!turn++) return Response.json({status:"completed",output:pages.map((_,i)=>({
+        type:"function_call",name:"catalog_search",call_id:String(i),arguments:JSON.stringify({query:String(i)})}))});
+      for(const item of JSON.parse(String(init?.body)).input)
+        if(item.type==="function_call_output") results.push(item.output);
+      return Response.json({status:"completed",output:[{type:"message",content:[{type:"output_text",text:"done"}]}]});
+    },
+  });
+  let calls=0;
+  const input={
+    directStudio:true,userMessage:"Find matching building tools",systemPrompt:"Search only",
+    tools:{list:()=>["catalog_search"],execute:async (_:string,{query}:{query:string})=>{
+      calls++;
+      return {content:JSON.stringify(pages[Number(query)])};
+    }},
+    canUseTool:async (_:string,args:unknown)=>({behavior:"allow",updatedInput:args}),
+  } as unknown as ConverseRunInput;
+  for await (const _ of runner.run(input)) { /* drain */ }
+  expect(calls).toBe(pages.length);
+  expect(results).toHaveLength(pages.length);
+  expect(results.reduce((n,s)=>n+Buffer.byteLength(JSON.stringify(s)),0)).toBeLessThanOrEqual(16000);
+  const parsed=results.map(s=>JSON.parse(s));
+  expect(parsed[0].matches).toEqual([pages[0]!.matches[0]]);
+  expect(parsed[0].ranked_names).toEqual(["slab","wall"]);
+  expect(parsed[1].matches).toEqual([]);
+  expect(parsed[1].omitted).toContain("Do not guess");
+  expect(parsed[2].matches).toEqual([{name:"beam",capabilities:["drawing.read"],params_schema:schema}]);
+  expect(parsed.map(p=>p.ranked_names[0])).toEqual(["slab","roof","beam","column","level"]);
+});
