@@ -290,7 +290,6 @@ type CatalogPage = { item: { output: string }; summary: string; bytes: number };
 // again. Never summarize errors, permission responses or unrelated tool outputs.
 function catalogPage(item: { output: string }): CatalogPage | undefined {
   const bytes = Buffer.byteLength(JSON.stringify(item.output));
-  if (bytes < 256) return;
   try {
     const data = JSON.parse(item.output);
     if (!Array.isArray(data?.matches) || Object.keys(data).length !== 1 ||
@@ -624,6 +623,17 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
             const reduced = Buffer.byteLength(JSON.stringify(page.summary));
             bytes -= page.bytes - reduced;
             page.bytes = reduced;
+          }
+          // Ranked names can themselves exhaust the allowance over many turns.
+          // Retire the oldest lists first, keeping the call and its result paired.
+          const omitted = '{"omitted":"Repeat catalog_search for details."}';
+          const markerBytes = Buffer.byteLength(JSON.stringify(omitted));
+          for (let i = 0; i < priorPages && bytes > opts.catalogHistoryBytes; i++) {
+            const page = pages[i]!;
+            if (page.bytes <= markerBytes) continue;
+            bytes -= page.bytes - markerBytes;
+            page.item.output = page.summary = omitted;
+            page.bytes = markerBytes;
           }
         }
       }
