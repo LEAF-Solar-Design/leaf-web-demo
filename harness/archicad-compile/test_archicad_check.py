@@ -207,6 +207,118 @@ return new { details = Ctx.Ac.GetDetails(ids).Count, selected = Ctx.Ac.GetSelect
     verify_slab_preview(doc, [], level=0, thickness=0.2)
 
 
+def _selection_seed() -> dict:
+    def row(index: int, kind: str) -> dict:
+        return {"elementId": {"guid": f"AA123456-7890-4000-8000-{index:012d}"}, "type": kind, "details": {}}
+
+    elements = [row(i, kind) for i, kind in enumerate(
+        ["Opening", "Slab", "Object", "CurtainWallPanel", "PolyLine", "Zone"])]
+    elements[0].update(mark="O-01", floorIndex=-1, layerIndex=42,
+                       properties={"Fire rating": 90, "Open": True, "Assembly": "A"},
+                       bounds3D={"xMin": 1, "yMin": 2, "zMin": -3, "xMax": 3, "yMax": 4, "zMax": 0})
+    elements[1]["details"] = {
+        "holes": [{"polygonOutline": [{"x": 1.125, "y": 2}, {"x": 2, "y": 2},
+                                      {"x": 2, "y": 3}, {"x": 1.125, "y": 2}]}],
+        "properties": {"custom": {"name": "Existing slab", "enabled": False}},
+    }
+    return {"archicad": {"version": 1, "elements": elements,
+                         "selectedIds": [e["elementId"]["guid"].lower() for e in reversed(elements)],
+                         "coveredTypes": [e["type"] for e in elements] + ["Window"]}}
+
+
+def test_native_selection_round_trip_and_cloud_preview(checker_dll: Path, tmp_path: Path) -> None:
+    seed = _selection_seed()
+    rows = seed["archicad"]["elements"]
+    source = """var picked = Ctx.Ac.GetSelection();
+var original = Ctx.Ac.GetDetails(picked);
+original[4]!["details"]!["holes"] = null;
+var types = new[] { "Opening", "Slab", "Object", "CurtainWallPanel", "PolyLine", "Zone", "Window" };
+var counts = types.Select(t => Ctx.Ac.GetElements(t).Count).ToArray();
+Ctx.Ac.CreatePolylines(new[] { new[] { new Pt(1, 2), new Pt(3, 2), new Pt(3, 4),
+    new Pt(1, 4), new Pt(1, 2) } });
+return new { counts, details = Ctx.Ac.GetDetails(Ctx.Ac.GetSelection()).ToJsonString(),
+    polylines = Ctx.Ac.GetElements("PolyLine").Count, objects = Ctx.Leaf.Select.Picked("object") };
+"""
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path, seed=seed)
+    assert rc == 0 and doc["ok"] is True, doc
+    assert doc["returned"]["counts"] == [1, 1, 1, 1, 1, 1, 0]
+    assert json.loads(doc["returned"]["details"]) == rows[::-1]
+    assert doc["returned"]["objects"] == [rows[2]["elementId"]["guid"]]
+    assert doc["returned"]["polylines"] == 2 and doc["non_read_calls"] == 1
+    assert len(doc["elements"]) == 1 and doc["elements"][0]["closed"] is True
+    assert {note["code"] for note in doc["fidelity"]} == {"emulated_host", "archicad_selection_snapshot"}
+
+
+def test_empty_selection_distinguishes_missing_coverage_and_legacy_gaps(checker_dll: Path, tmp_path: Path) -> None:
+    seed = {"archicad": {"version": 1, "elements": [], "selectedIds": [], "coveredTypes": ["Opening"]},
+            "objects": [], "slabs": [{"outline": [[0, 0], [4, 0], [2, 2]], "thickness": 0.4, "holes": []}]}
+    source = """return new { selected = Ctx.Ac.GetSelection().Count, windows = Ctx.Ac.GetElements("Window").Count,
+    openings = Ctx.Ac.GetElements("Opening").Count, slabs = Ctx.Ac.GetElements("Slab").Count };"""
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path, seed=seed)
+    assert rc == 0 and doc["non_read_calls"] == 0, doc
+    assert doc["returned"] == {"selected": 0, "windows": 0, "openings": 0, "slabs": 1}
+    assert all(f["code"] != "emulated_selection" for f in doc["fidelity"])
+    gaps = [f["message"] for f in doc["fidelity"] if f["code"] == "archicad_type_not_captured"]
+    assert any("Window" in msg for msg in gaps) and not any("Opening" in msg for msg in gaps)
+    legacy = [f["message"] for f in doc["fidelity"] if f["code"] == "unsupported_seed_field"]
+    assert any("objects" in msg for msg in legacy) and any("slabs[].holes" in msg for msg in legacy)
+
+
+def test_native_capture_edits_reject_whole_batch(checker_dll: Path, tmp_path: Path) -> None:
+    source = """var own = Ctx.Ac.CreatePolylines(new[] { new[] { new Pt(0, 0), new Pt(1, 1) } });
+var mixed = own.Concat(Ctx.Ac.GetSelection()).ToArray();
+int refused = 0;
+try { Ctx.Ac.Delete(mixed); } catch (ArchicadException) { refused++; }
+try { Ctx.Ac.Move(mixed, 1, 1); } catch (ArchicadException) { refused++; }
+try { Ctx.Ac.Move(mixed, 1, 1, copy:true); } catch (ArchicadException) { refused++; }
+return new { refused, selected = Ctx.Ac.GetSelection().Count };"""
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path, seed=_selection_seed())
+    assert rc == 0 and doc["returned"] == {"refused": 3, "selected": 6}, doc
+    assert [e["points"] for e in doc["elements"]] == [[[0, 0], [1, 1]]]
+    assert any(f["code"] == "archicad_read_only" for f in doc["fidelity"])
+
+
+@pytest.mark.parametrize("bad", ["duplicate", "invalid", "unknown", "repeated", "enum", "version",
+                                 "details", "properties", "bounds", "index"])
+def test_invalid_native_capture_fails_before_run(checker_dll: Path, tmp_path: Path, bad: str) -> None:
+    seed = _selection_seed()
+    capture = seed["archicad"]
+    first = capture["elements"][0]
+    if bad == "duplicate":
+        capture["elements"][1]["elementId"]["guid"] = first["elementId"]["guid"].lower()
+    elif bad == "invalid":
+        first["elementId"]["guid"] = "not-a-guid"
+    elif bad == "unknown":
+        capture["selectedIds"].append("BB123456-7890-4000-8000-000000000000")
+    elif bad == "repeated":
+        capture["selectedIds"].append(first["elementId"]["guid"])
+    elif bad == "enum":
+        capture["coveredTypes"].append("Bogus")
+    elif bad == "version":
+        capture["version"] = 2
+    elif bad == "details":
+        first["details"] = []
+    elif bad == "properties":
+        first["properties"]["nested"] = {}
+    elif bad == "bounds":
+        first["bounds3D"]["xMin"] = 99
+    elif bad == "index":
+        first["floorIndex"] = 1.5
+    rc, doc = _invoke(checker_dll, "run", FIXTURES / "good", tmp_path, seed=seed)
+    assert rc == 1 and doc["ok"] is False and "drawing_seed.archicad" in doc["error"], doc
+    assert "archicad_calls" not in doc and "elements" not in doc
+
+
+def test_native_detail_cap_stays_latched(checker_dll: Path, tmp_path: Path) -> None:
+    seed = _selection_seed()
+    seed["archicad"]["elements"][0]["details"]["note"] = "x" * 100_000
+    source = """var id = Ctx.Ac.GetElements("Opening").Single();
+try { Ctx.Ac.GetDetails(Enumerable.Repeat(id, 100)); } catch (Exception) {}
+return true;"""
+    rc, doc = _invoke(checker_dll, "run", _package(tmp_path, source), tmp_path, seed=seed)
+    assert rc == 1 and doc["error"] == "emulator_cap_exceeded", doc
+
+
 def test_create_then_delete_is_not_a_read_only_preview(checker_dll: Path, tmp_path: Path) -> None:
     source = """var ids = Ctx.Ac.CreatePolylines(new[] { new[] { new Pt(2, 2), new Pt(3, 3) } });
 Ctx.Ac.Delete(ids);

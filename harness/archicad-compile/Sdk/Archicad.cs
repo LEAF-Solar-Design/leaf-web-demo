@@ -27,12 +27,17 @@ public sealed class TapirHttpTransport : ITransport, IDisposable
 {
     private readonly HttpClient _http;
 
-    public TapirHttpTransport(int port = 19723) =>
-        _http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(120) };
+    public TapirHttpTransport(int port = 19723) : this(port, TimeSpan.FromSeconds(120)) { }
+
+    internal TapirHttpTransport(int port, TimeSpan timeout) =>
+        _http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = timeout };
 
     public JsonNode Execute(string command, JsonObject parameters)
     {
-        var body = new JsonObject
+        // Product information belongs to Archicad itself, not the Tapir add-on.
+        var productInfo = command == "GetProductInfo";
+        var modelRead = command is "API.Get3DBoundingBoxes" or "API.GetPropertyIds" or "API.GetPropertyValuesOfElements";
+        var body = modelRead ? new JsonObject { ["command"] = command, ["parameters"] = parameters } : productInfo ? new JsonObject { ["command"] = "API.GetProductInfo" } : new JsonObject
         {
             ["command"] = "API.ExecuteAddOnCommand",
             ["parameters"] = new JsonObject
@@ -47,6 +52,7 @@ public sealed class TapirHttpTransport : ITransport, IDisposable
                    ?? throw new ArchicadException($"{command}: empty response");
         if (node["succeeded"]?.GetValue<bool>() != true)
             throw ArchicadException.ForResponse(command, node);
+        if (productInfo || modelRead) return node["result"] ?? new JsonObject();
         return node["result"]?["addOnCommandResponse"] ?? new JsonObject();
     }
 
@@ -113,14 +119,31 @@ public sealed class Archicad : IDisposable
         return data.Count == 0 ? new() : Ids(Call("CreatePolylines", new JsonObject { ["polylinesData"] = data }));
     }
 
-    /// Every element of a type on the plan, e.g. "Slab", "Wall", "Object", "Zone", "PolyLine".
+    /// Every element of a type on the plan, e.g. "Slab", "Wall", "Object", "Zone", "Polyline".
     public List<ElementId> GetElements(string elementType) =>
         Ids(Call("GetElementsByType", new JsonObject { ["elementType"] = elementType }));
 
     /// The user's current selection in Archicad.
     public List<ElementId> GetSelection() => Ids(Call("GetSelectedElements"));
 
-    /// Raw Tapir 2.2 details (type e.g. "Slab", "Wall", "PolyLine"; floorIndex; details: slabs return zCoordinate, level 0, and polygonOutline with the closing point repeated).
+    /// Match the selection export. A selected curtain wall contributes its individual panels.
+    public List<ElementId> GetReviewSelection() => _transport is TapirHttpTransport
+        ? Bridge.SelectionCapture.ReviewSelection(this, CancellationToken.None)
+        : GetSelection(); // The captured preview already expanded the selected walls.
+
+    /// Read native marks, properties and bounds in addition to geometry, in selection order.
+    public JsonArray GetSelectionDetails(IEnumerable<ElementId> ids)
+    {
+        var batch = ids.Take(101).ToArray();
+        if (batch.Length > 100) throw new ArgumentException("Read at most 100 elements per batch.");
+        if (batch.Length == 0) return new JsonArray();
+        var details = GetDetails(batch);
+        return _transport is TapirHttpTransport
+            ? Bridge.SelectionCapture.Enrich(this, batch, details, CancellationToken.None)
+            : details;
+    }
+
+    /// Raw details (type, floor, geometry fields) for elements.
     public JsonArray GetDetails(IEnumerable<ElementId> ids) =>
         Call("GetDetailsOfElements", new JsonObject { ["elements"] = IdArray(ids) })["detailsOfElements"]?.AsArray() ?? new JsonArray();
 
