@@ -1167,6 +1167,28 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("builds a read-only Archicad route takeoff from a complete request", async () => {
+    const description = "Build an Archicad plugin to measure a route through [[1,2],[5,2],[5,5]] in metres with markers every 1.5 m and count 2 m stock lengths per segment.";
+    expect(selectionBuild({ sessionId:"s", tenantId:"t", text:description,
+      contextPacket:{ classifier_hint:{target:"archicad"}, inline_authoring:{studio_direct:true} } })).toBe(true);
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "route-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual([]);
+    expect(pkg.files["main.csx"]).not.toContain("Ctx.Ac");
+    expect(pkg.manifest.params).toMatchObject({ properties: {
+      step_mm: { default: 1500 }, stock_mm: { default: 2000 },
+    } });
+    expect(preserveSelectionRequest(args, { ...turn, selectionRequest: description + " Draw walls." })).toBe(args);
+    expect(preserveSelectionRequest(args, { ...turn, planMode: true })).toBe(args);
+  });
+
   it("builds an editable Archicad solar package only for the standalone request", async () => {
     const description = "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.";
     const natural = "Build an Archicad plugin to preview a solar panel layout on a 20 m by 12 m site with 1 m setbacks, 1 m by 2 m panels rated at 450 W, 50 mm column gaps and 500 mm row gaps.";
