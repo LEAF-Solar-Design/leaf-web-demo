@@ -990,6 +990,11 @@ it("limits direct takeoffs to complete standalone Archicad requests",()=>{
   const turn={sessionId:"s",tenantId:"t",text,contextPacket:packet};
   expect(explicitTakeoff(turn)).toEqual({description:text});
   for(const change of [
+    {text:"Quantity schedule of selected elements by type."},
+    {text:"Create a quantity schedule of selected elements by type?"},
+    {text:"Create a quantity schedule of selected elements by type. Include owner names."},
+    {text:"Do not create a quantity schedule of selected elements by type."},
+    {text:"Create a quantity schedule of selected elements by type.",images:[{}]},
     {text:text+" Draw the route."}, {text:text.replace("75 cm","75")}, {text:"Count selected elements by type."},
     {images:[{}]}, {answers:{}}, {confirm:{}}, {standardServicesContext:{}}, {instantAssignment:{}},
     {projectExecution:"canonical-read"}, {classifierHint:{...hint,mode:"revise"}},
@@ -1002,6 +1007,8 @@ it("limits direct takeoffs to complete standalone Archicad requests",()=>{
 });
 
 it.each([
+  "Create a quantity schedule of selected elements by type.",
+  "Build a read-only Archicad validated quantity schedule for the current selection by element type.",
   "Make an Archicad route tool. From (1,2) to (3,5) in metres. Markers every 75 cm.",
   "Build an Archicad plugin to preview a 5 m by 4 m grid with 1 m by 1 m tiles, 0 mm margins, 20 mm gaps.",
 ])("routes a complete takeoff through the actual turn gate without model-generated arguments: %s", async text => {
