@@ -1210,6 +1210,13 @@ TRIAL_ROOT = "/api/studio/full"
 TRIAL_AUTH = {"Authorization": "Bearer signed-in"}
 
 
+@pytest.fixture(autouse=True)
+def _full_studio_open(monkeypatch):
+    """These invariants test Full Studio behind its launch gate (studio_full.full_studio_enabled),
+    which is closed by default outside staging, development, test and local runtimes."""
+    monkeypatch.setenv("LEAF_STUDIO_FULL_ENABLED", "1")
+
+
 @pytest.fixture
 def trial_identity(monkeypatch):
     binding = SimpleNamespace(platform_tenant_id=uuid4(), platform_user_id=uuid4(),
