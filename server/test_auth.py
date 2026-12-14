@@ -1528,14 +1528,14 @@ def test_trial_email_uses_verified_request_bearer(monkeypatch, caplog, case):
     if case == "stored":
         get.assert_not_called()
     else:
-        get.assert_called_once_with(ISS + "userinfo", headers={"Authorization": authorization},
+        get.assert_called_once_with(ISS + "userinfo", headers={"Authorization": bearer_value},
                                     timeout=3, allow_redirects=False)
     if case in ("verified", "admitted"):
         grants.record_waitlist_email.assert_called_once_with(
             conn, UUID(PLATFORM_TENANT_ID), address, subject="auth0|tester")
     else:
         grants.record_waitlist_email.assert_not_called()
-    assert address not in caplog.text and authorization not in caplog.text
+    assert address not in caplog.text and bearer_value not in caplog.text
 
 
 def test_identity_ai_budget_reports_each_source_and_fails_closed(monkeypatch):
