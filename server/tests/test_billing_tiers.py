@@ -766,6 +766,7 @@ def trial_mail(grant_ledger, monkeypatch):
     grants.email_settings.return_value = {"admission_emails_paused": False}
     grants.pending_admission_emails.return_value = [{"org_id": grant_ledger.org}]
     grants.claim_admission_email.return_value = {"email": "recipient@example.org",
+                                                "email_generation": 0,
                                                 "email_attempted_at": RESET}
     return mail, post, grants
 
@@ -868,3 +869,27 @@ def test_trial_admin_resend_requires_admitted_org(trial_admin_app, grant_ledger)
         assert client.post(path).status_code == 404
         assert client.post(path).json()["queued"] is True
         assert client.post(path).json()["queued"] is False
+
+
+def test_trial_mail_retry_reuses_key_and_resend_changes_it(trial_mail, grant_ledger):
+    mail, post, grants = trial_mail
+    post.side_effect = [nullcontext(SimpleNamespace(status_code=status)) for status in (429, 202, 202)]
+    mail.send_pending()
+    mail.send_pending()
+    grants.claim_admission_email.return_value["email_generation"] = 1
+    mail.send_pending()
+    keys = [call.kwargs["headers"]["Idempotency-Key"] for call in post.call_args_list]
+    assert keys == [f"trial-ready:{grant_ledger.org}:{generation}" for generation in (0, 0, 1)]
+
+
+def test_trial_admin_non_ascii_waitlist_cursor_returns_422(trial_admin_app, monkeypatch):
+    from fastapi.testclient import TestClient
+    import platform_link
+
+    platform_link._ensure_platform_package()
+    monkeypatch.setattr(platform_link, "platform_db", lambda: SimpleNamespace(connection=nullcontext))
+    monkeypatch.setenv("LEAF_OPS_SECRET", "test-ops")
+    with TestClient(trial_admin_app, headers={"X-Ops-Secret": "test-ops"}) as client:
+        response = client.get("/api/admin/studio-trial/waitlist", params={"cursor": "_w=="})
+    assert response.status_code == 422
+    assert "Invalid waitlist cursor" in response.text

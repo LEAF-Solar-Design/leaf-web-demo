@@ -12,6 +12,7 @@ INSERT INTO studio_free_grant_email_settings (id) VALUES (true)
 -- worker exits during delivery. Never persist recipient or response content.
 ALTER TABLE studio_free_grant_waitlist
     ADD COLUMN IF NOT EXISTS email_status TEXT,
+    ADD COLUMN IF NOT EXISTS email_generation INT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS email_attempts INT NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS email_attempted_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS email_http_status INT;

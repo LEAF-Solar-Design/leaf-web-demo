@@ -993,6 +993,7 @@ def test_admission_email_pause_claim_and_daily_retry_limit(waitlist, ledger):
         for _ in range(3):
             attempt = g.claim_admission_email(conn, org)
             assert attempt["email"] is None
+            assert attempt["email_generation"] == 0
             assert g.claim_admission_email(conn, org) is None
             g.record_admission_email_failure(conn, org, attempt["email_attempted_at"],
                                              http_status=429)
@@ -1054,7 +1055,7 @@ def test_trial_admin_resend_once_per_utc_day_even_after_delivery(waitlist, ledge
     with conn.transaction(force_rollback=True):
         assert g.resend_admission_email(conn, org) is True
         g.set_admission_emails_paused(conn, False)
-        assert g.claim_admission_email(conn, org) is not None
+        assert g.claim_admission_email(conn, org)["email_generation"] == 1
         conn.execute("UPDATE studio_free_grant_waitlist SET email_status = 'sent', emailed_at = now() "
                      "WHERE org_id = %s", (org,))
         assert g.resend_admission_email(conn, org) is False
@@ -1062,3 +1063,4 @@ def test_trial_admin_resend_once_per_utc_day_even_after_delivery(waitlist, ledge
         conn.execute("UPDATE studio_credit_counters SET updated_at = now() - interval '24 hours' "
                      "WHERE namespace = 'studio_trial_resend' AND counter_key = %s", (str(org),))
         assert g.resend_admission_email(conn, org) is True
+        assert g.claim_admission_email(conn, org)["email_generation"] == 2

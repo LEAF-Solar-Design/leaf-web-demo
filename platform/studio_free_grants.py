@@ -638,7 +638,7 @@ def claim_admission_email(conn: Any, org_id: Any) -> Optional[Dict[str, Any]]:
             "email_attempted_at = now(), email_http_status = NULL "
             f"WHERE org_id = %s AND {_EMAIL_DUE} AND EXISTS ("
             "SELECT 1 FROM studio_free_grant_email_settings WHERE id AND NOT admission_emails_paused) "
-            f"RETURNING email_attempted_at, {_BINDING_EMAIL} AS email",
+            f"RETURNING email_attempted_at, email_generation, {_BINDING_EMAIL} AS email",
             (_org_uuid(org_id),),
         ).fetchone()
 
@@ -746,7 +746,8 @@ def _page_key(cursor: str) -> Tuple[bool, datetime, uuid.UUID]:
         if phase not in ("open", "admitted") or when.tzinfo is None:
             raise ValueError
         return phase == "admitted", when.astimezone(timezone.utc), _org_uuid(org)
-    except (ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
+        # ValueError includes both binascii.Error and UnicodeDecodeError.
         raise InvalidWaitlistCursor from None
 
 
@@ -871,6 +872,7 @@ def resend_admission_email(conn: Any, org_id: Any) -> Optional[bool]:
             return False
         cur.execute(
             f"UPDATE {WAITLIST_TABLE} SET emailed_at = NULL, email_status = NULL, "
+            "email_generation = email_generation + 1, "
             "email_attempts = 0, email_attempted_at = NULL, email_http_status = NULL WHERE org_id = %s",
             (org,),
         )

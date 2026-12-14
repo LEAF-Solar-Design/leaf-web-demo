@@ -30,12 +30,13 @@ def _resend_key(secret_id):
         return key
 
 
-def _send(org, address, sender, link, key):
+def _send(org, generation, address, sender, link, key):
     safe_link = escape(link)
     try:
         with requests.post(
             "https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {key}", "Idempotency-Key": f"studio-trial/{org}"},
+            headers={"Authorization": f"Bearer {key}",
+                     "Idempotency-Key": f"trial-ready:{org}:{generation}"},
             json={"from": sender, "to": [address], "subject": _SUBJECT,
                   "text": f"{_BODY}\n\nSign in to start: {link}",
                   "html": f'<p>{_BODY}</p><p>Sign in to start: <a href="{safe_link}">{safe_link}</a></p>'},
@@ -73,7 +74,7 @@ def send_pending():
         if not attempt:
             continue
         address = attempt["email"]
-        status = _send(org, address, sender, link, key) if address else None
+        status = _send(org, attempt["email_generation"], address, sender, link, key) if address else None
         with db.connection() as conn:
             if status is not None and 200 <= status < 300:
                 grants.mark_emailed(conn, org)
