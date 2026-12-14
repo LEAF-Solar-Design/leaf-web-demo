@@ -331,7 +331,9 @@ class KmsRs256Signer:
         body = {
             **dict(claims),
             "iss": attachment_issuer(), "aud": audience, "iat": now, "nbf": now,
-            "exp": expires_at, "jti": secrets.token_urlsafe(24),
+            "exp": expires_at,
+            # Broker replay identifiers must start with an ASCII letter or digit.
+            "jti": "j" + secrets.token_urlsafe(24),
         }
         header = {"alg": "RS256", "kid": self._resolved_key_id, "typ": "JWT"}
         segments = (

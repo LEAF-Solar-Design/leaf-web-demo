@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from types import SimpleNamespace
 
@@ -168,6 +169,17 @@ def grant_body(accounts: list[dict] | None = None) -> bytes:
             {"id": "ineligible", "eligible": False},
         ],
     }).encode("utf-8")
+
+
+@pytest.mark.parametrize("first", [0xf8, 0xfc])
+def test_signer_emits_broker_compatible_replay_ids(monkeypatch, first):
+    monkeypatch.setenv("LEAF_TENANT_MCP_ATTACHMENT_ISSUER", "https://platform.example")
+    signer = mcp_authority.KmsRs256Signer(FakeKms(), "alias/attachment", clock=lambda: 50)
+    # These bytes would start an unprefixed base64url ID with '-' or '_'.
+    monkeypatch.setattr(mcp_authority.secrets, "token_bytes", lambda n: bytes([first]) * n)
+    token, _ = signer.issue({}, audience="audience-a", ttl_seconds=120)
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,255}", claims["jti"])
 
 
 def test_kms_signer_resolves_alias_and_publishes_matching_jwk(monkeypatch):
