@@ -470,6 +470,7 @@ def test_openrouter_pkce_http_routes_enforce_tls_no_store_and_metadata_only(monk
     from fastapi.testclient import TestClient
     from leaf_platform import studio_byok, studio_byok_api
 
+    monkeypatch.setenv("LEAF_STUDIO_OPENROUTER_BYOK", "1")
     conn = _OrbFakeConn()
     kms = _OrbFakeKms()
     org_id = uuid.uuid4()
@@ -510,3 +511,20 @@ def test_openrouter_pkce_http_routes_enforce_tls_no_store_and_metadata_only(monk
 
     res_del = tls_client.delete("/api/studio/byok/openrouter")
     assert res_del.status_code == 200 and res_del.json()["configured"] is False
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Disabled BYOK reached the database or PKCE exchange")
+
+    monkeypatch.setattr(studio_byok_api, "_connect", forbidden)
+    monkeypatch.setattr(studio_byok_api.studio_openrouter_byok, "exchange_pkce_code", forbidden)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.setenv("LEAF_STUDIO_OPENROUTER_BYOK", "0")
+    path = "/api/studio/byok/openrouter"
+    with TestClient(app, base_url="http://testserver") as client:
+        for explicit in (True, False):
+            if not explicit:
+                monkeypatch.delenv("LEAF_STUDIO_OPENROUTER_BYOK")
+                monkeypatch.delenv("LEAF_RUNTIME_ENV")
+            for response in (client.get(path), client.post(path + "/exchange"), client.delete(path)):
+                assert response.status_code == 404
+                assert response.headers["cache-control"] == "no-store"

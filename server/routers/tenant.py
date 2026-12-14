@@ -371,7 +371,7 @@ def grant_status(tenant=Depends(_require_grant_owner)):
     try:
         import requests
         import broker_client
-        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+        hdrs = broker_client.harness_headers()
         r = requests.get(url, headers=hdrs, timeout=30)
     except Exception as exc:  # noqa: BLE001
         return _unreachable(f"harness request failed: {type(exc).__name__}")

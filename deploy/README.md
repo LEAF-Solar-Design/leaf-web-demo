@@ -243,6 +243,26 @@ docker compose -f docker-compose.yml -f docker-compose.canonical.yml up -d
 | `LEAF_HARNESS_SESSION_STORE` | harness | `file` | harness session authority selector |
 | `LEAF_HARNESS_AUTHORING_MODE` | harness | `disabled` | build authoring requires explicit `singleton`; `fleet` stays blocked until a real vault exists |
 | `LEAF_HARNESS_DATABASE_URL` | harness | empty | harness-only PostgreSQL connection |
+| `LEAF_STUDIO_PROVIDER_MAX_USD` | harness | unset | Required USD ceiling per turn and for catalog access on every Studio provider route, including OpenRouter BYOK. An unset, nonfinite or nonpositive value fails closed with `provider_spend_cap_unconfigured`. The operator chooses the spend limit. This change sets none. |
+| `LEAF_STUDIO_OPENAI_CHAT` | harness | off | Set to `1` in staging to allow paid OpenAI chat and AutoCAD builds with the tenant's OpenAI key. |
+| `LEAF_STUDIO_GATEWAY` | harness | off | Set to `1` in staging to allow paid gateway access with the platform's per-tenant key. OpenRouter BYOK supplies its own key independently of this flag. |
+| `LEAF_STUDIO_GATEWAY_AUTHOR` | harness | off | Set to `1` to allow paid gateway builds on supported models. The Branch runner restricts builds to staging. |
+| `STUDIO_OPENAI_KEY_<HEX>` | harness secrets | unset | Per-tenant OpenAI key. Use the uppercase hex encoding of the UTF-8 bytes of the validated tenant ID from `tenantBase` for `<HEX>`. Never commit keys to Git. |
+| `STUDIO_GATEWAY_OPENROUTER_KEY_<HEX>` | harness secrets | unset | Platform OpenRouter key for the tenant. Use the same `<HEX>` encoding as the OpenAI slot. Never commit keys to Git. |
+| `LEAF_STUDIO_OPENROUTER_BYOK` | app and platform | on only when `LEAF_RUNTIME_ENV=staging` | Controls OpenRouter PKCE routes and the app-to-harness key header. Set to `0` to disable both. Only `1`, `true`, `yes` or `on` enable them explicitly, ignoring case and surrounding spaces. |
+
+### Posture markers
+
+The app uses `LEAF_RUNTIME_ENV` for the workspace integrations default. The app
+and platform use it for the OpenRouter BYOK default. The harness Dockerfile
+sets `LEAF_RUNTIME_ENV=production` even for an image deployed to staging.
+
+The harness checks for `LEAF_STANDARD_SERVICES_ENV=staging` directly in
+`isStagingDeployment` for the local mini host, OpenAI, platform gateway keys
+and Branch builds. The standard-services resolver defaults to the runtime
+when the marker is absent. If both are set, their environments must match
+except for one allowed split, `LEAF_RUNTIME_ENV=production` with
+`LEAF_STANDARD_SERVICES_ENV=staging`.
 
 ### Named volumes
 

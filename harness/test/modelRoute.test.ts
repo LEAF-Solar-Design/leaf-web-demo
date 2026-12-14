@@ -11,7 +11,7 @@ import { prepareBoundBranchPackage, submitBranchToolProposal } from "../src/vend
 import { checkGridInputs } from "../src/agent/gridInputs.js";
 import { scorePackage } from "../scripts/piecesScore.js";
 import fixtures from "../scripts/piecesAb.fixtures.json";
-import { resolveGateway } from "../src/ports/impl/gatewayProvider.js";
+import { catalog, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
 import { directStep } from "../src/ports/impl/chatCompletionsTransport.js";
 import { ceiling, ProviderSpend } from "../src/ports/impl/providerSpend.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -341,6 +341,15 @@ describe("model route & offline fallback", () => {
       rmSync(dirname((await tenantRepo.bare("acme")).dir), { recursive: true, force: true });
     }
   }, 60000);
+
+  it("refuses the platform gateway key when a stored OpenRouter key is unreadable", async () => {
+    const env = { ...AVAILABLE_ENV, LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
+      LEAF_STUDIO_PROVIDER_MAX_USD: "2", STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET };
+    const request = vi.fn<typeof fetch>();
+    await expect(withGatewayKey(UNAVAILABLE_GATEWAY_KEY, () => catalog("acme", "openrouter", env, request)))
+      .rejects.toMatchObject({ code: "provider_auth_unavailable" });
+    expect(request).not.toHaveBeenCalled();
+  });
 
   it("isolates and settles openrouter workspace calls", async () => {
     const preset = "openrouter";

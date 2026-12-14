@@ -43,6 +43,7 @@ export function responseError(code: unknown, status: number, retry?: string | nu
   }
   return new ProviderError("provider_temporarily_unavailable", 503);
 }
+export const UNAVAILABLE_GATEWAY_KEY = "sk-or-unavailable";
 const gatewayKeyStore = new AsyncLocalStorage<string | undefined>();
 
 export function withGatewayKey<T>(key: string | undefined, fn: () => Promise<T>): Promise<T> {
@@ -54,6 +55,7 @@ export function withGatewayKey<T>(key: string | undefined, fn: () => Promise<T>)
 function binding(tenant: string, id: Preset, env: NodeJS.ProcessEnv) {
   if (!preset.safeParse(id).success) return;
   const override = gatewayKeyStore.getStore();
+  if (id === "openrouter" && override === UNAVAILABLE_GATEWAY_KEY) return;
   if (id === "openrouter" && override) return override;
   if (!isStagingDeployment(env) || env.LEAF_STUDIO_GATEWAY !== "1") return;
   const suffix = Buffer.from(tenantBase(tenant)).toString("hex").toUpperCase();

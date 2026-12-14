@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+import threading
 from typing import Any, Dict, Optional
 
 import requests
+
+UNAVAILABLE_GATEWAY_KEY = "sk-or-unavailable"
+_gateway_errors_seen: set[type[Exception]] = set()
+_gateway_errors_lock = threading.Lock()
 
 
 def broker_url() -> str:
@@ -42,7 +48,8 @@ def harness_headers() -> Dict[str, str]:
 def openrouter_gateway_headers(org_id: Optional[str]) -> Dict[str, str]:
     """Resolve an org's PKCE-connected OpenRouter key into an ephemeral app->harness header.
 
-    Returns ``{}`` when no DB is configured, org_id is not a UUID, or no key is stored.
+    Returns ``{}`` when disabled, no DB is configured, org_id is invalid, or no key is stored.
+    A lookup failure sends a sentinel so the harness cannot fall back to a platform key.
     The key is never logged, persisted, or echoed."""
     if not org_id:
         return {}
@@ -56,10 +63,18 @@ def openrouter_gateway_headers(org_id: Optional[str]) -> Dict[str, str]:
         if not platform_link._db_configured():
             return {}
         from leaf_platform import studio_openrouter_byok
+        if not studio_openrouter_byok.byok_enabled():
+            return {}
         with platform_link.platform_db().connection() as conn:
             key = studio_openrouter_byok.decrypt_for_turn(conn, parsed)
-    except Exception:  # noqa: BLE001 - never leak key or block non-gateway turns
-        return {}
+    except Exception as exc:  # noqa: BLE001 - fail closed without exposing key material
+        error = type(exc)
+        with _gateway_errors_lock:
+            first = error not in _gateway_errors_seen
+            _gateway_errors_seen.add(error)
+        if first:
+            logging.getLogger(__name__).warning("%s", error.__name__)
+        return {"X-Leaf-Gateway-Key": UNAVAILABLE_GATEWAY_KEY}
     return {"X-Leaf-Gateway-Key": key} if key else {}
 
 

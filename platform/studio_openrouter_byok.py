@@ -65,6 +65,15 @@ def aad_for(org_id: uuid.UUID) -> bytes:
     return f"{AAD_PREFIX}{org_id}".encode("ascii")
 
 
+def byok_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
+    """OpenRouter BYOK is default off outside staging."""
+    env = os.environ if env is None else env
+    value = env.get("LEAF_STUDIO_OPENROUTER_BYOK")
+    if value is None:
+        return env.get("LEAF_RUNTIME_ENV", "").strip().lower() == "staging"
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def check_openrouter_key_format(api_key: Any) -> str:
     if not isinstance(api_key, str):
         raise studio_byok.ByokFormatError()
