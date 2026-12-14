@@ -238,8 +238,7 @@ namespace Leaf.AutoCAD.Emulator
                                 Height = att["height"] == null ? 1 : Positive(att["height"]),
                                 Layer = br.Layer,
                             };
-                            db.SeedObject(db.Model(), ar, null);
-                            br.AttributeCollection.SeedAppend(ar.ObjectId);
+                            db.SeedObject(br, ar, null);
                         }
                     }
                 }
@@ -727,6 +726,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
             try
             {
                 if (owner is BlockTableRecord btr) btr.AppendEntity((Entity)o, handle);
+                else if (owner is BlockReference br) br.AttributeCollection.AppendAttribute((AttributeReference)o);
                 else ((SymbolTable)owner).Add((SymbolTableRecord)o);
             }
             finally { owner.Write = false; }
@@ -1519,7 +1519,13 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private double rotation;
         private Scale3d scale = new Scale3d(1);
         private readonly long block;
-        public AttributeCollection AttributeCollection { get; } = new AttributeCollection();
+        public AttributeCollection AttributeCollection { get; private set; }
+        internal override DBObject Copy()
+        {
+            var copy = (BlockReference)base.Copy();
+            copy.AttributeCollection = new AttributeCollection(copy, AttributeCollection);
+            return copy;
+        }
         public BlockReference(Point3d position, ObjectId blockTableRecord)
         {
             Leaf.AutoCAD.Emulator.Budget.Points(1);
@@ -1531,6 +1537,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
             this.position = position;
             block = blockTableRecord.H;
             Definition = blockTableRecord.Db;
+            AttributeCollection = new AttributeCollection(this);
         }
         private Database Definition { get; }
         public Point3d Position { get => position; set { W(); Finite(value); position = value; } }
@@ -1553,6 +1560,8 @@ namespace Autodesk.AutoCAD.DatabaseServices
 
     public class AttributeReference : DBText
     {
+        private bool invisible;
+        public bool Invisible { get => invisible; set { W(); invisible = value; } }
         private string tag = "";
         public string Tag { get => tag; set { W(); tag = value ?? ""; } }
         internal override string Kind => "AttributeReference";
@@ -1560,16 +1569,26 @@ namespace Autodesk.AutoCAD.DatabaseServices
 
     public sealed class AttributeCollection : IEnumerable<ObjectId>
     {
+        private readonly BlockReference owner;
+        internal AttributeCollection(BlockReference owner, AttributeCollection source = null)
+        {
+            this.owner = owner;
+            if (source != null) ids.AddRange(source.ids);
+        }
         private readonly List<ObjectId> ids = new List<ObjectId>();
         public int Count => ids.Count;
         public ObjectId this[int index] => ids[index];
         public ObjectId AppendAttribute(AttributeReference att)
         {
             if (att == null) throw new ArgumentNullException(nameof(att));
+            if (owner.Db == null || !ReferenceEquals(owner.Db.Lookup(owner.H), owner) || owner.IsErased)
+                throw new InvalidOperationException("Append the attribute to a live block reference.");
+            if (att.Db != null) throw new InvalidOperationException("eAlreadyInDb: attribute already belongs to a drawing");
+            owner.W();
+            owner.Db.Register(att, null, owner.H);
             ids.Add(att.ObjectId);
             return att.ObjectId;
         }
-        internal void SeedAppend(ObjectId id) => ids.Add(id);
         public IEnumerator<ObjectId> GetEnumerator() => ids.GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
