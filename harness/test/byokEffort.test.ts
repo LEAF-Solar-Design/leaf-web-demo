@@ -309,7 +309,7 @@ it("finds host references and runnable preview examples without touching the ten
     const query = "sdk:recipe:archicad:" + name;
     expect(page.results[0]).toMatchObject({ kind: "recipe", query });
     const card = await search(query);
-    expect(card).toMatchObject({ reference_only: true, host: "archicad", version: "1.0.1" });
+    expect(card).toMatchObject({ reference_only: true, host: "archicad", version: "1.0.2" });
     expect(card.guidance[0]).toContain("Build an Archicad plugin");
     expect(card.ports.outputs.some((port: {name:string}) => port.name === output)).toBe(true);
     expect(JSON.stringify(card)).not.toMatch(/selected elements|type counts only|main_csx|sources/);
