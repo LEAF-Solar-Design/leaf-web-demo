@@ -20,6 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRecipes.js";
 import { metricDescription } from "./metricDescription.js";
+import { solarDefaults } from "./archicadSolar.js";
 import { gridDefaults } from "./archicadGrid.js";
 import { routeDefaults } from "./archicadRoute.js";
 import { isArchicadGeometry, isSelectionRecipe, preserveSelectionRequest, selectionProposal } from "./archicadRecipes.js";
@@ -279,7 +280,7 @@ export function explicitTakeoff(input: PreparedInput) {
   if (/^(?:create|build|make|generate) .*quantity schedule /i.test(description) &&
       selectionProposal(description)?.name === "selection-schedule") return { description };
   const metric = metricDescription(description) ?? description;
-  if (gridDefaults(metric) || routeDefaults(metric)) return { description };
+  if (gridDefaults(metric) || routeDefaults(metric) || solarDefaults(description)) return { description };
 }
 
 export async function* runNamedHeight(
