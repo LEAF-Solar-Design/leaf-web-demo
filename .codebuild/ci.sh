@@ -981,7 +981,8 @@ fi
 # Leaf Pieces: generated host prompts must match the registry.
 if [[ "${CI_SHARD_MODE:-all}" == all || "$CI_SHARD_INDEX_N" == 0 ]]; then
   (cd "$CODEBUILD_SRC_DIR" && python scripts/pieces_gen.py --check)
-  (cd "$CODEBUILD_SRC_DIR" && { [[ ! -f scripts/library_gen.py ]] || python scripts/library_gen.py --check; })
+  # CI has no leaf-studio or Branch2025 clone; older PR heads predate --allow-missing-roots, so pass it only when known.
+  (cd "$CODEBUILD_SRC_DIR" && { [[ ! -f scripts/library_gen.py ]] || python scripts/library_gen.py --check $(grep -qF -e '--allow-missing-roots' scripts/library_gen.py && echo --allow-missing-roots); })
 fi
 
 # Advisory until vendor drift causes a real defect (rules/pre-ga-fast-lane.md, five facts).
