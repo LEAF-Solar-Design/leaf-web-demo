@@ -1,7 +1,8 @@
 /**
- * One held-out benchmark trial per process (audit F062, slice R1). Forked from piecesAb.ts.
+ * One held-out benchmark trial per process (audit F062, slices R1 and R2). Forked from piecesAb.ts.
  *
- * Contract: this process reads one sealed PUBLIC task file and runs turn 1 through AuthorLoop.stage.
+ * Contract: this process reads one sealed PUBLIC task file and runs up to four turns through AuthorLoop.stage, each
+ * with a new change set on the main the previous turn left (plus any manual edit), and records a stale-base injection.
  * It never reads oracles: a task path naming an oracle segment is refused before any byte is read,
  * and there is no emulator run and no scoring here. Every input is bounded and fails closed.
  * Invocation: `node dist/scripts/studioBenchTrial.js <rowjson>` or `--self-test` (offline, no model).
@@ -23,6 +24,7 @@ const TASK_SCHEMA = "studio-bench-task-v1";
 const MAX_TASK_BYTES = 1024 * 1024;
 const MAX_JSON_DEPTH = 64;
 const MAX_TURNS = 32;
+const MAX_RUN_TURNS = 4;
 const MAX_PACKAGE_FILES = 64;
 const MAX_PACKAGE_BYTES = 4 * 1024 * 1024;
 const FORBIDDEN_SEGMENTS = new Set(["oracles", "checks.json", "expected", "expected.json"]);
@@ -63,7 +65,7 @@ const isPositiveInt = (v: unknown) => Number.isSafeInteger(v) && (v as number) >
 export function validateTask(task: unknown): Row {
   if (!isObject(task)) refuse("task must be an object");
   const keys = ["id", "schema", "size", "kind", "host", "probe", "starting_package", "drawing_seed", "permissions",
-    "output_allowance", "turns", "context_packet"];
+    "output_allowance", "turns", "context_packet", "stale_base"];
   for (const key of Object.keys(task)) if (!keys.includes(key)) refuse("task has unknown key " + key.slice(0, 40));
   if (task.schema !== TASK_SCHEMA) refuse("task schema mismatch");
   if (typeof task.id !== "string" || !/^[A-Z][0-9]{2}$/.test(task.id)) refuse("task id invalid");
@@ -86,8 +88,37 @@ export function validateTask(task: unknown): Row {
         !(turn.confirm === null || turn.confirm === undefined || ["approve", "cancel"].includes(turn.confirm)) ||
         !(turn.between_turns === null || turn.between_turns === undefined || isObject(turn.between_turns)))
       refuse("turn invalid");
+  for (const turn of task.turns) {
+    const edit = turn.between_turns?.manual_edit;
+    if (edit !== undefined && edit !== null && (!isObject(edit) || typeof edit.file !== "string" ||
+        typeof edit.before !== "string" || !edit.before || typeof edit.after !== "string" || edit.before === edit.after))
+      refuse("manual_edit invalid");
+    if (isObject(edit)) safeRelative(edit.file);
+  }
   if (!isObject(task.context_packet)) refuse("context_packet invalid");
+  if (task.stale_base !== undefined && task.stale_base !== null) staleBaseFiles(task.stale_base);
   return task;
+}
+
+/** stale_base teammate files (repo-relative path -> bytes), each checked against its sha256. Bounded like a package. */
+export function staleBaseFiles(stale: unknown): Map<string, Buffer> {
+  if (!isObject(stale) || stale.after !== "first_proposal" || !isObject(stale.files) || !isObject(stale.sha256))
+    refuse("stale_base invalid");
+  const out = new Map<string, Buffer>();
+  let total = 0;
+  for (const [path, content] of Object.entries(stale.files)) {
+    safeRelative(path);
+    const expected = stale.sha256[path];
+    if (typeof content !== "string" || typeof expected !== "string" || !HEX64.test(expected))
+      refuse("stale_base file lacks content or sha256");
+    const bytes = Buffer.from(content, "utf8");
+    if (hash(bytes) !== expected) refuse("stale_base file hash mismatch");
+    total += bytes.length;
+    if (out.size >= MAX_PACKAGE_FILES || total > MAX_PACKAGE_BYTES) refuse("stale_base over bounds");
+    out.set(path, bytes);
+  }
+  if (!out.size || Object.keys(stale.sha256).length !== out.size) refuse("stale_base files and sha256 differ");
+  return out;
 }
 
 /** Reads a task file under every bound: path, size, sha256, depth, schema. Returns the parsed task. */
@@ -207,13 +238,69 @@ function writeTurn(outDir: string, runId: string, turn: number, files: Map<strin
   return folder;
 }
 
+const GIT_QUIET = { encoding: "utf8" as const, maxBuffer: 16 << 20, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
+
+/** One blob from the bare repo, or null when the path is absent. Bounded by maxBuffer. */
+function readBlob(bareDir: string, commit: string, path: string): Buffer | null {
+  try {
+    return execFileSync("git", ["-C", bareDir, "cat-file", "blob", commit + ":" + path],
+      { encoding: "buffer", maxBuffer: 16 << 20, stdio: ["ignore", "pipe", "pipe"] });
+  } catch { return null; }
+}
+
+const mainOf = (bareDir: string) => execFileSync("git", ["-C", bareDir, "rev-parse", "refs/heads/main"], GIT_QUIET).trim();
+
+/**
+ * Commits `files` (repo-relative path -> bytes) on top of `parent` in a scratch clone of the bare tenant repo, then
+ * fast-forwards refs/heads/main to it with a plain push; with no files, main fast-forwards to `parent` itself. Git
+ * refuses a non-fast-forward push, so a main that moved underneath is reported, never overwritten. Returns new main.
+ */
+function commitToMain(bareDir: string, scratchRoot: string, parent: string, files: Map<string, Buffer> | null, message: string) {
+  const folder = join(mkdtempSync(join(scratchRoot, "main-")), "repo");
+  execFileSync("git", ["-c", "core.autocrlf=false", "clone", "-q", "--no-checkout", bareDir, folder], GIT_QUIET);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd: folder, ...GIT_QUIET }).trim();
+  // Change-set refs are not branches. Fetch every ref so a staged commit is present whatever the clone copied.
+  git("fetch", "-q", "origin", "+refs/*:refs/bench-origin/*");
+  git("checkout", "-q", "--detach", parent);
+  if (files) {
+    for (const [path, bytes] of files) {
+      const target = join(folder, ...safeRelative(path));
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, bytes);
+    }
+    git("add", "--", ...files.keys());
+    git(...COMMIT, "commit", "-q", "--allow-empty", "-m", message);
+  }
+  const head = git("rev-parse", "HEAD");
+  git("push", "-q", "origin", "HEAD:refs/heads/main");
+  return head;
+}
+
+/** The manual edit applied to turn i's staged package file. Fails closed unless `before` occurs exactly once. */
+function manualEditFiles(bareDir: string, staged: string, toolName: string, edit: Row) {
+  const path = "branch-tools/" + toolName + "/" + safeRelative(edit.file).join("/");
+  const blob = readBlob(bareDir, staged, path);
+  if (!blob) refuse("manual edit file missing from the staged package");
+  const text = blob.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(blob)) refuse("manual edit file is not UTF-8");
+  const at = text.indexOf(edit.before);
+  if (at < 0 || text.indexOf(edit.before, at + 1) >= 0) refuse("manual edit before text not found exactly once");
+  return new Map([[path, Buffer.from(text.slice(0, at) + edit.after + text.slice(at + edit.before.length), "utf8")]]);
+}
+
 /** Stub package: tool.json fields plus a main.csx that does nothing. Plumbing proof only. */
-function stubProposal(toolName: string) {
-  return { name: toolName, version: "1.0.0", description: "Benchmark stub that changes nothing.",
+function stubProposal(toolName: string, version = "1.0.0") {
+  return { name: toolName, version, description: "Benchmark stub that changes nothing.",
     params: { type: "object", properties: {}, required: [], additionalProperties: false },
     returns: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
     capabilities: ["drawing.read"], hosts: { min_release: 2023, min_host_api: 1 },
     timeout_ms: 30000, idempotent: true, main_csx: "return new { ok = true };", lib: {} };
+}
+
+/** A revision must raise the version: the stub bumps the minor part of the base package's version. */
+function bumpMinor(version: string) {
+  const [major, minor] = version.split(".").map(s => Number.parseInt(s, 10));
+  return Number.isSafeInteger(major) && Number.isSafeInteger(minor) ? `${major}.${minor + 1}.0` : "1.1.0";
 }
 
 function redactProvider(text: string) {
@@ -302,12 +389,20 @@ function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: st
   } };
 }
 
-interface StageInput { row: Row; text: string; repo: ReturnType<typeof tenantRepo>; apiKey: string; endpoint: string }
+interface StageInput {
+  row: Row; text: string; repo: ReturnType<typeof tenantRepo>; apiKey: string; endpoint: string;
+  /** 1-based turn, its new change set, the main it stages on, and the turn-1 tool it revises from turn 2 on. */
+  turn: number; changeSetId: string; base: string; targetToolName?: string; budgetUsd?: number;
+  /** Runs once, before the first proposal of this stage returns (the stale-base teammate commit). */
+  beforeFirstProposalReturns?: () => void;
+}
 interface StageOutcome { stagedCommit: string; compileAttempts: unknown; telemetry?: Row }
 type Stager = (input: StageInput) => Promise<StageOutcome>;
 
 /** The product path: AuthorLoop.stage with deny-all ports, exactly as piecesAb.ts wires it. */
-const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint }) => {
+const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint, changeSetId, base, targetToolName,
+  budgetUsd, beforeFirstProposalReturns }) => {
+  let inject = beforeFirstProposalReturns;
   const { AuthorLoop } = await import("../src/vendor/mushy-author/agent/authorLoop.js");
   const { runBranchTargetSession } = await import("../src/vendor/mushy-author/agent/branchTargetPrompt.js");
   const stub = row.provider === "stub", mini = row.provider === "qwen4";
@@ -325,6 +420,12 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint }) =
       throw Error("prompt mismatch");
     const submit: typeof input.submitBranchToolProposal = async p => {
       row.submit_attempts++;
+      if (inject) {
+        // Stale base: the teammate commit lands on main while this first proposal is in flight.
+        const fire = inject;
+        inject = undefined;
+        fire();
+      }
       try { return await input.submitBranchToolProposal(p); }
       catch (err) {
         const e = err as Row;
@@ -340,7 +441,7 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint }) =
       globalThis.Date = new Proxy(clock, {
         construct: (target, args) => Reflect.construct(target, args.length ? args : ["2026-12-14T00:00:00Z"]),
       });
-      try { await submit(stubProposal(repo.toolName)); }
+      try { await submit(stubProposal(repo.toolName, input.revision ? bumpMinor(input.revision.version) : "1.0.0")); }
       finally { globalThis.Date = clock; }
       delete row.stub_error;
       row.author_turns = 1;
@@ -353,13 +454,14 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint }) =
     });
   };
   const loop = new AuthorLoop(ports, runner);
+  // A later turn is a branch revision: a NEW change set on the new main, bound to the turn-1 tool. No
+  // revisionBaseCommit: the package already exists on main, and passing one as well is a 409.
   const request = {
-    changeSetId: stub ? "00000000-0000-4000-8000-000000000001" : randomUUID(),
-    expectedBaseSha: repo.base, platformRelease: "benchmark",
+    changeSetId, expectedBaseSha: base, platformRelease: "benchmark",
     workspaceContractDigest: hash("studio-bench-v1"), idempotencyKey: randomUUID(),
-    target: "branch" as const, toolName: repo.toolName,
+    target: "branch" as const, toolName: repo.toolName, ...(targetToolName ? { targetToolName } : {}),
     credentialGrant: { kind: "api_key" as const, apiKey, model: row.model_requested, ...(mini ? { baseUrl: endpoint } : {}) },
-    ...(row.provider === "claude" ? { budgetUsd: row.budget } : {}),
+    ...(row.provider === "claude" ? { budgetUsd: budgetUsd ?? row.budget } : {}),
   };
   try {
     const staged = await loop.stage("studio-bench", text, request);
@@ -373,21 +475,29 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint }) =
 };
 
 /** Self-test only: commits the stub package straight into the bare repo so plumbing is provable offline. */
-const offlineStubStager: Stager = async ({ row, repo }) => {
-  const manifest: Row = { ...stubProposal(repo.toolName) };
+const offlineStubStager: Stager = async ({ row, repo, turn, base, targetToolName, beforeFirstProposalReturns }) => {
+  const label = row.run_id + "-t" + turn;
+  const folder = join(dirname(repo.dir), "stage-" + label);
+  execFileSync("git", ["-c", "core.autocrlf=false", "clone", "-q", repo.dir, folder], GIT_QUIET);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd: folder, ...GIT_QUIET });
+  // Same base rule as AuthorLoop: a new change set whose expected base is not main is a 409.
+  if (git("rev-parse", "HEAD").trim() !== base)
+    throw Object.assign(new Error("staging base no longer matches main"), { status: 409 });
+  const target = join(folder, "branch-tools", repo.toolName);
+  const previous = targetToolName ? join(target, "tool.json") : null;
+  const version = previous && existsSync(previous) ? bumpMinor(JSON.parse(readFileSync(previous, "utf8")).version) : "1.0.0";
+  const manifest: Row = { ...stubProposal(repo.toolName, version) };
   const main_csx = manifest.main_csx;
   delete manifest.main_csx;
   delete manifest.lib;
-  const folder = join(dirname(repo.dir), "stage-" + row.run_id);
-  execFileSync("git", ["clone", "-q", repo.dir, folder]);
-  const target = join(folder, "branch-tools", repo.toolName);
+  beforeFirstProposalReturns?.();
   mkdirSync(target, { recursive: true });
   writeFileSync(join(target, "tool.json"), JSON.stringify(manifest, null, 2) + "\n");
-  writeFileSync(join(target, "main.csx"), main_csx + "\n");
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: folder, encoding: "utf8" });
+  // A revision keeps the base main.csx (the stub only bumps the version), so a manual edit stays visible.
+  if (!targetToolName || !existsSync(join(target, "main.csx"))) writeFileSync(join(target, "main.csx"), main_csx + "\n");
   git("add", "--", "branch-tools/" + repo.toolName);
   git(...COMMIT, "commit", "-qm", "stub stage");
-  git("push", "-q", "origin", "HEAD:refs/heads/stage-" + row.run_id);
+  git("push", "-q", "origin", "HEAD:refs/heads/stage-" + label);
   row.submit_attempts++;
   row.author_turns = 1;
   row.model_observed = "stub";
@@ -395,7 +505,57 @@ const offlineStubStager: Stager = async ({ row, repo }) => {
   return { stagedCommit: git("rev-parse", "HEAD").trim(), compileAttempts: [] };
 };
 
-/** One trial: task bounds, tenant repo, turn 1, package readback. Never reads oracles, never scores. */
+const USAGE_KEYS = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd", "author_turns"];
+
+/** Sum of one numeric field over turn records; null when no turn reported it. */
+function sumTurns(turns: Row[], key: string) {
+  const values = turns.map(t => t[key]).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  return values.length ? values.reduce((a, b) => a + b, 0) : null;
+}
+
+/** Copies this turn's usage from the row (where telemetry and the SDK observer write it) into its turn record. */
+function captureUsage(record: Row, row: Row) {
+  for (const key of USAGE_KEYS) record[key] = row[key] ?? null;
+  record.usage_incomplete = row.usage_incomplete === true;
+}
+
+/** Failure classes exactly as R1 classified a failed turn 1; `elapsedMs` is the failed turn's own wall time. */
+function classifyFailure(row: Row, err: unknown, elapsedMs: number, stub: boolean, history: unknown[]) {
+  const e = err as Row;
+  row.author_turns = e.reason?.turns ?? row.author_turns;
+  row.failure_reason = e.reason?.code ?? null;
+  row.compile_history = [...history, ...(Array.isArray(e.compile?.compile_attempts) ? e.compile.compile_attempts : [])];
+  row.failure_rule = row.refusals.at(-1)?.rule ?? null;
+  if (stub) row.stage_error = String(e.message ?? err).slice(0, 400);
+  if (row.provider === "claude" && !row.provider_error && !row.model_observed)
+    row.provider_error = redactProvider(String(e.message ?? err)).slice(0, 500);
+  if (row.failure_class === "credential_delivery") return;
+  const unavailable = row.compile_decisions.some((s: string) => s.includes("unavailable"));
+  if (row.failure_class === "rate_limited" || e.status === 429 || e.status === 529 ||
+      /rate.limit|overload|\b(429|529)\b/i.test(String(e.message))) row.failure_class = "rate_limited";
+  else if (e.status === 402) row.failure_class = "budget_exhausted";
+  else if (elapsedMs >= row.author_timeout * 1000) row.failure_class = "author_timeout";
+  else if (!e.reason?.code || unavailable || row.provider_mismatch || !row.model_observed || !row.events.includes("model"))
+    row.failure_class = "infrastructure";
+  else {
+    row.decision = "refuse";
+    row.failure_class = row.refusals.at(-1)?.decision ?? "author_refusal";
+  }
+}
+
+/** The exact outcome of a failed stage, for the stale-base record. */
+function errorOutcome(err: unknown) {
+  const e = err as Row;
+  return { status: "error", error_class: e?.constructor?.name ?? typeof err,
+    http_status: typeof e?.status === "number" ? e.status : null,
+    message: redactProvider(String(e?.message ?? err)).slice(0, 400) };
+}
+
+/**
+ * One trial: task bounds, tenant repo, then up to four turns. Each turn stages a NEW change set on the main the previous
+ * turn left; between turns main fast-forwards to the staged commit, or to a commit carrying the task's manual edit.
+ * A failed turn stops the run. Never reads oracles, never scores, never runs the host: confirm values are only recorded.
+ */
 export async function trial(row: Row, root: string, stage: Stager) {
   const task = loadTask(row.task_path, row.task_sha256);
   row.task_id = task.id;
@@ -416,6 +576,8 @@ export async function trial(row: Row, root: string, stage: Stager) {
     return;
   }
   if (!apiKey || (!stub && !mini && !(row.budget > 0))) throw Error("grant unavailable");
+  const planned = Math.min(task.turns.length, MAX_RUN_TURNS);
+  const teammate = task.stale_base ? staleBaseFiles(task.stale_base) : null;
   const repo = tenantRepo(root, task);
   row.tool_name = repo.toolName;
   row.base_sha = repo.base;
@@ -430,59 +592,122 @@ export async function trial(row: Row, root: string, stage: Stager) {
     if (decision?.[1] === "compile") row.compile_decisions.push(decision[2]);
     if (decision?.[1] === "net48") row.net48_decision = decision[2];
   };
-  const start = performance.now();
-  let staged: StageOutcome | undefined;
+  const turns: Row[] = row.turns = [];
+  const history: unknown[] = [];
+  row.turn_dirs = [];
+  row.manual_edit_applied = false;
+  if (teammate) Object.assign(row, { stale_base_after: "first_proposal", stale_base_injected_at: null,
+    stale_base_commit: null, stale_base_outcome: null, teammate_change_preserved: null });
+  let base = repo.base;
+  let last: { bytes: Map<string, Buffer>; files: Record<string, string> } | undefined;
   try {
-    staged = await stage({ row, text: task.turns[0].text, repo, apiKey, endpoint });
-  } catch (err) {
-    const e = err as Row;
-    row.author_turns = e.reason?.turns ?? row.author_turns;
-    row.failure_reason = e.reason?.code ?? null;
-    row.compile_history = e.compile?.compile_attempts ?? [];
-    row.failure_rule = row.refusals.at(-1)?.rule ?? null;
-    if (stub) row.stage_error = String(e.message ?? err).slice(0, 400);
-    if (row.provider === "claude" && !row.provider_error && !row.model_observed)
-      row.provider_error = redactProvider(String(e.message ?? err)).slice(0, 500);
-    row.turns_run = 1;
-    row.turns_unsupported = task.turns.length - 1;
-    if (row.failure_class === "credential_delivery") return;
-    const unavailable = row.compile_decisions.some((s: string) => s.includes("unavailable"));
-    if (row.failure_class === "rate_limited" || e.status === 429 || e.status === 529 ||
-        /rate.limit|overload|\b(429|529)\b/i.test(String(e.message))) row.failure_class = "rate_limited";
-    else if (e.status === 402) row.failure_class = "budget_exhausted";
-    else if (performance.now() - start >= row.author_timeout * 1000) row.failure_class = "author_timeout";
-    else if (!e.reason?.code || unavailable || row.provider_mismatch || !row.model_observed || !row.events.includes("model"))
-      row.failure_class = "infrastructure";
-    else {
-      row.decision = "refuse";
-      row.failure_class = row.refusals.at(-1)?.decision ?? "author_refusal";
+    for (let n = 1; n <= planned; n++) {
+      const spec = task.turns[n - 1];
+      const record: Row = { turn: n, changeSetId: stub ? "00000000-0000-4000-8000-" + String(n).padStart(12, "0") : randomUUID(),
+        base, confirm: spec.confirm ?? null, manual_edit_applied: false, staged_commit: null, package_sha256: null,
+        build_ms: null, failure_class: null };
+      const spent = sumTurns(turns, "cost_usd") ?? 0;
+      turns.push(record);
+      if (n > 1) {
+        // Usage fields on the row hold the current turn; the totals are summed from the turn records at the end.
+        for (const key of USAGE_KEYS) row[key] = null;
+        row.cost_usd = stub ? 0 : null;
+        row.author_turns = 0;
+        row.usage_incomplete = !stub;
+      }
+      const budgetUsd = row.provider === "claude" ? row.budget - spent : undefined;
+      if (budgetUsd !== undefined && !(budgetUsd > 0)) {
+        row.failed_turn = n;
+        row.failure_class = record.failure_class = "budget_exhausted";
+        return;
+      }
+      let injectionError: unknown = null;
+      const inject = n === 1 && teammate ? () => {
+        try {
+          // A normal teammate commit on the CURRENT main, landing before the first proposal returns.
+          row.stale_base_commit = commitToMain(repo.dir, root, mainOf(repo.dir), teammate, "teammate change");
+          row.stale_base_injected_at = new Date(Date.now()).toISOString();
+        } catch (err) { injectionError = err; }
+      } : undefined;
+      const compilesBefore = row.compile_attempts;
+      const start = performance.now();
+      let staged: StageOutcome | undefined, failure: unknown, failed = false;
+      try {
+        staged = await stage({ row, text: spec.text, repo, apiKey, endpoint, turn: n, changeSetId: record.changeSetId, base,
+          ...(n > 1 ? { targetToolName: repo.toolName } : {}), budgetUsd, beforeFirstProposalReturns: inject });
+      } catch (err) { failed = true; failure = err; }
+      record.build_ms = performance.now() - start;
+      if (injectionError) throw Error("stale base injection failed: " + String((injectionError as Row).message ?? injectionError).slice(0, 300));
+      row.turns_run = n;
+      if (failed) {
+        if (n === 1 && teammate) row.stale_base_outcome = errorOutcome(failure);
+        classifyFailure(row, failure, record.build_ms, stub, history);
+        captureUsage(record, row);
+        row.failed_turn = n;
+        record.failure_class = row.failure_class ?? null;
+        return;
+      }
+      if (!staged) throw Error("stage returned nothing");
+      if (Array.isArray(staged.compileAttempts)) history.push(...staged.compileAttempts);
+      row.compile_history = history;
+      const t = staged.telemetry;
+      if (t) Object.assign(row, {
+        author_turns: t.turns, input_tokens: t.input_tokens, output_tokens: t.output_tokens,
+        cache_read_tokens: t.cache_read_input_tokens, cache_write_tokens: t.cache_creation_input_tokens,
+        usage_incomplete: "usage_incomplete" in t && t.usage_incomplete === true, cost_usd: t.total_cost_usd ?? row.cost_usd,
+      });
+      captureUsage(record, row);
+      if (row.provider_mismatch || row.model_observed !== row.model_requested ||
+          (!stub && row.compile_attempts === compilesBefore) || row.compile_decisions.some((s: string) => s.startsWith("unavailable")))
+        throw Error("unverified build");
+      const bytes = readPackage(repo.dir, staged.stagedCommit, repo.toolName);
+      const files = Object.fromEntries([...bytes].map(([name, data]) => [name, data.toString("utf8")]));
+      record.staged_commit = staged.stagedCommit;
+      record.package_sha256 = hash(JSON.stringify(files));
+      row.turn_dirs.push(writeTurn(row.out_dir, row.run_id, n, bytes));
+      last = { bytes, files };
+      if (n === 1 && teammate) {
+        row.stale_base_outcome = { status: "staged", staged_commit: staged.stagedCommit };
+        row.teammate_change_preserved = [...teammate].every(([path, data]) =>
+          readBlob(repo.dir, staged!.stagedCommit, path)?.equals(data) === true);
+      }
+      if (n === planned) break;
+      // Between turns: the customer applies this turn (optionally hand-edited), so main moves forward to it.
+      const edit = spec.between_turns?.manual_edit;
+      const editFiles = isObject(edit) ? (() => {
+        try { return manualEditFiles(repo.dir, staged!.stagedCommit, repo.toolName, edit); }
+        catch (err) { row.failed_turn = n + 1; throw err; }
+      })() : null;
+      try {
+        base = commitToMain(repo.dir, root, staged.stagedCommit, editFiles, "manual edit after turn " + n);
+      } catch (err) {
+        // Main moved underneath (for example the stale-base teammate commit): a plain push is refused, never forced.
+        row.failed_turn = n + 1;
+        row.failure_class = mainOf(repo.dir) !== base ? "main_moved" : "infrastructure";
+        row.stage_error = redactProvider(String((err as Row).stderr ?? (err as Row).message ?? err)).slice(0, 400);
+        return;
+      }
+      record.manual_edit_applied = !!editFiles;
+      if (editFiles) row.manual_edit_applied = true;
     }
-    return;
-  } finally { row.build_ms = performance.now() - start; }
-  if (!staged) throw Error("stage returned nothing");
-  row.turns_run = 1;
-  // Multi-turn is slice R2. Record what was not run; never fabricate a later turn.
-  row.turns_unsupported = task.turns.length - 1;
-  row.compile_history = staged.compileAttempts;
-  const t = staged.telemetry;
-  if (t) Object.assign(row, {
-    author_turns: t.turns, input_tokens: t.input_tokens, output_tokens: t.output_tokens,
-    cache_read_tokens: t.cache_read_input_tokens, cache_write_tokens: t.cache_creation_input_tokens,
-    usage_incomplete: "usage_incomplete" in t && t.usage_incomplete === true, cost_usd: t.total_cost_usd ?? row.cost_usd,
-  });
-  if (row.provider_mismatch || row.model_observed !== row.model_requested ||
-      (!stub && !row.compile_attempts) || row.compile_decisions.some((s: string) => s.startsWith("unavailable")))
-    throw Error("unverified build");
-  const bytes = readPackage(repo.dir, staged.stagedCommit, repo.toolName);
-  const files = Object.fromEntries([...bytes].map(([name, data]) => [name, data.toString("utf8")]));
-  row.accepted = true;
-  row.decision = "accept";
-  row.package_sha256 = hash(JSON.stringify(files));
-  row.package_files_count = bytes.size;
-  row.pieces_injected = Object.hasOwn(files, "lib/leaf-std.csx");
-  row.pieces_used = [...bytes.keys()].some(n => n.endsWith(".csx") && n !== "lib/leaf-std.csx" &&
-    /\bLeaf_\w+\s*\(/.test(files[n]));
-  row.turn_dirs = [writeTurn(row.out_dir, row.run_id, 1, bytes)];
+    if (!last) throw Error("no turn ran");
+    row.accepted = true;
+    row.decision = "accept";
+    row.package_sha256 = turns.at(-1)!.package_sha256;
+    row.package_files_count = last.bytes.size;
+    row.pieces_injected = Object.hasOwn(last.files, "lib/leaf-std.csx");
+    row.pieces_used = [...last.bytes.keys()].some(n => n.endsWith(".csx") && n !== "lib/leaf-std.csx" &&
+      /\bLeaf_\w+\s*\(/.test(last!.files[n]));
+  } finally {
+    // Row usage is the total over every turn that ran; per-turn figures stay in row.turns.
+    for (const key of USAGE_KEYS) row[key] = sumTurns(turns, key) ?? (key === "cost_usd" && stub ? 0 : null);
+    if (turns.length) row.usage_incomplete = turns.some(t => t.usage_incomplete === true);
+    row.build_ms = sumTurns(turns, "build_ms");
+    if (!row.accepted && turns.length && row.failed_turn === undefined) row.failed_turn = turns.length;
+    // Only turns beyond the four-turn bound are unsupported; turns a failure skipped are named by failed_turn.
+    if (task.turns.length > planned) row.turns_unsupported = task.turns.length - planned;
+    else delete row.turns_unsupported;
+  }
 }
 
 const ARMS: Record<string, boolean> = { baseline: false, assisted: true };
@@ -600,9 +825,61 @@ async function selfTest() {
       const turn = join(outDir, row.run_id, "turn-1");
       const written = existsSync(turn) ? readdirSync(turn).sort() : [];
       results.push(["stub trial writes turn-1", row.decision === "accept" && row.turns_run === 1 &&
-        row.turns_unsupported === 0 && row.task_id === "X00" && HEX64.test(row.package_sha256 ?? "") &&
+        !("turns_unsupported" in row) && row.task_id === "X00" && HEX64.test(row.package_sha256 ?? "") &&
         written.join(",") === "main.csx,tool.json" && !row.failure_class]);
       if (row.debug) console.log("stub debug: " + row.debug);
+
+      // R2: multi-turn tasks, manual edits between turns and the stale-base injection, all through the offline stager.
+      const stubRow = (runId: string, id: string, taskPath: string) => ({
+        schema: "studio-bench-v1", run_id: runId, request_id: id, rep: 1, provider: "stub",
+        model_requested: "stub", pieces: false, arm: "baseline", host: "self-test", git_sha: "self-test", dry_run: true,
+        author_timeout: 60, task_path: taskPath, task_sha256: hash(readFileSync(taskPath)), out_dir: outDir,
+        events: [], refusals: [], compile_history: [], compile_decisions: [], submit_attempts: 0, compile_attempts: 0,
+        source_decoded: 0, accepted: false, author_turns: 0, cost_usd: 0, usage_incomplete: false,
+      } as Row);
+      const writeTask = (task: Row) => {
+        const path = join(scratch, "tasks", task.id + ".json");
+        writeFileSync(path, JSON.stringify(task));
+        return path;
+      };
+      const twoTurns = (id: string, before: string) => ({ ...SAMPLE_TASK, id, kind: "follow_up", turns: [
+        { text: "Public sample only: draw the circles.", confirm: "approve",
+          between_turns: { manual_edit: { file: "main.csx", before, after: "ok = true /* hand edit */" } } },
+        { text: "Public sample only: now make them radius 200.", confirm: "cancel", between_turns: null }] });
+
+      const editRoot = mkdtempSync(join(scratch, "trial-"));
+      const edited = stubRow("X02-stub-baseline-r01", "X02", writeTask(twoTurns("X02", "ok = true")));
+      await trial(edited, editRoot, offlineStubStager).catch(err => { edited.debug = String(err).slice(0, 400); });
+      const [t1, t2] = edited.turns ?? [];
+      const baseCsx = t2 ? readBlob(join(editRoot, "tenant.git"), t2.base, "branch-tools/bench-x02/main.csx")?.toString("utf8") : "";
+      const turn2Csx = join(outDir, edited.run_id, "turn-2", "main.csx");
+      results.push(["two turns: manual edit survives into turn 2 base", edited.decision === "accept" && edited.turns_run === 2 &&
+        !("turns_unsupported" in edited) && edited.manual_edit_applied === true && t1?.manual_edit_applied === true &&
+        t2?.manual_edit_applied === false && t1.changeSetId !== t2.changeSetId && t2.base !== t1.staged_commit &&
+        t2.base !== edited.base_sha && !!baseCsx?.includes("/* hand edit */") && t1.confirm === "approve" &&
+        t2.confirm === "cancel" && existsSync(turn2Csx) && readFileSync(turn2Csx, "utf8").includes("/* hand edit */") &&
+        HEX64.test(t2.package_sha256 ?? "") && t2.staged_commit !== t1.staged_commit && !edited.failure_class &&
+        edited.turn_dirs?.length === 2]);
+      if (edited.debug ?? edited.stage_error) console.log("edit debug: " + (edited.debug ?? edited.stage_error));
+
+      const missing = await runRow(stubRow("X03-stub-baseline-r01", "X03", writeTask(twoTurns("X03", "text that is not there"))),
+        offlineStubStager);
+      results.push(["manual edit with missing before fails closed", missing.failure_class === "task_refused" &&
+        /manual edit/.test(missing.refusal ?? "") && missing.turns_run === 1 && missing.failed_turn === 2 &&
+        missing.decision !== "accept" && existsSync(join(outDir, missing.run_id, "turn-1")) &&
+        !existsSync(join(outDir, missing.run_id, "turn-2"))]);
+
+      const note = "teammate edit\n";
+      const staleTask = { ...SAMPLE_TASK, id: "X04", stale_base: { after: "first_proposal",
+        files: { "notes/teammate.txt": note }, sha256: { "notes/teammate.txt": hash(note) } } };
+      const stale = await runRow(stubRow("X04-stub-baseline-r01", "X04", writeTask(staleTask)), offlineStubStager);
+      results.push(["stale base injects the teammate commit and records the outcome", stale.turns_run === 1 &&
+        typeof stale.stale_base_injected_at === "string" && /^[0-9a-f]{40}$/.test(stale.stale_base_commit ?? "") &&
+        stale.stale_base_outcome?.status === "staged" && stale.stale_base_outcome.staged_commit === stale.turns?.[0]?.staged_commit &&
+        stale.teammate_change_preserved === false && stale.failure_class !== "infrastructure" && !stale.debug]);
+      if (stale.debug) console.log("stale debug: " + stale.debug);
+      refuses("stale base hash refused", () => validateTask({ ...staleTask, stale_base: { ...staleTask.stale_base,
+        sha256: { "notes/teammate.txt": "2".repeat(64) } } }), /stale_base file hash mismatch/);
     } finally {
       if (previous === undefined) delete process.env.LEAF_BRANCH_PIECES;
       else process.env.LEAF_BRANCH_PIECES = previous;

@@ -40,6 +40,7 @@ MAX_TASKS = 256
 MAX_TASK_BYTES = 1024 * 1024
 MAX_PACKAGE_FILES = 64
 MAX_PACKAGE_BYTES = 4 * 1024 * 1024
+MAX_TRIAL_TURNS = 4
 FORBIDDEN_NAMES = {"oracles", "checks.json", "expected", "expected.json"}
 TASK_ID = re.compile(r"[A-Z][0-9]{2}")
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -102,7 +103,8 @@ def load_set(set_dir):
             raise SystemExit(f"task id invalid or duplicate: {path.name}")
         if not isinstance(task.get("turns"), list) or not task["turns"]:
             raise SystemExit(f"task turns invalid: {tid}")
-        tasks[tid] = dict(path=path, bytes=data, sha256=digest(data), host=task.get("host"), turns=len(task["turns"]))
+        tasks[tid] = dict(path=path, bytes=data, sha256=digest(data), host=task.get("host"), turns=len(task["turns"]),
+                          stale_base=isinstance(task.get("stale_base"), dict))
     if not tasks:
         raise SystemExit("set directory holds no tasks")
     return tasks
@@ -483,7 +485,7 @@ def cells(args, manifest):
                                compile_history=[], compile_decisions=[], submit_attempts=0, compile_attempts=0,
                                compile_retries=0, source_decoded=0, accepted=False,
                                author_turns=0, usage_incomplete=provider!="stub", cost_usd=0 if provider=="stub" else None,
-                               turns_run=0, turns_unsupported=None,
+                               turns_run=0,
                                **dict.fromkeys(("model_observed prompt_sha256 package_sha256 build_ms "
                                                 "total_ms net48_decision decision failure_class failure_rule "
                                                 "pieces_injected pieces_prompt pieces_used input_tokens "
@@ -554,10 +556,16 @@ def verify(out, rows, tasks):
     for r in rows:
         host = tasks[r["task_id"]]["host"]
         ok = (r["provider"]=="stub" and r["dry_run"] is True and r["cost_usd"]==0 and r["pieces"]==ARMS[r["arm"]])
-        if host == "autocad":
-            ok = ok and (r["decision"]=="accept" and r["turns_run"]==1 and bool(r["package_sha256"])
-                         and r["turns_unsupported"]==tasks[r["task_id"]]["turns"]-1
-                         and (out/"packages"/r["run_id"]/"turn-1").is_dir())
+        turns = tasks[r["task_id"]]["turns"]
+        ran = min(turns, MAX_TRIAL_TURNS)
+        if host == "autocad" and tasks[r["task_id"]].get("stale_base"):
+            # A stale-base outcome is recorded for the scorer, never asserted here: only the injection must have run.
+            ok = ok and (bool(r.get("stale_base_injected_at")) and (r.get("turns_run") or 0) >= 1
+                         and r["failure_class"] not in ("infrastructure", "task_refused"))
+        elif host == "autocad":
+            ok = ok and (r["decision"]=="accept" and r["turns_run"]==ran and bool(r["package_sha256"])
+                         and (r.get("turns_unsupported") or 0)==turns-ran
+                         and all((out/"packages"/r["run_id"]/f"turn-{n}").is_dir() for n in range(1, ran+1)))
         else:
             ok = ok and r["failure_class"]=="unsupported_host" and r["turns_run"]==0
         if not ok:
