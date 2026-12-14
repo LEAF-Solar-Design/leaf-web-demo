@@ -659,7 +659,7 @@ export default function LeafPlatformScene() {
           <p>Sign in to open this drawing in Studio or connect it to your workspace.</p>
           <button type="button" disabled={working} onClick={() => runAction(signInFromPalette)}>Sign in</button>
         </> : <>
-          <OpenInStudioPanel key={state.ready?.sessionId} bridge={bridge} disabled={binding || awaitingReady} onBusyChange={setSending} />
+          <OpenInStudioPanel key={state.ready?.sessionId} bridge={bridge} hostName={hostName} disabled={binding || awaitingReady} onBusyChange={setSending} />
           <h2>Or connect to a drawing version already in Studio</h2>
           {catalogMessage && <p>{catalogMessage}</p>}
           {(!isUuid(orgId) || catalogMessage === 'This workspace has no projects yet.') && <StudioRecovery host={host} hostName={hostName} />}

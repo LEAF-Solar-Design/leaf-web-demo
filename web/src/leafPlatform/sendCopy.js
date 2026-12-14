@@ -1,5 +1,5 @@
-// M3 S4: "Open in Studio" from the AutoCAD palette. One click: the account's own workspace,
-// a consented copy from AutoCAD (drawing.send_copy), an account upload, a project, an import,
+// M3 S4: "Open in Studio" from the CAD host. One click: the account's own workspace,
+// a consented copy from the CAD host (drawing.send_copy), an account upload, a project, an import,
 // then Studio opened on that project and drawing. Contract: leaf-research
 // plugin-builder-launch-2026-11/announce-plan/M3-DESIGN.md v6 (sections 2, 4, 5, 6, 11).
 //
@@ -73,12 +73,21 @@ export class SendCopyStop extends Error {
 
 const stop = (code, detail) => { throw new SendCopyStop(code, detail) }
 
-/** Plain words for every stop (section 5). `fileName` is the AutoCAD base name when known. */
-export function sendCopyMessage(code, { fileName = null, serverMessage = null } = {}) {
+export function originalNoun(hostName = 'AutoCAD') {
+  switch (hostName) {
+    case 'AutoCAD': return 'DWG'
+    case 'Revit': return 'Revit project'
+    case 'Archicad': return 'Archicad project'
+    default: return 'drawing'
+  }
+}
+
+/** Plain words for every stop (section 5). `fileName` is the CAD host base name when known. */
+export function sendCopyMessage(code, { fileName = null, serverMessage = null, hostName = 'AutoCAD' } = {}) {
   const name = fileName ? sendCopyFileName(fileName) : 'that drawing'
   switch (code) {
     case 'plugin_outdated': return 'Update the Leaf Automation plugin to send this drawing to Studio.'
-    case 'uploads_off': return 'Studio is not accepting drawings right now. Nothing was saved. Your DWG was not changed.'
+    case 'uploads_off': return `Studio is not accepting drawings right now. Nothing was saved. Your ${originalNoun(hostName)} was not changed.`
     case 'too_large': return 'This drawing is too large to send (over 16 MB as DXF). Try a smaller copy, for example with WBLOCK.'
     case 'no_model_objects': return 'There is nothing in model space to send.'
     case 'user_declined': return 'Not sent.'
@@ -91,20 +100,20 @@ export function sendCopyMessage(code, { fileName = null, serverMessage = null } 
     case 'read_timeout': return 'Studio is still reading this drawing. Check Studio in a few minutes before sending again.'
     case 'import_failed': return 'The copy is in your account but not in a project.'
     case 'project_forbidden': return 'A project with this name already exists in your workspace and you cannot add to it.'
-    case 'fingerprint_differs': return "Studio's copy does not match AutoCAD. Send it again."
-    case 'fingerprint_unavailable': return 'Studio could not count this copy, so it cannot be checked against AutoCAD. Nothing was opened.'
+    case 'fingerprint_differs': return `Studio's copy does not match ${hostName}. Send it again.`
+    case 'fingerprint_unavailable': return `Studio could not count this copy, so it cannot be checked against ${hostName}. Nothing was opened.`
     case 'account_changed': return 'Your sign-in or workspace changed while sending. Nothing more was sent. Try again.'
     case 'signed_out': return 'Sign in again, then try again.'
-    case 'timeout': return 'AutoCAD did not answer. Look for a window in AutoCAD, then try again.'
-    case 'session_changed': return 'The AutoCAD connection changed before it was sent. Try again.'
-    case 'prompt_pending': return 'AutoCAD is already asking about a copy. Answer it there first.'
+    case 'timeout': return `${hostName} did not answer. Look for a window in ${hostName}, then try again.`
+    case 'session_changed': return `The ${hostName} connection changed before it was sent. Try again.`
+    case 'prompt_pending': return `${hostName} is already asking about a copy. Answer it there first.`
     case 'host_refused':
     case 'replay':
     case 'invalid_result':
-      return 'AutoCAD did not accept the request. Nothing was sent. Try again.'
+      return `${hostName} did not accept the request. Nothing was sent. Try again.`
     case 'binary_or_unreadable':
     case 'export_failed':
-      return 'AutoCAD could not export this drawing. Nothing was sent.'
+      return `${hostName} could not export this drawing. Nothing was sent.`
     default: return 'The drawing could not be sent. Please try again.'
   }
 }
