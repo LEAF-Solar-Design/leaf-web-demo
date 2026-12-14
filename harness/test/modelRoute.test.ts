@@ -1158,6 +1158,25 @@ describe("Archicad recipe selection", () => {
     expect(p.files["main.csx"]).not.toMatch(/Ctx\.Ac\.(Delete|Move|Create)/);
   });
 
+  it("builds an editable Archicad solar package only for the standalone request", async () => {
+    const description = "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.";
+    const submit = vi.fn();
+    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
+    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
+    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
+    expect(preserveSelectionRequest(args, turn).description).toBe(description);
+    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
+    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
+    expect(sdkImport).not.toHaveBeenCalled();
+    const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "solar-test", new Date(), input.toolName, "archicad");
+    expect(pkg.manifest.capabilities).toEqual([]);
+    expect(pkg.files["main.csx"]).not.toContain("Ctx.Ac");
+    expect(pkg.manifest.params).toMatchObject({ properties: {
+      panel_width_mm: { default: 1000 }, watts: { default: 425 },
+    } });
+    expect(preserveSelectionRequest(args, { ...turn, selectionRequest: description + " Add walls." })).toBe(args);
+  });
+
   it("builds an editable Archicad wall package only for the standalone request", async () => {
     const description = "Build an editable Archicad wall run using Studio R04 v1. All dimensions are in metres. Open path. Leave the ends separate. Ordered XY points [[0,0],[3,0],[3,4],[0,4]]. Height 3, thickness 0.2. Preview 3 straight walls. Require explicit approval before calling CreateWalls on a review copy.";
     const submit = vi.fn();

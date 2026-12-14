@@ -263,3 +263,27 @@ test("R04 binds review to the exact path and metric edits", () => {
   assert.equal(edited.length_m,14);
   assert.equal(execute(closed, [], {...draw,thickness_mm:250,approved_plan:edited.plan}).returned.created,4);
 });
+
+import { solarProposal } from "../src/agent/archicadSolar.ts";
+const solarText = "Build an editable Archicad solar panel layout tool using Studio R06 v1. Metres, origin at lower left. Site 8 by 6, all edge setbacks 1. Panel footprint 1 by 2, clear gaps X 0 and Y 0, 425 W DC each. Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. Skip positive-area overlap with any [left,bottom,right,top] exclusion [[2,0,3,6],[2,1,4,3],[3.1,1.1,3.2,1.2]]. Allow edge contact. Check 9 panels, 3 skipped, 3.825 kW DC. Preview only. Do not change the drawing.";
+test("R06 accepts only reconciled preview requests", () => {
+  for (const bad of [solarText+" Create walls.",solarText.replace("9 panels","10 panels"),
+      solarText.replace("3.825","3.8"),solarText.replace("3 skipped","4 skipped"),
+      solarText.replace("[2,0,3,6]","[2,0,3,7]"),solarText.replace("1 by 2","0 by 2")])
+    assert.equal(solarProposal(bad),undefined);
+});
+test("R06 returns footprints and recomputes edited capacity without host access", () => {
+  const pkg=solarProposal(solarText);
+  assert.deepEqual(pkg.capabilities,[]);
+  const preview=execute(pkg,[]);
+  assert.equal(preview.archicad_calls,0);
+  assert.equal(preview.returned.panels,9);
+  assert.equal(preview.returned.skipped,3);
+  assert.equal(preview.returned.capacity_kw_dc,3.825);
+  assert.deepEqual(preview.returned.boxes_m[1],[4,1,5,3]);
+  const edit=execute(pkg,[],{watts:500,gap_x_mm:1000});
+  assert.equal(edit.archicad_calls,0);
+  assert.equal(edit.returned.panels,5);
+  assert.equal(edit.returned.capacity_kw_dc,2.5);
+  assert.equal(execute(pkg,[],{panel_width_mm:1,panel_depth_mm:1},[],false).non_read_calls,0);
+});
