@@ -1888,8 +1888,11 @@ export class ConverseLoop {
       (instant.planMode || name !== "propose_plan") &&
       (!instant.planMode || instant.planApproved ||
         (name !== "finish_project" && name !== "integration_import_original")));
+    // Connected Studio turns retain service discovery, but an exact building
+    // request must not inherit a previous tool's name from conversation history.
+    const bindRecipe = instant.selectionBuild || isRevitStoreys(instant.revitRecipeRequest);
     const executor = { list: () => names, execute,
-      boundRevitRequest: instant.selectionBuild && instant.studioDirect && !instant.planMode
+      boundRevitRequest: bindRecipe && instant.studioDirect && !instant.planMode
         ? instant.revitRecipeRequest : undefined };
     return executor;
   }
