@@ -510,6 +510,46 @@ def test_migration_rejects_invalid_plan_status_and_digest(org):
     org.conn.commit()
 
 
+def test_checkout_rechecks_existing_subscription_before_stripe(org, client, secrets, monkeypatch):
+    org.activate()
+    stripe = FakeStripe()
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    monkeypatch.setattr(billing, "_default_http", stripe)
+    headers = {"X-Org-Id": str(org.id)}
+    url = "/api/studio/billing/checkout"
+    body = {"plan": "studio_byok", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL, **TERMS}
+    for status in ("active", "past_due"):
+        org.q("UPDATE studio_accounts SET status = %s WHERE org_id = %s", (status, org.id))
+        response = client.post(url, json=body, headers=headers)
+        assert response.status_code == 409
+        assert "Manage billing" in response.json()["detail"]
+        assert stripe.paths() == []
+        assert org.acceptances() == []
+    org.q("UPDATE studio_accounts SET status = 'canceled' WHERE org_id = %s", (org.id,))
+    assert client.post(url, json=body, headers=headers).status_code == 200
+    assert stripe.paths() == ["/v1/checkout/sessions"]
+
+
+def test_checkout_rechecks_status_after_customer_creation(org, client, secrets, monkeypatch):
+    stripe = FakeStripe()
+
+    def activate_during_customer_request(*args, **kwargs):
+        result = stripe(*args, **kwargs)
+        org.q("UPDATE studio_accounts SET status = 'active', stripe_customer = %s "
+              "WHERE org_id = %s", (org.customer, org.id))
+        return result
+
+    secrets.values[billing.DEFAULT_STRIPE_SECRET_ID] = KEY
+    monkeypatch.setattr(billing, "_default_http", activate_during_customer_request)
+    response = client.post("/api/studio/billing/checkout", headers={"X-Org-Id": str(org.id)},
+                           json={"plan": "studio_usage", "success_url": OK_SUCCESS,
+                                 "cancel_url": OK_CANCEL, **TERMS})
+    assert response.status_code == 409
+    assert stripe.paths() == ["/v1/customers"]
+    assert org.account()["stripe_customer"] == org.customer
+    assert org.acceptances() == []
+
+
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
     first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,

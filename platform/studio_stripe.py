@@ -160,6 +160,10 @@ class CheckoutRefused(ValueError):
     """The checkout request is invalid (plan or redirect origin); 422."""
 
 
+class SubscriptionConflict(ValueError):
+    """The workspace already has billing to manage, not a new plan to buy."""
+
+
 class NoBillingCustomer(ValueError):
     """The org has no Stripe customer yet; the portal route answers 409."""
 
@@ -491,6 +495,18 @@ def checkout_terms_gate(*, auto_renew_accepted: Any, terms_version: Optional[str
     return versions
 
 
+def _checkout_customer(cur: Any, org: Any) -> Optional[str]:
+    row = cur.execute("SELECT stripe_customer, status FROM studio_accounts WHERE org_id = %s",
+                      (org,)).fetchone()
+    if row is None:
+        raise LedgerInconsistent("studio account missing at checkout")
+    # Match Account's subscription eligibility, even for a stale browser tab.
+    if row["status"] not in ("inactive", "canceled"):
+        raise SubscriptionConflict("This workspace already has a subscription. "
+                                   "Reopen Account and select Manage billing to review it.")
+    return row["stripe_customer"]
+
+
 def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: str,
                             cancel_url: str, terms_accepted: Any, auto_renew_accepted: Any,
                             terms_version: Optional[str] = None,
@@ -515,9 +531,7 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
     with _Tx(conn) as cur:
         cur.execute("INSERT INTO studio_accounts (org_id) VALUES (%s) "
                     "ON CONFLICT (org_id) DO NOTHING", (org,))
-        row = cur.execute("SELECT stripe_customer FROM studio_accounts WHERE org_id = %s",
-                          (org,)).fetchone()
-    customer = row["stripe_customer"] if row else None
+        customer = _checkout_customer(cur, org)
     if customer is None:
         created = _stripe_post("/v1/customers", [("metadata[org_id]", str(org))],
                                api_key=key, idempotency_key=f"cust:{org}", http=http)
@@ -527,11 +541,9 @@ def create_checkout_session(conn: Any, org_id: Any, plan: str, *, success_url: s
         with _Tx(conn) as cur:
             cur.execute("UPDATE studio_accounts SET stripe_customer = %s, updated_at = now() "
                         "WHERE org_id = %s AND stripe_customer IS NULL", (customer, org))
-            stored = cur.execute("SELECT stripe_customer FROM studio_accounts "
-                                 "WHERE org_id = %s", (org,)).fetchone()
-        if stored is None or stored["stripe_customer"] is None:
+            customer = _checkout_customer(cur, org)
+        if customer is None:
             raise LedgerInconsistent("studio account lost its stripe customer")
-        customer = stored["stripe_customer"]
     session = _stripe_post("/v1/checkout/sessions", [
         ("mode", "subscription"),
         ("customer", customer),
