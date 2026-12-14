@@ -903,6 +903,21 @@ def test_trial_admin_resend_requires_admitted_org(trial_admin_app, grant_ledger)
         assert client.post(path).json()["queued"] is False
 
 
+def test_trial_admin_resend_daily_attempt_limit(trial_admin_app, grant_ledger):
+    from fastapi.testclient import TestClient
+    import operator_deps
+
+    trial_admin_app.dependency_overrides[operator_deps.require_operator] = lambda: object()
+    grant_ledger.grants.resend_admission_email.return_value = RESET
+    with TestClient(trial_admin_app) as client:
+        response = client.post(f"/api/admin/studio-trial/waitlist/{grant_ledger.org}/resend-email")
+    assert response.status_code == 409
+    assert response.json()["error"]["message"] == (
+        "Today's delivery attempts for this account are used up. Try again after the daily reset."
+    )
+    assert response.json()["resets_at"] == "2026-12-15T00:00:00Z"
+
+
 def test_trial_mail_retry_reuses_key_and_resend_changes_it(trial_mail, grant_ledger):
     mail, post, grants = trial_mail
     post.side_effect = [nullcontext(SimpleNamespace(status_code=status)) for status in (429, 202, 202)]

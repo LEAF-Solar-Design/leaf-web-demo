@@ -613,12 +613,13 @@ def set_admission_emails_paused(conn: Any, paused: bool) -> None:
 
 
 _NEW_EMAIL_DAY = "(email_attempted_at AT TIME ZONE 'UTC')::date < (now() AT TIME ZONE 'UTC')::date"
+_EMAIL_ATTEMPTS_AVAILABLE = f"(email_attempts < 3 OR {_NEW_EMAIL_DAY})"
 _EMAIL_DUE = (
     "admitted_at IS NOT NULL AND emailed_at IS NULL "
     "AND (email IS NOT NULL OR admitted_at < now() - interval '7 days') "
     "AND email_status IS DISTINCT FROM 'no_address' "
     "AND (email_status IS DISTINCT FROM 'sending' OR email_attempted_at < now() - interval '5 minutes') "
-    f"AND (email_attempts < 3 OR {_NEW_EMAIL_DAY})"
+    f"AND {_EMAIL_ATTEMPTS_AVAILABLE}"
 )
 
 
@@ -859,15 +860,21 @@ def admin_notices(conn: Any, ceiling: Optional[Decimal]) -> List[Dict[str, Any]]
     return rows
 
 
-def resend_admission_email(conn: Any, org_id: Any) -> Optional[bool]:
-    """None for missing/unadmitted, False for a repeat request today."""
+def resend_admission_email(conn: Any, org_id: Any) -> Optional[Union[bool, datetime]]:
+    """None for missing/unadmitted, reset time if capped, False for a repeat, True if queued."""
     org = _org_uuid(org_id)
-    with conn.transaction(), conn.cursor() as cur:
-        if cur.execute(
-            f"SELECT 1 FROM {WAITLIST_TABLE} WHERE org_id = %s AND admitted_at IS NOT NULL FOR UPDATE",
+    with conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+        row = cur.execute(
+            f"SELECT {_EMAIL_ATTEMPTS_AVAILABLE} AS available, "
+            "(date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') "
+            "AT TIME ZONE 'UTC' AS resets_at "
+            f"FROM {WAITLIST_TABLE} WHERE org_id = %s AND admitted_at IS NOT NULL FOR UPDATE",
             (org,),
-        ).fetchone() is None:
+        ).fetchone()
+        if row is None:
             return None
+        if not row["available"]:
+            return row["resets_at"].astimezone(timezone.utc)
         # One marker per org, independent of sender retries and successful delivery.
         marker = cur.execute(
             f"INSERT INTO {studio_credits.COUNTER_TABLE} AS c (namespace, counter_key, value, updated_at) "
@@ -880,8 +887,7 @@ def resend_admission_email(conn: Any, org_id: Any) -> Optional[bool]:
             return False
         cur.execute(
             f"UPDATE {WAITLIST_TABLE} SET emailed_at = NULL, email_status = NULL, "
-            "email_generation = email_generation + 1, "
-            "email_attempts = 0, email_attempted_at = NULL, email_http_status = NULL WHERE org_id = %s",
+            "email_generation = email_generation + 1, email_http_status = NULL WHERE org_id = %s",
             (org,),
         )
         return True

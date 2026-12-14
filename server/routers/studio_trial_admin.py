@@ -1,15 +1,16 @@
 """Studio trial operations. Reads use the ops gate, writes require an operator."""
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 import operator_deps
 import platform_link
 import studio_paid_turns
-from envelopes import ErrorCode, error_response, with_envelope_fields
+from envelopes import ErrorCode, err_envelope, error_response, with_envelope_fields
 from .ops import _require_ops
 
 router = APIRouter(prefix="/api/admin/studio-trial")
@@ -122,4 +123,12 @@ def resend_email(org_id: UUID,
     if queued is None:
         return error_response(ErrorCode.BAD_PARAMS, "Admitted organization not found",
                               retryable=False, status_code=404)
+    if isinstance(queued, datetime):
+        body = err_envelope(
+            ErrorCode.QUOTA_EXCEEDED,
+            "Today's delivery attempts for this account are used up. Try again after the daily reset.",
+            retryable=False,
+        )
+        body["resets_at"] = studio_paid_turns.iso_utc(queued)
+        return JSONResponse(status_code=409, content=body)
     return with_envelope_fields({"queued": queued})
