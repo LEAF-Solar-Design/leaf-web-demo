@@ -22,6 +22,7 @@ import hmac
 import os
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
 TERMS_VERSION_ENV = "LEAF_STUDIO_TERMS_VERSION"
@@ -213,6 +214,39 @@ def record_acceptance(conn: Any, *, principal_kind: str, principal_id: str, cont
     record["accepted_at"] = (accepted_at.isoformat() if hasattr(accepted_at, "isoformat")
                              else str(accepted_at))
     return record
+
+
+def _utc_iso(value: Any) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    return str(value)
+
+
+def latest_acceptance(conn: Any, *, principal_kind: str, principal_id: str,
+                      actor_binding_id: Any) -> Optional[Dict[str, str]]:
+    """The newest acceptance by THIS binding for this principal, or None.
+
+    One parameterised, LIMIT 1 read on the (principal_kind, principal_id,
+    accepted_at DESC) index. Another binding's acceptance in the same org never
+    answers for this one. Refuses (ValueError) malformed input before any SQL
+    and never logs a value. ``accepted_at`` is an ISO-8601 UTC string."""
+    kind, pid = _principal(principal_kind, principal_id)
+    if actor_binding_id is None:
+        raise ValueError("actor_binding_id is required")
+    binding = uuid.UUID(str(actor_binding_id))
+    row = _fetch_one(
+        conn,
+        "SELECT terms_version, privacy_version, accepted_at FROM studio_terms_acceptances "
+        "WHERE principal_kind = %s AND principal_id = %s AND actor_binding_id = %s "
+        "ORDER BY accepted_at DESC, acceptance_id DESC LIMIT 1",
+        (kind, pid, binding))
+    if row is None:
+        return None
+    return {"terms_version": str(_pick(row, "terms_version", 0)),
+            "privacy_version": str(_pick(row, "privacy_version", 1)),
+            "accepted_at": _utc_iso(_pick(row, "accepted_at", 2))}
 
 
 def has_current_acceptance(conn: Any, *, principal_kind: str, principal_id: str) -> bool:
