@@ -184,14 +184,15 @@ export async function resolveGateway(tenant: string, route: Pick<GatewayRecord,"
   const pin = author ? model.author : undefined;
   const { rate } = model;
   const { chat, routing, version } = gatewayPolicy;
+  // A reviewed model (policy row, looked up by id so catalog price drift cannot drop it) pins chat and builds alike
+  // to its reviewed providers and prices: privacy (data_collection deny) fails closed, never to unnamed providers.
+  const reviewed = pin ?? gatewayPolicy.authors.find(a => a.id === model.id);
   const max_price = {
-    prompt: pin?.prompt ?? Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin),
-    completion: pin?.completion ?? Math.min(chat.completion, rate.reservePrice.completion * chat.margin),
+    prompt: reviewed?.prompt ?? Math.min(chat.prompt, rate.reservePrice.prompt * chat.margin),
+    completion: reviewed?.completion ?? Math.min(chat.completion, rate.reservePrice.completion * chat.margin),
     request: 0,
   };
-  // Chat and build calls on a reviewed model both go only to its reviewed providers (privacy: data_collection deny).
-  const order = (pin ?? model.author)?.order;
-  const provider = { ...routing, ...(order ? { order } : {}), max_price };
+  const provider = { ...routing, ...(reviewed ? { order: reviewed.order } : {}), max_price };
   const window = Math.min(rate.window, pin?.context ?? rate.window);
   return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort, provider,
     authorInputLimit: pin ? window : undefined,

@@ -9,7 +9,7 @@ import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage, submitBranchToolProposal } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
-import { catalog, gatewayOptions, hasRequestGatewayKey, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
+import { catalog, gatewayOptions, hasRequestGatewayKey, invalidate, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
 import { directStep, type Direct } from "../src/ports/impl/chatCompletionsTransport.js";
 import { ceiling, ProviderSpend } from "../src/ports/impl/providerSpend.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -2010,7 +2010,13 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
       const chat = await resolveGateway("acme", { preset: "openrouter", model }, env, false, request);
       expect(chat.apiKey).toBe(turnKey);
       // A chat turn on a reviewed model is pinned to that model's reviewed providers, like a build.
-      expect(chat.provider).toMatchObject({ order: ["deepinfra/turbo"], allow_fallbacks: false, data_collection: "deny" });
+      expect(chat.provider).toMatchObject({ order: ["deepinfra/turbo"], allow_fallbacks: false, data_collection: "deny",
+        max_price: { prompt: 0.3, completion: 1 } });
+      // Catalog price drift above the reviewed cap must not drop the pin (fails closed at the reviewed price).
+      request.mockResolvedValueOnce(Response.json({ data: [{ ...modelsRow, pricing: { prompt: "0.000002", completion: "0.000004" } }] }));
+      invalidate("acme");
+      const drifted = await resolveGateway("acme", { preset: "openrouter", model }, env, false, request);
+      expect(drifted.provider).toMatchObject({ order: ["deepinfra/turbo"], max_price: { prompt: 0.3, completion: 1 } });
     });
     expect(new Headers(request.mock.calls[0][1]?.headers).get("authorization")).toBe("Bearer " + turnKey);
     expect(hasRequestGatewayKey()).toBe(false);
