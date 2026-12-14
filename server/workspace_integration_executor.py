@@ -157,10 +157,6 @@ def consume_jti(conn, jti, expires_at):
     return _store().consume_jti(conn, jti, expires_at)
 
 
-def open_credential(conn, org_id, integration_id, kms=None):
-    return _store().open_credential(conn, org_id, integration_id, kms=kms)
-
-
 @contextmanager
 def chat_metadata_connection():
     import platform_link
@@ -426,15 +422,13 @@ def _invoke(row, tool, args):
     secret = current = None
     providers = _providers()
     try:
-        # Bind the credential read to the same connected configuration we checked.
-        with _connection() as conn, conn.transaction():
-            locked = conn.execute(
-                "SELECT id FROM workspace_integrations WHERE org_id=%s AND id=%s "
-                "AND updated_at=%s AND state='connected' FOR SHARE",
-                (row["org_id"], row["id"], row["updated_at"]),
-            ).fetchone()
-            require(locked, "integration_not_connected")
-            secret = open_credential(conn, row["org_id"], row["id"])
+        # The vault owns the transaction and releases its lock before decryption.
+        store = _store()
+        with _connection() as conn:
+            try:
+                secret = store.open_credential(conn, row["org_id"], row["id"], expected=row["updated_at"])
+            except store.Missing:
+                raise IntegrationError("integration_not_connected") from None
         current = secret
         if row["auth_type"] == "oauth2":
             current = _refresh_oauth_if_needed(row, secret)

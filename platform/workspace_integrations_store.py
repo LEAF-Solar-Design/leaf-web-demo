@@ -202,14 +202,24 @@ def get_integration(conn, org_id, integration_id):
         return row
 
 
+_ANY_REVISION = object()
+
+
 @_operation
-def open_credential(conn, org_id, integration_id, kms=None):
+def open_credential(conn, org_id, integration_id, kms=None, *, expected=_ANY_REVISION):
+    """For execution, read only the connected revision that authorized the call."""
     org, iid = UUID(str(org_id)), UUID(str(integration_id))
+    sql = ("SELECT auth_type,credential_ciphertext,credential_nonce,"
+           "credential_encrypted_data_key,credential_kms_key_id FROM workspace_integrations "
+           "WHERE org_id=%s AND id=%s ")
+    if expected is _ANY_REVISION:
+        sql += "AND state IN ('connected','error')"
+        params = (org, iid)
+    else:
+        sql += "AND updated_at=%s AND state='connected' FOR SHARE"
+        params = (org, iid, expected)
     with conn.transaction():
-        row = conn.execute("SELECT auth_type,credential_ciphertext,credential_nonce,"
-                           "credential_encrypted_data_key,credential_kms_key_id FROM workspace_integrations "
-                           "WHERE org_id=%s AND id=%s AND state IN ('connected','error')",
-                           (org, iid)).fetchone()
+        row = conn.execute(sql, params).fetchone()
     if not row:
         raise Missing()
     return None if row["auth_type"] == "none" else _open(org, iid, row["auth_type"], row, kms)

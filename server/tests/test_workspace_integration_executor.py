@@ -60,7 +60,11 @@ def env(monkeypatch, keys, client):
             seen.add(jti)
             return True
 
-    def open_secret(conn, org, iid, kms=None):
+    def open_secret(conn, org, iid, kms=None, *, expected):
+        conn.transaction.assert_not_called()
+        assert expected == row["updated_at"]
+        if getattr(state, "stale", False):
+            raise store.Missing()
         assert (org, iid) == (ORG, row["id"])
         secret = getattr(state, "secret", bytearray(MARK.encode()))
         state.opened.append(secret)
@@ -84,7 +88,7 @@ def env(monkeypatch, keys, client):
         jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(state.signing.public_key()))
         return getattr(state, "jwks_status", 200), {"keys": [dict(jwk, kid=getattr(state, "kid", "key"))]}
 
-    store = SimpleNamespace(list_integrations=lambda conn, org: [row],
+    store = SimpleNamespace(Missing=LookupError, list_integrations=lambda conn, org: [row],
                             get_integration=lambda *a: row, open_credential=open_secret, consume_jti=consume)
     provider = SimpleNamespace(build_tools=lambda config: state.tools, execute=execute)
     providers = SimpleNamespace(provider=lambda kind: provider, protect=protect, Failure=Failure)
@@ -276,3 +280,9 @@ def test_executor_failure_log_omits_provider_detail(env, caplog):
     assert CALL["service_id"] not in caplog.text
     assert env.post(iat=1).status_code == 401
     assert "workspace_integration_failed stage=delegation code=unauthorized" in caplog.messages
+
+
+def test_changed_revision_never_reaches_provider(env):
+    env.stale = True
+    assert env.post().json() == {"ok": False, "code": "integration_not_connected"}
+    assert not env.calls and not env.opened
