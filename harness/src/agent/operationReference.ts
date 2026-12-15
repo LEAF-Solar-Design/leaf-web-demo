@@ -56,7 +56,8 @@ const takeoffs = LIBRARY_INDEX.entries.filter(e =>
   !e.permissions.length && Object.values(e.side_effects).every(v => v === "none"));
 const recipeQuery = (id: string) => "sdk:recipe:archicad:" + id.split(".").at(-1);
 
-function findReferences(host: "archicad" | "autocad" | "revit", task: string, detailed = false) {
+const drawingChange = /\b(?:draw|place|delete|move|modify|install)\b/;
+function findReferences(host: "archicad" | "autocad" | "revit", task: string, detailed = false, explainLimits = false) {
   const terms = new Set(task.split(/[^a-z0-9]+/).filter(t => t.length > 1));
   const score = (words: string) => [...new Set(words.split(" "))].filter(t => terms.has(t)).length;
   const cards = registry.verbs.flatMap(v => {
@@ -72,7 +73,7 @@ function findReferences(host: "archicad" | "autocad" | "revit", task: string, de
         ...(p.prefix === "sdk:groups:" ? { gap: 0 } : {}) }),
     },
   })).filter(p => p.hits);
-  const recipes = host !== "archicad" || /\b(?:revit|autocad|draw|place|delete|move|modify|install)\b/.test(task)
+  const recipes = host !== "archicad" || /\b(?:revit|autocad)\b/.test(task) || (!explainLimits && drawingChange.test(task))
     ? [] : takeoffs.flatMap(e => {
       const anchor = e.id.endsWith("solar-field")
         ? /\b(?:solar|pv)\b/ : e.id.endsWith("grid-takeoff")
@@ -93,8 +94,12 @@ export function taskReference(host: "archicad" | "autocad" | "revit", text: stri
   if (!text || text.length > 4096) return "";
   const task = text.trim().toLowerCase();
   if (task.match(/\b(?:archicad|autocad|revit)\b/g)?.some(name => name !== host)) return "";
-  const card = findReferences(host, task, text.length > 256)[0];
+  const card = findReferences(host, task, text.length > 256, true)[0];
   if (!card) return "";
+  // A secondary word like "segment" must not turn a takeoff into a line command.
+  if (card.kind === "recipe" && drawingChange.test(task)) {
+    return "\n\nCAD REFERENCE (advisory only, archicad)\nThe matching takeoff recipe only previews results. For drawing changes, verify a separate supported operation. Never report a preview as a drawing change.";
+  }
   // Full examples remain available on explicit lookup. Automatic hints should
   // not suggest synthetic geometry as a substitute for missing user input.
   const lookup = "query" in card ? card.query : card.prefix + "<verified JSON>";
