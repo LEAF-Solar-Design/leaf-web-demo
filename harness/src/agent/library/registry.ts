@@ -103,6 +103,7 @@ export class LibraryScopeError extends Error {
 export interface LibraryHandle {
   find(input: unknown): LibraryFindPage | LibraryFindGap | LibraryErrorResult;
   inspect(input: unknown): LibraryInspectView | LibraryErrorResult;
+  projectStandard(goal: string, host: string): string | undefined;
   readonly stats: LibraryScopeStats;
 }
 
@@ -840,5 +841,26 @@ export function forScope(
 
   const stats: LibraryScopeStats = Object.freeze({ visible: visible.length });
   if (audit) audit(Object.freeze({ excluded_integrity: excludedIntegrity, excluded_scope: excludedScope }));
-  return Object.freeze({ find, inspect, stats });
+  // Only surface one unambiguous named standard. Never copy an arbitrary
+  // private entry, source file, or executable example into a prompt.
+  function projectStandard(goal: string, host: string): string | undefined {
+    const phrase = " " + words(goal).join(" ") + " ";
+    const matches = visible.filter(e => {
+      if (!e.visibility.startsWith("project:") || !/^standard[.][a-f0-9]{24}$/.test(e.id) ||
+          e.status !== "active" || e.kind !== "asset" || e.permissions.length ||
+          !e.hosts.some(h => h.host === host && h.status === "implemented")) return false;
+      const title = words(e.title);
+      return new Set(title.filter(t => t.length > 1 && !FILLER.has(t))).size >= 2 &&
+        phrase.includes(" " + title.join(" ") + " ");
+    });
+    if (matches.length !== 1) return;
+    const entry = matches[0]!;
+    const dep = entry.dependencies?.[0];
+    if (!dep || entry.dependencies?.length !== 1) return;
+    const component = dep.id + "@" + dep.range;
+    if (!standardTemplates().some(t => t.ref === component &&
+        (host === "studio" || t.hosts.some(h => h === host)))) return;
+    return JSON.stringify({ref: entry.id + "@" + entry.version, component, rule: entry.purpose});
+  }
+  return Object.freeze({ find, inspect, stats, projectStandard });
 }
