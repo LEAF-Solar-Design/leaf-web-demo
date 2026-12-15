@@ -1,5 +1,5 @@
 import { previewInput, previewRefs } from "./previewInput.js";
-import { calculatedProposal } from "../calculatedProposal.js";
+import { calculatedPreview } from "../calculatedProposal.js";
 import { randomBytes } from "node:crypto";
 import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
 import { forScope, type LibraryPrivateSet } from "./registry.js";
@@ -95,13 +95,16 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
         const build = previewInput(ref,graph.nodes[0].params);
         if (!build) return JSON.stringify({valid:false,proposal_only:true,path:result.order[0],
           error:"Check dimensions, spacing, coordinates and exclusions. Limit the layout or route to 2000 positions."});
+        let preview:object=build.preview;
         if (typeof calculate==="string") {
           const description=build.author_tool.description+" Also calculate "+calculate+".";
-          if (description.length>4096 || !calculatedProposal(description)) return invalid("Use available numeric outputs and bounded arithmetic.");
+          const computed=calculatedPreview(description,build.preview);
+          if (!computed) return invalid("Use available numeric outputs and bounded arithmetic.");
+          preview=computed;
           build.author_tool.description=description;
         }
         if (turn) drafts.delete(turn);
-        const enriched = JSON.stringify({...result, ...build});
+        const enriched = JSON.stringify({...result, ...build, preview});
         if (Buffer.byteLength(enriched) <= 8192) return enriched;
         if (calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
       }
