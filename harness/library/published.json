@@ -66,6 +66,7 @@
     "leaf.recipe.archicad.solar-field@1.0.0": "sha256:50fec53f458597b6f165d61d7022ed25644e4339ae686168c3b343817f22309c",
     "leaf.recipe.archicad.wall-run@1.0.0": "sha256:7505c554f360b3b04b9cdb0273e60b1ff9634528c636a2bf33176f0d2518ac60",
     "leaf.recipe.autocad.csv-placement@1.0.0": "sha256:4fafd5f66bf8c9ec9dde1005e3e835c8a4d0689ed8f0a1d65999d645af505804",
+    "leaf.recipe.autocad.csv-placement@1.1.0": "sha256:f320794dd5508160d94b1c8fbde2630bf0d452469d1fd6b1ffc9c2f45407c939",
     "leaf.recipe.revit.footprint-building@1.0.0": "sha256:d4ab15380879f5dcd4c4081c0a8006d039c36fa072abc7bad01b51e2dad64ce9",
     "leaf.recipe.revit.footprint-building@1.0.1": "sha256:33ed0ce91bdb68c8985052e4612112995cd8fc76824bea9c38ffd47eada126bc",
     "leaf.recipe.revit.footprint-clashes@1.0.0": "sha256:493cfb2f0f2044abb4df73f4bc3fd84d9350843d9df1e646e366c349d49260d4",

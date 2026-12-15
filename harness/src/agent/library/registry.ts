@@ -447,6 +447,22 @@ export function libraryHint(host: LibraryHost, task: string, surface: "prompt" |
     if (hits > best) { best = hits; winner = entry; }
     else if (hits === best) winner = undefined;
   }
+  // A native reference is useful for authoring even without a Studio
+  // execution route. Never advertise it as an installed tool or change
+  // eligibility for composition, search-only turns or project standards.
+  if (!winner && !contenders && surface === "prompt" && host === "autocad" &&
+      terms.has("csv") && (terms.has("block") || terms.has("blocks")) &&
+      ["place", "insert", "placement", "placements"].some(word => terms.has(word)) &&
+      !["or", "not", "never", "without", "avoid", "delete", "remove"].some(word => terms.has(word))) {
+    const recipe = publicEntries().entries.find(e => e.id === "leaf.recipe.autocad.csv-placement" &&
+      e.version === "1.1.0" && e.status === "active" && e.verification.state === "verified-native" &&
+      e.hosts.some(h => h.host === host && h.status === "unrouted"));
+    if (recipe) {
+      const query = {ref: recipe.id + "@" + recipe.version, fields: ["guidance", "avoid_when", "known_failures"]};
+      return "\n\nStudio reference only. No execution route. Test drawings only. Use Place blocks from CSV. Keep rows local.\ncatalog_search library:inspect:" +
+        JSON.stringify(query);
+    }
+  }
   if (!winner) return "";
   const ref = winner.id + "@" + winner.version;
   if (surface === "search") {

@@ -1,0 +1,51 @@
+{
+  "head": "71119d4f6fb22bc159cd459d696305bd596ceca2",
+  "binary": "127234ba21dfc0f085050cb6a3ad81dc331e58d34a352f9939fa952e186e5f73",
+  "input": "0b202ac0c4f773d4fd06d5ec8d2f547e6f46e10d2a9cb6fcd897af2cb666f8f4",
+  "logs": {
+    "command-127234ba21.log": "b1b449794e08513fcaa40ed29c520007ae497fd6c2c539d6a5fe09e1a513a911",
+    "pages-127234ba21.log": "f58b6e5b43b3f3c3c809e3fd7c2f308ed6f38f6f55b29e51a596b07cf62f2a1d",
+    "duplicate-127234ba21.log": "45b5816266de976a0ba651ac333df266a90243beadcdc1fde146a671638b4160"
+  },
+  "host": "AutoCAD 2026 Core Console",
+  "scope": "Synthetic disposable drawing, scripted review at the -STUDIOPLACECSV prompt. No graphical dialog or customer installation.",
+  "observations": {
+    "command-127234ba21.log": [
+      "P1 | Panel | 0 | 0 | 0 | 1",
+      "P2 | Panel | 3125 | 0 | 45 | 1.25",
+      "C1 | Column | 1219.2 | 609.6 | 30 | 0.5",
+      "Add 3 blocks? [Cancel/Add] <Cancel>: Cancel",
+      "Placement cancelled.",
+      "CANCELCOUNT=0\"CANCELCOUNT=0\"",
+      "P1 | Panel | 0 | 0 | 0 | 1",
+      "P2 | Panel | 3125 | 0 | 45 | 1.25",
+      "C1 | Column | 1219.2 | 609.6 | 30 | 0.5",
+      "Add 3 blocks? [Cancel/Add] <Cancel>: Add",
+      "Blocks added: 3",
+      "AFTER=3\"AFTER=3\"",
+      "UNDOCOUNT=0\"UNDOCOUNT=0\"",
+      "P1 | Panel | 0 | 0 | 0 | 1",
+      "P2 | Panel | 3125 | 0 | 45 | 1.25",
+      "C1 | Column | 1219.2 | 609.6 | 30 | 0.5",
+      "Add 3 blocks? [Cancel/Add] <Cancel>: Add",
+      "Blocks added: 3",
+      "All source IDs already exist. No blocks added.",
+      "REPEAT=3\"REPEAT=3\""
+    ],
+    "pages-127234ba21.log": [
+      "Reviewed 10 of 11. [Cancel/Next] <Cancel>: Next",
+      "Add 11 blocks? [Cancel/Add] <Cancel>:",
+      "Placement cancelled.",
+      "CANCELCOUNT=0\"CANCELCOUNT=0\"",
+      "Reviewed 10 of 11. [Cancel/Next] <Cancel>: Next",
+      "Add 11 blocks? [Cancel/Add] <Cancel>: Add",
+      "Blocks added: 11",
+      "AFTER=11\"AFTER=11\"",
+      "UNDOCOUNT=0\"UNDOCOUNT=0\""
+    ],
+    "duplicate-127234ba21.log": [
+      "Placement stopped. Check the drawing, source IDs, CSV fields and units before retrying.",
+      "REJECTCOUNT=0\"REJECTCOUNT=0\""
+    ]
+  }
+}
