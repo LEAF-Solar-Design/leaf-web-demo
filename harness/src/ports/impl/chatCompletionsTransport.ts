@@ -1,6 +1,7 @@
 import { onlineModel, ProviderError, responseError, upstreamError, type Gateway } from "./gatewayProvider.js";
 import { ProviderSpend } from "./providerSpend.js";
 import { readResponseStream } from "./openaiConverseRunner.js";
+import { nextCaptureStep } from "./turnCapture.js";
 
 type Item = Record<string, unknown>;
 type Step = Awaited<ReturnType<typeof readResponseStream>>;
@@ -121,11 +122,15 @@ function captureGatewayRequest(model: string, serialized: string) {
   const env = process.env.LEAF_STANDARD_SERVICES_ENV?.trim().toLowerCase();
   if ((env !== "staging" && env !== "local") || process.env.LEAF_GATEWAY_CAPTURE === "0") return;
   try {
-    const line = "[gateway-capture] " + JSON.stringify({
-      turn_id: null, model, captured_at: new Date().toISOString(), body: JSON.parse(serialized),
-    });
+    const capture = nextCaptureStep();
+    const metadata = {
+      turn_id: capture?.turnId ?? null, step: capture?.step ?? null, model, captured_at: new Date().toISOString(),
+    };
+    const line = "[gateway-capture] " + JSON.stringify({ ...metadata, body: JSON.parse(serialized) });
     const bytes = Buffer.byteLength(line);
-    console.log(bytes > 240000 ? `[gateway-capture] skipped: too large turn_id=null bytes=${bytes}` : line);
+    console.log(bytes > 240000
+      ? "[gateway-capture] " + JSON.stringify({ ...metadata, skipped: "too large", bytes })
+      : line);
   } catch {
     // A broken log sink must never fail a turn.
   }

@@ -42,6 +42,7 @@ import {
   ProjectPageProposalRequest,
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
+import { withTurnCapture } from "../ports/impl/turnCapture.js";
 import { UsdBudgetMeter } from "../vendor/mushy-author/ports/impl/usdBudget.js";
 import type { ByokEffort } from "./byokEffort.js";
 import type { PlanGateCheckContext } from "../ports/index.js";
@@ -624,8 +625,9 @@ export class ConverseLoop {
     const intentMs = Date.now() - intentStartedAtMs;
 
     const userMessage = this.buildTurnPrompt(prepared, resolvedConfirmation, input.contextPacket, intent);
-    const done = this.runTurn(session, turnId, prepared, userMessage, resolvedConfirmation, intent,
-      { receivedAtMs, intentMs });
+    const done = withTurnCapture(turnId, () =>
+      this.runTurn(session, turnId, prepared, userMessage, resolvedConfirmation, intent,
+        { receivedAtMs, intentMs }));
     return { turnId, done };
   }
 
