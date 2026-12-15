@@ -101,7 +101,7 @@ const UNITS: ReadonlySet<string> = new Set([
 const FRAMES: ReadonlySet<string> = new Set(["none", "world", "site-lower-left", "entity-local"]);
 const LENGTH_UNITS: ReadonlySet<string> = new Set(["mm", "cm", "m", "in", "ft"]);
 const AREA_UNITS: ReadonlySet<string> = new Set(["m2"]);
-const PERMISSION_ORDER: readonly Permission[] = ["drawing.read", "drawing.write", "file.read", "file.write"];
+export const PERMISSION_ORDER: readonly Permission[] = Object.freeze(["drawing.read", "drawing.write", "file.read", "file.write"] as const);
 /** Strongest guarantee first; the composed undo is the weakest (highest index) mode present. */
 const UNDO_RANK: readonly UndoMode[] = ["not-needed", "host-transaction", "compensating", "unsupported"];
 const VERIFIED_RANK: readonly UndoVerified[] = ["none", "unit", "emulator", "native"];
@@ -244,6 +244,25 @@ function onlyKeys(value: Plain, allowed: readonly string[]): boolean {
   return Object.keys(value).every(key => allowed.includes(key));
 }
 
+// Recipes may have no SDK lowering. Check the portable literal contract
+// before counting a supplied value as a resolved input. Host-specific object
+// schemas and ranges remain the responsibility of the corresponding adapter.
+function checkLiteral(type: string, value: unknown, path: string): void {
+  if (type.endsWith("[]") && Array.isArray(value)) {
+    value.forEach((item, index) => checkLiteral(type.slice(0, -2), item, path + "[" + index + "]"));
+    return;
+  }
+  const valid = type.endsWith("[]") ? false
+    : type === "Integer" ? Number.isSafeInteger(value)
+    : type === "Number" ? Number.isFinite(value)
+    : type === "Boolean" ? typeof value === "boolean"
+    : type === "String" ? typeof value === "string"
+    : type === "Point" || type === "Rectangle" || type === "Polyline"
+      ? isPlain(value) || Array.isArray(value)
+      : value !== null;
+  if (!valid) throw new Refusal(reject(path, "Expected " + type + ".", "Supply a matching literal or omit the input."));
+}
+
 function parseProposal(value: unknown): { host: ComposeHost; nodes: ComposeNode[]; links: Link[] } {
   if (!isPlain(value) || !onlyKeys(value, ["version", "host", "nodes", "connections"])) {
     throw new Refusal(reject("graph", "Compose accepts only version, host, nodes and connections."));
@@ -271,7 +290,7 @@ function parseProposal(value: unknown): { host: ComposeHost; nodes: ComposeNode[
     if (typeof raw.ref !== "string" || raw.ref.length === 0 || raw.ref.length > MAX_REF) {
       throw new Refusal(reject(`${raw.id}.ref`, "ref must be an id or id@version."));
     }
-    const params = raw.params ?? {};
+    const params = raw.params === undefined ? {} : raw.params;
     if (!isPlain(params)) throw new Refusal(reject(`${raw.id}.params`, "params is an object of input values."));
     for (const [key, item] of Object.entries(params)) {
       if (!PORT.test(key)) throw new Refusal(reject(`${raw.id}.inputs`, "params keys are input port names."));
@@ -281,7 +300,7 @@ function parseProposal(value: unknown): { host: ComposeHost; nodes: ComposeNode[
     }
     nodes.push({ id: raw.id, ref: raw.ref, params });
   });
-  const rawLinks = value.connections ?? [];
+  const rawLinks = value.connections === undefined ? [] : value.connections;
   if (!Array.isArray(rawLinks) || rawLinks.length > MAX_CONNECTIONS) {
     throw new Refusal(reject("connections", `connections takes at most ${MAX_CONNECTIONS} items.`));
   }
@@ -536,8 +555,11 @@ function compose(
     const entry = resolve(match[1]!, match[2], node.id);
     choose(entry, node.id);
     resolveDependencies(entry, node.id, 0, new Set([entry.id]));
-    for (const key of Object.keys(node.params)) {
-      if (!entry.inputs.has(key)) throw new Refusal(reject(`${node.id}.inputs.${key}`, "Unknown input."));
+    for (const [key, value] of Object.entries(node.params)) {
+      const port = entry.inputs.get(key);
+      const path = `${node.id}.inputs.${key}`;
+      if (!port) throw new Refusal(reject(path, "Unknown input."));
+      checkLiteral(port.type, value, path);
     }
     entries.set(node.id, entry);
   }

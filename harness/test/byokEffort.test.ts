@@ -481,6 +481,16 @@ it("returns versioned, host-filtered operation references without running tenant
     .toMatchObject({valid:false,missing_permissions:["drawing.read"]});
   expect(await reference("library:compose:"+JSON.stringify({...plan,permissions:["drawing.read"]})))
     .toMatchObject({valid:true,proposal_only:true,order:["pick"]});
+  // No SDK lowering is available to catch a mistyped literal on this recipe.
+  const storeys = (lower_height: unknown, extra: string[] = []) => reference("library:compose:" + JSON.stringify({
+    ...plan, host:"revit", permissions:["drawing.read","drawing.write",...extra],
+    nodes:[{id:"floor",ref:"leaf.recipe.revit.footprint-storeys",params:{lower_height}}],
+  }));
+  expect(await storeys(3.5)).toMatchObject({valid:true,proposal_only:true});
+  for (const height of [null,false,"3.5"]) {
+    expect(await storeys(height)).toMatchObject({valid:false,path:"floor.inputs.lower_height"});
+  }
+  expect(await storeys(3.5,["unknown"])).toMatchObject({error:"invalid_input"});
   const recipe = "leaf.recipe.archicad.selection-schedule";
   const schedule = {id:"report",ref:recipe};
   const check = (more:Record<string,unknown>) => reference("library:compose:"+JSON.stringify({

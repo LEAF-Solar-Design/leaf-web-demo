@@ -1,4 +1,4 @@
-import { composeLibrary } from "./compose.js";
+import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
 import { forScope, type LibraryPrivateSet } from "./registry.js";
 
 export interface LibraryAuthority {
@@ -38,6 +38,8 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
       return invalid("Use true or false for required_only.");
     if (!Array.isArray(permissions) || permissions.some(p => typeof p !== "string"))
       return invalid("Declare intended permissions as an array. Use [] for none.");
+    if (permissions.some(p => !PERMISSION_ORDER.includes(p)))
+      return invalid("Unknown permission. Supported permissions are " + PERMISSION_ORDER.join(", ") + ".");
     const result = composeLibrary(handle, graph, {requiredOnly:required_only === true});
     if ("valid" in result && result.valid) {
       const missing = result.required_permissions.filter(p => !permissions.includes(p));
