@@ -38,9 +38,32 @@ function fill(turn: object, tenant: string, input: unknown): string | undefined 
   return JSON.stringify(graph);
 }
 
+// Only standalone exact assertions from the original turn. Do not treat dimensions,
+// approximate goals or text from model arguments as customer acceptance criteria.
+function requestedTargets(text:string) {
+  const targets:Record<string,number> = {};
+  if (text.length>4096) return /expected results?:|must be exactly/i.test(text) ? undefined : targets;
+  for (const clause of text.trim().split(/(?:[.!?;]\s+|[\r\n]+)/)) {
+    const line=clause.trim().replace(/\.$/,"");
+    const natural=/^(?:the )?([a-z][a-z0-9_]{0,31}) must be exactly (.+)$/i.exec(line);
+    const list=/^expected results?:\s*(.*)$/i.exec(line);
+    if (!list && !natural) continue;
+    const fields=natural ? [natural[1]+"="+natural[2]] : list![1].split(",");
+    for (const field of fields) {
+      const pair=/^([a-z][a-z0-9_]{0,31})\s*=\s*(-?(?:0|[1-9]\d{0,14})(?:\.\d{1,12})?)$/.exec(field.trim());
+      if (!pair || pair[2].replace(/[-.]/g,"").length>15) return;
+      const name=pair[1].toLowerCase(), value=Number(pair[2]);
+      if (name==="constructor" || name==="prototype" || Math.abs(value)>Number.MAX_SAFE_INTEGER ||
+          (Object.hasOwn(targets,name) && targets[name]!==value)) return;
+      targets[name]=value;
+    }
+  }
+  return targets;
+}
+
 export async function libraryQuery(query: string, tenantId: string, access?: {
   sessionId: string; turnId: string; resolve: ResolveLibrary;
-}, turn?: object): Promise<string> {
+}, turn?: object, request?: string): Promise<string> {
   const invalid = (message: string) => JSON.stringify({ error: "invalid_input", message, reference_only: true });
   if (Buffer.byteLength(query) > 8192) return invalid("Keep the library query within 8192 bytes.");
   const match = /^library:(find|inspect|compose|fill|preview):([\s\S]+)$/.exec(query);
@@ -93,6 +116,15 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
           Object.entries(expect).some(([key,value])=>!/^[a-z][a-z0-9_]{0,31}$/.test(key) ||
             !Number.isFinite(value) || Math.abs(value)>Number.MAX_SAFE_INTEGER)))
         return invalid("Use expect with one to eight numeric output targets on one supported preview.");
+      const requested = supported ? requestedTargets(request ?? "") : {};
+      if (!requested) return invalid("Clarify the exact numeric targets in the request.");
+      const targets = {...requested};
+      for (const [key,value] of Object.entries(expect ?? {})) {
+        if (Object.hasOwn(requested,key) && requested[key]!==value)
+          return invalid("Keep the exact target from the original request.");
+        targets[key]=Number(value);
+      }
+      if (Object.keys(targets).length>8) return invalid("Use at most eight exact output targets.");
       if (calculate!==undefined && (!supported || typeof calculate!=="string" ||
           !/^[a-z][a-z0-9_]{0,31} *= *[a-z0-9_ .()+*/-]{1,160}$/.test(calculate)))
         return invalid("Use a single supported preview and calculate as field = expression.");
@@ -109,8 +141,8 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
           build.author_tool.description=description;
         }
         if (turn) drafts.delete(turn);
-        if (expect && typeof expect==="object") {
-          for (const [field,target] of Object.entries(expect)) {
+        if (Object.keys(targets).length) {
+          for (const [field,target] of Object.entries(targets)) {
             if (!Object.hasOwn(preview,field)) return invalid("Check the expected output name against the recipe.");
             const actual=Reflect.get(preview,field);
             if (!Number.isFinite(actual) || Math.abs(actual)>Number.MAX_SAFE_INTEGER)
@@ -122,7 +154,7 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
         }
         const enriched = JSON.stringify({...result, ...build, preview});
         if (Buffer.byteLength(enriched) <= 8192) return enriched;
-        if (expect!==undefined || calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
+        if (Object.keys(targets).length || calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
       }
       if (turn) {
         const paths = new Set(result.missing.filter(m => m.decision === "input").map(m => m.path));
