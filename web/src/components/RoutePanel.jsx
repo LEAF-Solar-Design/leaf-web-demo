@@ -64,7 +64,7 @@ function fromCommandBar(e) {
 }
 
 export default function RoutePanel({
-  route: liveRoute, tools, running, writeLocked, writeEntitled = true,
+  route: liveRoute, tools, running, guidedSample = false, writeLocked, writeEntitled = true,
   // Why the write is paused, supplied by the surface that owns the lock. /app
   // passes nothing and keeps the original checkout-only sentence below.
   writeLockNote = null,
@@ -252,7 +252,7 @@ export default function RoutePanel({
   if (confident && toolObj) {
     const summary = paramsSummary(params)
     return (
-      <div ref={surfaceRef} className={`strip-decision ${motion}`} data-escape-passive={!liveRoute ? 'true' : undefined}>
+      <div ref={surfaceRef} data-sample-edit={guidedSample && route.tool === 'delete-marked-panel' ? 'true' : undefined} className={`strip-decision ${motion}`} data-escape-passive={!liveRoute ? 'true' : undefined}>
         <span className="dot square" aria-hidden="true" />
         <span className="strip-sentence">
           {route.routedLane === 'solve' ? 'Solve with ' : 'Run '}<span className="route-tool">{route.tool}</span>

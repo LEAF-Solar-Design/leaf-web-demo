@@ -399,8 +399,12 @@ export default function DemoTour({
       // are always on screen.
       const width = Math.max(0, vw - NARROW_INSET * 2)
       const cap = Math.floor(vh * NARROW_MAX_VH)
-      const ceiling = chromeBottom + NARROW_INSET
+      // The confirmation must stay clear. Let the coach cover inactive
+      // toolbar rows on short phones while the sample edit is pending.
+      const confirming = step.action === 'version' && decisionVisible && !landed
+      const ceiling = (confirming ? 0 : chromeBottom) + NARROW_INSET
       let floor = (chromeTop === null ? vh - NARROW_BOTTOM_RESERVE : chromeTop) - NARROW_INSET
+      if (confirming && rect) floor = Math.min(floor, rect.top - MARGIN)
       const box = Math.max(0, Math.min(H, cap, floor - ceiling))
       if (rect && rect.top - MARGIN < floor && rect.top + rect.height > floor - box
         && rect.top - MARGIN - ceiling >= box) {
@@ -467,7 +471,10 @@ export default function DemoTour({
             </button>
           )}
         </div>
-        <div ref={titleRef} tabIndex={-1} role="heading" aria-level={2} className="tour-card-title">{step.title}</div>
+        <div ref={titleRef} tabIndex={-1} role="heading" aria-level={2} className="tour-card-title">
+          {narrow && step.action === 'version' && decisionVisible && !landed
+            ? 'Tap Run to remove one panel' : step.title}
+        </div>
         {(!narrow || coachOpen) && <p className="tour-card-body">{step.body}</p>}
 
         {step.prompt && (!narrow || coachOpen) && (
@@ -483,7 +490,7 @@ export default function DemoTour({
             ? authorWaitText
             : step.confirmationHint
               ? (busy || typed !== step.prompt ? 'Preparing the sample edit…' : decisionVisible
-                ? step.confirmationHint : 'Look for the confirmation card. If it does not appear, go back one step and try again.')
+                ? (compact && step.action === 'version' ? '' : step.confirmationHint) : 'Look for the confirmation card. If it does not appear, go back one step and try again.')
               : 'Running it for real. Next unlocks when the result lands.') : ''}
         </div>
 
