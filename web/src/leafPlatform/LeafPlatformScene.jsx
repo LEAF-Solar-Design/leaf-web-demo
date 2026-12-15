@@ -6,6 +6,7 @@ import { isHostAuthMode, requestHostSignIn } from '../lib/hostAuthSession.js'
 import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
+import { sceneForPath } from '../site/routeScene.js'
 import { hostCommand, hostFromLocation, hostLabel } from './hostLabel.js'
 import { createProjectDrawingEditor } from '../cadedit/projectDrawingEditor.js'
 import DiagnosticsDetails from './DiagnosticsDetails.jsx'
@@ -237,6 +238,7 @@ export default function LeafPlatformScene() {
   const hostName = hostLabel(host)
   const drawingType = host === 'autocad' ? 'DWG' : 'drawing'
   const [bridge] = useState(getLeafHostBridge)
+  const [browserStudio, setBrowserStudio] = useState(null)
   const [state, setState] = useState(initial)
   const [projects, setProjects] = useState([])
   const [projectId, setProjectId] = useState('')
@@ -289,6 +291,14 @@ export default function LeafPlatformScene() {
   useEffect(() => {
     const unsubscribe = bridge.subscribe(setState)
     bridge.start()
+    // Standalone browser only. Never carry drawing or workspace parameters across origins.
+    if (!window.chrome?.webview && sceneForPath(window.location.pathname) === 'leaf-platform') {
+      if (window.location.origin === 'https://platform-staging.leafdesign.ai') {
+        setBrowserStudio('https://studio-staging.leafdesign.ai/')
+      } else if (window.location.origin === 'https://platform.leafdesign.ai') {
+        setBrowserStudio('https://studio.leafautomation.ai/')
+      }
+    }
     return () => { grantRequest.current?.abort(); actionInFlight.current = false; unsubscribe(); bridge.stop() }
   }, [bridge])
 
@@ -648,7 +658,8 @@ export default function LeafPlatformScene() {
       {state.status === 'unavailable' && <section>
         <p>This page connects {host === 'revit' ? 'a' : 'an'} {hostName} drawing to a drawing version in your Leaf Automation Studio workspace.</p>
         <p>Open this page from {hostName} with {hostCommand(host)}.</p>
-        <a href="/app">Back to Studio</a>
+        {browserStudio && <a className="leaf-browser-return" href={browserStudio} target="_blank" rel="noopener noreferrer">Open Studio in a new tab</a>}
+        <a className="leaf-browser-return" href="/app">{browserStudio ? 'Open the CAD workspace' : 'Back to Studio'}</a>
       </section>}
       {state.status === 'connecting' && helloTimedOut && <button type="button" onClick={() => {
         bridge.retryHello()
