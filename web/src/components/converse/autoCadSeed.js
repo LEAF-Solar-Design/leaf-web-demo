@@ -49,28 +49,30 @@ export function buildEmulatorDrawingSeed(intake, visibleLayers = {}) {
     handles.add(key)
     return { layer, handle: row.handle }
   }
-  // Engine dimensions, leaders and glyph contours can project one object
-  // as many paths. None of those paths is an independently pickable entity.
-  const projected = new Set()
-  if (intake.source === 'engine') {
-    const seen = new Set()
-    for (const pl of rows(intake.polylines)) {
-      const key = handleKey(pl?.handle)
-      if (key && seen.has(key)) projected.add(key)
-      seen.add(key)
-    }
+  const unsupportedCurve = () => new Error('Studio cannot simulate curved objects in this drawing. Use a DXF with straight polylines and block inserts or test in AutoCAD.')
+  for (const kind of ['circles', 'arcs', 'splines', 'ellipses', 'beam_ellipses']) {
+    if (rows(intake[kind]).some(visible)) throw unsupportedCurve()
   }
   for (const pl of rows(intake.polylines)) {
     // Expanded block graphics share their parent's handle and are display-only.
-    if (!visible(pl) || pl.sourceHandle || projected.has(handleKey(pl.handle))
-      || !Array.isArray(pl.pts) || pl.pts.length < 2 || !pl.pts.every(point)) continue
-    if (pl.pts.length * 6 > remaining) throw tooLarge()
+    if (!visible(pl) || pl.sourceHandle) continue
+    // Even a single engine path can represent a sampled circle or a line.
+    if (intake.source === 'engine') {
+      throw new Error('Studio cannot identify the original objects from this drawing preview. Open a DXF with straight polylines and block inserts or test in AutoCAD.')
+    }
     const dxfType = pl.dxfType ?? pl.dxf_type
     const flags = Number.isInteger(pl.flags) ? pl.flags : 0
+    if (rows(pl.bulges).some(b => b !== 0) || (dxfType === 'POLYLINE' && (flags & (2 | 4)))) throw unsupportedCurve()
+    // DXF lines and sampled splines and ellipses can also arrive without a type.
+    if (!['POLYLINE', 'LWPOLYLINE'].includes(dxfType)) {
+      throw new Error('Studio can simulate only straight DXF polylines and block inserts. This drawing contains an unsupported or unidentified path. Test in AutoCAD.')
+    }
+    if (!Array.isArray(pl.pts) || pl.pts.length < 2 || !pl.pts.every(point)) continue
+    if (pl.pts.length * 6 > remaining) throw tooLarge()
     if (dxfType === 'POLYLINE' && (flags & (16 | 64))) continue
     add(seed.polylines, { ...entity(pl), points: pl.pts.map(p => Number.isFinite(p[2]) ? p.slice(0, 3) : p.slice(0, 2)),
       closed: Boolean(pl.closed ?? (flags & 1)),
-      ...(['POLYLINE', 'LWPOLYLINE'].includes(dxfType) ? { dxfType } : {}),
+      dxfType,
       ...(Number.isInteger(pl.flags) ? { flags } : {}),
       ...(Array.isArray(pl.bulges) && pl.bulges.every(Number.isFinite) ? { bulges: pl.bulges } : {}),
       ...(Number.isFinite(pl.elevation) ? { elevation: pl.elevation } : {}) })

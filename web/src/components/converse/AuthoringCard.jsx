@@ -736,6 +736,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     let seed
     let handle
     if (autoCad) {
+      if (toolFields.filter(field => field.canvasPick).length > 1) {
+        setHostRunError('Studio can fill only one canvas pick input. This tool has multiple pick inputs. Test it in AutoCAD.')
+        return
+      }
       try {
         seed = buildEmulatorDrawingSeed(model?.intake, model?.visibleLayers)
         handle = selectedObject(seed, pick)
