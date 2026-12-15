@@ -50,11 +50,11 @@ export function recolorLayerGroups(layerGroups, colorForLayer) {
   if (!(layerGroups instanceof Map) || typeof colorForLayer !== 'function') return 0
   let updated = 0
   for (const [layer, group] of layerGroups) {
-    const value = colorForLayer(layer)
     for (const child of group.children) {
       if (child.userData?.fixedColor === true) continue
       const material = child.material
       if (typeof material?.color?.set !== 'function') continue
+      const value = colorForLayer(child.userData?.colorLayer ?? layer)
       material.color.set(value)
       if (typeof material.emissive?.set === 'function') material.emissive.set(value)
       updated++
@@ -590,11 +590,13 @@ const Viewer = forwardRef(function Viewer(
     const layerGroups = new Map()
     for (const [layer, polys] of byLayer) {
       const group = new THREE.Group()
+      const pickPos = []
+      const pickHandles = []
 
       // G7: one fill + one line mesh per colour bucket. ByLayer entities take the
       // layer colour (re-coloured by recolorLayerGroups); an entity with its own
       // ACI or true colour draws in it and is marked fixedColor.
-      const drawBucket = (bucketPolys, color, isFixedColor, weight = 1) => {
+      const drawBucket = (bucketPolys, color, isFixedColor, weight = 1, colorLayer = layer) => {
         const fillPos = []
         const linePos = []
         const lineHandles = []
@@ -606,7 +608,17 @@ const Viewer = forwardRef(function Viewer(
           minDisplayZ = Math.min(minDisplayZ, bottomZ)
           maxDisplayZ = Math.max(maxDisplayZ, topZ)
           if (!pl.readOnly) addPickDescriptor(pickIndex, pl.sourceHandle ?? pl.handle, { kind: 'poly', layer: pl.layer, pts, strokeOnly: bridge || !!pl.strokeOnly, closed: !!pl.closed })
-          if (pl.pickOnly) continue
+          if (pl.pickOnly) {
+            if (!pl.readOnly) {
+              for (let i = 0; i < pts.length - (pl.closed ? 0 : 1); i++) {
+                const a = pts[i], b = pts[(i + 1) % pts.length]
+                pickPos.push(a[0], a[1], bridge ? vertexZ(a) : topZ + 0.05,
+                  b[0], b[1], bridge ? vertexZ(b) : topZ + 0.05)
+                pickHandles.push(pl.sourceHandle ?? pl.handle)
+              }
+            }
+            continue
+          }
           // fan-triangulate (panels are convex quads) for a subtle fill; an
           // engine document's OPEN polyline (a line, an arc) is a stroke only.
           // AutoCAD shows bridge drawings as wireframe, including closed shapes.
@@ -654,6 +666,7 @@ const Viewer = forwardRef(function Viewer(
             lineHandles.push(pathHandle)
           }
         }
+        if (!fillPos.length && !linePos.length) return
         const fillGeom = new THREE.BufferGeometry()
         fillGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(fillPos, origin), 3))
         const fillMat = sculpture
@@ -666,7 +679,7 @@ const Viewer = forwardRef(function Viewer(
             color, transparent: true, opacity: 0.14, depthWrite: false,
           })
         const fillMesh = new THREE.Mesh(fillGeom, fillMat)
-        fillMesh.userData = { kind: 'polyfill', triHandles, fixedColor: isFixedColor }
+        fillMesh.userData = { kind: 'polyfill', triHandles, fixedColor: isFixedColor, colorLayer }
         group.add(fillMesh)
         pickables.push(fillMesh)
 
@@ -674,15 +687,17 @@ const Viewer = forwardRef(function Viewer(
         lineGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(linePos, origin), 3))
         const lineMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 })
         const lines = new THREE.LineSegments(lineGeom, lineMat)
+        lines.userData = { fixedColor: isFixedColor, colorLayer }
         if (bridge) { lineMat.depthWrite = false; lines.renderOrder = 1 }
         group.add(lines)
         if (weight > 1 && linePos.length) {
           const wide = drawingRenderer.wideStroke(lines, weight, color, isFixedColor)
+          wide.userData.colorLayer = colorLayer
           wideStrokes.set(lines, wide)
           group.add(wide)
         }
         if (lineHandles.some(Boolean)) {
-          Object.assign(lines.userData, { kind: 'blocklines', lineHandles, fixedColor: isFixedColor })
+          Object.assign(lines.userData, { kind: 'blocklines', lineHandles })
           pickables.push(lines)
         }
       }
@@ -690,19 +705,29 @@ const Viewer = forwardRef(function Viewer(
       if (drawing) {
         const buckets = new Map()
         for (const pl of polys) {
-          const color = drawing.ink(pl, colorForLayerRef.current(pl.colorLayer || layer))
+          const colorLayer = pl.colorLayer || layer
+          const color = drawing.ink(pl, colorForLayerRef.current(colorLayer))
           const weight = drawing.weight(pl)
           const fixed = drawing.isFixedInk(pl)
-          const key = color + '/' + weight + '/' + fixed
-          if (!buckets.has(key)) buckets.set(key, { color, weight, fixed, paths: [] })
+          const key = color + '/' + weight + '/' + fixed + '/' + colorLayer
+          if (!buckets.has(key)) buckets.set(key, { color, weight, fixed, colorLayer, paths: [] })
           buckets.get(key).paths.push(pl)
         }
-        for (const { paths, color, weight, fixed } of buckets.values()) drawBucket(paths, new THREE.Color(color), fixed, weight)
+        for (const { paths, color, weight, fixed, colorLayer } of buckets.values()) drawBucket(paths, new THREE.Color(color), fixed, weight, colorLayer)
       } else {
         const buckets = partitionByDrawColor(polys, activeIntake.properties)
         for (const [color, bucketPolys] of buckets) {
           drawBucket(bucketPolys, color !== null ? new THREE.Color(color) : new THREE.Color(colorForLayerRef.current(layer)), color !== null)
         }
+      }
+      if (pickHandles.length) {
+        // Hide only the material so hitHandle still checks the owning layer's visibility.
+        const geometry = new THREE.BufferGeometry()
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(pickPos, origin), 3))
+        const target = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ visible: false }))
+        target.userData = { kind: 'blocklines', lineHandles: pickHandles, fixedColor: true }
+        group.add(target)
+        pickables.push(target)
       }
       root.add(group)
       layerGroups.set(layer, group)
