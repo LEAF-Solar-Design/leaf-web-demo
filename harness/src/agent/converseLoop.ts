@@ -2157,7 +2157,7 @@ export class ConverseLoop {
         // Models often ask in ordinary words even when shown an inspect reference.
         // Keep public suggestions outside the executable tenant matches.
         const referenceHint = ctx.studioDirect && !query.includes(":") && !/^drawing\.(read|write)$/i.test(query.trim())
-          ? libraryHint("studio", query).trim() : "";
+          ? libraryHint("studio", query, "search") : "";
         return ok(JSON.stringify({ matches, ...(referenceHint ? { library_reference: referenceHint } : {}) }));
       }
 
