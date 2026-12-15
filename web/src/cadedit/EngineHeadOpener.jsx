@@ -30,6 +30,7 @@
 import { useEffect, useRef } from 'react'
 
 import { REACH_STATE, useEngineSessionContext } from './EngineSessionProvider.jsx'
+import { fidelitySourceKey } from './engineFidelitySupplement.js'
 import { humanizeError } from '../errorHumanize.js'
 
 export { REACH_STATE }
@@ -293,7 +294,9 @@ export default function EngineHeadOpener({ drawingId = null, enabled = false, st
       // W4g-3b: this document IS the head, so the store keeps the entity
       // list it loads as the base a save diffs against (the mutation plan).
       openedDocumentRef.current = headDocumentId(drawingId, version)
-      openBytes(bytes, headDocumentId(drawingId, version), { committed: true, version })
+      openBytes(bytes, headDocumentId(drawingId, version), { committed: true, version,
+        sourceIdentity: Number.isSafeInteger(answered) && answered > 0
+          ? fidelitySourceKey({ kind: 'head', sourceKey: source, drawingId, version: answered }) : null })
       openedSourceRef.current = source
       savedAtOpenRef.current = sessionRef.current.savedVersion ?? null
       setReach({ state: REACH_STATE.OPEN, sentence: '', version, head: Number(answer?.head) || version, source: String(answer?.source || '') })

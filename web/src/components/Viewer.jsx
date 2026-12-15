@@ -221,7 +221,7 @@ function makeGlowTexture() {
 
 const Viewer = forwardRef(function Viewer(
   {
-    intake, colorForLayer, visibleLayers, paletteRevision = undefined,
+    intake, colorForLayer, visibleLayers, paletteRevision = undefined, drawingRenderer = null,
     highlightHandles, markers, overlayPolylines,
     selectedHandle, onSelectEntity, pendingEdit,
     marqueeGate, onMarqueeSelect,
@@ -319,11 +319,12 @@ const Viewer = forwardRef(function Viewer(
   // rebuild without the parent having to swap the `intake` prop. Reset whenever
   // a genuinely new `intake` prop arrives (fixture/drawing switch).
   const [internalIntake, setInternalIntake] = useState(null)
+  const [supplement, setSupplement] = useState(null)
   const [groupHighlight, setGroupHighlight] = useState([])
   useEffect(() => { setGroupHighlight([]) }, [intake])
   // The owner is told about every write of this override, in the batch that makes it and with the
   // base intake it sits over, so the owner knows which intake is on the canvas on every render.
-  useEffect(() => { setInternalIntake(null); onIntakeOverrideRef.current?.(null, intake) }, [intake])
+  useEffect(() => { setInternalIntake(null); setSupplement(null); onIntakeOverrideRef.current?.(null, intake) }, [intake])
   const activeIntake = internalIntake || intake
   const sceneDrawingKey = activeIntake?.source === 'engine' ? `engine:${activeIntake.documentId}` : drawingKey
   const { intake: overlayIntake, drawingKey: overlayDrawingKey, polylines: offeredOverlayLines,
@@ -421,18 +422,30 @@ const Viewer = forwardRef(function Viewer(
     // W4g-3b: circles and arcs a server intake carries (the contract v2's
     // additive lists) draw as sampled polylines; an intake without them
     // draws exactly as before ([] appended).
-    const roundPolylines = intakeRoundPolylines(activeIntake)
-    const { polylines: dimensionPolylines, truncated: truncatedDimensions } = intakeDimensionPolylines(activeIntake)
+    const drawing = drawingRenderer && !panelSculpture && activeIntake.source !== 'bridge'
+      ? drawingRenderer.prepareDrawing(activeIntake, supplement) : null
+    const display = drawing?.data || activeIntake
+    const roundPolylines = intakeRoundPolylines(display)
+    const { polylines: dimensionPolylines, truncated: truncatedDimensions } = intakeDimensionPolylines(display)
     const validPolyline = pl => Array.isArray(pl?.pts) && pl.pts.length >= 2 && Array.from(pl.pts).every(finiteXY)
-    const intakePolylines = expandBulgedPolylines((activeIntake.polylines || []).filter(validPolyline))
-    const blocks = projectServerBlocks(activeIntake)
+    const intakePolylines = expandBulgedPolylines((display.polylines || []).filter(validPolyline))
+    const blocks = drawing?.blocks || projectServerBlocks(activeIntake)
     const polylines = (roundPolylines.length || dimensionPolylines.length || blocks.polylines.length
       ? [...intakePolylines, ...roundPolylines, ...dimensionPolylines, ...blocks.polylines]
       : intakePolylines).filter(validPolyline)
     const inserts = blocks.inserts.filter(ins => finiteXY(ins?.pt))
-    const faces3d = (activeIntake.faces3d || []).filter(f => f && [f.p1, f.p2, f.p3].every(finiteXY)
+    const faces3d = (display.faces3d || []).filter(f => f && [f.p1, f.p2, f.p3].every(finiteXY)
       && (f.p4 == null || finiteXY(f.p4)))
-    const origin = drawingOrigin(polylines, inserts, faces3d)
+    const extraBounds = []
+    for (const hatch of drawing?.hatches || []) {
+      for (const pts of hatch.loops) if (Array.isArray(pts) && pts.every(finiteXY)) extraBounds.push({ ...hatch, pts })
+    }
+    for (const label of blocks.labels || []) {
+      const [x, y] = label.pt
+      const width = label.width || label.height * label.text.length * 0.6
+      extraBounds.push({ ...label, pts: [[x, y], [x + width, y + label.height]] })
+    }
+    const origin = drawingOrigin(extraBounds.length ? polylines.concat(extraBounds) : polylines, inserts, faces3d)
     const root = new THREE.Group()
     root.position.set(origin.x, origin.y, 0)
     scene.add(root)
@@ -480,6 +493,7 @@ const Viewer = forwardRef(function Viewer(
       entry.n += pts.length; entry.s1 += s1; entry.s2 += s2
     }
     for (const pl of polylines) track(pl.handle, pl.layer, pl.pts)
+    for (const row of extraBounds) track(row.handle, row.layer, row.pts)
     for (const ins of inserts) if (ins.pt) track(ins.handle, ins.layer, [ins.pt])
     for (const f of faces3d) track(f.handle, f.layer, [f.p1, f.p2, f.p3, f.p4].filter(Boolean))
     const signatures = new Map()
@@ -564,6 +578,7 @@ const Viewer = forwardRef(function Viewer(
     const pickIndex = new Map()
     // pickables: flat meshes the raycaster tests (carry handle attribution)
     const pickables = []
+    const wideStrokes = new Map()
 
     // --- polylines: per-layer merged fill + border --------------------------
     const byLayer = new Map()
@@ -579,7 +594,7 @@ const Viewer = forwardRef(function Viewer(
       // G7: one fill + one line mesh per colour bucket. ByLayer entities take the
       // layer colour (re-coloured by recolorLayerGroups); an entity with its own
       // ACI or true colour draws in it and is marked fixedColor.
-      const drawBucket = (bucketPolys, color, isFixedColor) => {
+      const drawBucket = (bucketPolys, color, isFixedColor, weight = 1) => {
         const fillPos = []
         const linePos = []
         const lineHandles = []
@@ -590,11 +605,11 @@ const Viewer = forwardRef(function Viewer(
           const bottomZ = topZ - panelThickness
           minDisplayZ = Math.min(minDisplayZ, bottomZ)
           maxDisplayZ = Math.max(maxDisplayZ, topZ)
-          addPickDescriptor(pickIndex, pl.sourceHandle ?? pl.handle, { kind: 'poly', layer: pl.layer, pts, strokeOnly: bridge || !!pl.strokeOnly, closed: !!pl.closed })
+          if (!pl.readOnly) addPickDescriptor(pickIndex, pl.sourceHandle ?? pl.handle, { kind: 'poly', layer: pl.layer, pts, strokeOnly: bridge || !!pl.strokeOnly, closed: !!pl.closed })
           // fan-triangulate (panels are convex quads) for a subtle fill; an
           // engine document's OPEN polyline (a line, an arc) is a stroke only.
           // AutoCAD shows bridge drawings as wireframe, including closed shapes.
-          const fillThis = activeIntake.source !== 'bridge' && !(strokeOnlyOpen && !pl.closed) && !pl.strokeOnly
+          const fillThis = (!drawing || pl.closed) && activeIntake.source !== 'bridge' && !(strokeOnlyOpen && !pl.closed) && !pl.strokeOnly
           for (let i = 1; fillThis && i < pts.length - 1; i++) {
             fillPos.push(pts[0][0], pts[0][1], topZ)
             fillPos.push(pts[i][0], pts[i][1], topZ)
@@ -620,6 +635,14 @@ const Viewer = forwardRef(function Viewer(
               lineHandles.push(pl.sourceHandle ?? null)
             }
           }
+          // Keep one handle per emitted dash segment. Snaps and window
+          // selection still operate on the original unsplit paths.
+          const pathHandle = pl.readOnly ? null : pl.sourceHandle ?? pl.handle
+          const dashes = drawing?.segments(pl, topZ + 0.05, linePos)
+          if (dashes) {
+            for (let i = 0; i < dashes; i++) lineHandles.push(pathHandle)
+            continue
+          }
           // border segments
           if (bridge) for (const value of vertexSegments(pts, pl.closed)) linePos.push(value)
           for (let i = 0; i < pts.length; i++) {
@@ -627,7 +650,7 @@ const Viewer = forwardRef(function Viewer(
             const b = pts[(i + 1) % pts.length]
             if (i === pts.length - 1 && !pl.closed) break
             if (!bridge) linePos.push(a[0], a[1], topZ + 0.05, b[0], b[1], topZ + 0.05)
-            lineHandles.push(pl.sourceHandle ?? pl.handle)
+            lineHandles.push(pathHandle)
           }
         }
         const fillGeom = new THREE.BufferGeometry()
@@ -652,15 +675,32 @@ const Viewer = forwardRef(function Viewer(
         const lines = new THREE.LineSegments(lineGeom, lineMat)
         if (bridge) { lineMat.depthWrite = false; lines.renderOrder = 1 }
         group.add(lines)
+        if (weight > 1 && linePos.length) {
+          const wide = drawingRenderer.wideStroke(lines, weight, color)
+          wideStrokes.set(lines, wide)
+          group.add(wide)
+        }
         if (lineHandles.some(Boolean)) {
-          lines.userData = { kind: 'blocklines', lineHandles, fixedColor: isFixedColor }
+          Object.assign(lines.userData, { kind: 'blocklines', lineHandles, fixedColor: isFixedColor })
           pickables.push(lines)
         }
       }
 
-      const buckets = partitionByDrawColor(polys, activeIntake.properties)
-      for (const [color, bucketPolys] of buckets) {
-        drawBucket(bucketPolys, color !== null ? new THREE.Color(color) : new THREE.Color(colorForLayerRef.current(layer)), color !== null)
+      if (drawing) {
+        const buckets = new Map()
+        for (const pl of polys) {
+          const color = drawing.ink(pl, colorForLayerRef.current(pl.colorLayer || layer))
+          const weight = drawing.weight(pl)
+          const key = color + '/' + weight
+          if (!buckets.has(key)) buckets.set(key, { color, weight, paths: [] })
+          buckets.get(key).paths.push(pl)
+        }
+        for (const { paths, color, weight } of buckets.values()) drawBucket(paths, new THREE.Color(color), true, weight)
+      } else {
+        const buckets = partitionByDrawColor(polys, activeIntake.properties)
+        for (const [color, bucketPolys] of buckets) {
+          drawBucket(bucketPolys, color !== null ? new THREE.Color(color) : new THREE.Color(colorForLayerRef.current(layer)), color !== null)
+        }
       }
       root.add(group)
       layerGroups.set(layer, group)
@@ -677,6 +717,7 @@ const Viewer = forwardRef(function Viewer(
       }
       return groups.get(layer)
     }
+    if (drawing) drawingRenderer.drawHatches(drawing, origin, layer => entityLayerGroup(layerGroups, layer), colorForLayerRef.current)
     // A small marker (0.5% of the span): 88 roof circuit-tag dots at 2% covered a whole array as translucent tiles.
     const hs = dataSpan * 0.005 // base half-size of the glyph
     let nInserts = 0
@@ -734,7 +775,7 @@ const Viewer = forwardRef(function Viewer(
       mesh.userData = { kind: 'face', handle: f.handle }
       const faceGroup = entityLayerGroup(faceLayerGroups, f.layer)
       faceGroup.add(mesh)
-      pickables.push(mesh)
+      if (!f.readOnly) pickables.push(mesh)
       nFaces++
       // border
       const bpos = []
@@ -748,7 +789,7 @@ const Viewer = forwardRef(function Viewer(
       const border = new THREE.LineSegments(bg, bm)
       faceGroup.add(border)
       faceBorders.push({ object: border, handle: f.handle })
-      addPickDescriptor(pickIndex, f.handle, { kind: 'face', layer: f.layer, pts: ring })
+      if (!f.readOnly) addPickDescriptor(pickIndex, f.handle, { kind: 'face', layer: f.layer, pts: ring })
     }
 
     // dynamic overlay containers (rebuilt on prop change)
@@ -778,7 +819,7 @@ const Viewer = forwardRef(function Viewer(
         const h = kind === 'polyfill' ? triHandles[i] : kind === 'blocklines' ? lineHandles[i] : handle
         if (h != null) counts.set(h, (counts.get(h) || 0) + 1)
       }
-      const visibleObjects = [object]
+      const visibleObjects = [wideStrokes.get(object) || object]
       if (kind === 'insert') object.traverse(child => {
         if (child !== object && observationPrimitiveCount(child)) visibleObjects.push(child)
       })
@@ -1131,7 +1172,7 @@ const Viewer = forwardRef(function Viewer(
       const callbacks = marqueeRef.current
       if (!mapping || !callbacks.gate?.()) return
       const handles = marqueeHandles(polylines, mapping.rect, mode,
-        (pl) => !callbacks.visibleLayers || callbacks.visibleLayers[pl.layer] !== false, mapping.project)
+        (pl) => !pl.readOnly && (!callbacks.visibleLayers || callbacks.visibleLayers[pl.layer] !== false), mapping.project)
       const additive = e.shiftKey || e.ctrlKey || e.metaKey
       const pending = armObservation(handles, 'marquee', additive, e)
       callbacks.select?.(handles, e.altKey ? { additive, mode, subtract: true } : { additive, mode })
@@ -1173,7 +1214,11 @@ const Viewer = forwardRef(function Viewer(
     dom.addEventListener('pointermove', onPickMove)
 
     let raf
-    const renderScene = () => renderer.render(scene, camera)
+    const labels = drawingRenderer?.labelOverlay(mount, drawing, colorForLayerRef.current)
+    const renderScene = () => {
+      renderer.render(scene, camera)
+      labels?.paint(camera, marqueeRef.current.visibleLayers, rendererWidth, rendererHeight, renderer.getPixelRatio())
+    }
     function renderWithSolarObservation() {
       if (!solarDrawListeners.size || !observationCurrent() ||
           document.visibilityState !== 'visible' || !mount.isConnected ||
@@ -1373,6 +1418,7 @@ const Viewer = forwardRef(function Viewer(
       controls.removeEventListener('end', onControlsEnd)
       interactingRef.current = false
       controls.dispose()
+      labels?.dispose()
       renderer.dispose()
       if (renderer.domElement.parentNode) renderer.domElement.parentNode.removeChild(renderer.domElement)
       sceneState.solarLayer?.dispose()
@@ -1386,7 +1432,7 @@ const Viewer = forwardRef(function Viewer(
       if (stateRef.current === sceneState) stateRef.current = null
       channel().publish({ pose: null, viewport: null })
     }
-  }, [activeIntake, paletteRevision === undefined ? colorForLayer : null, background, panelSculpture, sceneDrawingKey])
+  }, [activeIntake, drawingRenderer, supplement, paletteRevision === undefined ? colorForLayer : null, background, panelSculpture, sceneDrawingKey])
   useEffect(() => () => { channelRef.current?.dispose(); channelRef.current = null }, [])
 
   useEffect(() => {
@@ -1464,7 +1510,8 @@ const Viewer = forwardRef(function Viewer(
     // Rebuild scene geometry from a new intake version (e.g. a backend push of
     // the next drawing version). Disposes old geometry and clears the pending
     // ghost as part of the rebuild.
-    applyVersion: (newIntake) => {
+    applyVersion: (newIntake, readOnlyDisplay = null) => {
+      setSupplement(readOnlyDisplay)
       if (stateRef.current && stateRef.current.intake !== (newIntake || intake)) stateRef.current.pending = true
       publishCamera(); setGroupHighlight([]); setInternalIntake(newIntake)
       onIntakeOverrideRef.current?.(newIntake || null, baseIntakeRef.current)
