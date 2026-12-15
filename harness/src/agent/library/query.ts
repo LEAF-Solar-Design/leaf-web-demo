@@ -83,7 +83,11 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
           const reply = JSON.stringify({...result, draft:id});
           if (Buffer.byteLength(reply) <= 8192) {
             drafts.set(turn, {id, tenant:tenantId, source, paths});
-            return reply;
+            // Give small models the exact query shape. Null is never a valid literal.
+            const values = Object.fromEntries([...paths].map(path => [path, null]));
+            const fill_template = "library:fill:" + JSON.stringify({draft:id, values});
+            const guided = JSON.stringify({...result, draft:id, fill_template});
+            return Buffer.byteLength(guided) <= 8192 ? guided : reply;
           }
         }
       }
