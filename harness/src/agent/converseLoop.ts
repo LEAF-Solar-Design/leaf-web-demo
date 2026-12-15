@@ -2227,9 +2227,12 @@ export class ConverseLoop {
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
         const rawQuery = String(args.query ?? "");
-        // Some local models quote the whole fill query. Only unwrap this public proposal path.
-        const query = rawQuery.startsWith('"library:fill:{') && rawQuery.endsWith('}"') && Buffer.byteLength(rawQuery) <= 8192
-          ? rawQuery.slice(1, -1) : rawQuery;
+        // Route abbreviated template replies through the same turn-bound fill validator.
+        // Never send a malformed or stale draft reply to tenant catalog search.
+        const quoted = rawQuery.startsWith('"') && rawQuery.endsWith('}"') && Buffer.byteLength(rawQuery) <= 8192;
+        const candidate = quoted ? rawQuery.slice(1, -1) : rawQuery;
+        const query = /^fill:\{\s*"draft"\s*:/.test(candidate) ? "library:" + candidate
+          : candidate.startsWith("library:fill:{") ? candidate : rawQuery;
         if (query.startsWith("library:")) {
           const { runner } = this.ports;
           const access = ctx.studioDirect && ctx.authoritySessionId && ctx.authorityTurnId && runner?.resolveStudioLibrary
