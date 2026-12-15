@@ -491,7 +491,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   }, [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage])
   // A new pick can answer a pending prompt, but cannot change an in-flight run.
   useLayoutEffect(() => () => hostRunController.current?.abort(),
-    [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage, pick])
+    [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage])
+  useLayoutEffect(() => {
+    if (pendingPick.current) pendingPick.current.fresh = true
+  }, [pick])
   useEffect(() => {
     if (!visible || !receipt?.staged_commit || decision || packageBuild) return
     const controller = new AbortController()
@@ -729,6 +732,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const testInStudio = async event => {
     event.preventDefault()
     if (hostRunBusy || readingFootprint || !toolFields || !hostTestable) return
+    const pending = pendingPick.current
     let seed
     let handle
     if (autoCad) {
@@ -739,8 +743,9 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         setHostRunError(e.message)
         return
       }
-      if ((!handle && (pick || pendingPick.current || toolFields.some(field => field.canvasPick && field.required)))
-        || (pendingPick.current && handle === pendingPick.current.previous)) {
+      if ((!handle && (pick || pending || toolFields.some(field => field.canvasPick && field.required)))
+        || (pending && (!pending.fresh || pending.implied.includes(handle)
+          || Object.values(pending.answers).flat().includes(handle)))) {
         setHostRunError('Select a visible model object on the canvas, then choose Test in Studio again.')
         return
       }
@@ -753,7 +758,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     }
     const values = { ...paramValues }
     for (const field of toolFields) {
-      if (field.canvasPick) values[field.name] = pendingPick.current ? pendingPick.current.args[field.name] : handle
+      if (field.canvasPick) values[field.name] = pending ? pending.args[field.name] : handle
     }
     const built = paramArgs(toolFields, values)
     if (built.error) {
@@ -767,30 +772,23 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     setHostRunError('')
     setHostRun(null)
     try {
-      let env
-      const pending = pendingPick.current
       const answers = { ...pending?.answers }
       const implied = pending?.implied ?? (handle ? [handle] : [])
-      let prompt = pending?.prompt
-      // Consume each canvas pick once. A second prompt needs another explicit pick.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const used = !!prompt
-        if (prompt) {
-          answers[prompt.index] = prompt.kind === 'selection' ? [handle] : handle
-        }
-        const args = autoCad && (implied.length || prompt)
-          ? { ...built.args, __prompts: { implied, ...answers } } : built.args
-        env = autoCad ? await testRunAuthorStage(changeSetId, args, controller.signal, seed, true)
-          : await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
-        if (controller.signal.aborted) return
-        prompt = autoCad && objectPrompt(env, answers)
-        if (!prompt) break
-        if (!handle || used) {
-          pendingPick.current = { answers, implied, prompt, previous: handle, args: built.args }
-          setHostRunError([string(prompt.message).slice(0, 300),
-            'Select a model object on the canvas, then choose Test in Studio again.'].filter(Boolean).join(' '))
-          return
-        }
+      if (pending) {
+        const { index, kind } = pending.prompt
+        answers[index] = kind === 'selection' ? [handle] : handle
+      }
+      const args = autoCad && (implied.length || pending)
+        ? { ...built.args, __prompts: { implied, ...answers } } : built.args
+      const env = autoCad ? await testRunAuthorStage(changeSetId, args, controller.signal, seed, true)
+        : await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
+      if (controller.signal.aborted) return
+      const prompt = autoCad && objectPrompt(env, answers)
+      if (prompt) {
+        pendingPick.current = { answers, implied, prompt, fresh: false, args: built.args }
+        setHostRunError([string(prompt.message).slice(0, 300),
+          'Select a model object on the canvas, then choose Test in Studio again.'].filter(Boolean).join(' '))
+        return
       }
       pendingPick.current = null
       if (autoCad && env.result?.error_code === 'prompt_required') {
