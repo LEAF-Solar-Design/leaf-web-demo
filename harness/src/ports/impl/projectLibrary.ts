@@ -10,7 +10,7 @@ import { tenantBase } from "./tenantProviderStore.js";
 // Written only by the trusted publisher under the server grant directory.
 // Each opt-in covers one exact saved provider revision and a list of approved projects.
 // Keep credentials, model arguments and user paths out of this file.
-const Pack = z.strictObject({
+export const ProjectLibraryPack = z.strictObject({
   schema: z.literal("studio.project-library.v1"),
   tenant_id: z.string().min(1).max(63),
   organization_id: z.string().uuid(),
@@ -19,17 +19,17 @@ const Pack = z.strictObject({
   expires_at: z.string().datetime(),
   entries: z.array(z.unknown()).min(1).max(2048),
 });
-const limit = 2 * 1024 * 1024;
+export const PROJECT_LIBRARY_BYTES = 2 * 1024 * 1024;
 
-async function readPack(file: string) {
+export async function readLibraryBytes(file: string) {
   const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await fd.stat();
-    if (!stat.isFile() || stat.size > limit || stat.size < 1) return null;
+    if (!stat.isFile() || stat.size > PROJECT_LIBRARY_BYTES || stat.size < 1) return null;
     const bytes = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
     if (bytesRead !== stat.size) return null;
-    return Pack.parse(JSON.parse(bytes.toString("utf8", 0, bytesRead)));
+    return bytes.subarray(0, bytesRead);
   } finally {
     await fd.close();
   }
@@ -45,7 +45,9 @@ export async function projectLibrary(
     const file = join(dir, "studio-library", tenantBase(tenantId) + ".json");
     const digest = createHash("sha256").update(JSON.stringify(record)).digest("hex");
     const load = async () => {
-      const pack = await readPack(file);
+      const bytes = await readLibraryBytes(file);
+      if (!bytes) return null;
+      const pack = ProjectLibraryPack.parse(JSON.parse(bytes.toString("utf8")));
       return pack && pack.tenant_id === tenantId && pack.provider_sha256 === digest &&
         Date.parse(pack.expires_at) > Date.now() ? pack : null;
     };
