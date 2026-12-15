@@ -305,9 +305,11 @@ function catalogPage(item: { output: string }): CatalogPage | undefined {
       return { library: true, item, bytes,
         summary: Buffer.byteLength(JSON.stringify(summary)) < bytes ? summary : item.output };
     }
-    if (!Array.isArray(data?.matches) || Object.keys(data).length !== 1 ||
+    if (!Array.isArray(data?.matches) || Object.keys(data).some(k => k !== "matches" && k !== "library_reference") ||
+        ("library_reference" in data && typeof data.library_reference !== "string") ||
         !data.matches.every((m: unknown) => m && typeof m === "object" && "name" in m && typeof m.name === "string")) return;
     const summary = JSON.stringify({
+      library_reference: data.library_reference,
       ranked_names: data.matches.map((m: { name: string }) => m.name),
       omitted: "Repeat this catalog_search with the original arguments for current details and schema.",
     });
@@ -333,18 +335,19 @@ function boundFreshCatalog(pages: CatalogPage[], budget: number) {
     }
     // catalogPage has already checked the successful result shape. Keep only
     // whole entries, in ranked order. A partial schema is unsafe to use.
-    const { matches } = JSON.parse(page.item.output) as { matches: {name:string; params_schema?: unknown; capabilities?: unknown}[] };
+    const { matches, library_reference } = JSON.parse(page.item.output) as { library_reference?: string; matches: {name:string; params_schema?: unknown; capabilities?: unknown}[] };
     const ranked_names = matches.map(m => m.name);
     const omitted = "Details omitted. Do not guess parameters. Search one exact name with k=1. If still missing, ask the user.";
-    const fit = (count: number) => JSON.stringify({ matches: matches.slice(0,count), ranked_names, omitted });
+    const fit = (count: number) => JSON.stringify({ matches: matches.slice(0,count), library_reference, ranked_names, omitted });
     let output = fit(0);
     if (size(output) > share) {
-      output = JSON.stringify({ matches: [], omitted });
+      output = JSON.stringify({ matches: [], library_reference, omitted });
+      if (size(output) > share) output = JSON.stringify({ matches: [], omitted });
     } else {
       const first = matches[0];
       if (first?.params_schema) {
         const { name, capabilities, params_schema } = first;
-        const contract = JSON.stringify({ matches: [{ name, capabilities, params_schema }], ranked_names, omitted });
+        const contract = JSON.stringify({ matches: [{ name, capabilities, params_schema }], library_reference, ranked_names, omitted });
         if (size(contract) <= share) output = contract;
       }
       for (let i = 1; i <= matches.length; i++) {
