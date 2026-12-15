@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import PrivateLibrary from './PrivateLibrary.jsx'
 import EscCap from './EscCap.jsx'
 import './popovers.css'
 import useExit from '../useExit.js'
@@ -152,7 +153,7 @@ function ModelSwitch({ active }) {
   if (!active || !route) return null
   const choices = route.options.filter(option => ['claude', 'openai', 'gateway'].includes(option?.id)
     || (option?.id === 'local_mini' && option.available === true))
-  if (route.choice === 'claude' && !choices.some(option => option.id !== 'claude' && option.available === true)) return null
+  if (route.choice === 'claude' && !choices.some(option => option.id !== 'claude' && option.available === true)) return <PrivateLibrary />
   const gatewayShown = gatewayOpen || route.choice === 'gateway'
   const choose = async (choice) => {
     if (saving || !choices.some(option => option.id === choice && option.available === true)) return
@@ -183,6 +184,7 @@ function ModelSwitch({ active }) {
     setGatewayOpen(false)
   }
   return (
+    <>
     <div className="ca-model" role="radiogroup" aria-label="Model">
       <div className="ca-kindline">Model</div>
       {route.choice === 'gateway' && route.gateway?.preset !== 'openrouter' && (
@@ -206,6 +208,8 @@ function ModelSwitch({ active }) {
       {note && <p className="ca-note" role="status">{note}</p>}
       {saveError && <p className="field-err" role="alert">{saveError}</p>}
     </div>
+    <PrivateLibrary key={route.choice} />
+    </>
   )
 }
 

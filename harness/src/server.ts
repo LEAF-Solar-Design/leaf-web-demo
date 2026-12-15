@@ -962,6 +962,7 @@ export interface Harness {
  * resolveHarnessAuth() — so the live serve path needs no code change, only the env vars.
  */
 export function createHarness(ports: HarnessPorts, opts?: {
+  libraryGrantsDir?: string;
   auth?: HarnessAuthConfig;
   projectRepositoryEdits?: CampaignSourceService;
   projectSourceAuthoring?: ProjectSourceAuthorDependencies;
@@ -1106,6 +1107,31 @@ export function createHarness(ports: HarnessPorts, opts?: {
       }
 
       const auth = explicitAuth ?? resolveHarnessAuth();
+      if (method === "POST" && path === "/internal/studio-library") {
+        res.setHeader("cache-control", "private, no-store");
+        const denial = harnessAuthDenial(req, { ...auth, enabled: true });
+        if (denial) return send(res, 401, denial);
+        const tenant = authorityHeader(req, "x-tenant-id");
+        if (!opts?.libraryGrantsDir) return send(res, 503, { error: "unavailable" });
+        try {
+          const { administerLibrary } = await import("./ports/impl/libraryAdmin.js");
+          const { z } = await import("zod");
+          const body = z.strictObject({
+            command: z.enum(["review", "publish", "status", "withdraw"]),
+            expected: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+            draft: z.record(z.string(), z.unknown()).optional(),
+          }).parse(await readJsonBody(req, 2 * 1024 * 1024, true, false, true));
+          const owner = z.string().uuid().parse(tenant);
+          const needsPack = body.command === "review" || body.command === "publish";
+          if (needsPack !== !!body.draft || (body.draft &&
+              (body.draft.tenant_id !== owner || body.draft.organization_id !== owner)))
+            return send(res, 400, { error: "invalid_scope" });
+          const result = await administerLibrary(opts.libraryGrantsDir, owner, body.command, body.expected, body.draft);
+          return send(res, 200, result);
+        } catch {
+          return send(res, 409, { error: "library_request_refused" });
+        }
+      }
       if (method === "POST" && path === "/internal/portfolio/proposals") {
         res.setHeader("cache-control", "private, no-store");
         const requiredAuth = harnessAuthDenial(req, { ...auth, enabled: true });
@@ -2426,6 +2452,7 @@ export async function startReal(port = 8130): Promise<Server> {
     coordination: new ProjectRepositoryEditCoordinationClient({ baseUrl: appUrl, dispatchSecret }),
   }) : undefined;
   const server = createHarness(ports, {
+    libraryGrantsDir: grantsDir,
     ...(projectRepositoryEdits ? { projectRepositoryEdits,
       projectSourceAuthoring: { oauth, editor: new SdkRepoEditor({ maxTurns: 24, maxWallTimeMs: 240000 }),
         videoInspector: new SdkProjectVideoInspector() } } : {}),

@@ -1599,6 +1599,15 @@ footer .warn-txt { color: var(--status-warning); }
 }
 .ca-opt.on { background: var(--accent-tint); color: var(--primary); }
 .ca-opt:disabled { cursor: default; opacity: .6; }
+.ca-library { border-top: 1px solid var(--border); padding-top: 10px; overflow-wrap: anywhere; font-size: 14px; }
+.ca-library summary { cursor: pointer; padding-block: 5px; }
+.ca-library > summary { font-weight: 600; }
+.ca-library-body { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); margin-block: 6px; }
+.ca-library-body p { margin: 0; }
+.ca-library-body button { min-height: 34px; justify-content: center; }
+.ca-library-body input { margin-top: 6px; }
+.ca-library-review { display: grid; gap: 4px; padding: 10px; background: var(--accent-tint); border-radius: var(--leaf-radius-control); }
+.ca-library-review span { font-size: 13px; }
 .ca-kindline {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: var(--leaf-size-caption);

@@ -1208,6 +1208,23 @@ export async function getClaudeGrant() {
 //   GET /api/tenant/model-route -> {choice, options:[{id,label,available,health?}]}
 //   PUT /api/tenant/model-route {choice: "claude"|"local_mini"|"openai"} -> same; 409 when
 //   the local model is not available on this deployment.
+export async function manageStudioLibrary(command, raw, expected) {
+  // Preserve the original JSON for duplicate-key checks. Accept only one
+  // complete object so an upload cannot supply fields in the outer envelope.
+  const body = JSON.stringify({ command, expected })
+  let payload = body
+  if (command === 'review' || command === 'publish') {
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error()
+    } catch { throw Object.assign(new Error('Invalid library pack'), { status: 400 }) }
+    payload = body.slice(0, -1) + ',"draft":' + raw + '}'
+  }
+  return http('/api/tenant/studio-library', {
+    method: 'POST', headers: { 'X-Tenant-Id': TENANT, 'Content-Type': 'application/json' }, body: payload,
+  }, 25000)
+}
+
 export async function getModelRoute() {
   return http('/api/tenant/model-route', { headers: { 'X-Tenant-Id': TENANT } })
 }

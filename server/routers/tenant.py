@@ -29,7 +29,7 @@ import urllib.parse
 from datetime import datetime
 from typing import Any, Dict, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -408,6 +408,97 @@ def unlink_grant(account_id: Optional[str] = None, tenant=Depends(_require_grant
         hj = {"linked": False, "linked_at": None}
     _emit_grant_event("grant.unlinked", tenant, hj)
     return deps.tenant_echo(_status_body(hj), tenant)
+
+
+def _library_action(tenant, body):
+    import broker_client
+    import platform_link
+    import requests
+    from uuid import UUID
+
+    # Resolve ownership again after the upload. Neither the tenant nor the
+    # organization is accepted from the file or from model-supplied fields.
+    owner = str(_require_grant_owner(tenant))
+    if not deps.auth_live() or not re.fullmatch(r"[0-9a-f-]{36}", owner) or str(UUID(owner)) != owner:
+        raise HTTPException(403, "Active organization owner required")
+    action = body.get("command") if isinstance(body, dict) else None
+    if action not in ("review", "publish", "status", "withdraw"):
+        raise HTTPException(400, "Unknown library command")
+    keys = {"command"}
+    if action in ("publish", "withdraw"):
+        keys.add("expected")
+        if not re.fullmatch("[a-f0-9]{64}", str(body.get("expected"))):
+            raise HTTPException(400, "Review the current library first")
+    if action in ("review", "publish"):
+        keys.add("draft")
+        draft = body.get("draft")
+        if not isinstance(draft, dict) or set(draft) != {"project_ids", "expires_at", "entries"}:
+            raise HTTPException(400, "Provide projects, expiry and entries")
+        projects = draft["project_ids"]
+        if not isinstance(projects, list) or not 1 <= len(projects) <= 256:
+            raise HTTPException(400, "Select projects")
+        try:
+            binding = platform_link.resolve_caller_binding(tenant)
+            if not binding:
+                raise ValueError()
+            for project in projects:
+                if (str(UUID(project)) != project or
+                        platform_link.require_project_access(tenant, project, write=True, binding=binding) != owner):
+                    raise ValueError()
+        except Exception:
+            raise HTTPException(403, "Project access required") from None
+        body = {**body, "draft": {**draft, "tenant_id": owner, "organization_id": owner,
+                                 "schema": "studio.project-library.v1"}}
+    if set(body) != keys:
+        raise HTTPException(400, "Invalid library request")
+    headers = broker_client.harness_headers()
+    url = _harness_url()
+    if not headers or not url:
+        raise HTTPException(503, "Library service unavailable")
+    try:
+        response = requests.post(url + "/internal/studio-library", headers={**headers, "X-Tenant-Id": owner},
+                                 json=body, timeout=15, allow_redirects=False)
+        if response.status_code == 409:
+            raise HTTPException(409, "Review the pack, project scope and current model connection")
+        if response.status_code != 200:
+            raise ValueError()
+        result = response.json()
+        fields = {"review": ("review", "installed", "entries", "host", "model"),
+                  "publish": ("installed", "previous"), "withdraw": ("withdrawn",),
+                  "status": ("installed",)}[action]
+        return JSONResponse({k: result[k] for k in fields}, headers={"Cache-Control": "private, no-store"})
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Library service unavailable. Check status before retrying") from None
+
+
+@router.post("/api/tenant/studio-library")
+async def studio_library(request: Request, tenant=Depends(_require_grant_owner)):
+    import json
+    from starlette.concurrency import run_in_threadpool
+
+    if not deps.auth_live():
+        raise HTTPException(403, "Sign in to manage private libraries")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Send a JSON request")
+    raw = bytearray()
+    async for part in request.stream():
+        if len(raw) + len(part) > 2 * 1024 * 1024:
+            raise HTTPException(413, "Library upload too large")
+        raw.extend(part)
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError()
+        return obj
+
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid library JSON") from None
+    return await run_in_threadpool(_library_action, tenant, body)
 
 
 def _model_route_url(tenant: str) -> Optional[str]:
