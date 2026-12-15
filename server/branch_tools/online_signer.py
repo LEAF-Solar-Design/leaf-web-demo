@@ -19,7 +19,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
-from tool_envelopes import valid_identity
+from tool_envelopes import _utc, valid_identity
 
 _ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 _ENV = "LEAF_TOOL_SIGNER_KMS_KEY_ID"
@@ -152,24 +152,29 @@ def _signed(signer, document):
     return canonical_json(document)
 
 
+def _validate_audience(audience_tenant):
+    try:
+        if not isinstance(audience_tenant, str) or str(UUID(audience_tenant)) != audience_tenant:
+            raise ValueError("invalid audience tenant")
+    except ValueError:
+        raise ValueError("invalid audience tenant") from None
+
+
 def sign_envelope_v2(signer, *, name, version, package_digest, tiers, audience_tenant, signed_at) -> bytes:
     package = _package(name, version, package_digest)
     if not (isinstance(tiers, list) and tiers
             and all(_matches(r"[a-z][a-z0-9_]{1,40}", tier) for tier in tiers)
             and len(set(tiers)) == len(tiers)):
         raise ValueError("invalid tiers")
-    try:
-        if not isinstance(audience_tenant, str) or str(UUID(audience_tenant)) != audience_tenant:
-            raise ValueError("invalid audience tenant")
-    except ValueError:
-        raise ValueError("invalid audience tenant") from None
+    _validate_audience(audience_tenant)
     _timestamp(signed_at)
     return _signed(signer, {"schema": "leaf.tool-envelope.v2", "package": package,
                             "tiers": list(tiers), "audience_tenant": audience_tenant,
                             "signed_at": signed_at})
 
 
-def sign_revocations(signer, *, entries, issued_at) -> bytes:
+def sign_revocations(signer, *, entries, audience_tenant, issued_at) -> bytes:
+    _validate_audience(audience_tenant)
     _timestamp(issued_at)
     if not isinstance(entries, list):
         raise ValueError("invalid revocation entries")
@@ -181,11 +186,13 @@ def sign_revocations(signer, *, entries, issued_at) -> bytes:
         item = _package(entry["name"], entry["version"], entry["package_digest"])
         if not isinstance(entry["reason"], str):
             raise ValueError("invalid revocation reason")
-        _timestamp(entry["revoked_at"])
+        # Preserve fractional seconds accepted by the legacy v1 catalog.
+        if not _utc(entry["revoked_at"]):
+            raise ValueError("invalid revocation timestamp")
         item.update(reason=entry["reason"], revoked_at=entry["revoked_at"])
         copied.append(item)
     return _signed(signer, {"schema": "leaf.tool-revocations.v1", "entries": copied,
-                            "issued_at": issued_at})
+                            "audience_tenant": audience_tenant, "issued_at": issued_at})
 
 
 def _load_local_key(path: Path):
