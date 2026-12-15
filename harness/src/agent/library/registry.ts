@@ -600,6 +600,7 @@ interface Candidate {
   readonly entry: LibraryEntry;
   readonly names: ReadonlySet<string>;
   readonly words: ReadonlySet<string>;
+  readonly labels: ReadonlySet<string>;
 }
 
 interface Ranked {
@@ -659,15 +660,15 @@ export function forScope(
   const candidates = new Map<LibraryEntry, Candidate>();
   for (const entry of visible) {
     const names = new Set([entry.id, ...(entry.aliases ?? [])].map(name => name.toLowerCase()));
-    const vocabulary = new Set([
-      ...words(entry.title), ...words(entry.purpose),
+    const labels = new Set([
+      ...words(entry.title),
       ...(entry.aliases ?? []).flatMap(words), ...(entry.keywords ?? []).flatMap(words),
     ]);
-    candidates.set(entry, { entry, names, words: vocabulary });
+    candidates.set(entry, { entry, names, labels, words: new Set([...labels, ...words(entry.purpose)]) });
   }
 
   const scopeDigest = hex16(canonicalJson({ p: projectIds, t: tenantId }));
-  const indexDigest = hex16(LIBRARY_INDEX_SHA256 + ":" + [...privateDigests].sort().join(","));
+  const indexDigest = hex16("rank2:" + LIBRARY_INDEX_SHA256 + ":" + [...privateDigests].sort().join(","));
 
   function mintCursor(offset: number, queryDigest: string): string {
     return Buffer.from(JSON.stringify({ o: offset, q: queryDigest, s: scopeDigest, i: indexDigest }), "utf8")
@@ -709,7 +710,14 @@ export function forScope(
       ranked.push({ candidate, exact, typed, fast: entry.kind === "recipe" && entry.fast_path !== undefined, hits });
     }
     const verified = (entry: LibraryEntry) => VERIFICATION_RANK.get(entry.verification.state) ?? 9;
-    return ranked.sort((a, b) =>
+    // A lone word in prose ("ids" in a delete description, for example)
+    // is weak evidence when another result matches several task terms.
+    // Preserve exact references, labels, port queries and sparse searches.
+    const strong = !typedAsked && ranked.some(row => row.hits >= 3);
+    const relevant = strong ? ranked.filter(row => row.exact || row.hits > 1 ||
+      row.candidate.entry.visibility !== "public" || !row.candidate.entry.id.startsWith("leaf.pieces.") ||
+      terms.some(term => row.candidate.labels.has(term))) : ranked;
+    return relevant.sort((a, b) =>
       Number(b.exact) - Number(a.exact) || Number(b.typed) - Number(a.typed) || Number(b.fast) - Number(a.fast)
       || b.hits - a.hits || verified(a.candidate.entry) - verified(b.candidate.entry)
       || (a.candidate.entry.id < b.candidate.entry.id ? -1 : a.candidate.entry.id > b.candidate.entry.id ? 1 : 0));
