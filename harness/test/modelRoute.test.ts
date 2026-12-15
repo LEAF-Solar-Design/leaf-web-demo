@@ -56,6 +56,7 @@ import {
   probeProviderHealth,
   resetProviderHealthCache,
 } from "../src/ports/impl/tenantProviderStore.js";
+import { GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = join(HERE, "fixtures", "tenant-repo");
@@ -891,6 +892,57 @@ describe("model route & offline fallback", () => {
       provider: "openai_compatible",
       provider_label: "local openai",
     });
+  });
+
+  it("a gateway turn with a per-turn key needs no Claude lease under standard services; other routes keep it", async () => {
+    type Ports = ConstructorParameters<typeof SpineTurnAdapter>[0];
+    const acquireGrant = vi.fn(async (tenant: string): Promise<GrantLease> => { throw new GrantRequiredError(tenant); });
+    const seen: unknown[] = [];
+    const gatewayRunner: ReturnType<Ports["runnerFor"]> = {
+      async *run(input: unknown) {
+        seen.push(input);
+        yield { type: "usage", usage: { cost_tokens: 0 } };
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+      },
+    };
+    const gatewayRoute = { runner: gatewayRunner, secrets: [],
+      spend: { identity: { provider: "gateway", model: "vendor/chat" } } as unknown as ProviderSpend };
+    const adapterFor = (route: typeof gatewayRoute | null) => new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected getGrant"); }, acquireGrant, async settleGrant() {} },
+      appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); },
+      tenantRunnerFor: Object.assign(async () => null, { directChat: vi.fn(async () => route) }) as Ports["tenantRunnerFor"],
+      standardServicesResolver: {} as never,
+    });
+    const turn = { tenant_id: "acme", session_id: "sess-gw", turn_id: "turn-gw",
+      drawing_id: "rooftop_demo", text: "hello", messages: [] };
+    const drain = async (adapter: SpineTurnAdapter) => {
+      const out: HarnessTurnEvent[] = [];
+      for await (const ev of adapter.runTurn(turn)) out.push(ev);
+      return out;
+    };
+
+    // Gateway route + per-turn key (free grant or the user's own OpenRouter key): no lease, no mount error.
+    const events = await withGatewayKey("sk-or-per-turn-test", () => drain(adapterFor(gatewayRoute)));
+    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(events.some(e => e.type === "error")).toBe(false);
+    expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({ provider: "gateway", model: "vendor/chat" });
+    expect(seen).toHaveLength(1);
+    expect((seen[0] as { standardServicesContext?: unknown }).standardServicesContext).toBeUndefined();
+
+    // Gateway route without a per-turn key (ambient key): unchanged, the lease is still required.
+    await expect(drain(adapterFor(gatewayRoute))).rejects.toBeInstanceOf(GrantRequiredError);
+    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    // The unavailable sentinel is not a usable per-turn key either.
+    await expect(withGatewayKey(UNAVAILABLE_GATEWAY_KEY, () => drain(adapterFor(gatewayRoute))))
+      .rejects.toBeInstanceOf(GrantRequiredError);
+    expect(acquireGrant).toHaveBeenCalledTimes(2);
+
+    // Claude-route tenant with no grant still fails grant_required, even when a gateway key rides along.
+    await expect(withGatewayKey("sk-or-per-turn-test", () => drain(adapterFor(null))))
+      .rejects.toMatchObject({ name: "GrantRequiredError", grantRequired: true });
+    expect(acquireGrant).toHaveBeenCalledTimes(3);
+    expect(seen).toHaveLength(1);
   });
 });
 
