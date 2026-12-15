@@ -378,7 +378,7 @@ def parse_dxf_bytes(
             name = groups.get(2, "")
             if groups.get(5):
                 textstyles[groups[5].upper()] = name
-            if name and name.casefold() != "standard":
+            if name:
                 text_style_catalogue.setdefault(name.casefold(), {
                     "name": name,
                     **{field: groups[code] for code, field, _ in _TEXT_STYLE_FIELDS if code in groups},
@@ -985,6 +985,13 @@ def parse_dxf_bytes(
     used_text_styles.update(child["style"].casefold()
                             for block in blocks.values() for child in block["children"]
                             if child["kind"] == "TEXT" and "style" in child)
+    # Labels can be the only use of a style, including the drawing's
+    # Standard face. Do not widen the writable block child schema.
+    used_text_styles.update(row["style"].casefold()
+                            for row in out.get("display_properties", {}).values()
+                            if "style" in row)
+    if any("style" not in row for row in texts):
+        used_text_styles.add("standard")
     captured_styles = {key: text_style_catalogue[key] for key in sorted(used_text_styles)
                        if key in text_style_catalogue}
     if captured_styles:
@@ -1601,6 +1608,13 @@ class _DisplayIntake:
         scale = _display_number(groups.get(48))
         if scale is not None and scale > 0:
             row["ltscale"] = scale
+        if kind in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF"):
+            style = groups.get(7) or "Standard"
+            if _display_string(style):
+                row["style"] = style
+            height = _display_number(groups.get(40))
+            if height is not None and height > 0:
+                row["height"] = height
         if kind in ("TEXT", "ATTRIB", "ATTDEF"):
             vertical_code = 73 if kind == "TEXT" else 74
             for code, key, allowed in ((72, "halign", range(6)), (vertical_code, "valign", range(4))):

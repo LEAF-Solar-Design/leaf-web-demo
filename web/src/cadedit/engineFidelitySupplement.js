@@ -64,7 +64,7 @@ export function engineFidelitySupplement(session, source, engineIntake) {
     }
   }
   // Metadata stays private too, including properties for engine-drawn paths.
-  for (const field of ['layers', 'hidden_layers', 'layer_colors', 'layer_linetypes', 'layer_lineweights', 'linetypes', 'ltscale', 'celtscale', 'lwdisplay']) {
+  for (const field of ['layers', 'hidden_layers', 'layer_colors', 'layer_linetypes', 'layer_lineweights', 'linetypes', 'ltscale', 'celtscale', 'lwdisplay', 'text_styles']) {
     if (intake[field] !== undefined) supplement[field] = intake[field]
   }
   // Copy only definitions reachable from admitted dimension displays.

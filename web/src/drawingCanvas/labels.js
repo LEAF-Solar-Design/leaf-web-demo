@@ -1,3 +1,4 @@
+import { MONOSPACE, canvasFont, textWidth, textOblique } from './fonts.js'
 // Adapted from leaf-studio 8866e851 (Lite), lib/cadLabels.ts and components/CadCanvas.tsx.
 const DEFAULT_MIN_FONT_PX = 1.5;
 const DEFAULT_MAX_FONT_PX = 48;
@@ -29,7 +30,9 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
     const label = labels[i];
     if (!label?.text || !Array.isArray(label.pt)) continue;
     const rawFontPx = label.height * pxPerWorldY;
-    if (!Number.isFinite(rawFontPx) || !(rawFontPx >= minFontPx)) continue;
+    const fitWidthPx = label.fitEnd ? Math.hypot(label.fitEnd[0] - label.pt[0], label.fitEnd[1] - label.pt[1]) * pxPerWorldY : undefined;
+    // paintLabels scales aligned text height to fit the anchor span.
+    if (!Number.isFinite(rawFontPx) || !(rawFontPx >= minFontPx || (label.halign === 3 && fitWidthPx > 0))) continue;
     const localX = label.pt[0] - camera.originX;
     const localY = label.pt[1] - camera.originY;
     const ndcX = (localX - camera.posX) / halfW;
@@ -61,6 +64,9 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
       style: label.style,
       width_factor: label.width_factor,
       oblique: label.oblique,
+      halign: label.halign, valign: label.valign,
+      fitWidthPx,
+      fitRotRad: label.fitEnd ? Math.atan2(label.fitEnd[1] - label.pt[1], label.fitEnd[0] - label.pt[0]) : undefined,
       ...(label.handle ? {
         handle: label.handle
       } : {})
@@ -140,23 +146,34 @@ export function tessellateDashedSegments(pts, closed, z, pattern, scale, out, ma
     }
   }
 }
-export function paintLabels(ctx, labels, view, width, height, colorForLayer) {
+export function paintLabels(ctx, labels, view, width, height, colorForLayer, resolveFont) {
   const items = projectLabelsToScreen(labels, view, width, height, colorForLayer);
   for (const item of items) {
     ctx.save();
     ctx.translate(item.sx, item.sy);
-    if (Math.abs(item.rotRad) > 1e-4) {
-      ctx.rotate(-item.rotRad);
+    const face = resolveFont?.(item.style) || { family: MONOSPACE, weight: 'normal', slant: 'normal' };
+    ctx.font = canvasFont(face, item.fontPx.toFixed(1));
+    item.fontFamily = face.family;
+    item.fontFallback = face.reason;
+    let widthFactor = textWidth(item.width_factor);
+    let heightFactor = 1;
+    const fit = Number.isFinite(item.fitWidthPx) && item.fitWidthPx > 0 && [3, 5].includes(item.halign);
+    if (fit) {
+      const advance = ctx.measureText(item.text).width;
+      const factor = item.fitWidthPx / (advance * widthFactor);
+      if (Number.isFinite(factor) && factor > 0 && factor <= 100) {
+        widthFactor *= factor;
+        if (item.halign === 3) heightFactor = Math.min(factor, DEFAULT_MAX_FONT_PX / item.fontPx);
+      }
     }
-    // Style/font selection remains the caller's integration concern.
-    const widthFactor = Number.isFinite(item.width_factor) && item.width_factor > 0 ? item.width_factor : 1;
-    const shear = Number.isFinite(item.oblique) ? Math.tan(item.oblique * Math.PI / 180) : 0;
-    if (widthFactor !== 1 || Number.isFinite(shear) && shear !== 0) {
-      ctx.transform(widthFactor, 0, Number.isFinite(shear) ? -shear : 0, 1, 0, 0);
-    }
-    ctx.font = `${item.fontPx.toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-    const col = item.attach >= 1 && item.attach <= 9 ? (item.attach - 1) % 3 : 0;
-    const row = item.attach >= 1 && item.attach <= 9 ? Math.floor((item.attach - 1) / 3) : -1;
+    const rotation = fit ? item.fitRotRad : item.rotRad;
+    if (Number.isFinite(rotation)) ctx.rotate(-rotation);
+    const shear = Math.tan(textOblique(item.oblique) * Math.PI / 180);
+    ctx.transform(widthFactor, 0, -shear * heightFactor, heightFactor, 0, 0);
+    const attached = item.attach >= 1 && item.attach <= 9;
+    const col = attached ? (item.attach - 1) % 3 : fit ? 0 : [1, 4].includes(item.halign) ? 1 : item.halign === 2 ? 2 : 0;
+    const row = attached ? Math.floor((item.attach - 1) / 3) : item.halign === 4 ? 1
+      : item.valign === 3 ? 0 : item.valign === 2 ? 1 : item.valign === 1 ? 2 : -1;
     ctx.textAlign = col === 1 ? 'center' : col === 2 ? 'right' : 'left';
     ctx.textBaseline = row === 0 ? 'top' : row === 1 ? 'middle' : row === 2 ? 'bottom' : 'alphabetic';
     const drawLines = item.lines.length > 0 ? item.lines : [item.text];
