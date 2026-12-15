@@ -18,6 +18,49 @@ export function fidelitySourceKey(identity) {
   return null
 }
 
+// A later projection can reuse the document ID and handles. Only the exact
+// intake paired at load may consume these baseline coordinates.
+const textSources = new WeakMap()
+export function verifiedTextLayouts(raw, supplement) {
+  return textSources.get(supplement) === raw ? supplement.textLayouts : null
+}
+
+function visibleText(row) {
+  return row && row.modelSpace !== false && (!row.space || row.space === 'model')
+    && (!row.layout || String(row.layout).trim().toLowerCase() === 'model')
+    && !row.hidden && !row.invisible && row.visible !== false && !row.clipped && !row.truncated
+    && !row.block && !row.blockChild && !row.ownerBlock && row.childHandle == null && row.sourceHandle == null
+    && row.source_child_index == null && row.child_index == null && row.extra_child_index == null
+    && [row.normal, row.nrm, row.extrusion].every(n => n == null || (Array.isArray(n)
+      && n.length === 3 && n[0] === 0 && n[1] === 0 && Number.isFinite(n[2]) && n[2] > 0))
+}
+
+function textLayouts(intake, raw, live, supplement, ambiguous) {
+  const layouts = new Map()
+  if (raw.source !== 'engine' || (intake.source != null && intake.source !== 'server')
+    || raw.clipped || raw.truncated || raw.diagnostics?.truncated || intake.clipped || intake.truncated || intake.texts_truncated
+    || !Array.isArray(intake.texts)) return layouts
+  const hidden = new Set((Array.isArray(intake.hidden_layers) ? intake.hidden_layers : [])
+    .map(name => String(name).toLowerCase()))
+  const seen = new Set()
+  for (const row of intake.texts) {
+    const id = handle(row?.handle)
+    const entity = live.get(id)
+    if (entity?.type !== 'TEXT' || ambiguous.has(id)) continue
+    // Count even rejected rows so a duplicate can never win by ordering.
+    if (seen.has(id)) { layouts.delete(id); continue }
+    seen.add(id)
+    if (row.kind !== 'TEXT' || !visibleText(entity) || !visibleText(row)
+      || !nonempty(entity.text) || row.text !== entity.text || !nonempty(entity.layer)
+      || row.layer !== entity.layer || hidden.has(row.layer.toLowerCase())
+      || [supplement.display_properties[id], supplement.properties[id]].some(prop => prop !== undefined
+        && (!visibleText(prop) || (prop.kind != null && prop.kind !== 'TEXT')
+          || (prop.layer != null && prop.layer !== row.layer)))) continue
+    layouts.set(id, { row, origin: entity.vertices?.[0], rotation: entity.rotationDeg ?? 0 })
+  }
+  return layouts
+}
+
 /** Source = { intake, identity }. Rows retain their server schema. */
 export function engineFidelitySupplement(session, source, engineIntake) {
   const { intake, identity } = source || {}
@@ -86,11 +129,21 @@ export function engineFidelitySupplement(session, source, engineIntake) {
       if (child?.name) pending.push(child.name)
     }
   }
+  const ambiguous = new Set()
   for (const field of ['display_properties', 'properties']) {
-    supplement[field] = Object.fromEntries(Object.entries(intake[field] || {})
-      .filter(([id]) => live.get(handle(id))?.modelSpace !== false && live.get(handle(id)))
-      .map(([id, value]) => [handle(id), value]))
+    supplement[field] = {}
+    for (const [key, value] of Object.entries(intake[field] || {})) {
+      const id = handle(key)
+      const entity = live.get(id)
+      if (!entity || entity.modelSpace === false) continue
+      if (Object.hasOwn(supplement[field], id)) ambiguous.add(id)
+      supplement[field][id] = value
+    }
   }
+  const layouts = textLayouts(intake, engineIntake, live, supplement, ambiguous)
+  if (layouts.size) supplement.textLayouts = layouts
   // Detach admitted data once per display revision, never on selection changes.
-  return structuredClone(supplement)
+  const detached = structuredClone(supplement)
+  if (layouts.size) textSources.set(detached, engineIntake)
+  return detached
 }

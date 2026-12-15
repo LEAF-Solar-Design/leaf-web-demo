@@ -1,8 +1,10 @@
 // Read-only adapter for the Lite renderer. Preserve the source rows, handles
 // and WCS paths used by Full Studio's tools and editing session.
 import { polylineDrawColor } from '../components/entityColor.js'
+import { verifiedTextLayouts } from '../cadedit/engineFidelitySupplement.js'
 import { projectAnnotations, tessellateDashedSegments } from './index.js'
-import { circlePath } from './geometry.js'
+import { circlePath, serverPoint } from './geometry.js'
+import { styleTable, textStyle, textWidth, textOblique } from './fonts.js'
 import { hatchGeometry } from './hatch.js'
 
 const list = rows => Array.isArray(rows) ? rows : []
@@ -60,6 +62,77 @@ function styledBlocks(blocks, entries, leaders) {
   return result
 }
 
+function layoutContours(paths, indices, layout, prop, styles) {
+  const row = styled(layout.row, prop)
+  const style = textStyle(styles, row.textstyle ?? row.style)
+  const width = textWidth(row.width_factor ?? style.width ?? 1, NaN)
+  const oblique = textOblique(row.oblique ?? style.oblique ?? 0, NaN)
+  if (!Number.isFinite(width) || !Number.isFinite(oblique)) return
+  const shear = Math.tan(oblique * Math.PI / 180)
+  const h = row.halign ?? 0, v = row.valign ?? 0
+  if (![0, 1, 2].includes(h) || ![0, 1, 2, 3].includes(v)) return
+  const origin = serverPoint(layout.origin)
+  const anchor = serverPoint(h || v ? row.alignment_point : row.pt ?? row.vertices?.[0])
+  const rotation = row.rot ?? row.rotDeg ?? row.rotationDeg ?? layout.rotation
+  if (!origin || !anchor || !Number.isFinite(layout.rotation) || !Number.isFinite(rotation)) return
+  if (!h && !v && width === 1 && !shear && Math.abs(rotation - layout.rotation) <= 1e-6) return
+
+  // Undo the engine baseline first. Measure the entire sheared run, including
+  // holes, before choosing a single justification offset for every contour.
+  const from = layout.rotation * (Math.PI / 180), to = rotation * (Math.PI / 180)
+  const cos = Math.cos(from), sin = Math.sin(from)
+  const outCos = Math.cos(to), outSin = Math.sin(to)
+  let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity
+  const contours = []
+  for (const index of indices) {
+    const path = paths[index]
+    if (path.layer !== row.layer || path.strokeOnly !== true || path.closed !== false || path.readOnly
+      || path.pickOnly || path.hidden || path.invisible || path.clipped || path.truncated
+      || !Array.isArray(path.pts) || path.pts.length < 2) return
+    // The engine repeats the first sample at the end of every glyph path.
+    const first = path.pts[0], last = path.pts[path.pts.length - 1]
+    if (!first || !last || first[0] !== last[0] || first[1] !== last[1]) return
+    const points = []
+    for (const p of path.pts) {
+      if (!serverPoint(p) || p[2] !== origin[2]) return
+      const dx = p[0] - origin[0], dy = p[1] - origin[1]
+      const y = dy * cos - dx * sin
+      const x = (dx * cos + dy * sin) * width + y * shear
+      left = Math.min(left, x)
+      right = Math.max(right, x)
+      bottom = Math.min(bottom, y)
+      top = Math.max(top, y)
+      points.push([x, y, p[2]])
+    }
+    contours.push(points)
+  }
+  const offsetX = h === 2 ? right : h === 1 ? (left + right) / 2 : 0
+  const offsetY = v === 3 ? top : v === 2 ? (bottom + top) / 2 : v === 1 ? bottom : 0
+  for (const points of contours) {
+    for (const p of points) {
+      const x = p[0] - offsetX, y = p[1] - offsetY
+      p[0] = anchor[0] + x * outCos - y * outSin
+      p[1] = anchor[1] + x * outSin + y * outCos
+      if (!Number.isFinite(p[0]) || !Number.isFinite(p[1])) return
+    }
+  }
+  indices.forEach((index, i) => { paths[index] = { ...paths[index], pts: contours[i] } })
+}
+
+function layoutEngineText(raw, view, paths, props) {
+  const layouts = verifiedTextLayouts(raw, view)
+  if (!layouts?.size) return
+  const styles = styleTable(view.text_styles)
+  const groups = new Map()
+  paths.forEach((path, index) => {
+    if (!layouts.has(path.handle) || path.childHandle != null || path.sourceHandle != null
+      || path.block || path.blockChild || path.ownerBlock) return
+    if (!groups.has(path.handle)) groups.set(path.handle, [])
+    groups.get(path.handle).push(index)
+  })
+  for (const [id, indices] of groups) layoutContours(paths, indices, layouts.get(id), props[id], styles)
+}
+
 export function prepareDrawing(raw, supplement = null) {
   const engine = raw.source === 'engine'
   const view = engine ? supplement || {} : raw
@@ -91,6 +164,7 @@ export function prepareDrawing(raw, supplement = null) {
     return false
   })
   if (engine) {
+    layoutEngineText(raw, view, polylines, props)
     blocks.inserts = list(raw.inserts).filter(model)
     // Only an admitted dimension may proxy its displayed strokes for picking.
     // Some engine dimension types have no schematic to replace.
