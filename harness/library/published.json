@@ -2,6 +2,9 @@
   "schema": "leaf.library-published.v1",
   "doc": "Append-only: id@version -> entry digest for every library entry ever generated. scripts/library_gen.py --check fails when a published version's content changes; bump the version instead.",
   "entries": {
+    "leaf.asset.preview-legend@1.0.0": "sha256:a74ee848b44cf058b6e576dd052c57633427b43399939b8e6decbf0fc4250e3b",
+    "leaf.asset.revit.sample-buildings@1.0.0": "sha256:f368fd73b0b0b6a0510b259ae13178d05955366d95fba1134ae872e6f8f4a580",
+    "leaf.data.panel-updates@1.0.0": "sha256:d41c98c7e6c1a89defbf87a0887fd3af2a2db20bc41495cdf883bdbcc80a740c",
     "leaf.data.placement-csv@1.0.0": "sha256:056e420567553e34f9bb684f543001f3398d4da0d69963e63de6035072912546",
     "leaf.data.quantity-csv@1.0.0": "sha256:493a0b231b4ad3b9068780bb7ac5189a7ce96db50638d748f950685f12cd11e6",
     "leaf.data.rectangle-totals@1.0.0": "sha256:9ae153b3245f73dea5eba2fc596618056ecefcd08325d90dd58888be5b59660a",
@@ -72,6 +75,7 @@
     "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f",
     "leaf.ui.linked-footprints@1.0.0": "sha256:ced3c0982380b750045327e7562a8355981f3b634790728d922b1ad1ef3d8fe2",
     "leaf.ui.project-presets@1.0.0": "sha256:06eda2d494b5240daa0659a4a24403619d47df516c69a611d2e8c00f2ed9c2a0",
+    "leaf.ui.project-presets@1.1.0": "sha256:955484c8b58c975718693d7adebd7aface9e20889135bf2edcd40b40e1e9beb8",
     "leaf.ui.quantity-schedule@1.0.0": "sha256:70d88b2bde07d053411415c8e4dda1023052ebb979f910fc34337402304de37e"
   }
 }
