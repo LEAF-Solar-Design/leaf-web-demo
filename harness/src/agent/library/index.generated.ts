@@ -4,10 +4,10 @@
 import index from "./index.generated.json" with { type: "json" };
 
 /** sha256 (hex) of index.generated.json with CRLF normalized to LF. */
-export const LIBRARY_INDEX_SHA256 = "58b5e3fa01decd555938f61ef85fe923d7317a42143a8b269a8cf45b341c08a3";
+export const LIBRARY_INDEX_SHA256 = "49cdce70f6c1cac377126c285fe997860365a5a803940d0d5f75f2285a01f340";
 
 /** Number of entries in the index (public entries only). */
-export const LIBRARY_INDEX_COUNT = 50;
+export const LIBRARY_INDEX_COUNT = 51;
 
 export type LibraryHost = "autocad" | "archicad" | "revit" | "studio";
 export type LibraryUnit =

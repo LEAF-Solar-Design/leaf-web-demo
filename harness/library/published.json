@@ -2,6 +2,7 @@
   "schema": "leaf.library-published.v1",
   "doc": "Append-only: id@version -> entry digest for every library entry ever generated. scripts/library_gen.py --check fails when a published version's content changes; bump the version instead.",
   "entries": {
+    "leaf.asset.revit.sample-buildings@1.0.0": "sha256:f368fd73b0b0b6a0510b259ae13178d05955366d95fba1134ae872e6f8f4a580",
     "leaf.data.placement-csv@1.0.0": "sha256:056e420567553e34f9bb684f543001f3398d4da0d69963e63de6035072912546",
     "leaf.data.quantity-csv@1.0.0": "sha256:493a0b231b4ad3b9068780bb7ac5189a7ce96db50638d748f950685f12cd11e6",
     "leaf.data.rectangle-totals@1.0.0": "sha256:9ae153b3245f73dea5eba2fc596618056ecefcd08325d90dd58888be5b59660a",
