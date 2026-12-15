@@ -88,7 +88,7 @@ def studio_billing_account(
     # routes still authorize independently, including after a role change.
     try:
         owner_org = platform_deps.get_owner_write_org_id(
-            x_org_id=None, authorization=request.headers.get("authorization"),
+            None, request.headers.get("authorization"),
             x_demo_session=request.headers.get("x-demo-session"), request=request,
         )
         access = "owner" if owner_org == org_id else "unknown"
