@@ -20,6 +20,17 @@ export type ResolveLibrary = (authority: Readonly<LibraryAuthority>) => Promise<
 // One bounded, public-catalog proposal per turn. Never persist it on a session or in a transcript.
 const drafts = new WeakMap<object, { id: string; tenant: string; source: string; paths: Set<string> }>();
 
+// A checked preview restricts a subsequent build. It never grants permission.
+// Null means the latest check is incomplete or failed. State dies with the turn.
+const checked = new WeakMap<object, {tenant:string; description:string} | null>();
+
+export function matchesCheckedPreview(turn:object, tenant:string, args:Record<string,unknown>) {
+  const prior=checked.get(turn);
+  return prior===undefined || (prior!==null && prior.tenant===tenant &&
+    args.target==="archicad" && args.mode==="build" && args.target_tool_name===undefined &&
+    args.description===prior.description);
+}
+
 function fill(turn: object, tenant: string, input: unknown): string | undefined {
   const prior = drafts.get(turn);
   if (!prior || prior.tenant !== tenant || !input || typeof input !== "object") return;
@@ -65,6 +76,7 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
   sessionId: string; turnId: string; resolve: ResolveLibrary;
 }, turn?: object, request?: string): Promise<string> {
   const invalid = (message: string) => JSON.stringify({ error: "invalid_input", message, reference_only: true });
+  if (turn && checked.has(turn) && /^library:(preview|compose|fill):/.test(query)) checked.set(turn,null);
   if (Buffer.byteLength(query) > 8192) return invalid("Keep the library query within 8192 bytes.");
   const match = /^library:(find|inspect|compose|fill|preview):([\s\S]+)$/.exec(query);
   if (!match) return invalid("Use library:find:, library:inspect: or library:compose: followed by JSON.");
@@ -117,6 +129,8 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
             !Number.isFinite(value) || Math.abs(value)>Number.MAX_SAFE_INTEGER)))
         return invalid("Use expect with one to eight numeric output targets on one supported preview.");
       const requested = supported ? requestedTargets(request ?? "") : {};
+      const checkBuild=supported && (!requested || Object.keys(requested).length>0);
+      if (turn && checkBuild) checked.set(turn,null);
       if (!requested) return invalid("Clarify the exact numeric targets in the request.");
       const targets = {...requested};
       for (const [key,value] of Object.entries(expect ?? {})) {
@@ -153,7 +167,11 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
           }
         }
         const enriched = JSON.stringify({...result, ...build, preview});
-        if (Buffer.byteLength(enriched) <= 8192) return enriched;
+        if (Buffer.byteLength(enriched) <= 8192) {
+          if (turn && checkBuild)
+            checked.set(turn,{tenant:tenantId,description:build.author_tool.description});
+          return enriched;
+        }
         if (Object.keys(targets).length || calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
       }
       if (turn) {
