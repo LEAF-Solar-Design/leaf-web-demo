@@ -476,6 +476,18 @@ it("returns versioned, host-filtered operation references without running tenant
     .toMatchObject({error:"scope_not_allowed"});
   expect(await reference("library:inspect:{")).toMatchObject({error:"invalid_input"});
   expect(await reference("library:find:"+"a".repeat(8192))).toMatchObject({error:"invalid_input"});
+  const ranked = await reference('library:find:{"host":"revit","goal":"highlight overlap results on plan"}');
+  expect(ranked.results.slice(0,2).map((row:{ref:string}) => row.ref)).toEqual([
+    "leaf.recipe.revit.footprint-clashes@1.0.1","leaf.ui.linked-footprints@1.0.0",
+  ]);
+  const linked = await reference('library:find:{"host":"revit","kind":"ui","goal":"highlight overlap results on plan"}');
+  expect(linked.results[0].ref).toBe("leaf.ui.linked-footprints@1.0.0");
+  const preview = {version:1,host:"revit",nodes:[{id:"rows",ref:linked.results[0].ref}],connections:[],required_only:true};
+  const composePreview = (permissions:string[]) => reference("library:compose:"+JSON.stringify({...preview,permissions}));
+  expect(await composePreview([])).toMatchObject({valid:false,missing_permissions:["drawing.read"]});
+  const proposal = await composePreview(["drawing.read"]);
+  expect(proposal).toMatchObject({valid:true,proposal_only:true,required_permissions:["drawing.read"]});
+  expect(Object.keys(proposal.lock_proposal.entries).sort()).toEqual(["leaf.recipe.revit.footprint-clashes","leaf.ui.linked-footprints"]);
   const plan = {version:1,host:"archicad",nodes:[{id:"pick",ref:"leaf.pieces.select.picked",params:{}}],connections:[]};
   expect(await reference("library:compose:"+JSON.stringify({...plan,permissions:[]})))
     .toMatchObject({valid:false,missing_permissions:["drawing.read"]});
