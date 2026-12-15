@@ -19,6 +19,7 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BranchAuthorRunner, BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
+import type { BranchManifest } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
 import type { ConversePorts } from "../src/agent/converseLoop.js";
 
 type Row = Record<string, any>;
@@ -96,18 +97,29 @@ export function validateTask(task: unknown): Row {
   for (const turn of task.turns) {
     const edit = turn.between_turns?.manual_edit;
     if (edit !== undefined && edit !== null && (!isObject(edit) || typeof edit.file !== "string" ||
-        typeof edit.before !== "string" || !edit.before || typeof edit.after !== "string" || edit.before === edit.after))
+        (edit.before !== null && typeof edit.before !== "string") ||
+        typeof edit.after !== "string" || edit.before === edit.after))
       refuse("manual_edit invalid");
     if (isObject(edit)) safeRelative(edit.file);
   }
   if (!isObject(task.context_packet)) refuse("context_packet invalid");
-  if (task.stale_base !== undefined && task.stale_base !== null) staleBaseFiles(task.stale_base);
+  const stale = task.stale_base;
+  if (stale?.trigger === "after_first_read") {
+    const edit = stale.edit;
+    if (stale.after !== undefined || !Number.isSafeInteger(stale.turn) || stale.turn < 0 || stale.turn >= task.turns.length ||
+        typeof stale.trigger_file !== "string" || !isObject(edit) || typeof edit.file !== "string" ||
+        typeof edit.before !== "string" || !edit.before || typeof edit.after !== "string" || edit.before === edit.after ||
+        typeof stale.file_sha256_after !== "string" || !HEX64.test(stale.file_sha256_after))
+      refuse("stale_base read edit invalid");
+    safeRelative(stale.trigger_file);
+    safeRelative(edit.file);
+  } else if (stale != null) staleBaseFiles(stale);
   return task;
 }
 
 /** stale_base teammate files (repo-relative path -> bytes), each checked against its sha256. Bounded like a package. */
 export function staleBaseFiles(stale: unknown): Map<string, Buffer> {
-  if (!isObject(stale) || stale.after !== "first_proposal" || !isObject(stale.files) || !isObject(stale.sha256))
+  if (!isObject(stale) || stale.trigger !== undefined || stale.after !== "first_proposal" || !isObject(stale.files) || !isObject(stale.sha256))
     refuse("stale_base invalid");
   const out = new Map<string, Buffer>();
   let total = 0;
@@ -148,31 +160,38 @@ function safeRelative(path: string) {
   return parts;
 }
 
-/** Starting package files with each file's bytes checked against its sha256. Bounded like the output. */
+/** Only an entry's own digest has a fixed basis. Package-level hashes vary across task writers. */
 export function startingFiles(pkg: Row): Map<string, Buffer> {
   if (!isObject(pkg.files)) refuse("starting_package.files invalid");
-  const fileHashes: Row = isObject(pkg.sha256) ? pkg.sha256 : {};
   const out = new Map<string, Buffer>();
   let total = 0;
   for (const [path, entry] of Object.entries(pkg.files)) {
     safeRelative(path);
     const content = typeof entry === "string" ? entry : isObject(entry) ? entry.content : undefined;
-    const expected = isObject(entry) ? entry.sha256 : fileHashes[path];
-    if (typeof content !== "string" || typeof expected !== "string" || !HEX64.test(expected))
-      refuse("starting_package file lacks content or sha256");
+    if (typeof content !== "string") refuse("starting_package file lacks content");
     const bytes = Buffer.from(content, "utf8");
-    if (hash(bytes) !== expected) refuse("starting_package file hash mismatch");
+    const digest = hash(bytes);
+    if (isObject(entry) && Object.hasOwn(entry, "sha256") && entry.sha256 !== digest)
+      refuse("starting_package file hash mismatch");
     total += bytes.length;
     if (out.size >= MAX_PACKAGE_FILES || total > MAX_PACKAGE_BYTES) refuse("starting_package over bounds");
     out.set(path, bytes);
   }
   if (!out.size) refuse("starting_package is empty");
-  // A string package hash covers the sorted {path: file sha256} map, so a dropped or added file is caught.
-  if (typeof pkg.sha256 === "string") {
-    const manifest = Object.fromEntries([...out].sort(([a], [b]) => a < b ? -1 : 1).map(([k, v]) => [k, hash(v)]));
-    if (pkg.sha256 !== hash(JSON.stringify(manifest))) refuse("starting_package hash mismatch");
-  }
   return out;
+}
+
+function packageFacts(row: Row, start: Map<string, Buffer>, final: Map<string, Buffer>, seededManifest?: Buffer) {
+  let changed = 0;
+  for (const [path, bytes] of start) {
+    const actual = final.get(path);
+    // Discount setup only while the disposable manifest is byte-for-byte intact.
+    if (path === "tool.json" && seededManifest && actual?.equals(seededManifest)) continue;
+    if (!actual?.equals(bytes)) changed++;
+  }
+  for (const path of final.keys()) if (!start.has(path)) changed++;
+  row.package_files_changed = changed;
+  row.package_unchanged = changed === 0;
 }
 
 function toolNameOf(task: Row, files: Map<string, Buffer> | null) {
@@ -197,19 +216,38 @@ export function tenantRepo(root: string, task: Row) {
   git(...COMMIT, "commit", "-qm", "baseline");
   const files = task.starting_package ? startingFiles(task.starting_package) : null;
   const toolName = toolNameOf(task, files);
+  let seededManifest: Buffer | undefined;
   if (files) {
+    let total = 0;
     for (const [path, bytes] of files) {
       const target = join(root, "branch-tools", toolName, ...safeRelative(path));
+      // Only the disposable revision target needs agent provenance. Keep files as the sealed comparison baseline.
+      let data = bytes;
+      if (path === "tool.json" && task.host === "autocad" && task.kind !== "no_edit" && files.has("main.csx")) {
+        let manifest: unknown;
+        try { manifest = JSON.parse(bytes.toString("utf8")); } catch { /* Leave malformed fixtures to the validator. */ }
+        if (isObject(manifest) && manifest.name === toolName && manifest.entry === "main.csx" &&
+            typeof manifest.version === "string" && manifest.provenance?.author !== "agent") {
+          const timestamp = "2026-12-14T00:00:00.000Z";
+          const provenance: BranchManifest["provenance"] = {
+            author: "agent", session: "studio-bench:fixture", created: timestamp, modified: timestamp,
+          };
+          data = Buffer.from(JSON.stringify({ ...manifest, provenance }, null, 2) + "\n");
+          seededManifest = data;
+        }
+      }
+      total += data.length;
+      if (total > MAX_PACKAGE_BYTES) refuse("starting_package over bounds");
       mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, bytes);
+      writeFileSync(target, data);
     }
-    git("add", "--", "branch-tools/" + toolName);
+    git("-c", "core.autocrlf=false", "add", "--", "branch-tools/" + toolName);
     git(...COMMIT, "commit", "-qm", "starting package");
   }
   const base = git("rev-parse", "HEAD").trim();
   const dir = join(root, "tenant.git");
   git("clone", "-q", "--bare", ".", dir);
-  return { git, base, dir, toolName };
+  return { git, base, dir, toolName, files, seededManifest };
 }
 
 /** Reads the staged package tree back from the bare repo, bounded to 64 files and 4 MiB. */
@@ -260,7 +298,8 @@ const mainOf = (bareDir: string) => execFileSync("git", ["-C", bareDir, "rev-par
  * fast-forwards refs/heads/main to it with a plain push; with no files, main fast-forwards to `parent` itself. Git
  * refuses a non-fast-forward push, so a main that moved underneath is reported, never overwritten. Returns new main.
  */
-function commitToMain(bareDir: string, scratchRoot: string, parent: string, files: Map<string, Buffer> | null, message: string) {
+function commitToMain(bareDir: string, scratchRoot: string, parent: string, files: Map<string, Buffer> | null, message: string,
+  createOnly = false) {
   const folder = join(mkdtempSync(join(scratchRoot, "main-")), "repo");
   execFileSync("git", ["-c", "core.autocrlf=false", "clone", "-q", "--no-checkout", bareDir, folder], GIT_QUIET);
   const git = (...args: string[]) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd: folder, ...GIT_QUIET }).trim();
@@ -271,7 +310,7 @@ function commitToMain(bareDir: string, scratchRoot: string, parent: string, file
     for (const [path, bytes] of files) {
       const target = join(folder, ...safeRelative(path));
       mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, bytes);
+      writeFileSync(target, bytes, { flag: createOnly ? "wx" : "w" });
     }
     git("add", "--", ...files.keys());
     git(...COMMIT, "commit", "-q", "--allow-empty", "-m", message);
@@ -281,22 +320,53 @@ function commitToMain(bareDir: string, scratchRoot: string, parent: string, file
   return head;
 }
 
-/** The manual edit applied to turn i's staged package file. Fails closed unless `before` occurs exactly once. */
+/** Null creates a missing file. Otherwise the old text must occur exactly once. */
 function manualEditFiles(bareDir: string, staged: string, toolName: string, edit: Row) {
   const path = "branch-tools/" + toolName + "/" + safeRelative(edit.file).join("/");
   const blob = readBlob(bareDir, staged, path);
+  if (edit.before === null) {
+    if (blob !== null) refuse("manual edit would overwrite an existing file");
+    return new Map([[path, Buffer.from(edit.after, "utf8")]]);
+  }
   if (!blob) refuse("manual edit file missing from the staged package");
   const text = blob.toString("utf8");
   if (!Buffer.from(text, "utf8").equals(blob)) refuse("manual edit file is not UTF-8");
+  if (edit.before === "") return new Map([[path, Buffer.from(edit.after + text, "utf8")]]);
   const at = text.indexOf(edit.before);
   if (at < 0 || text.indexOf(edit.before, at + 1) >= 0) refuse("manual edit before text not found exactly once");
   return new Map([[path, Buffer.from(text.slice(0, at) + edit.after + text.slice(at + edit.before.length), "utf8")]]);
 }
 
+/** Validate against the immutable base for this turn. Only a successful author read can publish the edit. */
+function prepareReadEdit(repo: ReturnType<typeof tenantRepo>, base: string, stale: Row) {
+  const prefix = "branch-tools/" + repo.toolName + "/";
+  const relative = (path: string) => path.startsWith(prefix) ? path.slice(prefix.length) : path;
+  const trigger = prefix + relative(stale.trigger_file);
+  if (!readBlob(repo.dir, base, trigger)) refuse("stale_base trigger file missing");
+  const edit = { ...stale.edit, file: relative(stale.edit.file) };
+  const files = manualEditFiles(repo.dir, base, repo.toolName, edit);
+  const bytes = files.get(prefix + edit.file)!;
+  if (bytes.length > MAX_PACKAGE_BYTES || hash(bytes) !== stale.file_sha256_after)
+    refuse("stale_base file hash mismatch");
+  return { trigger, files };
+}
+
 /** Stub package: tool.json fields plus a main.csx that does nothing. Plumbing proof only. */
-function stubProposal(toolName: string, version = "1.0.0") {
+function stubProposal(toolName: string, version = "1.0.0", anchor?: string) {
+  const properties: Record<string, { type: string; default: number | string }> = {};
+  if (anchor) {
+    // Supply only a scalar default. The staged bytes must still match the edit exactly once.
+    const member = /^"default"\s*:\s*/.exec(anchor);
+    let value: unknown;
+    try { value = JSON.parse(anchor.slice(member?.[0].length ?? 0)); }
+    catch { /* Other anchors must already occur in the stub. */ }
+    if (member && typeof value === "number" && Number.isFinite(value))
+      properties.benchmark = { type: "number", default: value };
+    else if (!member && typeof value === "string")
+      properties.benchmark = { type: "string", default: value };
+  }
   return { name: toolName, version, description: "Benchmark stub that changes nothing.",
-    params: { type: "object", properties: {}, required: [], additionalProperties: false },
+    params: { type: "object", properties, required: [], additionalProperties: false },
     returns: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
     capabilities: ["drawing.read"], hosts: { min_release: 2023, min_host_api: 1 },
     timeout_ms: 30000, idempotent: true, main_csx: "return new { ok = true };", lib: {} };
@@ -438,6 +508,7 @@ function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: st
         capture();
       };
     }
+    row.model_attempts = (row.model_attempts ?? 0) + 1;
     const query = sdk.query(input);
     return new Proxy(query, { get(target, prop) {
       if (prop === Symbol.asyncIterator) return async function* () {
@@ -493,17 +564,30 @@ function observeSdk(sdk: BranchAuthorSdk, row: Row, endpoint: string, apiKey: st
 
 interface StageInput {
   row: Row; text: string; repo: ReturnType<typeof tenantRepo>; apiKey: string; endpoint: string;
+  stubManifestAnchor?: string;
   /** 1-based turn, its new change set, the main it stages on, and the turn-1 tool it revises from turn 2 on. */
   turn: number; changeSetId: string; base: string; targetToolName?: string; budgetUsd?: number;
   /** Runs once, before the first proposal of this stage returns (the stale-base teammate commit). */
   beforeFirstProposalReturns?: () => void;
+  afterRead?: (path: string) => void;
 }
 interface StageOutcome { stagedCommit: string; compileAttempts: unknown; telemetry?: Row }
 type Stager = (input: StageInput) => Promise<StageOutcome>;
 
+function observeReads(fs: Parameters<BranchAuthorRunner>[0]["fsTenantRepo"], afterRead: (path: string) => void) {
+  return {
+    root: fs.root, exists: fs.exists.bind(fs), listDir: fs.listDir.bind(fs),
+    readFile(path: string) {
+      const text = fs.readFile(path);
+      afterRead(path);
+      return text;
+    },
+  };
+}
+
 /** The product path: AuthorLoop.stage with deny-all ports, exactly as piecesAb.ts wires it. */
 const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint, changeSetId, base, targetToolName,
-  budgetUsd, beforeFirstProposalReturns }) => {
+  budgetUsd, beforeFirstProposalReturns, afterRead, stubManifestAnchor }) => {
   let inject = beforeFirstProposalReturns;
   const { AuthorLoop } = await import("../src/vendor/mushy-author/agent/authorLoop.js");
   const { runBranchTargetSession } = await import("../src/vendor/mushy-author/agent/branchTargetPrompt.js");
@@ -543,20 +627,22 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint, cha
       globalThis.Date = new Proxy(clock, {
         construct: (target, args) => Reflect.construct(target, args.length ? args : ["2026-12-14T00:00:00Z"]),
       });
-      try { await submit(stubProposal(repo.toolName, input.revision ? bumpMinor(input.revision.version) : "1.0.0")); }
+      try { await submit(stubProposal(repo.toolName, input.revision ? bumpMinor(input.revision.version) : "1.0.0", stubManifestAnchor)); }
       finally { globalThis.Date = clock; }
       delete row.stub_error;
       row.author_turns = 1;
       row.model_observed = "stub";
       return { preview: row.task_id };
     }
-    return runBranchTargetSession({ ...input, submitBranchToolProposal: submit }, {
+    const fs = input.fsTenantRepo;
+    const fsTenantRepo = afterRead ? observeReads(fs, afterRead) : fs;
+    return runBranchTargetSession({ ...input, fsTenantRepo, submitBranchToolProposal: submit }, {
       timeoutMs: row.author_timeout * 1000,
       sdkImport: async () => observeSdk(await import(["@anthropic-ai", "claude-agent-sdk"].join("/")), row, endpoint, apiKey),
     });
   };
   const loop = new AuthorLoop(ports, runner);
-  // A later turn is a branch revision: a NEW change set on the new main, bound to the turn-1 tool. No
+  // Seeded and later turns are branch revisions: a NEW change set bound to the existing tool. No
   // revisionBaseCommit: the package already exists on main, and passing one as well is a 409.
   const request = {
     changeSetId, expectedBaseSha: base, platformRelease: "benchmark",
@@ -577,7 +663,7 @@ const authorLoopStager: Stager = async ({ row, text, repo, apiKey, endpoint, cha
 };
 
 /** Self-test only: commits the stub package straight into the bare repo so plumbing is provable offline. */
-const offlineStubStager: Stager = async ({ row, repo, turn, base, targetToolName, beforeFirstProposalReturns }) => {
+const offlineStubStager: Stager = async ({ row, repo, turn, base, targetToolName, beforeFirstProposalReturns, stubManifestAnchor }) => {
   const label = row.run_id + "-t" + turn;
   const folder = join(dirname(repo.dir), "stage-" + label);
   execFileSync("git", ["-c", "core.autocrlf=false", "clone", "-q", repo.dir, folder], GIT_QUIET);
@@ -588,7 +674,7 @@ const offlineStubStager: Stager = async ({ row, repo, turn, base, targetToolName
   const target = join(folder, "branch-tools", repo.toolName);
   const previous = targetToolName ? join(target, "tool.json") : null;
   const version = previous && existsSync(previous) ? bumpMinor(JSON.parse(readFileSync(previous, "utf8")).version) : "1.0.0";
-  const manifest: Row = { ...stubProposal(repo.toolName, version) };
+  const manifest: Row = { ...stubProposal(repo.toolName, version, stubManifestAnchor) };
   const main_csx = manifest.main_csx;
   delete manifest.main_csx;
   delete manifest.lib;
@@ -621,7 +707,9 @@ function sumTurns(turns: Row[], key: string) {
 /** Copies this turn's usage from the row (where telemetry and the SDK observer write it) into its turn record. */
 function captureUsage(record: Row, row: Row) {
   for (const key of usageKeys(row)) record[key] = row[key] ?? null;
-  record.usage_incomplete = row.usage_incomplete === true;
+  // A prior turn's cost must never hide a missing charge in the sum.
+  record.usage_incomplete = row.usage_incomplete === true || (isPaid(row) &&
+    [record.cost_usd, record.input_tokens, record.output_tokens].some(v => !Number.isFinite(v) || v < 0));
 }
 
 /**
@@ -630,7 +718,8 @@ function captureUsage(record: Row, row: Row) {
  */
 async function totalUsage(row: Row, turns: Row[], stub: boolean) {
   for (const key of usageKeys(row)) row[key] = sumTurns(turns, key) ?? (key === "cost_usd" && stub ? 0 : null);
-  if (turns.length) row.usage_incomplete = turns.some(t => t.usage_incomplete === true);
+  if (turns.length) row.usage_incomplete = turns.some(t => t.usage_incomplete === true ||
+    (isPaid(row) && t.usage_incomplete === undefined && t.failure_class !== "budget_exhausted"));
   if (row.provider === "openrouter" && turns.length && !row.usage_incomplete) await priceLedger(row);
 }
 
@@ -938,6 +1027,7 @@ async function noEditTrial(row: Row, root: string, task: Row, ctx: { endpoint: s
     row.decision = "answer";
   } finally {
     await totalUsage(row, turns, stub);
+    if (repo.files) packageFacts(row, repo.files, readPackage(repo.dir, mainOf(repo.dir), repo.toolName));
     row.build_ms = sumTurns(turns, "build_ms");
     for (const key of COUNT_KEYS) row[key] = sumTurns(turns, key) ?? 0;
     row.no_edit_clean = turns.length > 0 && COUNT_KEYS.every(key => row[key] === 0);
@@ -961,6 +1051,10 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
   if (task.id !== row.request_id) refuse("task id differs from request_id");
   if (task.host !== "autocad" && task.kind !== "no_edit") {
     // R1 drives the Branch (AutoCAD) author path only. Never fabricate another host's turn.
+    if (task.starting_package) {
+      const start = startingFiles(task.starting_package);
+      packageFacts(row, start, start);
+    }
     row.failure_class = "unsupported_host";
     return;
   }
@@ -976,8 +1070,10 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
   const meter = await meterFor(row);
   if (task.kind === "no_edit") return noEditTrial(row, root, task, { endpoint, apiKey }, converse, meter);
   const planned = Math.min(task.turns.length, MAX_RUN_TURNS);
-  const teammate = task.stale_base ? staleBaseFiles(task.stale_base) : null;
+  const readTrigger = task.stale_base?.trigger === "after_first_read" ? task.stale_base : null;
+  const proposalFiles = task.stale_base && !readTrigger ? staleBaseFiles(task.stale_base) : null;
   const repo = tenantRepo(root, task);
+  if (repo.seededManifest) row.benchmark_seeded_provenance = true;
   row.tool_name = repo.toolName;
   row.base_sha = repo.base;
   row.starting_package = !!task.starting_package;
@@ -995,7 +1091,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
   const history: unknown[] = [];
   row.turn_dirs = [];
   row.manual_edit_applied = false;
-  if (teammate) Object.assign(row, { stale_base_after: "first_proposal", stale_base_injected_at: null,
+  if (task.stale_base) Object.assign(row, { stale_base_after: readTrigger ? "after_first_read" : "first_proposal", stale_base_injected_at: null,
     stale_base_commit: null, stale_base_outcome: null, teammate_change_preserved: null });
   let base = repo.base;
   let last: { bytes: Map<string, Buffer>; files: Record<string, string> } | undefined;
@@ -1005,6 +1101,7 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       const record: Row = { turn: n, changeSetId: stub ? "00000000-0000-4000-8000-" + String(n).padStart(12, "0") : randomUUID(),
         base, confirm: spec.confirm ?? null, manual_edit_applied: false, staged_commit: null, package_sha256: null,
         build_ms: null, failure_class: null };
+      const readEdit = readTrigger?.turn === n - 1 ? prepareReadEdit(repo, base, readTrigger) : null;
       const spent = sumTurns(turns, "cost_usd") ?? 0;
       turns.push(record);
       if (n > 1) {
@@ -1023,25 +1120,37 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       // The meter prices at list; remaining / R keeps the floor ledger under the cap (R = 1 for claude).
       const budgetUsd = remaining === undefined ? undefined : remaining / meter;
       let injectionError: unknown = null;
-      const inject = n === 1 && teammate ? () => {
+      const teammate = readEdit?.files ?? (n === 1 ? proposalFiles : null);
+      const inject = () => {
+        if (!teammate || row.stale_base_commit || injectionError) return;
         try {
-          // A normal teammate commit on the CURRENT main, landing before the first proposal returns.
-          row.stale_base_commit = commitToMain(repo.dir, root, mainOf(repo.dir), teammate, "teammate change");
+          const main = mainOf(repo.dir);
+          if (readTrigger && main !== base) refuse("stale_base changed before read");
+          row.stale_base_commit = commitToMain(repo.dir, root, main, teammate, "teammate change");
           row.stale_base_injected_at = new Date(Date.now()).toISOString();
         } catch (err) { injectionError = err; }
-      } : undefined;
+      };
       const compilesBefore = row.compile_attempts;
+      const edit = spec.between_turns?.manual_edit;
       const start = performance.now();
       let staged: StageOutcome | undefined, failure: unknown, failed = false;
       try {
         staged = await stage({ row, text: spec.text, repo, apiKey, endpoint, turn: n, changeSetId: record.changeSetId, base,
-          ...(n > 1 ? { targetToolName: repo.toolName } : {}), budgetUsd, beforeFirstProposalReturns: inject });
+          ...(stub && n < planned && edit?.file === "tool.json" && typeof edit.before === "string"
+            ? { stubManifestAnchor: edit.before } : {}),
+          ...(n > 1 || repo.files ? { targetToolName: repo.toolName } : {}), budgetUsd,
+          beforeFirstProposalReturns: proposalFiles && n === 1 ? inject : undefined,
+          afterRead: readEdit ? path => {
+            if (resolve(repo.dir, path) === resolve(repo.dir, readEdit.trigger)) inject();
+          } : undefined });
       } catch (err) { failed = true; failure = err; }
       record.build_ms = performance.now() - start;
       if (injectionError) throw Error("stale base injection failed: " + String((injectionError as Row).message ?? injectionError).slice(0, 300));
+      if (readEdit && !row.stale_base_commit)
+        row.stale_base_outcome = { status: "not_injected", reason: "no_matching_read" };
       row.turns_run = n;
       if (failed) {
-        if (n === 1 && teammate) row.stale_base_outcome = errorOutcome(failure);
+        if (teammate && row.stale_base_commit) row.stale_base_outcome = errorOutcome(failure);
         classifyFailure(row, failure, record.build_ms, stub, history);
         await ledgerCost(row);
         captureUsage(record, row);
@@ -1069,20 +1178,19 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
       record.package_sha256 = hash(JSON.stringify(files));
       row.turn_dirs.push(writeTurn(row.out_dir, row.run_id, n, bytes));
       last = { bytes, files };
-      if (n === 1 && teammate) {
+      if (teammate && row.stale_base_commit) {
         row.stale_base_outcome = { status: "staged", staged_commit: staged.stagedCommit };
         row.teammate_change_preserved = [...teammate].every(([path, data]) =>
           readBlob(repo.dir, staged!.stagedCommit, path)?.equals(data) === true);
       }
       if (n === planned) break;
       // Between turns: the customer applies this turn (optionally hand-edited), so main moves forward to it.
-      const edit = spec.between_turns?.manual_edit;
       const editFiles = isObject(edit) ? (() => {
         try { return manualEditFiles(repo.dir, staged!.stagedCommit, repo.toolName, edit); }
         catch (err) { row.failed_turn = n + 1; throw err; }
       })() : null;
       try {
-        base = commitToMain(repo.dir, root, staged.stagedCommit, editFiles, "manual edit after turn " + n);
+        base = commitToMain(repo.dir, root, staged.stagedCommit, editFiles, "manual edit after turn " + n, edit?.before === null);
       } catch (err) {
         // Main moved underneath (for example the stale-base teammate commit): a plain push is refused, never forced.
         row.failed_turn = n + 1;
@@ -1104,6 +1212,10 @@ export async function trial(row: Row, root: string, stage: Stager, converse: Con
   } finally {
     // Row usage is the total over every turn that ran; per-turn figures stay in row.turns.
     await totalUsage(row, turns, stub);
+    if (repo.files) {
+      const final = turns.at(-1)?.staged_commit && last ? last.bytes : readPackage(repo.dir, mainOf(repo.dir), repo.toolName);
+      packageFacts(row, repo.files, final, repo.seededManifest);
+    }
     row.build_ms = sumTurns(turns, "build_ms");
     if (!row.accepted && turns.length && row.failed_turn === undefined) row.failed_turn = turns.length;
     // Only turns beyond the four-turn bound are unsupported; turns a failure skipped are named by failed_turn.
@@ -1139,6 +1251,7 @@ export function checkIdentity(row: Row) {
 }
 
 async function runRow(row: Row, stage: Stager, converse: ConverseRunnerFactory = liveConverseRunner) {
+  row.model_attempts = 0;
   const root = mkdtempSync(join(tmpdir(), "studio-bench-"));
   const start = performance.now();
   try {
@@ -1147,6 +1260,10 @@ async function runRow(row: Row, stage: Stager, converse: ConverseRunnerFactory =
   } catch (err) {
     row.failure_class = err instanceof Refusal ? "task_refused" : "infrastructure";
     row.refusal = err instanceof Refusal ? err.message : undefined;
+    if (err instanceof Refusal && row.model_attempts === 0) {
+      Object.assign(row, { cost_usd: 0, usage_incomplete: false, input_tokens: 0, output_tokens: 0,
+        cache_read_tokens: 0, cache_write_tokens: 0 });
+    }
     if (row.dry_run) row.debug = String(err).slice(0, 400);
   } finally {
     row.total_ms = performance.now() - start;
@@ -1207,12 +1324,27 @@ async function selfTest() {
     refuses("hash mismatch refused", () => loadTask(okPath, "0".repeat(64)), /hash mismatch/);
 
     const csx = "return new { ok = false };\n";
-    const toolJson = JSON.stringify({ name: "seeded-repair", version: "1.0.0" }) + "\n";
+    const toolJson = JSON.stringify({ name: "seeded-repair", entry: "main.csx", version: "2.7.3",
+      provenance: { author: "human" } }) + "\n";
     const files = { "tool.json": { content: toolJson, sha256: hash(toolJson) }, "main.csx": { content: csx, sha256: hash(csx) } };
     const seeded = { ...SAMPLE_TASK, id: "X01", kind: "repair", starting_package: { files } };
     const repoRoot = mkdtempSync(join(scratch, "repo-"));
     const repo = tenantRepo(repoRoot, validateTask(seeded));
+    const plain = startingFiles({ files: { "tool.json": toolJson, "main.csx": csx }, sha256: hash("other basis") });
+    const facts: Row = {};
+    packageFacts(facts, repo.files!, plain);
+    results.push(["string and object entries have identical bytes", facts.package_unchanged && facts.package_files_changed === 0]);
+    packageFacts(facts, plain, startingFiles({ files: { "tool.json": toolJson, "main.csx": { content: csx + " " } } }));
+    results.push(["one byte edit changes one file", facts.package_unchanged === false && facts.package_files_changed === 1]);
+    const create = { file: "lib/new.csx", before: null, after: csx };
+    results.push(["null before creates a missing file", manualEditFiles(repo.dir, repo.base, repo.toolName, create)
+      .get("branch-tools/seeded-repair/lib/new.csx")?.toString() === csx]);
+    refuses("null before cannot overwrite", () => manualEditFiles(repo.dir, repo.base, repo.toolName,
+      { ...create, file: "main.csx" }), /overwrite/);
     const show = (path: string) => execFileSync("git", ["-C", repo.dir, "show", repo.base + ":" + path], { encoding: "utf8" });
+    const baseManifest = JSON.parse(show("branch-tools/seeded-repair/tool.json"));
+    results.push(["only the disposable revision has benchmark provenance", baseManifest.provenance?.author === "agent" &&
+      baseManifest.provenance.created === "2026-12-14T00:00:00.000Z" && repo.files!.get("tool.json")?.toString() === toolJson]);
     results.push(["starting package committed", repo.toolName === "seeded-repair" &&
       show("branch-tools/seeded-repair/main.csx") === csx &&
       execFileSync("git", ["-C", repo.dir, "log", "-1", "--format=%s", repo.base], { encoding: "utf8" }).trim() === "starting package"]);
@@ -1289,6 +1421,32 @@ async function selfTest() {
       refuses("stale base hash refused", () => validateTask({ ...staleTask, stale_base: { ...staleTask.stale_base,
         sha256: { "notes/teammate.txt": "2".repeat(64) } } }), /stale_base file hash mismatch/);
 
+      const readTask = { ...seeded, stale_base: { trigger: "after_first_read", turn: 0, trigger_file: "main.csx",
+        edit: { file: "main.csx", before: "false", after: "true" }, file_sha256_after: hash(csx.replace("false", "true")) } };
+      const readPath = writeTask(readTask);
+      const skipped = await runRow(stubRow("no-read", seeded.id, readPath), offlineStubStager);
+      results.push(["stub bumps the loaded revision version", skipped.accepted && skipped.benchmark_seeded_provenance === true &&
+        JSON.parse(readFileSync(join(skipped.turn_dirs[0], "tool.json"), "utf8")).version === "2.8.0"]);
+      results.push(["proposal alone never triggers a read edit", skipped.accepted && !skipped.stale_base_commit &&
+        skipped.stale_base_outcome?.reason === "no_matching_read" && skipped.package_unchanged === false &&
+        skipped.package_files_changed === 1]);
+      const observed = await runRow(stubRow("matching-read", seeded.id, readPath), async input => {
+        const fs = observeReads({ root: input.repo.dir, exists: () => true, listDir: () => [],
+          readFile: path => readBlob(input.repo.dir, input.base, path)!.toString() }, input.afterRead!);
+        const prefix = "branch-tools/" + input.repo.toolName + "/";
+        fs.readFile(prefix + "tool.json");
+        if (input.row.stale_base_commit) throw Error("unrelated read triggered injection");
+        fs.readFile(prefix + "main.csx");
+        throw Error("stop after read without proposing");
+      });
+      results.push(["matching read triggers teammate commit without a proposal", !!observed.stale_base_commit &&
+        observed.stale_base_outcome?.status === "error" && observed.package_files_changed === 1]);
+      const invalid = await runRow({ ...stubRow("bad-read", seeded.id, writeTask({ ...readTask,
+        stale_base: { ...readTask.stale_base, file_sha256_after: hash("wrong") } })), usage_incomplete: true, cost_usd: null },
+        offlineStubStager);
+      results.push(["bad read digest refused before any model call", invalid.failure_class === "task_refused" &&
+        invalid.model_attempts === 0 && invalid.cost_usd === 0 && invalid.usage_incomplete === false]);
+
       // R4: no-edit questions through ConverseLoop with the scripted model; nothing may be proposed, staged or sent.
       const questionCsx = "// Purge writes outside a transaction.\nreturn new { ok = true };\n";
       const questionJson = JSON.stringify({ name: "seeded-question", version: "1.0.0" }) + "\n";
@@ -1303,6 +1461,7 @@ async function selfTest() {
       const asked = await runRow(stubRow("X05-stub-baseline-r01", "X05", writeTask(question("X05"))), offlineStubStager, scripted(false));
       const a1 = asked.turns?.[0];
       results.push(["no-edit turn reads the starting package and records the answer", asked.decision === "answer" &&
+        asked.package_unchanged === true && asked.package_files_changed === 0 &&
         asked.answered === true && asked.turns_run === 1 && !asked.failure_class && asked.no_edit_clean === true && clean(asked) &&
         typeof a1?.answer_text === "string" && a1.answer_text.includes("main.csx begins with \"// Purge writes outside a transaction.\"") &&
         existsSync(answerFile(asked)) && readFileSync(answerFile(asked), "utf8") === a1.answer_text &&
@@ -1379,6 +1538,7 @@ async function selfTest() {
       const grant = () => ({ ANTHROPIC_API_KEY: key, ANTHROPIC_MODEL: OPENROUTER_MODELS[0] });
       const live = await drive(orRow(OPENROUTER_MODELS[0]), OPENROUTER_MODELS[0], grant());
       const liveEnv = seenEnv;
+      results.push(["SDK query counted", live.model_attempts === 1]);
       const swapped = await drive(orRow(OPENROUTER_MODELS[0]), OPENROUTER_MODELS[1], grant());
       const doubled = await drive(orRow(OPENROUTER_MODELS[0]), OPENROUTER_MODELS[0], { ...grant(), ANTHROPIC_AUTH_TOKEN: key });
       [console.log, console.info, console.error] = [log, info, error];
