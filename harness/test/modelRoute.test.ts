@@ -894,7 +894,7 @@ describe("model route & offline fallback", () => {
     });
   });
 
-  it("a gateway turn with a per-turn key needs no Claude lease under standard services; other routes keep it", async () => {
+  it("only a gateway turn with a per-turn key can continue without a Claude lease under standard services", async () => {
     type Ports = ConstructorParameters<typeof SpineTurnAdapter>[0];
     const acquireGrant = vi.fn(async (tenant: string): Promise<GrantLease> => { throw new GrantRequiredError(tenant); });
     const seen: unknown[] = [];
@@ -924,7 +924,8 @@ describe("model route & offline fallback", () => {
 
     // Gateway route + per-turn key (free grant or the user's own OpenRouter key): no lease, no mount error.
     const events = await withGatewayKey("sk-or-per-turn-test", () => drain(adapterFor(gatewayRoute)));
-    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    acquireGrant.mockClear();
     expect(events.some(e => e.type === "error")).toBe(false);
     expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({ provider: "gateway", model: "vendor/chat" });
     expect(seen).toHaveLength(1);
@@ -2156,3 +2157,78 @@ it("records a replayable public lock on the staged project revision without addi
       rmSync(dirname(dir),{recursive:true,force:true});
   }
 },60000);
+
+describe("gateway turns with a per-turn key", () => {
+  function setup(withStandardServices = true) {
+    type Ports = ConstructorParameters<typeof SpineTurnAdapter>[0];
+    const acquireGrant = vi.fn(async (tenant: string): Promise<GrantLease> => {
+      throw new GrantRequiredError(tenant);
+    });
+    const settleGrant = vi.fn(async () => {});
+    const seen: unknown[] = [];
+    const runner: ReturnType<Ports["runnerFor"]> = {
+      async *run(input: unknown) {
+        seen.push(input);
+        yield { type: "usage", usage: { cost_tokens: 0 } };
+        yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+      },
+    };
+    const directChat = async () => ({ runner, secrets: [],
+      spend: { identity: { provider: "gateway", model: "vendor/chat" } } as unknown as ProviderSpend });
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected getGrant"); }, acquireGrant, settleGrant },
+      appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); },
+      tenantRunnerFor: Object.assign(async () => null, { directChat }) as Ports["tenantRunnerFor"],
+      ...(withStandardServices ? { standardServicesResolver: {} as never } : {}),
+    });
+    const run = () => withGatewayKey("sk-or-per-turn-test", async () => {
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn({
+        tenant_id: "acme", session_id: "sess-gw", turn_id: "turn-gw",
+        drawing_id: "rooftop_demo", text: "hello", messages: [],
+      })) events.push(event);
+      return events;
+    });
+    return { acquireGrant, settleGrant, seen, run };
+  }
+
+  it("skips lease acquisition without a standard services resolver", async () => {
+    const { acquireGrant, seen, run } = setup(false);
+    await run();
+    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+  });
+
+  it("mounts the leased account and settles without charging Claude for gateway usage", async () => {
+    const { acquireGrant, settleGrant, seen, run } = setup();
+    acquireGrant.mockResolvedValueOnce({
+      grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1",
+    });
+    await run();
+    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    expect(acquireGrant).toHaveBeenCalledWith("acme");
+    expect(seen[0]).toMatchObject({ standardServicesContext: { subscription_mount_id: "acct-1" } });
+    expect(settleGrant).toHaveBeenCalledWith("acme", "lease-1", {
+      usage: { cost_tokens: 0 }, stop_reason: "end_turn",
+    });
+  });
+
+  it("runs without a services mount when the tenant has no Claude grant", async () => {
+    const { acquireGrant, settleGrant, seen, run } = setup();
+    const events = await run();
+    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    expect(events.some(event => event.type === "error")).toBe(false);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).not.toHaveProperty("standardServicesContext");
+    expect(settleGrant).not.toHaveBeenCalled();
+  });
+
+  it("propagates other lease failures before running the gateway", async () => {
+    const { acquireGrant, seen, run } = setup();
+    const failure = new Error("grant store unavailable");
+    acquireGrant.mockRejectedValueOnce(failure);
+    await expect(run()).rejects.toBe(failure);
+    expect(seen).toHaveLength(0);
+  });
+});
