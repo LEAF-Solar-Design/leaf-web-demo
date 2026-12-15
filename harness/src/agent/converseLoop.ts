@@ -15,7 +15,7 @@
 
 import { clashPreview, groupPreview } from "./clashPreview.js";
 import { libraryHint } from "./library/registry.js";
-import { libraryQuery } from "./library/query.js";
+import { libraryQuery, type ResolveLibrary } from "./library/query.js";
 import { composeOperations } from "./composeOperations.js";
 import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -155,7 +155,10 @@ export class ConfirmationInvalidError extends Error {
 // --------------------------------------------------------------------------- //
 
 export interface ConversePorts {
-  runner: SpineConverseRunner & { readonly bindsStudioRecipes?: boolean };
+  runner: SpineConverseRunner & {
+    readonly bindsStudioRecipes?: boolean;
+    readonly resolveStudioLibrary?: ResolveLibrary;
+  };
   appRun: AppRunClient;
   gate: GateClient;
   store: SessionStore;
@@ -2155,7 +2158,14 @@ export class ConverseLoop {
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
         const query = String(args.query ?? "");
-        if (query.startsWith("library:")) return ok(libraryQuery(query, tenantId));
+        if (query.startsWith("library:")) {
+          const { runner } = this.ports;
+          const access = ctx.studioDirect && ctx.authoritySessionId && ctx.authorityTurnId && runner?.resolveStudioLibrary
+            ? { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId,
+                resolve: runner.resolveStudioLibrary.bind(runner) }
+            : undefined;
+          return ok(await libraryQuery(query, tenantId, access));
+        }
         if (query.startsWith("sdk:groups:")) return ok(JSON.stringify(groupPreview(query.slice(11))));
         if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
         if (query.startsWith("sdk:compose:")) return ok(JSON.stringify(composeOperations(query.slice(12))));
