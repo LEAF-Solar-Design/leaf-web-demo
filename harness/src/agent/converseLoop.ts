@@ -2159,6 +2159,7 @@ export class ConverseLoop {
       capabilityOf: (toolName: string) => Promise<"drawing.read" | "drawing.write" | "solve">;
       invalidateCatalog: () => void;
       turnState: TurnState;
+      selectionRequest?: string;
       /** The turn's shared USD meter (P4-S2c), or null when unbudgeted. */
       budgetMeter?: UsdBudgetMeter | null;
       planMode: boolean;
@@ -2244,7 +2245,7 @@ export class ConverseLoop {
             ? { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId,
                 resolve: runner.resolveStudioLibrary.bind(runner) }
             : undefined;
-          return ok(await libraryQuery(query, tenantId, access, ctx.turnState));
+          return ok(await libraryQuery(query, tenantId, access, ctx.turnState, ctx.selectionRequest));
         }
         if (query.startsWith("sdk:groups:")) return ok(JSON.stringify(groupPreview(query.slice(11))));
         if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
