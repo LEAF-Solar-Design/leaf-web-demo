@@ -850,7 +850,7 @@ it("runs a bound recipe once after success across parallel and later calls, inde
 
 it("bounds oversized current catalog batches without truncating a retained schema or replaying calls", async () => {
   const schema = { type:"object", properties:{ height:{ type:"number", minimum:0.1 } } };
-  const library_reference = "Public Studio library component found: leaf.ui.grid-selection@1.0.0. Reference only.";
+  const library_reference = "Reference only: leaf.ui.grid-selection@1.0.0";
   const pages = [
     {library_reference,matches:[{name:"slab",params_schema:schema,description:"first"}, {name:"wall",description:"壁".repeat(85000)}]},
     {matches:[{name:"roof",params_schema:{description:"x".repeat(90000)}}]},
