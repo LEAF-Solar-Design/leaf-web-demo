@@ -39,15 +39,23 @@ function messages(system: unknown, input: Item[]) {
 async function decode(response: Response, text: (fragment: string) => void,
     failedUsage: (usage: Step["usage"]) => void): Promise<Step> {
   const calls = new Map<number, Call>();
-  let content = "", finish = "", usage: Chunk["usage"], done = false;
+  let content = "", finish = "", usage: Chunk["usage"], done = false, repeated = false;
   const invalid = () => new ProviderError("provider_response_incomplete");
   function consume(chunk: Chunk) {
-    if (chunk.usage) usage = chunk.usage;
+    if (chunk.usage && !(finish && repeated)) usage = chunk.usage;
     if (done || chunk.error || !Array.isArray(chunk.choices) || chunk.choices.length > 1) throw invalid();
     const choice = chunk.choices[0];
     if (!choice) return;
-    if (finish || (choice.index ?? 0) !== 0) throw invalid();
+    if ((choice.index ?? 0) !== 0) throw invalid();
     const delta = choice.delta ?? choice.message;
+    if (finish) {
+      // OpenRouter repeats the finish with an empty delta to carry usage; accept only that, nothing new.
+      const late = delta?.tool_calls;
+      if (delta?.content || delta?.refusal || (late != null && !(Array.isArray(late) && late.length === 0))
+        || (choice.finish_reason != null && choice.finish_reason !== finish) || repeated) throw invalid();
+      repeated = true;
+      return;
+    }
     if (delta?.refusal) throw invalid();
     if (delta?.content) {
       if (typeof delta.content !== "string") throw invalid();
