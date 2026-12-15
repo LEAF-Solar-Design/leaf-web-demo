@@ -9,7 +9,7 @@ import { tenantBase } from "./tenantProviderStore.js";
 
 // Written only by the trusted publisher under the server grant directory.
 // Each opt-in covers one exact saved provider revision and a list of approved projects.
-// No bearer credential, model argument or user path belongs in this file.
+// Keep credentials, model arguments and user paths out of this file.
 const Pack = z.strictObject({
   schema: z.literal("studio.project-library.v1"),
   tenant_id: z.string().min(1).max(63),
