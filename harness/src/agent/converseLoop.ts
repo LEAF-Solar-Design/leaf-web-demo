@@ -922,6 +922,10 @@ export class ConverseLoop {
       publish(stored, type, data);
     };
 
+    // SDK transcripts contain raw tool results. An opted-in runner must start
+    // fresh, and must never publish a reusable transcript to the next runner.
+    const isolatedLibrary = !!(input.authoritySessionId && input.authorityTurnId &&
+      isStudioDirect(input.contextPacket) && this.ports.runner?.resolveStudioLibrary);
     const state: TurnState = {
       proposalMade: false,
       questionAsked: false,
@@ -1024,7 +1028,10 @@ export class ConverseLoop {
       // still owns turn locks and confirmation mirrors, but cannot select an
       // app conversation's SDK transcript. Read its mapping under the turn lock.
       const appSessionId = input.authoritySessionId;
-      const resumeSdkSessionId = appSessionId
+      if (isolatedLibrary && appSessionId) {
+        await store.setAppSdkSession(session.tenant_id, appSessionId, null);
+      }
+      const resumeSdkSessionId = isolatedLibrary ? null : appSessionId
         ? await store.getAppSdkSession(session.tenant_id, appSessionId)
         : session.sdk_session_id;
       if (appSessionId) {
@@ -1268,7 +1275,7 @@ export class ConverseLoop {
 
     // Finalization is per-step best-effort: a failing append or index write must
     // never leave the turns row active (a permanent 409 with no way out).
-    if (sdkSessionId) {
+    if (sdkSessionId && !isolatedLibrary) {
       try {
         if (input.authoritySessionId) {
           await store.setAppSdkSession(session.tenant_id, input.authoritySessionId, sdkSessionId);
@@ -1717,7 +1724,13 @@ export class ConverseLoop {
           args.description.trim()) {
         args = { ...args, description: instant.roofRequest };
       }
-      await emit("tool_call", { tool, args_summary: argsSummary(tool, args) });
+      // Mark the turn before returning any private material. Even an interrupted
+      // response may contain a paraphrase, so the app must omit the whole turn.
+      const privateLookup = tool === "catalog_search" && instant.studioDirect &&
+        instant.authoritySessionId && instant.authorityTurnId && this.ports.runner?.resolveStudioLibrary &&
+        /^library:(find|inspect):/.test(String(args.query ?? ""));
+      await emit("tool_call", { tool, args_summary: argsSummary(tool, args),
+        ...(privateLookup ? { private_library_lookup: true } : {}) });
       if (
         tool === "finish_project" ||
         tool === "integration_import_original" ||

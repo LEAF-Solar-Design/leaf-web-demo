@@ -730,13 +730,19 @@ def _prior_messages(session_id: str, exclude_turn_id: str) -> List[Dict[str, str
     window. Receipt IDs are deduplicated and count-bounded. `exclude_turn_id`
     keeps the CURRENT turn out of its own prior context."""
     events = session_store.recent_events(session_id, PRIOR_EVENTS_WINDOW)
+    # A private lookup can influence every later word in the turn. Keep the
+    # original transcript for the user, but never replay it to another model.
+    private_turns = {ev.get("turn_id") for ev in events
+                     if ev.get("type") == "tool_call"
+                     and isinstance(ev.get("data"), dict)
+                     and ev["data"].get("private_library_lookup") is True}
     order: List[str] = []
     by_turn: Dict[str, Dict[str, Any]] = {}
     receipts: Dict[str, str] = {}
     approval_statuses: Dict[str, str] = {}
     for ev in events:
         tid = ev.get("turn_id")
-        if not tid or tid == exclude_turn_id:
+        if not tid or tid == exclude_turn_id or tid in private_turns:
             continue
         slot = by_turn.get(tid)
         if slot is None:
@@ -746,6 +752,7 @@ def _prior_messages(session_id: str, exclude_turn_id: str) -> List[Dict[str, str
         etype = ev.get("type")
         data = ev.get("data") or {}
         if etype == "turn_started":
+            slot["started"] = True
             text = data.get("text")
             if isinstance(text, str) and text:
                 slot["user"] = text
@@ -810,7 +817,9 @@ def _prior_messages(session_id: str, exclude_turn_id: str) -> List[Dict[str, str
             continue
         if slot["user"]:
             messages.append({"role": "user", "text": slot["user"]})
-        if slot["terminal"] and slot["parts"]:
+        # If the start aged out, a private lookup marker could have aged out
+        # too. Never reconstruct an assistant reply from that partial window.
+        if slot.get("started") and slot["terminal"] and slot["parts"]:
             messages.append({"role": "assistant", "text": "".join(slot["parts"])})
     standard_service_events = [*receipts.values(), *approval_statuses.values()]
     if standard_service_events:
