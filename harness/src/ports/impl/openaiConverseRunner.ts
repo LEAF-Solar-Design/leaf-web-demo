@@ -421,7 +421,7 @@ function sanitizeSchemaNode(node: unknown, depth: number): unknown {
   return out;
 }
 
-export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRecipe) {
+export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRecipe, lookupOnly = false) {
   const endpoint = (opts.baseUrl ?? "https://api.openai.com/v1").replace(/\/$/, "") + "/responses";
   return {
     tool(name: string, description: string, shape: Tool["shape"], handler: Tool["handler"]): Tool {
@@ -437,6 +437,8 @@ export function createOpenAiSdkFacade(opts: OpenAiOptions, boundRecipe?: BoundRe
       for (const server of Object.values(options.mcpServers ?? {})) {
         for (const tool of server.tools) {
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)) continue;
+          // Filter before both schema serialization and executable registry construction.
+          if (lookupOnly && (server.name !== "spine" || tool.name !== "catalog_search")) continue;
           if (catalog.has(tool.name)) throw new Error("Duplicate OpenAI function name");
           const qualified = `mcp__${server.name}__${tool.name}`;
           const bind = boundRecipe && !opts.direct && qualified === "mcp__spine__author_tool";
@@ -736,7 +738,7 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
     }
   }
 
-  private async *runInner(input: ConverseRunInput & { directStudio?: boolean }) {
+  private async *runInner(input: ConverseRunInput & { directStudio?: boolean; catalogLookup?: boolean }) {
     const { apiKey, model, fetchImpl, baseUrl, direct, requestTimeoutMs: explicitTimeoutMs, identity: _identity,
       promptBudgetChars: budget, ...hostOptions } = this.options;
     // A configured turn deadline also bounds each model request, so a long turn is never cut by
@@ -757,7 +759,7 @@ export class OpenAiConverseRunner implements SpineConverseRunner {
         // Use the small-context history allowance as a conservative UTF-8 byte target for catalog replay.
         ...(budget ? { catalogHistoryBytes: budget } : {}),
         ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
-      }, request),
+      }, request, !!(budget && input.directStudio && input.catalogLookup && this.bindsStudioRecipes && !request)),
     }).run(request ? { ...input, systemPrompt: input.systemPrompt +
       (request.revisionName !== undefined ? "\n" + revisionInstructions
         : "\nFor this standalone recipe only, author_tool takes {}. Studio supplies all arguments, including the exact user message. Omit all fields.") } : input);
