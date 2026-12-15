@@ -67,22 +67,7 @@ export function solarDefaults(text:string){
   const picker=text.startsWith(prefix);
   const parsed=picker?pickerRequest(text):previewRequest(text);
   if(!parsed) return;
-  const layout=checkedLayout(parsed.values,parsed.boxes);
-  if(!layout || (picker && layout.description!==text)) return;
-  return layout.defaults;
-}
-
-// Only the complete, single-node R06 contract has this deterministic authoring path.
-export function solarBuildInput(params:Record<string,unknown>){
-  const dims=["site_width_mm","site_depth_mm",...keys].map(key=>params[key]);
-  if(!dims.every((n):n is number=>typeof n==="number" && Number.isSafeInteger(n) && n>=0)) return;
-  const layout=checkedLayout(dims.map((n,i)=>i===7?n:n/1000),params.exclusions??[]);
-  if(!layout || layout.description.length>4096) return;
-  return {author_tool:{target:"archicad",mode:"build",description:layout.description},
-    preview:{panels:layout.count,skipped:layout.skipped,capacity_kw_dc:layout.capacity}};
-}
-
-function checkedLayout(values:number[],boxes:unknown){
+  const {values,boxes}=parsed;
   const watts=values.pop()!;
   const mm=values.map(v=>Math.round(v*1000));
   if(!Number.isInteger(watts)||watts<1||watts>100000||
@@ -97,7 +82,7 @@ function checkedLayout(values:number[],boxes:unknown){
     if(!Array.isArray(box)||box.length!==4||box.some(n=>typeof n!=="number")) return;
     const rect=box.map(n=>Math.round(n*1000));
     const [l,d,r,t]=rect;
-    if(rect.some((v,i)=>v<0||v/1000!==box[i])||l>=r||d>=t||r>w||t>h) return;
+    if(rect.some((v,i)=>v/1000!==box[i])||l>=r||d>=t||r>w||t>h) return;
     blocked.push(rect);
   }
   let skipped=0;
@@ -111,8 +96,8 @@ function checkedLayout(values:number[],boxes:unknown){
     "Start at the inset lower left. Fill rows in increasing Y, then columns in increasing X. Keep full panels inside the inset. "+
     "Skip positive-area overlap with any [left,bottom,right,top] exclusion "+JSON.stringify(boxes)+". Allow edge contact. "+
     "Check "+count+" panels, "+skipped+" skipped, "+count*watts/1000+" kW DC. Preview only. Do not change the drawing.";
-  if(!count) return;
-  return {description:expected,count,skipped,capacity:count*watts/1000,defaults:{w,h,blocked,defaults:[s,a,b,gx,gy,watts]}};
+  if(!count||(picker && expected!==text)) return;
+  return {w,h,blocked,defaults:[s,a,b,gx,gy,watts]};
 }
 
 export function solarProposal(text:string,name?:string){

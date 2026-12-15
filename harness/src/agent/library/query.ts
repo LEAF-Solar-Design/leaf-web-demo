@@ -1,4 +1,4 @@
-import { solarBuildInput } from "../archicadSolar.js";
+import { solarBuildInput } from "./solarBuildInput.js";
 import { randomBytes } from "node:crypto";
 import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
 import { forScope, type LibraryPrivateSet } from "./registry.js";
