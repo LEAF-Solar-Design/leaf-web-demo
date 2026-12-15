@@ -23,6 +23,7 @@ const string = (value) => typeof value === 'string' ? value : ''
 const terminalPublicationStates = ['published', 'denied', 'superseded', 'rolled_back']
 const closedPublicationStates = [...terminalPublicationStates, 'publishing']
 const cadTargets = { branch: 'AutoCAD', archicad: 'Archicad' }
+const isCanvasPick = field => Object.hasOwn(field, 'canvasPick')
 const publishLabels = {
   rolled_back: 'Rolled back from your plugin catalog',
   superseded: 'Not published: another change was published first',
@@ -713,7 +714,8 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         if (autoCad) {
           for (const field of fields) {
             if (field.name === '__prompts') throw packageError('reserved prompt input')
-            if (tool.params.properties[field.name]?.['x-leaf-pick']) field.canvasPick = true
+            const property = tool.params.properties[field.name]
+            if (property && Object.hasOwn(property, 'x-leaf-pick')) field.canvasPick = property['x-leaf-pick']
           }
         }
         if (signal.aborted) return
@@ -733,23 +735,27 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     event.preventDefault()
     if (hostRunBusy || readingFootprint || !toolFields || !hostTestable) return
     const pending = pendingPick.current
+    const pickFields = toolFields.filter(isCanvasPick)
+    const pickField = pickFields[0]
     let seed
+    let original
     let handle
     if (autoCad) {
-      if (toolFields.filter(field => field.canvasPick).length > 1) {
+      if (pickFields.length > 1) {
         setHostRunError('Studio can fill only one canvas pick input. This tool has multiple pick inputs. Test it in AutoCAD.')
         return
       }
       try {
         seed = buildEmulatorDrawingSeed(model?.intake, model?.visibleLayers)
-        handle = selectedObject(seed, pick)
+        // Only the original selection supplies the field. Later prompts have their own answers.
+        original = selectedObject(seed, pending ? pending.original : pick, pickField)
+        handle = pending ? selectedObject(seed, pick) : original
       } catch (e) {
         setHostRunError(e.message)
         return
       }
-      if ((!handle && (pick || pending || toolFields.some(field => field.canvasPick && field.required)))
-        || (pending && (!pending.fresh || pending.implied.includes(handle)
-          || Object.values(pending.answers).flat().includes(handle)))) {
+      if (pending && (!handle || !pending.fresh || handle === original
+        || Object.values(pending.answers).flat().includes(handle))) {
         setHostRunError('Select a visible model object on the canvas, then choose Test in Studio again.')
         return
       }
@@ -761,9 +767,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       }
     }
     const values = { ...paramValues }
-    for (const field of toolFields) {
-      if (field.canvasPick) values[field.name] = pending ? pending.args[field.name] : handle
-    }
+    if (pickField) values[pickField.name] = original
     const built = paramArgs(toolFields, values)
     if (built.error) {
       setHostRunError(built.error)
@@ -777,7 +781,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     setHostRun(null)
     try {
       const answers = { ...pending?.answers }
-      const implied = pending?.implied ?? (handle ? [handle] : [])
+      const implied = original && (!pickField || pickField.canvasPick.implied) ? [original] : []
       if (pending) {
         const { index, kind } = pending.prompt
         answers[index] = kind === 'selection' ? [handle] : handle
@@ -789,7 +793,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       if (controller.signal.aborted) return
       const prompt = autoCad && objectPrompt(env, answers)
       if (prompt) {
-        pendingPick.current = { answers, implied, prompt, fresh: false, args: built.args }
+        pendingPick.current = { answers, original, prompt, fresh: false }
         setHostRunError([string(prompt.message).slice(0, 300),
           'Select a model object on the canvas, then choose Test in Studio again.'].filter(Boolean).join(' '))
         return
@@ -955,7 +959,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             {packageHost === 'revit' && <RevitFootprint key={stagedCommit} footprint={footprint}
               setFootprint={setFootprint} fields={toolFields} values={paramValues} setValues={setParamValues}
               busy={hostRunBusy || readingFootprint} setReading={setReadingFootprint} />}
-            {toolFields.filter(field => !field.canvasPick).map(field => field.type === 'boolean'
+            {toolFields.filter(field => !isCanvasPick(field)).map(field => field.type === 'boolean'
               ? <label key={field.name} title={field.description || undefined}>
                 <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy || readingFootprint}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.checked }))} /> {field.name}

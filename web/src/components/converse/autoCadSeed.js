@@ -62,6 +62,9 @@ export function buildEmulatorDrawingSeed(intake, visibleLayers = {}) {
     }
     const dxfType = pl.dxfType ?? pl.dxf_type
     const flags = Number.isInteger(pl.flags) ? pl.flags : 0
+    if (dxfType === 'POLYLINE' && (flags & (16 | 64))) {
+      throw new Error('Studio cannot simulate polygon meshes or polyface meshes. Hide their layers or test in AutoCAD.')
+    }
     if (rows(pl.bulges).some(b => b !== 0) || (dxfType === 'POLYLINE' && (flags & (2 | 4)))) throw unsupportedCurve()
     // DXF lines and sampled splines and ellipses can also arrive without a type.
     if (!['POLYLINE', 'LWPOLYLINE'].includes(dxfType)) {
@@ -69,7 +72,6 @@ export function buildEmulatorDrawingSeed(intake, visibleLayers = {}) {
     }
     if (!Array.isArray(pl.pts) || pl.pts.length < 2 || !pl.pts.every(point)) continue
     if (pl.pts.length * 6 > remaining) throw tooLarge()
-    if (dxfType === 'POLYLINE' && (flags & (16 | 64))) continue
     add(seed.polylines, { ...entity(pl), points: pl.pts.map(p => Number.isFinite(p[2]) ? p.slice(0, 3) : p.slice(0, 2)),
       closed: Boolean(pl.closed ?? (flags & 1)),
       dxfType,
@@ -95,11 +97,47 @@ export function buildEmulatorDrawingSeed(intake, visibleLayers = {}) {
   return seed
 }
 
-export function selectedObject(seed, selectedHandle) {
+// V7 in server/branch_tools/package_check.py allows more types than the seed can represent.
+const pickTypes = new Set([
+  'LWPOLYLINE', 'POLYLINE', 'LINE', 'ARC', 'CIRCLE', 'INSERT', 'TEXT', 'MTEXT', 'HATCH', 'POINT',
+  'SPLINE', 'ELLIPSE', 'SOLID', '3DFACE', '3DSOLID', 'REGION', 'RAY', 'XLINE', 'DIMENSION', 'LEADER',
+  'MULTILEADER',
+])
+
+function validatePick(field) {
+  const spec = field.canvasPick
+  if (field.type !== 'string' || !spec || typeof spec !== 'object' || Array.isArray(spec)
+    || Object.keys(spec).some(key => !['prompt', 'dxf', 'closed', 'implied'].includes(key))
+    || typeof spec.prompt !== 'string' || !spec.prompt.trim() || spec.prompt.length > 120
+    || /[\p{C}\p{Zl}\p{Zp}]/u.test(spec.prompt)
+    || !Array.isArray(spec.dxf) || !spec.dxf.length || spec.dxf.length > 16
+    || !spec.dxf.every(name => pickTypes.has(name)) || new Set(spec.dxf).size !== spec.dxf.length
+    || ['closed', 'implied'].some(key => Object.hasOwn(spec, key) && typeof spec[key] !== 'boolean')) {
+    throw new Error('Invalid x-leaf-pick for ' + field.name + '. Check the pick declaration or test in AutoCAD.')
+  }
+}
+
+export function selectedObject(seed, selectedHandle, field) {
+  if (field) validatePick(field)
+  if (selectedHandle == null || selectedHandle === '') {
+    if (field?.required) throw new Error(field.canvasPick.prompt + '. Select a visible model object and test again.')
+    return null
+  }
   const key = handleKey(selectedHandle)
-  if (!key) return null
   const matches = row => handleKey(row.handle) === key
-  return seed.polylines.find(matches)?.handle ?? seed.inserts.find(matches)?.handle ?? null
+  const polyline = key && seed.polylines.find(matches)
+  if (!key || (!polyline && !seed.inserts.some(matches))) {
+    throw new Error('Select a visible model polyline or block insert and test again, or test in AutoCAD.')
+  }
+  const spec = field?.canvasPick
+  const type = polyline ? polyline.dxfType : 'INSERT'
+  if (spec && !spec.dxf.includes(type)) {
+    throw new Error('Selected ' + type + '. Select ' + spec.dxf.join(' or ') + ' for ' + field.name + ' or test in AutoCAD.')
+  }
+  if (spec?.closed && !polyline?.closed) {
+    throw new Error('Select a closed polyline for ' + field.name + ' or test in AutoCAD.')
+  }
+  return key
 }
 
 // Named indices also work when the command consumed optional prompts first.
