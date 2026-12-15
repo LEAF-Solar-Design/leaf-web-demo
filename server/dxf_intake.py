@@ -273,6 +273,7 @@ def parse_dxf_bytes(
     tables: List[Dict[str, Any]] = []
     hatches: List[Dict[str, Any]] = []
     hatches_skipped = 0
+    hatch_bytes = 0
     xrefs_unresolved: List[Dict[str, str]] = []
     extmin: Optional[List[float]] = None
     extmax: Optional[List[float]] = None
@@ -623,7 +624,12 @@ def parse_dxf_bytes(
                     hatches_skipped += 1
                 else:
                     hatch_row = _parse_hatch(record)
-                    if hatch_row is not None:
+                    # Reserve the list comma and any generated fallback handle.
+                    row_bytes = (len(json.dumps(hatch_row, ensure_ascii=True, allow_nan=False)) + 32
+                                 if hatch_row is not None else 0)
+                    # Omit whole fills at the aggregate budget, never individual islands.
+                    if hatch_row is not None and hatch_bytes + row_bytes <= 2 * 1024 * 1024:
+                        hatch_bytes += row_bytes
                         handle_seq += 1
                         if not hatch_row["handle"]:
                             hatch_row["handle"] = f"L{handle_seq:X}"
@@ -1773,56 +1779,9 @@ def _parse_insert(pairs, i, dropped=None, include_measurement_evidence=False):
 
 
 def _parse_hatch(record: List[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
-    """Extract polyline-boundary loops from a modelspace HATCH entity (S3)."""
-    layer = "0"
-    handle = ""
-    loops: List[List[List[float]]] = []
-    idx = 0
-    n = len(record)
-    while idx < n:
-        code, value = record[idx]
-        if code == 8:
-            layer = value or "0"
-            idx += 1
-        elif code == 5:
-            handle = value
-            idx += 1
-        elif code == 92:
-            path_flags = _int(value)
-            idx += 1
-            if path_flags & 2:
-                # Polyline boundary loop: read vertex count (93) and (10, 20) pairs.
-                vcount = 0
-                pts: List[List[float]] = []
-                cur_x: Optional[float] = None
-                while idx < n:
-                    c2, v2 = record[idx]
-                    if c2 in (92, 97, 75, 76, 98):
-                        break
-                    if c2 == 93:
-                        vcount = _int(v2)
-                    elif c2 == 10:
-                        cur_x = _float(v2)
-                    elif c2 == 20 and cur_x is not None:
-                        y = _float(v2)
-                        if math.isfinite(cur_x) and math.isfinite(y):
-                            pts.append([round(cur_x, 3), round(y, 3)])
-                        cur_x = None
-                        if vcount > 0 and len(pts) >= vcount:
-                            idx += 1
-                            break
-                    idx += 1
-                if len(pts) >= 3:
-                    loops.append(pts)
-            else:
-                # Skip non-polyline boundary loop until next loop (92) or post-loop codes.
-                while idx < n and record[idx][0] not in (92, 75, 76, 98):
-                    idx += 1
-        else:
-            idx += 1
-    if not loops:
-        return None
-    return {"handle": handle, "layer": layer, "loops": loops}
+    """Decode a complete HATCH; failures are counted by the intake caller."""
+    from dxf_hatch import parse_hatch
+    return parse_hatch(record)
 
 
 def _parse_insert_attribs(pairs, i, max_attribs=64, *, display=None, context=None):
