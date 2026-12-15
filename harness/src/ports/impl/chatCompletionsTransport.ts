@@ -46,8 +46,15 @@ async function decode(response: Response, text: (fragment: string) => void,
     if (done || chunk.error || !Array.isArray(chunk.choices) || chunk.choices.length > 1) throw invalid();
     const choice = chunk.choices[0];
     if (!choice) return;
-    if (finish || (choice.index ?? 0) !== 0) throw invalid();
+    if ((choice.index ?? 0) !== 0) throw invalid();
     const delta = choice.delta ?? choice.message;
+    if (finish) {
+      // OpenRouter repeats the finish with an empty delta to carry usage; accept only that, nothing new.
+      const late = delta?.tool_calls;
+      if (delta?.content || delta?.refusal || (late != null && !(Array.isArray(late) && late.length === 0))
+        || (choice.finish_reason != null && choice.finish_reason !== finish)) throw invalid();
+      return;
+    }
     if (delta?.refusal) throw invalid();
     if (delta?.content) {
       if (typeof delta.content !== "string") throw invalid();

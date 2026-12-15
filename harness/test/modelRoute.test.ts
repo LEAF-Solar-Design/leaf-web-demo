@@ -2125,6 +2125,40 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
     expect(request).toHaveBeenCalledTimes(2);
     expect(auth).toEqual(["Bearer " + turnKey, "Bearer " + turnKey]);
   });
+
+  // Captured from OpenRouter 12-14 (deepseek/deepseek-v4.1-flash, deepinfra/fp8, include_usage): the finish
+  // repeats on a final empty-delta chunk that carries the usage, then [DONE].
+  it("accepts OpenRouter's trailing usage chunk after finish and nothing new after it", async () => {
+    const request = vi.spyOn(globalThis, "fetch");
+    const usage = { prompt_tokens: 812, completion_tokens: 41, total_tokens: 853, cost: 0.0001,
+      prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 12 } };
+    const words = ["Hel", "lo", ",", " I", " can", " help", " with", " that", " roof", " layout", "."];
+    const piece = (content: string) => ({ id: "gen-1", object: "chat.completion.chunk",
+      model: "deepseek/deepseek-v4.1-flash", provider: "DeepInfra", choices: [{ index: 0, finish_reason: null,
+        native_finish_reason: null, delta: { role: "assistant", content, reasoning: null, reasoning_details: [] } }] });
+    const stopped = { choices: [{ index: 0, finish_reason: "stop", native_finish_reason: "stop",
+      delta: { role: "assistant", content: "", reasoning: null } }] };
+    const trailing = (delta: object, finish_reason: string | null = "stop", index = 0) => ({ choices: [{ index,
+      finish_reason, native_finish_reason: finish_reason, delta: { role: "assistant", content: "", ...delta } }], usage });
+    const stream = (last: object) => [...words.map(piece), stopped, last];
+    const captured = stream(trailing({}));
+    expect(captured).toHaveLength(13); // + data: [DONE] = the 14 captured SSE chunks
+    const message = [{ type: "message", content: [{ type: "output_text", text: words.join("") }] }];
+    for (const chunks of [captured, stream(trailing({}, null)), stream({ choices: [], usage })]) {
+      request.mockResolvedValueOnce(sse(chunks));
+      const result = await step(ledger());
+      // A message with no calls passes the final finish check only as "stop".
+      expect(result.output).toEqual(message);
+      expect(result.usage).toMatchObject({ input_tokens: 812, output_tokens: 41, cost: 0.0001,
+        input_tokens_details: { cached_tokens: 0 } });
+    }
+    for (const last of [trailing({ content: " more" }), trailing({}, "length"), trailing({}, "tool_calls"),
+      trailing({ tool_calls: [{ index: 0, id: "call-1", function: { name: "draw", arguments: "{}" } }] }),
+      trailing({ refusal: "no" }), trailing({}, "stop", 1)]) {
+      request.mockResolvedValueOnce(sse(stream(last)));
+      await expect(step(ledger())).rejects.toMatchObject({ code: "provider_response_incomplete" });
+    }
+  });
 });
 
 it("records a replayable public lock on the staged project revision without adding a package file",async()=>{
