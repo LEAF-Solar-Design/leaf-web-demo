@@ -1,6 +1,7 @@
 import { onlineModel, ProviderError, responseError, upstreamError, type Gateway } from "./gatewayProvider.js";
 import { ProviderSpend } from "./providerSpend.js";
 import { readResponseStream } from "./openaiConverseRunner.js";
+import { nextCaptureStep } from "./turnCapture.js";
 
 type Item = Record<string, unknown>;
 type Step = Awaited<ReturnType<typeof readResponseStream>>;
@@ -117,6 +118,24 @@ function gatewayField(key: string, value: unknown) {
   return /^(plugins|web_search(?:_.*)?|cache_control)$/i.test(key) ? undefined : value;
 }
 
+function captureGatewayRequest(model: string, serialized: string) {
+  const env = process.env.LEAF_STANDARD_SERVICES_ENV?.trim().toLowerCase();
+  if ((env !== "staging" && env !== "local") || process.env.LEAF_GATEWAY_CAPTURE === "0") return;
+  try {
+    const capture = nextCaptureStep();
+    const metadata = {
+      turn_id: capture?.turnId ?? null, step: capture?.step ?? null, model, captured_at: new Date().toISOString(),
+    };
+    const line = "[gateway-capture] " + JSON.stringify({ ...metadata, body: JSON.parse(serialized) });
+    const bytes = Buffer.byteLength(line);
+    console.log(bytes > 240000
+      ? "[gateway-capture] " + JSON.stringify({ ...metadata, skipped: "too large", bytes })
+      : line);
+  } catch {
+    // A broken log sink must never fail a turn.
+  }
+}
+
 export type Direct = { failure?: ProviderError; spend: ProviderSpend; gateway?: Gateway; apiKey: string };
 export async function directStep({ spend, gateway, apiKey }: Direct, instructions: unknown,
     input: Item[], tools: Item[], signal: AbortSignal, onText: (text: string) => void,
@@ -141,8 +160,10 @@ export async function directStep({ spend, gateway, apiKey }: Direct, instruction
     : { model, instructions, input, tools, parallel_tool_calls: false, store: false, stream: true,
     include: ["reasoning.encrypted_content"], max_output_tokens: spend.reserve() };
   try {
+    const serialized = JSON.stringify(body, gateway ? gatewayField : undefined);
+    if (chat) captureGatewayRequest(model, serialized);
     const response = await fetch(gateway?.endpoint ?? "https://api.openai.com/v1/responses", {
-      method: "POST", redirect: "error", signal, body: JSON.stringify(body, gateway ? gatewayField : undefined),
+      method: "POST", redirect: "error", signal, body: serialized,
       headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json", Accept: "text/event-stream" },
     });
     if (!response.ok) {
