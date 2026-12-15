@@ -65,7 +65,7 @@ export function calculatedProposal(request:string,name?:string) {
   const [,field,formula]=match;
   const metric=metricDescription(parts[0]) ?? parts[0];
   const base=gridProposal(metric,name) ?? routeProposal(metric,name) ??
-    solarProposal(solarExclusionRequest(parts[0])?.description ?? parts[0],name);
+    solarProposal(solarExclusionRequest(parts[0])?.description ?? parts[0]+".",name);
   if (!base || base.capabilities.length || Object.hasOwn(base.returns.properties,field) ||
       Object.hasOwn(base.params.properties,field) || field==="constructor" || field==="prototype") return;
   const tail=/return new \{ ([a-z0-9_, ]+) \};\s*$/.exec(base.main_csx);
