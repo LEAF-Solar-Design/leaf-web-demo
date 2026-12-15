@@ -543,6 +543,7 @@ async function main(): Promise<void> {
       })
     : undefined;
   const serverOptions = {
+    libraryGrantsDir: resolveGrantsDir(),
     portfolioProposals: new PortfolioProposalService({ oauth: ports.oauth }),
     ...(projectRepositoryEdits ? { projectRepositoryEdits,
       projectSourceAuthoring: { oauth: ports.oauth,
