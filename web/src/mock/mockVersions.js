@@ -200,6 +200,23 @@ export function headIntake() {
   return intakeAt('head')
 }
 
+// The bundled rooftop DXF is the immutable base. Mock versions only remove
+// panels or restore earlier snapshots. Keep the original header, tables,
+// handles and coordinates for every entity still present in the selected head.
+export function sampleVersionDxf(base, version) {
+  if (version === 1) return base
+  const panels = new Set(intakeAt(version).polylines.map(panel => panel.handle))
+  const original = new Set(intakeAt(1).polylines.map(panel => panel.handle))
+  const text = new TextDecoder().decode(base.bytes)
+  const filtered = text.replace(/^0\r?\nLWPOLYLINE\r?\n5\r?\n([A-F0-9]+)\r?\n[\s\S]*?(?=^0\r?\n[A-Z])/gm,
+    (record, handle) => {
+      if (!original.delete(handle)) throw new Error('Unexpected panel in the sample drawing.')
+      return panels.delete(handle) ? record : ''
+    })
+  if (original.size || panels.size) throw new Error('The sample drawing and its version do not match.')
+  return { ...base, bytes: new TextEncoder().encode(filtered), version, head: version, source: 'sample-version' }
+}
+
 /** LIVE /intake shape: {intake, version, head, latest}. */
 export function view(version) {
   const v = version === 'head' || version == null ? chain.head : Number(version)

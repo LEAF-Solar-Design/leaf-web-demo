@@ -1318,6 +1318,7 @@ export default function App() {
   // dropout starts at the first step.
   const tourStepRef = useRef(0)
   const tourVersionStartRef = useRef(null)
+  const [tourEdit, setTourEdit] = useState(null)
   const onTourVersionSeated = useCallback(({ drawingState: seated }) => {
     const start = tourVersionStartRef.current
     if (mock && tourOn && TOUR_STEPS[tourStepRef.current]?.id === 'version'
@@ -2992,10 +2993,17 @@ export default function App() {
 
   // Swap the viewer + panels to a drawing version (§11). The completed event
   // ("Version 2 created" / "Reverted to version 1") fires the NT2 toast.
-  const seatVersion = useCallback((view, drawingId, note) => {
+  const seatVersion = useCallback((view, drawingId, note, envelope) => {
+    // Opening the edited DXF clears job results tied to the old document.
+    // Keep just this sample edit for the tour, scoped to the newly seated head.
+    const start = tourVersionStartRef.current
+    if (mock && tourOn && start && start.seq === cannedSeq.current && start.drawingId === drawingId
+      && view.head > start.head && envelope?.ok && envelope.tool === 'delete-marked-panel') {
+      setTourEdit({ intake: view.intake, envelope })
+    }
     seatDrawingVersion(view, { drawingId, source: 'version' })
     if (note) showToast({ text: note, action: versionUndoAction(drawingId, view.head) })
-  }, [versionUndoAction, seatDrawingVersion, showToast])
+  }, [versionUndoAction, seatDrawingVersion, showToast, mock, tourOn])
 
   const seatCompletedVersion = useCallback(async (newVersion, envelope, options) => {
     let canonical = false
@@ -3052,7 +3060,7 @@ export default function App() {
     try {
       const view = await getDrawingIntake(mock, newVersion.drawing_id, 'head')
       if (!current()) return false
-      seatVersion(view, newVersion.drawing_id, options?.announce === false ? null : `Version ${version} created`)
+      seatVersion(view, newVersion.drawing_id, options?.announce === false ? null : `Version ${version} created`, envelope)
       return true
     } catch {
       if (!current()) return false
@@ -3403,7 +3411,7 @@ export default function App() {
           if (!mockVersions.isSeeded() && intake) mockVersions.seedBase(intake)
           commit = mockVersions.applyDelete(env.result.removed)
           const view = await getDrawingIntake(mock, nv.drawing_id, 'head')
-          seatVersion(view, nv.drawing_id, `Version ${commit.version} created`)
+          seatVersion(view, nv.drawing_id, `Version ${commit.version} created`, env)
         } catch {
           // Completed act -> plain NT2 toast; the failed refresh surfaces as an
           // X1 red row at the viewer card (a failed act is never a toast).
@@ -4127,6 +4135,7 @@ export default function App() {
     // in-flight beat rather than interleave two typing loops.
     const seq = (cannedSeq.current += 1)
     setTourLanded(false)
+    setTourEdit(null)
     // The version beat lands when a NEWER head is seated. The demo opens the
     // sample drawing with no version head (drawingState.head stays null until
     // the first write seats one), and a null baseline used to keep Next locked
@@ -6668,7 +6677,9 @@ export default function App() {
               enabled={!projectMode && !!studioGround && !!drafting && !!intake}
               standDown={projectMode}
               headKey={drawingState?.head ?? (mock ? 1 : null)}
-              fetchDxf={mock ? fetchSampleDxf : fetchDrawingDxf}
+              fetchDxf={!mock ? fetchDrawingDxf : DRAWING_SOURCE === 'rooftop_demo' && !isEditFixture && drawingState?.head > 1
+                ? async id => mockVersions.sampleVersionDxf(await fetchSampleDxf(id), drawingState.head)
+                : fetchSampleDxf}
               sourceKey={mock ? 'sample' : 'live'}
             />
           )}
@@ -7518,7 +7529,7 @@ export default function App() {
           decisionVisible={route?.tool === 'delete-marked-panel'}
           landed={tourLanded && !running && !routing}
           busy={running || routing}
-          result={result}
+          result={tourEdit && tourEdit.intake === shown ? tourEdit.envelope : result}
         />
       )}
       {/* Lane E operator console entry: renders nothing unless a single
