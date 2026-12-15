@@ -363,6 +363,9 @@ export default function ConversePanel({
   consumeCatalogPublication = null,
   // (envelope) -> App's result state; an authored host tool's Studio test run (leaf.host-run/v1).
   onHostTestResult = null,
+  drawingFidelity = false,
+  authorDrawing = null,
+  selectedHandle = null,
   // Cost meter (server-owned flag). When on, a settled turn calls onTurnSettled(turnId)
   // so the parent refreshes its spend total, and the reply shows its list-price estimate.
   costMeterEnabled = false,
@@ -1765,6 +1768,7 @@ export default function ConversePanel({
       return <AuthoringCard key={`authoring-${sessionId}-${item.id}`} sessionId={sessionId} changeSetId={item.id}
         proposal={bound?.change_set_id && bound.change_set_id !== item.id ? undefined : bound}
         disabled={busy} active={assistantTab === 'conversation'} sendTurn={sendAuthoringTurn} onRetry={rememberInlineTurn}
+        drawingFidelity={drawingFidelity} authorDrawing={authorDrawing} selectedHandle={selectedHandle}
         onHostTestResult={onHostTestResult || undefined} />
     }
     if (item.kind === 'text') {

@@ -1,7 +1,8 @@
 import RevitFootprint from './RevitFootprint.jsx'
 import { drawingSeed } from './revitFootprint.js'
+import { buildEmulatorDrawingSeed, objectPrompt, selectedObject } from './autoCadSeed.js'
 import ProviderLimit, { providerFailure } from '../ProviderLimit.jsx'
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
 import { postMessage } from '../../converse.js'
 import { track } from '../../telemetry.js'
@@ -356,7 +357,7 @@ function ReviewDetails({ plan, files, source, loadingSource, compile }) {
 const RevitPreview = lazy(() => import('./RevitPreview.jsx'))
 
 export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry,
-  onHostTestResult }) {
+  onHostTestResult, drawingFidelity = false, authorDrawing = null, selectedHandle = null }) {
   const card = useRef(null)
   const inView = useCardVisibility(card)
   const visible = active && inView
@@ -392,7 +393,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const [hostRun, setHostRun] = useState(null)
   const [hostRunError, setHostRunError] = useState('')
   const hostRunController = useRef(null)
-  useEffect(() => () => hostRunController.current?.abort(), [])
+  const pendingPick = useRef(null)
   const pollAfter = useRef(0)
   const pollUntil = useRef(Infinity)
   const publishedPollUntil = useRef(null)
@@ -471,17 +472,26 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   }, [changeSetId, visible, denied, decision, refresh])
 
   const receipt = stage?.receipt
-  useEffect(() => {
-    hostRunController.current?.abort()
-    setHostRun(null)
-    setHostRunError('')
-  }, [changeSetId, receipt?.staged_commit, paramValues, footprint])
   const reportedReview = stage?.review?.decision
   const reportedPublication = stage?.publication?.state
   const packageHost = [stage?.target, stage?.plan?.target, receipt?.target, proposal?.plan?.target]
     .find(target => target === 'archicad' || target === 'revit')
   const packageBuild = !!packageHost
-  const packageLabel = packageHost === 'revit' ? 'Revit' : 'Archicad'
+  const autoCad = drawingFidelity && !packageBuild &&
+    [stage?.target, stage?.plan?.target, receipt?.target, stage?.plan?.plan?.target, proposal?.plan?.target]
+      .find(Boolean) === 'branch'
+  const packageLabel = autoCad ? 'AutoCAD' : packageHost === 'revit' ? 'Revit' : 'Archicad'
+  const model = autoCad ? authorDrawing : null
+  const pick = autoCad ? selectedHandle : null
+  const runStage = autoCad ? stage?.status : null
+  useLayoutEffect(() => {
+    pendingPick.current = null
+    setHostRun(null)
+    setHostRunError('')
+  }, [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage])
+  // A new pick can answer a pending prompt, but cannot change an in-flight run.
+  useLayoutEffect(() => () => hostRunController.current?.abort(),
+    [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage, pick])
   useEffect(() => {
     if (!visible || !receipt?.staged_commit || decision || packageBuild) return
     const controller = new AbortController()
@@ -682,7 +692,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     setFootprint({ enabled: false, width: '10', depth: '8' })
     setReadingFootprint(false)
   }, [changeSetId, stagedCommit])
-  const hostTestable = packageBuild && stage?.status === 'staged' && !!stagedCommit
+  const hostTestable = (packageBuild || autoCad) && stage?.status === 'staged' && !!stagedCommit
   useEffect(() => {
     if (!visible || !hostTestable || toolSpec?.commit === stagedCommit) return
     const controller = new AbortController()
@@ -695,7 +705,14 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
         if (!response.ok || response.headers.get('X-Leaf-Source-Commit') !== stagedCommit) throw new Error()
         const declared = Number(response.headers.get('Content-Length'))
         if (Number.isFinite(declared) && declared > PACKAGE_ZIP_LIMIT) throw new Error()
-        const fields = paramFields(await readPackageToolJson(await response.arrayBuffer()))
+        const tool = await readPackageToolJson(await response.arrayBuffer())
+        const fields = paramFields(tool)
+        if (autoCad) {
+          for (const field of fields) {
+            if (field.name === '__prompts') throw packageError('reserved prompt input')
+            if (tool.params.properties[field.name]?.['x-leaf-pick']) field.canvasPick = true
+          }
+        }
         if (signal.aborted) return
         setToolSpec({ commit: stagedCommit, fields })
         setParamValues(Object.fromEntries(fields.filter(field => field.type).map(field => [field.name, field.initial])))
@@ -705,7 +722,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     }
     void read()
     return () => controller.abort()
-  }, [visible, hostTestable, stagedCommit, stageArtifactPath, toolSpec?.commit])
+  }, [visible, hostTestable, stagedCommit, stageArtifactPath, toolSpec?.commit, autoCad])
   // Before the stage read both commits are undefined, so the match alone does not prove a spec exists.
   const currentToolSpec = toolSpec && stagedCommit && toolSpec.commit === stagedCommit ? toolSpec : null
   const toolFields = Array.isArray(currentToolSpec?.fields) ? currentToolSpec.fields : null
@@ -713,13 +730,32 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     event.preventDefault()
     if (hostRunBusy || readingFootprint || !toolFields || !hostTestable) return
     let seed
+    let handle
+    if (autoCad) {
+      try {
+        seed = buildEmulatorDrawingSeed(model?.intake, model?.visibleLayers)
+        handle = selectedObject(seed, pick)
+      } catch (e) {
+        setHostRunError(e.message)
+        return
+      }
+      if ((!handle && (pick || pendingPick.current || toolFields.some(field => field.canvasPick && field.required)))
+        || (pendingPick.current && handle === pendingPick.current.previous)) {
+        setHostRunError('Select a visible model object on the canvas, then choose Test in Studio again.')
+        return
+      }
+    }
     if (packageHost === 'revit' && footprint.enabled) {
       try { seed = drawingSeed(footprint) } catch (e) {
         setHostRunError(e.message)
         return
       }
     }
-    const built = paramArgs(toolFields, paramValues)
+    const values = { ...paramValues }
+    for (const field of toolFields) {
+      if (field.canvasPick) values[field.name] = pendingPick.current ? pendingPick.current.args[field.name] : handle
+    }
+    const built = paramArgs(toolFields, values)
     if (built.error) {
       setHostRunError(built.error)
       return
@@ -731,8 +767,36 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     setHostRunError('')
     setHostRun(null)
     try {
-      const env = await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
-      if (controller.signal.aborted) return
+      let env
+      const pending = pendingPick.current
+      const answers = { ...pending?.answers }
+      const implied = pending?.implied ?? (handle ? [handle] : [])
+      let prompt = pending?.prompt
+      // Consume each canvas pick once. A second prompt needs another explicit pick.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const used = !!prompt
+        if (prompt) {
+          answers[prompt.index] = prompt.kind === 'selection' ? [handle] : handle
+        }
+        const args = autoCad && (implied.length || prompt)
+          ? { ...built.args, __prompts: { implied, ...answers } } : built.args
+        env = autoCad ? await testRunAuthorStage(changeSetId, args, controller.signal, seed, true)
+          : await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
+        if (controller.signal.aborted) return
+        prompt = autoCad && objectPrompt(env, answers)
+        if (!prompt) break
+        if (!handle || used) {
+          pendingPick.current = { answers, implied, prompt, previous: handle, args: built.args }
+          setHostRunError([string(prompt.message).slice(0, 300),
+            'Select a model object on the canvas, then choose Test in Studio again.'].filter(Boolean).join(' '))
+          return
+        }
+      }
+      pendingPick.current = null
+      if (autoCad && env.result?.error_code === 'prompt_required') {
+        setHostRunError('Studio cannot answer this prompt. Run the tool in AutoCAD.')
+        return
+      }
       setHostRun(env)
       onHostTestResult?.(env)
       track('build.host_test_run', { ok: env.ok === true })
@@ -832,7 +896,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             : ['superseded', 'denied'].includes(publicationState) ? (studioBuild ? 'Not added' : 'Not deployed')
               : studioBuild ? 'Adding to your Studio tools...' : 'Deploying to AutoCAD...'}</p> : <>
         {checksPassed ? <div className="inline-deploy-block">
-          {branchBuild && <p className="inline-note">It compiled. It has not run on a drawing yet. Its first run is in AutoCAD.</p>}
+          {branchBuild && !autoCad && <p className="inline-note">It compiled. It has not run on a drawing yet. Its first run is in AutoCAD.</p>}
           <div className="inline-actions">
             <button type="button" className="chip-act" disabled={busy || !visible}
               onClick={() => { track('deploy.clicked'); void decide('approve') }}>
@@ -882,12 +946,14 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           {readingArchicadSource && <p>Reading source…</p>}
           {sourceReady && source.file && <pre><code>{source.file.text}</code></pre>}
         </dd>
+      </>}
+      {hostTestable && (autoCad || stagedPackageName) && <>
         <dt>Try it</dt><dd>
           {toolFields ? <form className="inline-host-run" aria-label="Tool inputs" noValidate onSubmit={testInStudio}>
             {packageHost === 'revit' && <RevitFootprint key={stagedCommit} footprint={footprint}
               setFootprint={setFootprint} fields={toolFields} values={paramValues} setValues={setParamValues}
               busy={hostRunBusy || readingFootprint} setReading={setReadingFootprint} />}
-            {toolFields.map(field => field.type === 'boolean'
+            {toolFields.filter(field => !field.canvasPick).map(field => field.type === 'boolean'
               ? <label key={field.name} title={field.description || undefined}>
                 <input type="checkbox" name={field.name} checked={paramValues[field.name] === true} disabled={hostRunBusy || readingFootprint}
                   onChange={e => setParamValues(previous => ({ ...previous, [field.name]: e.target.checked }))} /> {field.name}
@@ -903,7 +969,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
             <div className="inline-actions">
               <button type="submit" className="chip-act" disabled={hostRunBusy || readingFootprint}>
                 {hostRunBusy ? 'Testing...' : 'Test in Studio'}</button>
-              <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in {packageLabel}</button>
+              {!autoCad && <button type="button" className="chip-neutral" onClick={downloadArchicadPackage}>Run in {packageLabel}</button>}
             </div>
           </form> : currentToolSpec?.error ?<p>Could not read the tool's inputs.{' '}
             <button type="button" className="chip-neutral" onClick={() => setToolSpec(null)}>Read again</button></p>
