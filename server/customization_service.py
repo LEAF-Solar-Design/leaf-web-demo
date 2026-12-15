@@ -2944,8 +2944,8 @@ class CustomizationService:
             "target": target,
             "source_commit": headers.get("X-Leaf-Source-Commit"),
             **({"package_digest": _branch_preview_digest(files)} if target == "branch" else {}),
-            **(_staged_library(tenant, headers.get("X-Leaf-Source-Commit"), files)
-               if target == "archicad" and manifest.get("capabilities") == ["drawing.read"] else {}),
+            **(_staged_library(tenant, headers.get("X-Leaf-Source-Commit"), files, manifest.get("capabilities"))
+               if target == "archicad" else {}),
             "manifest": manifest,
         }
 
@@ -5792,11 +5792,41 @@ _STAGED_LIBRARY = {
 }
 
 
-def _staged_library(tenant: Any, commit: str | None, files: Mapping[str, str]) -> dict[str, Any]:
+def _solar_library_recipe(script: str) -> tuple[str, str, str] | None:
+    # R06 emits three numeric declarations, then an immutable program. Never
+    # treat a package name, arbitrary preamble or trailer alone as provenance.
+    if not script.startswith("int w = "):
+        return None
+    lines = script.split("\n", 3)
+    if len(lines) != 4 or any(len(line) > 2048 for line in lines[:3]):
+        return None
+    if not re.fullmatch(r"int w = [1-9][0-9]{0,8}, h = [1-9][0-9]{0,8};", lines[0]):
+        return None
+    for line, name in zip(lines[1:3], ("blocked", "defaults")):
+        match = re.fullmatch(rf"var {name} = new int\[\] \{{ ([0-9, ]*) \}};", line)
+        if not match:
+            return None
+        values = match[1].split(", ") if match[1] else []
+        if any(not re.fullmatch(r"0|[1-9][0-9]{0,8}", v) for v in values):
+            return None
+        if (name == "blocked" and (len(values) > 132 or len(values) % 4)) or (name == "defaults" and len(values) != 6):
+            return None
+    if hashlib.sha256(lines[3].encode()).hexdigest() != "3a84a8bfb9f95f1d4ab56528263862311889821eba15def8f18462b3e76ef5ab":
+        return None
+    return ("leaf.recipe.archicad.solar-field", "1.0.0",
+            "sha256:50fec53f458597b6f165d61d7022ed25644e4339ae686168c3b343817f22309c")
+
+
+def _staged_library(tenant: Any, commit: str | None, files: Mapping[str, str], capabilities: Any) -> dict[str, Any]:
     if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
             or set(files) != {"main.csx", "tool.json"}):
         return {}
-    recipe = _STAGED_LIBRARY.get(hashlib.sha256(files["main.csx"].encode()).hexdigest())
+    if capabilities == ["drawing.read"]:
+        recipe = _STAGED_LIBRARY.get(hashlib.sha256(files["main.csx"].encode()).hexdigest())
+    elif capabilities == []:
+        recipe = _solar_library_recipe(files["main.csx"])
+    else:
+        return {}
     if recipe is None:
         return {}
     ref, version, digest = recipe
