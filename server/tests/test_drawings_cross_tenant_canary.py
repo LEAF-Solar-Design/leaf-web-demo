@@ -845,3 +845,15 @@ def test_inspect_blocks_lists_unused_definitions():
     assert blocks["USED"]["insert_count"] == 1
     assert blocks["UNUSED"]["child_count"] == 3
     assert blocks["UNUSED"]["insert_count"] == 0
+
+
+def test_profile_preserves_authored_model_extents_with_paper_text():
+    import drawing_profile
+
+    intake = {
+        "extents": {"min": [0, 0], "max": [100, 100]},
+        "inserts": [{"name": "FRAME", "pt": [0, 0]}],
+        "texts": [{"space": "paper", "text": "Sheet 1", "pt": [200, 200]}],
+    }
+    profile = drawing_profile.build_profile(intake)
+    assert profile["extents"] == {"min": [0, 0], "max": [100, 100]}

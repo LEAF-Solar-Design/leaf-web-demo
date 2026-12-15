@@ -143,7 +143,7 @@ def _finite_xy(pt: Any) -> Optional[Tuple[float, float]]:
 def _compute_extents(intake: Mapping[str, Any]) -> Optional[Dict[str, List[float]]]:
     min_x = min_y = float("inf")
     max_x = max_y = float("-inf")
-    # Prefer authored model bounds when there is no sheet geometry.
+    # Prefer authored model bounds because insertion points omit block geometry.
     raw_ext = intake.get("extents")
     if isinstance(raw_ext, Mapping):
         lo, hi = _finite_xy(raw_ext.get("min")), _finite_xy(raw_ext.get("max"))
@@ -291,8 +291,6 @@ def build_profile(intake: Mapping[str, Any], *, max_bytes: int = 1500) -> Dict[s
     if paper:
         profile["paper_layouts"] = paper[:20]
         profile["paper_layouts_omitted"] = max(0, len(paper) - 20)
-    if paper:
-        intake.pop("extents", None)
     extents = _compute_extents(intake)
     if extents is not None:
         profile["extents"] = extents
