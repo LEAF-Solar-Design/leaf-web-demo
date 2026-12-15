@@ -6,6 +6,7 @@ import { isHostAuthMode, requestHostSignIn } from '../lib/hostAuthSession.js'
 import { isSignedIn, login, subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import useSessionOrgAdoption from '../controllers/workspace/useSessionOrgAdoption.js'
 import { getLeafHostBridge } from './hostBridge.js'
+import { sceneForPath } from '../site/routeScene.js'
 import { hostCommand, hostFromLocation, hostLabel } from './hostLabel.js'
 import { createProjectDrawingEditor } from '../cadedit/projectDrawingEditor.js'
 import DiagnosticsDetails from './DiagnosticsDetails.jsx'
@@ -291,7 +292,7 @@ export default function LeafPlatformScene() {
     const unsubscribe = bridge.subscribe(setState)
     bridge.start()
     // Standalone browser only. Never carry drawing or workspace parameters across origins.
-    if (!window.chrome?.webview && window.location.pathname === '/app/leaf-platform') {
+    if (!window.chrome?.webview && sceneForPath(window.location.pathname) === 'leaf-platform') {
       if (window.location.origin === 'https://platform-staging.leafdesign.ai') {
         setBrowserStudio('https://studio-staging.leafdesign.ai/')
       } else if (window.location.origin === 'https://platform.leafdesign.ai') {
