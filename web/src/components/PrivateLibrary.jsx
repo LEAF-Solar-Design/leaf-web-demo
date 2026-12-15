@@ -1,5 +1,42 @@
 import { useState } from 'react'
-import { manageStudioLibrary } from '../api.js'
+import { listProjects, manageStudioLibrary } from '../api.js'
+
+const hostNames = { studio: 'Studio', archicad: 'Archicad', revit: 'Revit', autocad: 'AutoCAD' }
+const newRule = () => ({ schema: 'studio.project-standard.v1', project: '', component: '', title: '', rule: '', version: '1.0.0' })
+
+function Standards({ editor, setEditor, templates, onReview }) {
+  const { entries, projects, expiry } = editor
+  const change = (i, values) => setEditor({ ...editor, entries: entries.map((e, j) => j === i ? { ...e, ...values } : e) })
+  const ready = entries.every(e => e.project && templates.some(t => t.ref === e.component) && e.title.trim() && e.rule.trim() &&
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(e.version))
+  const until = new Date(expiry)
+  return <>
+    {entries.map((entry, i) => <fieldset key={i} className="ca-standard">
+      <legend>Standard {i + 1}</legend>
+      <label>Project<select value={entry.project} onChange={e => change(i, { project: e.target.value })}>
+        <option value="">Choose a project</option>
+        {projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}
+      </select></label>
+      <label>Component<select value={entry.component} onChange={e => change(i, { component: e.target.value })}>
+        <option value="">Choose a component</option>
+        {templates.map(t => <option key={t.ref} value={t.ref}>{t.title} · {t.ref.split('@')[1]}</option>)}
+      </select></label>
+      <label>Standard name<input maxLength={64} value={entry.title} onChange={e => change(i, { title: e.target.value })} /></label>
+      <label>Project rule<textarea rows={3} maxLength={240} value={entry.rule} placeholder="Keep a 1 m setback from roof edges."
+        onChange={e => change(i, { rule: e.target.value.replace(/[\r\n\t]/g, ' ') })} /></label>
+      <label>Version<input value={entry.version} onChange={e => change(i, { version: e.target.value })} /></label>
+      {entries.length > 1 && <button type="button" className="chip-neutral"
+        onClick={() => setEditor({ ...editor, entries: entries.filter((_, j) => i !== j) })}>Remove standard</button>}
+    </fieldset>)}
+    <button type="button" className="chip-neutral" disabled={!ready || entries.length >= 256}
+      onClick={() => setEditor({ ...editor, entries: [...entries, newRule()] })}>Add another standard</button>
+    <label className="ca-expiry">Access expires (local time)<input type="datetime-local" value={expiry}
+      onChange={e => setEditor({ ...editor, expiry: e.target.value })} /></label>
+    <button type="button" className="btn primary" disabled={!ready || !(until.getTime() > Date.now())}
+      onClick={() => onReview({ entries, expires_at: until.toISOString(), project_ids: [...new Set(entries.map(e => e.project))] })}>Review standards</button>
+    <button type="button" className="chip-neutral" onClick={() => setEditor(null)}>Discard draft</button>
+  </>
+}
 
 export default function PrivateLibrary() {
   const [installed, setInstalled] = useState(undefined)
@@ -8,6 +45,21 @@ export default function PrivateLibrary() {
   const [error, setError] = useState('')
   const [review, setReview] = useState(null)
   const [withdraw, setWithdraw] = useState(false)
+
+  const [templates, setTemplates] = useState([])
+  const [editor, setEditor] = useState(null)
+
+  async function start() {
+    setBusy(true)
+    setNote('')
+    setError('')
+    try {
+      const projects = await listProjects()
+      if (projects.length) setEditor({ projects, entries: [newRule()], expiry: '' })
+      else setError('Create a project before adding standards.')
+    } catch { setError('Could not load workspace projects. Try again.') }
+    finally { setBusy(false) }
+  }
 
   async function run(command, file) {
     if (busy) return
@@ -27,6 +79,8 @@ export default function PrivateLibrary() {
       }
       const result = await manageStudioLibrary(command, raw ?? review?.raw,
         command === 'publish' ? review.review : command === 'withdraw' ? installed : undefined)
+      if (command === 'status') setTemplates(result.templates || [])
+      if (command === 'publish') setEditor(null)
       if (command === 'review') setReview({ ...result, raw, draft: JSON.parse(raw) })
       if (command === 'publish') setNote('Pack published. Approved projects can use it on their next turn.')
       if (command === 'withdraw') setNote('Pack withdrawn. Private entries are no longer available.')
@@ -45,7 +99,7 @@ export default function PrivateLibrary() {
       onToggle={e => { if (e.currentTarget.open && installed === undefined) run('status') }}>
       <summary style={{ cursor: 'pointer' }}>Private Studio library</summary>
       <div className="ca-library-body">
-      {!review && !withdraw && <p className="ca-note">Upload a JSON pack to review which projects and model can use your references. Leave out credentials and confidential examples.</p>}
+      {!review && !withdraw && <p className="ca-note">Create project guidance or upload a pack. Standards guide the model and grant no drawing access. Leave out credentials and confidential examples.</p>}
       {busy && <p role="status">Checking library…</p>}
       {error && <p className="field-err" role="alert">{error}</p>}
       {note && <p role="status">{note}</p>}
@@ -57,6 +111,15 @@ export default function PrivateLibrary() {
             <span>{review.host}</span>
             <span>Expires {new Date(review.draft.expires_at).toLocaleString()}</span>
           </div>
+          {installed && <p role="alert">Replacing this pack removes every previous entry, including standards for other projects.</p>}
+          {editor && review.draft.entries.map((entry, i) => <div key={i} className="ca-library-review">
+            <strong>{entry.title} · {entry.version}</strong>
+            <span>{editor.projects.find(p => p.project_id === entry.project)?.name}</span>
+            <span>{templates.find(t => t.ref === entry.component)?.title}</span>
+            <span>{entry.component}</span>
+            <span>Available in {[...new Set(['studio', ...(templates.find(t => t.ref === entry.component)?.hosts || [])])].map(host => hostNames[host] || host).join(', ')}</span>
+            <p>{entry.rule}</p>
+          </div>)}
           <details><summary>Projects ({review.draft.project_ids.length})</summary>
             {review.draft.project_ids.map(id => <div key={id}>{id}</div>)}
           </details>
@@ -64,13 +127,15 @@ export default function PrivateLibrary() {
             <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>{JSON.stringify(review.draft.entries, null, 2)}</pre>
           </details>
           <button type="button" className="btn primary" onClick={() => run('publish')}>{installed ? 'Replace current pack' : 'Publish pack'}</button>
-          <button type="button" className="chip-neutral" onClick={() => setReview(null)}>Cancel</button>
-        </> : withdraw ? <>
+          <button type="button" className="chip-neutral" onClick={() => setReview(null)}>{editor ? 'Edit standards' : 'Cancel'}</button>
+        </> : editor ? <Standards editor={editor} setEditor={setEditor} templates={templates}
+          onReview={draft => run('review', new Blob([JSON.stringify(draft)]))} /> : withdraw ? <>
           <p>Remove the current pack from all its projects?</p>
           <button type="button" className="chip-danger" onClick={() => run('withdraw')}>Confirm withdrawal</button>
           <button type="button" className="chip-neutral" onClick={() => setWithdraw(false)}>Cancel</button>
         </> : <>
           <p>{installed ? 'A pack is installed.' : 'No pack installed.'}</p>
+          {templates.length > 0 && <button type="button" className="btn primary" onClick={start}>Create project standards</button>}
           <details><summary>Pack format</summary><p className="ca-note">Use project_ids for project UUIDs, expires_at for the UTC expiry and entries for the versioned Studio references.</p></details>
           <label>Choose a pack to review
             <input type="file" accept=".json,application/json" style={{ width: '100%', boxSizing: 'border-box' }}

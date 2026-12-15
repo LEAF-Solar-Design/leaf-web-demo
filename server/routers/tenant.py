@@ -466,6 +466,8 @@ def _library_action(tenant, body):
         fields = {"review": ("review", "installed", "entries", "host", "model"),
                   "publish": ("installed", "previous"), "withdraw": ("withdrawn",),
                   "status": ("installed",)}[action]
+        if action == "status" and isinstance(result.get("templates"), list):
+            fields += ("templates",)
         return JSONResponse({k: result[k] for k in fields}, headers={"Cache-Control": "private, no-store"})
     except HTTPException:
         raise

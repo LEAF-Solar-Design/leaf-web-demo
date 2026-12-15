@@ -402,6 +402,14 @@ function words(value: string): string[] {
 let publicCache: { readonly entries: readonly LibraryEntry[]; readonly excluded: number } | undefined;
 
 /** Public index entries, digest-checked once per process. Only `visibility: "public"` is ever admitted here. */
+export function standardTemplates() {
+  return publicEntries().entries
+    .filter(e => e.status === "active" && e.hosts.some(h => h.status === "implemented"))
+    .map(e => ({ ref: e.id + "@" + e.version, title: e.title,
+      hosts: e.hosts.filter(h => h.status === "implemented").map(h => h.host) }))
+    .sort((a, b) => a.title.localeCompare(b.title));
+}
+
 function publicEntries(): { readonly entries: readonly LibraryEntry[]; readonly excluded: number } {
   if (publicCache) return publicCache;
   const entries: LibraryEntry[] = [];
