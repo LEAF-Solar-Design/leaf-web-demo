@@ -165,8 +165,41 @@ export function tessellateDashedSegments(pts, closed, z, pattern, scale, out, ma
     }
   }
 }
+// Measure complete candidates to retain kerning. Bound both calls and total
+// shaping work per paint, falling back to explicit lines if either runs out.
+function wrapLines(ctx, lines, limit, budget) {
+  if (!(limit > 0) || !Number.isFinite(limit) || typeof ctx.measureText !== 'function') return lines;
+  const wrapped = [];
+  for (const line of lines) {
+    if (typeof line !== 'string' || line.length > 4096 || line.length + 1 > budget.chars || !budget.calls) return lines;
+    budget.chars -= line.length + 1;
+    budget.calls--;
+    if (ctx.measureText(line).width <= limit) {
+      wrapped.push(line);
+      continue;
+    }
+    // Keep an indivisible word intact even when it alone exceeds the column.
+    let start = 0, end = 0;
+    for (const word of line.matchAll(/\S+/g)) {
+      const next = word.index + word[0].length;
+      if (end) {
+        if (!budget.calls || next - start > budget.chars) return lines;
+        budget.calls--;
+        budget.chars -= next - start;
+        if (ctx.measureText(line.slice(start, next)).width > limit) {
+          wrapped.push(line.slice(start, end));
+          start = word.index;
+        }
+      }
+      end = next;
+    }
+    wrapped.push(line.slice(start));
+  }
+  return wrapped;
+}
 export function paintLabels(ctx, labels, view, width, height, colorForLayer, resolveFont) {
   const items = projectLabelsToScreen(labels, view, width, height, colorForLayer);
+  const wrapBudget = { calls: 20000, chars: 1000000 };
   for (const item of items) {
     ctx.save();
     // Intersect windows in screen space before text alignment, rotation and shear.
@@ -203,7 +236,10 @@ export function paintLabels(ctx, labels, view, width, height, colorForLayer, res
       : item.valign === 3 ? 0 : item.valign === 2 ? 1 : item.valign === 1 ? 2 : -1;
     ctx.textAlign = col === 1 ? 'center' : col === 2 ? 'right' : 'left';
     ctx.textBaseline = row === 0 ? 'top' : row === 1 ? 'middle' : row === 2 ? 'bottom' : 'alphabetic';
-    const drawLines = item.lines.length > 0 ? item.lines : [item.text];
+    if (!fit && item.widthPx > 0) {
+      item.lines = wrapLines(ctx, item.lines, item.widthPx / widthFactor, wrapBudget);
+    }
+    const drawLines = item.lines;
     const lineH = item.fontPx * 1.25;
     const blockH = drawLines.length * lineH;
     const startY = row === 0 ? 0 : row === 1 ? -((drawLines.length - 1) * lineH) / 2 : row === 2 ? -(drawLines.length - 1) * lineH : -(drawLines.length - 1) * lineH;

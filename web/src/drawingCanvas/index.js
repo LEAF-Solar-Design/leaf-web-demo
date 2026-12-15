@@ -56,7 +56,7 @@ function labelOf(row, source, styles) {
     text: text.replace(/\n/g, ' '), lines, pt,
     height: finiteNum(row.height) && row.height > 0 ? row.height : textWidth(style.height, 2.5),
     rotDeg: row.rot ?? row.rotDeg ?? row.rotationDeg ?? 0,
-    width: row.width, attach: row.attach,
+    width: isText ? undefined : row.width, attach: row.attach,
     bgMask: row.bg_mask === true || row.bgMask === true,
     bgOffset: row.bg_offset ?? row.bgOffset,
     style: row.textstyle ?? row.style,
@@ -284,15 +284,64 @@ export function projectAnnotations(intake = {}) {
       }
     }
   }
+  let leaderPoints = 0
+  const leaderLine = (row, vertices, landing, tipIndex) => {
+    const count = vertices.length + (landing ? 1 : 0)
+    if (count < 2) return
+    if (count > MAX_POINTS - points || count > MAX_POINTS - leaderPoints) { result.truncated++; return }
+    leaderPoints += count
+    const pts = vertices.map(serverPoint)
+    if (landing) pts.push(landing)
+    if (pts.includes(null) || pts.includes(undefined)) return
+    // Intake retains sub-grid arrow tips separately. Never restore a stale
+    // source coordinate over a transformed leader.
+    const precise = tipIndex == null ? null : serverPoint(row.arrow_tips?.[tipIndex])
+    if (precise && precise.every((n, axis) => Math.abs(n - pts[0][axis]) <= 0.0005)) pts[0] = precise
+    addPath({ pts, closed: false, strokeOnly: true }, row)
+    if (tipIndex == null) return
+    const size = row.arrow
+    if (!finiteNum(size) || size <= 0) return
+    const [x, y, z] = pts[0]
+    const next = pts.find(p => p[0] !== x || p[1] !== y)
+    if (!next) return
+    const length = Math.hypot(next[0] - x, next[1] - y)
+    if (!finiteNum(length) || !length) return
+    // Match engineIntake.mleaderSchematic's closed triangle in drawing units.
+    const dx = (next[0] - x) / length * size, dy = (next[1] - y) / length * size
+    addPath({ closed: true, pts: [pts[0],
+      [x + dx - dy / 2, y + dy + dx / 2, z],
+      [x + dx + dy / 2, y + dy - dx / 2, z]] }, row)
+  }
+  const addBranches = (row, primary) => {
+    // Intake repeats the primary path without its landing. If an edit moved
+    // only row.pts, the nested coordinates no longer describe this placement.
+    let index = 0
+    for (const root of rows(row.leader_geometry?.roots)) {
+      if (!spend()) return
+      const landing = serverPoint(root?.landing)
+      for (const line of rows(root?.lines)) {
+        if (!spend()) return
+        const tipIndex = index++
+        if (!tipIndex && primary.length) {
+          if (!landing || rows(line).length + 1 !== primary.length) return
+          for (let i = 0; i < primary.length; i++) {
+            const p = serverPoint(primary[i])
+            const q = i === primary.length - 1 ? landing : serverPoint(line[i])
+            if (!p || !q || p.some((v, axis) => v !== q[axis])) return
+          }
+        } else if (landing) leaderLine(row, rows(line), landing, tipIndex)
+      }
+    }
+  }
   for (const [collection, mleader] of [[intake.leaders, false], [intake.mleaders, true]]) {
     for (const row of rows(collection)) {
       if (!spend()) break
       if (!visibleEntity(row)) continue
       if (!expandedEngine) {
         const pts = rows(row.pts ?? row.vertices)
-        if (pts.length <= MAX_POINTS && pts.length >= 2 && pts.every(serverPoint)) {
-          addPath({ pts: pts.map(serverPoint), closed: false, strokeOnly: true }, row)
-        } else if (pts.length > MAX_POINTS) result.truncated++
+        const before = points
+        leaderLine(row, pts, null, mleader ? 0 : null)
+        if (mleader && (!pts.length || points > before)) addBranches(row, pts)
       }
       if (mleader) addLabel({ ...row, pt: row.textpt ?? row.text_pt ?? row.textLocation ?? row.pt ?? row.landing }, 'mleader')
     }
