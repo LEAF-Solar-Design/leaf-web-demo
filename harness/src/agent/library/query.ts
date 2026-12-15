@@ -1,3 +1,4 @@
+import { solarBuildInput } from "./solarBuildInput.js";
 import { randomBytes } from "node:crypto";
 import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
 import { forScope, type LibraryPrivateSet } from "./registry.js";
@@ -75,6 +76,16 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
       const missing = result.required_permissions.filter(p => !permissions.includes(p));
       if (missing.length) return JSON.stringify({valid:false, proposal_only:true, path:"permissions",
         error:"Required permissions are undeclared.", missing_permissions:missing});
+      const solar = "leaf.recipe.archicad.solar-field";
+      if (graph.host === "archicad" && result.order.length === 1 && !result.missing.length &&
+          result.nodes?.[0]?.ref === solar + "@1.0.0" && Array.isArray(graph.nodes)) {
+        const build = solarBuildInput(graph.nodes[0].params);
+        if (!build) return JSON.stringify({valid:false, proposal_only:true, path:result.order[0],
+          error:"Check positive panel size and power, nonnegative gaps and setback, and up to 33 in-site [left,bottom,right,top] exclusions in metres. Require at most 2000 candidate panels and at least one clear panel."});
+        if (turn) drafts.delete(turn);
+        const enriched = JSON.stringify({...result, ...build});
+        if (Buffer.byteLength(enriched) <= 8192) return enriched;
+      }
       if (turn) {
         const paths = new Set(result.missing.filter(m => m.decision === "input").map(m => m.path));
         drafts.delete(turn);
