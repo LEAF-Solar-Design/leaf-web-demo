@@ -13,6 +13,7 @@
  * every tool execution; a deny becomes an isError result the model can relay.
  */
 
+import { measuredRoute } from "./measuredRoute.js";
 import { calculatedProposal } from "./calculatedProposal.js";
 import { clashPreview, groupPreview } from "./clashPreview.js";
 import { libraryHint, forScope } from "./library/registry.js";
@@ -334,7 +335,7 @@ export function explicitTakeoff(input: PreparedInput) {
   const metric = metricDescription(description) ?? description;
   if (gridDefaults(metric) || routeDefaults(metric) || solarDefaults(description) || angledDefaults(description)) return { description };
   if (calculatedProposal(description)) return { description };
-  return solarExclusionRequest(description);
+  return solarExclusionRequest(description) ?? measuredRoute(description);
 }
 
 export async function* runNamedHeight(
