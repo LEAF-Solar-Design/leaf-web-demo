@@ -2099,6 +2099,10 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
       chunk({ refusal: "no" }), chunk({}, "stop", 1)]) {
       await expect(check(last)).rejects.toMatchObject({ code: "provider_response_incomplete" });
     }
+    // Only one trailing repeat: a second one fails and never replaces the first usage.
+    await expect(check(chunk({}))).resolves.toBeTruthy();
+    request.mockResolvedValueOnce(sse([...body, { ...chunk({}), usage }, { ...chunk({}), usage }]));
+    await expect(step(ledger())).rejects.toMatchObject({ code: "provider_response_incomplete" });
   });
 });
 
