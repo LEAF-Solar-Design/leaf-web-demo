@@ -459,21 +459,18 @@ def key_usage(conn: Any, org_id: uuid.UUID, *, kms: Any = None, http: Any = None
     if cached is not None:
         return cached
 
-    kms_client = kms if kms is not None else studio_byok._default_kms()
     try:
+        kms_client = kms if kms is not None else studio_byok._default_kms()
         api_key = _open(org_id, row, kms_client)
-    except studio_byok.ByokError as exc:
-        # KMS trouble is transient; report unavailable and do not cache it.
-        LOGGER.warning("openrouter usage unseal failed: %s", type(exc).__name__)
-        return {"connected": True, "available": False, "fetched_at": _utc_now_iso()}
+        parsed = _fetch_key_info(api_key, http)
+    except Exception as exc:  # noqa: BLE001 - never log key or service details
+        LOGGER.warning("openrouter usage lookup failed: %s", type(exc).__name__)
+        parsed = None
+    finally:
+        api_key = None
 
-    parsed = _fetch_key_info(api_key, http)
-    api_key = None
     if parsed is None:
-        result: Dict[str, Any] = {"connected": True, "available": False, "fetched_at": _utc_now_iso()}
-    else:
-        result = {"connected": True, "available": True, **parsed, "fetched_at": _utc_now_iso()}
-    # Failures are cached too, so an OpenRouter outage costs one 5 s call per
-    # org per TTL instead of one per main-screen poll.
+        return {"connected": True, "available": False, "fetched_at": _utc_now_iso()}
+    result: Dict[str, Any] = {"connected": True, "available": True, **parsed, "fetched_at": _utc_now_iso()}
     _cache_put(org_id, version, result)
     return result

@@ -724,3 +724,44 @@ def test_openrouter_usage_route_returns_numbers_only_and_404s_when_disabled(open
     disabled = client.get(path)
     assert disabled.status_code == 404 and disabled.headers["cache-control"] == "no-store"
     assert len(http.calls) == 1
+
+
+def test_openrouter_usage_kms_setup_failure_is_uncached_and_redacted(openrouter_usage_env, monkeypatch, caplog):
+    from contextlib import nullcontext
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from leaf_platform import studio_byok, studio_byok_api
+
+    _, conn, kms, connect = openrouter_usage_env
+    org_id = uuid.uuid4()
+    connect(org_id, _USAGE_KEY_A)
+    http = _UsageFakeHttp(_OrbFakeResp(200, _usage_body(usage=3)))
+
+    def fail_setup():
+        raise RuntimeError(f"setup failed for {_USAGE_KEY_A}")
+
+    monkeypatch.setenv("LEAF_STUDIO_OPENROUTER_BYOK", "1")
+    monkeypatch.setattr(studio_byok_api, "_connect", lambda: nullcontext(conn))
+    monkeypatch.setattr(studio_byok, "_default_kms", fail_setup)
+    monkeypatch.setattr(studio_byok, "_default_http", lambda: http)
+    app = FastAPI()
+    app.include_router(studio_byok_api.router, prefix="/api")
+    app.dependency_overrides[studio_byok_api.get_org_id] = lambda: org_id
+    app.dependency_overrides[studio_byok_api.require_auth_when_live] = lambda: None
+    client = TestClient(app, base_url="https://testserver")
+    path = "/api/studio/byok/openrouter/usage"
+
+    failed = client.get(path)
+    assert failed.status_code == 200
+    body = failed.json()
+    assert body.pop("fetched_at")
+    assert body == {"connected": True, "available": False}
+    assert "RuntimeError" in caplog.text and "setup failed for" not in caplog.text
+    assert _USAGE_KEY_A not in failed.text and _USAGE_KEY_A not in caplog.text
+    assert http.calls == []
+
+    monkeypatch.setattr(studio_byok, "_default_kms", lambda: kms)
+    recovered = client.get(path)
+    assert recovered.status_code == 200
+    assert recovered.json()["available"] is True and recovered.json()["usage_usd"] == 3.0
+    assert len(http.calls) == 1
