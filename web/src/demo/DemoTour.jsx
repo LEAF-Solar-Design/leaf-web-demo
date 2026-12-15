@@ -226,18 +226,32 @@ export default function DemoTour({
     // An Undo notice expires while the visitor reads. Keep History in reach
     // even when it starts outside the visible part of the drawing tab strip.
     const notice = step?.id === 'undo' && el?.matches('.toast[data-undo="true"]') ? el : null
+    // Restoring a drawing can also resize the tabs after the notice changes.
+    // Reposition for that layout change, without trapping manual scrolling.
+    const actions = step?.id === 'undo' ? document.querySelector('.vh-anchor')?.closest('.viewer-actions') : null
+    const revealHistory = () => {
+      const target = resolveTourTarget(step, anchors)
+      if (!target?.matches('.vh-anchor > button')) return
+      const bounds = target.getBoundingClientRect()
+      if (bounds.left < 0 || bounds.right > window.innerWidth) {
+        target.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+      }
+      measure()
+    }
     const expiry = notice?.parentElement && typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
           if (notice.isConnected && notice.matches('[data-undo="true"]')) return
           expiry.disconnect()
-          resolveTourTarget(step, anchors)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-          measure()
+          revealHistory()
         })
       : null
     if (expiry) {
       expiry.observe(notice.parentElement, { childList: true })
       expiry.observe(notice, { attributes: true, attributeFilter: ['data-undo'] })
     }
+    const tabs = actions?.parentElement && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(revealHistory) : null
+    tabs?.observe(actions.parentElement, { childList: true, characterData: true, subtree: true })
     const id = setTimeout(measure, 320) // re-measure after the smooth scroll settles
     // A spotlit section can expand AFTER we measured it (the author section is
     // collapsed on arrival and grows to hold the authored tool + its code). Without
@@ -256,6 +270,7 @@ export default function DemoTour({
     return () => {
       clearTimeout(id)
       if (ro) ro.disconnect()
+      tabs?.disconnect()
       expiry?.disconnect()
       drawers?.disconnect()
       window.removeEventListener('resize', measure)
