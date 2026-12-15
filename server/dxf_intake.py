@@ -64,6 +64,9 @@ _INVALID_UTF8 = re.compile(r"[\udc80-\udcff]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Group 410 uses the same name bound as the DXF writer's MAX_LAYER_CHARS.
 _LAYOUT_NAME_MAX_CHARS = 255
+_MAX_NAMED_BLOCKS = 200
+_MAX_ANONYMOUS_BLOCKS = 512
+_ANONYMOUS_BLOCK = re.compile(r"\*[DU][0-9]+", re.IGNORECASE)
 # Mirrors server/intake_dxf.py's _LINEWEIGHTS (the DXF group-370 enumeration
 # the writer accepts): duplicated, not imported, because intake_dxf already
 # imports from this module and a reverse import would be circular.
@@ -83,21 +86,24 @@ def _layout_block_name(name: str) -> bool:
 _PAPER_ENTITY_KINDS = {
     "LINE": "polylines", "LWPOLYLINE": "polylines", "POLYLINE": "polylines",
     "INSERT": "inserts", "TEXT": "texts", "MTEXT": "texts", "CIRCLE": "circles",
-    "ARC": "arcs", "DIMENSION": "dimensions", "3DFACE": "faces3d",
+    "ARC": "arcs", "DIMENSION": "dimensions", "ARC_DIMENSION": "dimensions_display",
+    "3DFACE": "faces3d",
     "SPLINE": "splines", "MULTILEADER": "mleaders",
 }
 
 
-def _paper_entity_locations(pairs):
-    """Project reciprocal sheet ownership without adding layout geometry to intake."""
+def _paper_entity_locations(pairs, display_rows=None, owners=None):
+    """Project reciprocal sheet ownership without promoting sheet geometry to model."""
     from authored_dynamic_visibility import _records
     from authored_viewport_panels import _paper_layouts_by_owner, _record_owner
 
-    owners = _paper_layouts_by_owner(pairs)
+    if owners is None:
+        owners = _paper_layouts_by_owner(pairs)
     if not owners:
         return {}
     section = block_owner = ""
     locations = {}
+    block_dimensions = {}
     seen_handles = set()
     for kind, record in _records(pairs):
         if kind in ("SECTION", "ENDSEC"):
@@ -130,6 +136,14 @@ def _paper_entity_locations(pairs):
             locations[handle_key] = {
                 "kind": _PAPER_ENTITY_KINDS[kind], "handle": handle, "layout": layout,
             }
+            if display_rows is not None and block_owner and kind in ("DIMENSION", "ARC_DIMENSION"):
+                display = _parse_dimension_display(record, kind)
+                if display is not None:
+                    locations[handle_key]["kind"] = "dimensions_display"
+                    display.update({"space": "paper", "layout": layout})
+                    block_dimensions[handle_key] = display
+    if display_rows is not None:
+        display_rows.extend(row for key, row in block_dimensions.items() if key in locations)
     return locations
 
 
@@ -213,6 +227,8 @@ def parse_dxf_bytes(
     block_record_names: Dict[str, str] = {}
     parse_errors: List[str] = []
     block_count = 0
+    anonymous_block_count = 0
+    blocks_truncated = 0
     has_blocks = False
     handle_seq = 0
     dropped_count = [0]
@@ -220,6 +236,8 @@ def parse_dxf_bytes(
     # comes from group 8, like every other entity here) and the loaded
     # dimstyle catalogue.
     dimensions: List[Dict[str, Any]] = []
+    dimensions_display: List[Dict[str, Any]] = []
+    display_paper_owners = None
     dimensions_unsupported = 0
     dimstyles: List[str] = []
     seen_dimstyles: set[str] = set()
@@ -256,6 +274,7 @@ def parse_dxf_bytes(
     extmin: Optional[List[float]] = None
     extmax: Optional[List[float]] = None
     extra_budget = [50_000]
+    anonymous_extra_budget = [50_000]
     extra_truncated = [False]
 
     i = 0
@@ -448,19 +467,43 @@ def parse_dxf_bytes(
             i = j
             continue
         if section == "BLOCKS" and code == 0 and value == "BLOCK":
+            header, child_start = _entity_groups(pairs, i + 1)
+            name = header.get(2, "")
+            anonymous = _ANONYMOUS_BLOCK.fullmatch(name) is not None
+            eligible = bool(name) and not _layout_block_name(name)
+            if eligible:
+                if anonymous:
+                    anonymous_block_count += 1
+                else:
+                    block_count += 1
+            within_budget = (anonymous_block_count <= _MAX_ANONYMOUS_BLOCKS if anonymous
+                             else block_count <= _MAX_NAMED_BLOCKS)
+            if eligible and not within_budget and name.casefold() not in block_names:
+                blocks_truncated += 1
+                # Scan omitted definitions once, without tessellation or evidence allocation.
+                flags = _int(header.get(70, "0"))
+                xref_path = header.get(1) or header.get(3) or ""
+                if flags & (4 | 8) and xref_path:
+                    xrefs_unresolved.append({"name": name, "path": xref_path})
+                i = child_start
+                while i < n and pairs[i] not in ((0, "ENDBLK"), (0, "ENDSEC"),
+                                                (0, "BLOCK"), (0, "EOF")):
+                    i += 1
+                if i < n and pairs[i] == (0, "ENDBLK"):
+                    _, i = _entity_groups(pairs, i + 1)
+                continue
             name, block, i = _parse_block(
                 pairs, i + 1, parse_errors, include_measurement_evidence,
-                extra_budget=extra_budget, extra_truncated=extra_truncated,
-                xrefs_unresolved=xrefs_unresolved,
+                extra_budget=anonymous_extra_budget if anonymous else extra_budget,
+                extra_truncated=extra_truncated, xrefs_unresolved=xrefs_unresolved,
             )
-            if name and not _layout_block_name(name):
+            if eligible:
                 # Use the same case-insensitive identity as INSERT resolution.
                 key = name.casefold()
                 prior = block_names.get(key)
                 if prior is not None and blocks[prior] != block:
                     raise DxfParseError(f"conflicting block definitions: {name[:120]!r}")
-                block_count += 1
-                if block_count <= 200:
+                if prior is None:
                     blocks[name] = block
                     block_names[key] = name
             continue
@@ -698,7 +741,33 @@ def parse_dxf_bytes(
                 if props is not None:
                     properties[entity["handle"]] = props
             continue
-        if section == "ENTITIES" and code == 0 and value == "DIMENSION":
+        if section == "ENTITIES" and code == 0 and value in ("DIMENSION", "ARC_DIMENSION"):
+            display_dim = _parse_dimension_display(record, value)
+            if display_dim is not None:
+                display_dim.update({"space": "model", **space_info})
+                # Owner-only paper entities must never be presented as model geometry.
+                from authored_viewport_panels import _paper_layouts_by_owner, _record_owner
+                if display_paper_owners is None:
+                    display_paper_owners = _paper_layouts_by_owner(pairs)
+                owner = _record_owner(record)
+                if owner in display_paper_owners:
+                    layout = display_paper_owners[owner][1]
+                    display_dim["space"] = "paper"
+                    explicit = dict(record).get(410, "")
+                    if (len(layout) <= _LAYOUT_NAME_MAX_CHARS and not _CONTROL_RE.search(layout)
+                            and (not explicit or explicit.casefold() == layout.casefold())):
+                        display_dim["layout"] = layout
+                    else:
+                        display_dim.pop("layout", None)
+                if not display_dim["handle"]:
+                    display_dim["handle"] = f"L{handle_seq + 1:X}"
+                dimensions_display.append(display_dim)
+                if display_dim["layer"] not in seen_layers:
+                    seen_layers.add(display_dim["layer"])
+                    layers.append(display_dim["layer"])
+                i = j
+                handle_seq += 1
+                continue
             entity, i = _parse_dimension(pairs, i + 1)
             if entity is not None:
                 entity.update(space_info)
@@ -907,6 +976,12 @@ def parse_dxf_bytes(
         out["inserts"] = resolved_inserts
     if dimensions:
         out["dimensions"] = dimensions
+    paper_locations = {}
+    if include_paper_entity_locations or (has_blocks and (0, "LAYOUT") in pairs):
+        paper_locations = _paper_entity_locations(pairs, display_rows=dimensions_display,
+                                                   owners=display_paper_owners)
+    if dimensions_display:
+        out["dimensions_display"] = dimensions_display
     if "dimstyle-standard" in envelope_only:
         dimstyles = [name for name in dimstyles if name.casefold() != "standard"]
     if dimstyles:
@@ -918,8 +993,10 @@ def parse_dxf_bytes(
     for item in ("groups", "blocks"):
         if item in envelope_only:
             out.pop(item, None)
-    if block_count > 200:
-        out["blocksCapped"] = block_count
+    if blocks_truncated:
+        # Legacy signal counts encountered definitions; the additive field counts omissions.
+        out["blocksCapped"] = block_count + anonymous_block_count
+        out["blocks_truncated"] = blocks_truncated
     out["memberEvidenceCovered"] = True
     if model_records:
         entities = {e["handle"]: e for field in ("polylines", "circles", "arcs")
@@ -936,7 +1013,7 @@ def parse_dxf_bytes(
                 if len(visited) > 256:
                     return True
                 kind, data = graph.get(target, (None, []))
-                if kind == "DIMENSION":
+                if kind in ("DIMENSION", "ARC_DIMENSION"):
                     return True
                 if kind in ("DIMASSOC", "DICTIONARY", "XRECORD"):
                     pending.extend(v.upper() for c, v in data if c in (330, 331, 340, 350, 360))
@@ -999,9 +1076,8 @@ def parse_dxf_bytes(
         attach_footprints(pairs, out)
         attach_visibility(pairs, out)
     if include_paper_entity_locations:
-        locations = _paper_entity_locations(pairs)
-        if locations:
-            out["paper_entity_locations"] = list(locations.values())
+        if paper_locations:
+            out["paper_entity_locations"] = list(paper_locations.values())
     if b"LEAF" in raw:
         # Surrogate escapes distinguish invalid bytes from a literal U+FFFD.
         leaf_literals = {}
@@ -2260,9 +2336,41 @@ def _parse_circle_or_arc(pairs: List[Tuple[int, str]], i: int, kind: str, droppe
     return entity, i
 
 
+_DISPLAY_DIMENSION_TYPES = {
+    2: "ANGULAR_TWO_LINE", 3: "DIAMETER", 4: "RADIUS",
+    5: "ANGULAR_THREE_POINT", 6: "ORDINATE", 8: "ARC_LENGTH",
+}
+
+
+def _parse_dimension_display(record, kind):
+    """Read authored non-linear dimension metadata without computing a measurement."""
+    groups = dict(record)
+    try:
+        subtype = int(groups.get(70, "-1")) & 15
+    except ValueError:
+        subtype = -1
+    dimtype = "ARC_LENGTH" if kind == "ARC_DIMENSION" else _DISPLAY_DIMENSION_TYPES.get(subtype)
+    if dimtype is None:
+        return None
+    entity = {"handle": groups.get(5, ""), "layer": groups.get(8) or "0",
+              "type": dimtype, "style": groups.get(3) or "Standard"}
+    if groups.get(2):
+        entity["block"] = groups[2]
+    if 42 in groups:
+        try:
+            measurement = float(groups[42])
+        except ValueError:
+            measurement = math.nan
+        if math.isfinite(measurement):
+            entity["measurement"] = measurement
+        else:
+            entity["measurement_invalid"] = True
+    return entity
+
+
 def _parse_dimension(pairs: List[Tuple[int, str]], i: int):
     """DIMENSION: handle=5, layer=8, flags=70 (bits 0-3: 0 rotated/linear, 1
-    aligned; any other subtype is unsupported), def1=(13,23,33),
+    aligned; other subtypes are unsupported for writing), def1=(13,23,33),
     def2=(14,24,34), dimline=(10,20,30), rotation=50 (DXF degrees, LINEAR
     only), style=3 (default Standard), normal=(210,220,230, default +z),
     measurement=42 (group 42 when present, else the same projection rule
@@ -2275,7 +2383,7 @@ def _parse_dimension(pairs: List[Tuple[int, str]], i: int):
     only as the informational normal record."""
     handle = ""
     layer = "0"
-    flags = 0
+    flags = -1
     p13 = [0.0, 0.0, 0.0]
     p14 = [0.0, 0.0, 0.0]
     p10 = [0.0, 0.0, 0.0]
@@ -2294,7 +2402,10 @@ def _parse_dimension(pairs: List[Tuple[int, str]], i: int):
         elif code == 8:
             layer = value or "0"
         elif code == 70:
-            flags = _int(value)
+            try:
+                flags = int(value)
+            except ValueError:
+                flags = -1
         elif code == 13:
             p13[0] = _float(value)
         elif code == 23:
@@ -2656,7 +2767,7 @@ def _parse_line(pairs: List[Tuple[int, str]], i: int, dropped=None):
             "_properties": _entity_properties(aci, linetype, lineweight, truecolor, dropped)}, i
 
 
-_MTEXT_FORMAT_CODES = ("\\p", "\\f", "\\F", "\\H", "\\W", "\\C", "\\c", "\\Q", "\\T", "\\A", "\\S")
+_MTEXT_FORMAT_CODES = ("\\p", "\\f", "\\F", "\\H", "\\W", "\\C", "\\c", "\\Q", "\\T", "\\A")
 _MTEXT_TOGGLE_CODES = ("\\L", "\\l", "\\O", "\\o", "\\K", "\\k")
 _TEXT_MAX_CHARS = 512
 _TEXT_STYLE_FIELDS = (
@@ -2884,6 +2995,34 @@ def _strip_mtext(s: str, *, preserve_newlines: bool = False) -> str:
             if code in ("\\\\", "\\{", "\\}"):
                 out.append(s[j + 1])
                 j += 2
+                continue
+            if code == "\\S":
+                # Consume stacks once. Missing terminators cannot eat a paragraph
+                # or the next formatting command.
+                j += 2
+                separator = False
+                while j < L:
+                    c = s[j]
+                    if c == ";":
+                        j += 1
+                        break
+                    if c in "{}\r\n":
+                        break
+                    if c == "\\":
+                        if j + 1 < L and s[j + 1] in "\\{};/#^":
+                            out.append(s[j + 1])
+                            j += 2
+                            continue
+                        break
+                    if c in "/#^" and not separator:
+                        out.append("/" if c in "/#" else "^")
+                        separator = True
+                        j += 1
+                        if c == "^" and j < L and s[j] == " ":
+                            j += 1
+                        continue
+                    out.append(c)
+                    j += 1
                 continue
             if code in _MTEXT_FORMAT_CODES:
                 k = s.find(";", j)
