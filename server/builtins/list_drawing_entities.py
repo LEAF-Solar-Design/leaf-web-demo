@@ -1,6 +1,9 @@
 """Read-only bounded entity inventory for handle-directed edits."""
 from __future__ import annotations
 
+from drawing_profile import model_rows
+
+
 def run(intake, params):
     params = params or {}
     if not isinstance(params, dict) or set(params) - {"layer", "limit"}:
@@ -12,9 +15,10 @@ def run(intake, params):
     if layer is not None and not isinstance(layer, str):
         raise ValueError("layer must be a string")
     rows = []
-    for key, kind in (("polylines", "LWPOLYLINE"), ("lines", "LINE"),
-                      ("circles", "CIRCLE"), ("arcs", "ARC")):
-        for entity in intake.get(key) or []:
+    kinds = {"polylines": "LWPOLYLINE", "lines": "LINE", "circles": "CIRCLE", "arcs": "ARC"}
+    for key, entity in model_rows(intake):
+        if key in kinds:
+            kind = kinds[key]
             if not isinstance(entity, dict) or not entity.get("handle") or (layer is not None and entity.get("layer") != layer):
                 continue
             pts = entity.get("pts") or []

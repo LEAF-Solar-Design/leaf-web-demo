@@ -919,14 +919,10 @@ def get_summary(drawing_id: str, version: str = "head",
                 status_code=404,
             )
 
-    layers: Dict[str, int] = {}
-    total = 0
+    import drawing_profile
     intake = view.get("intake") or {}
-    for key in ("polylines", "inserts", "faces3d"):
-        for entity in intake.get(key) or []:
-            layer = str(entity.get("layer", "0"))
-            layers[layer] = layers.get(layer, 0) + 1
-            total += 1
+    layers = drawing_profile.model_layer_counts(intake)
+    total = sum(layers.values())
     ranked = sorted(layers.items(), key=lambda item: (-item[1], item[0]))
     layer_rows: list[Dict[str, Any]] = [
         {"name": name, "count": count}
@@ -934,8 +930,6 @@ def get_summary(drawing_id: str, version: str = "head",
     ]
     if len(ranked) > SUMMARY_LAYER_CAP:
         layer_rows.append({"more": len(ranked) - SUMMARY_LAYER_CAP})
-
-    import drawing_profile
 
     summary = {
         "drawing_id": drawing_id,
