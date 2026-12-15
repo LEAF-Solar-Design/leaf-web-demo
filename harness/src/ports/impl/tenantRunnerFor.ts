@@ -8,7 +8,8 @@ import { ProviderSpend, rates, ceiling } from "./providerSpend.js";
 // key variable missing, malformed) throws a value-free error so the turn fails closed and never
 // silently falls back to another provider. See tenantProviderStore.ts for the record contract.
 import type { StandardServicesResolver } from "../../vendor/mushy-author/index.js";
-import type { AgentGrant, SpineConverseRunner } from "../index.js";
+import { projectLibrary } from "./projectLibrary.js";
+import type { AppRunClient, AgentGrant, SpineConverseRunner } from "../index.js";
 import { OpenAiConverseRunner } from "./openaiConverseRunner.js";
 import { FileTenantProviderStore, isOpenAiChat, openAiChatKey, TenantProviderConfigError, resolveTenantProvider } from "./tenantProviderStore.js";
 
@@ -29,6 +30,7 @@ export interface TenantRunnerFor {
 export interface TenantRunnerForOptions {
   /** The grant directory; provider records live beside the tenant's grant files. */
   grantsDir?: string;
+  libraryApp?: AppRunClient;
   /** Injectable store (tests); defaults to the file store under grantsDir. */
   store?: Pick<FileTenantProviderStore, "get">;
   env?: NodeJS.ProcessEnv;
@@ -41,19 +43,25 @@ export function createTenantRunnerFor(options: TenantRunnerForOptions): TenantRu
   const env = options.env ?? process.env;
   const { standardServicesResolver } = options;
   const compatible: TenantRunnerFor = async (tenantId, grant) => {
-    const resolved = await resolveTenantProvider(store, tenantId, env);
+    const record = await store.get(tenantId);
+    const resolved = await resolveTenantProvider({ get: async () => record }, tenantId, env);
     if (!resolved || resolved.override.provider !== "openai_compatible") return null;
     const { override, apiKey } = resolved;
-    return {
-      secrets: [apiKey],
-      runner: new OpenAiConverseRunner({
-        grant, apiKey, model: override.model, baseUrl: override.base_url,
-        identity: { provider: "openai_compatible", label: override.label },
-        promptBudgetChars: TENANT_PROVIDER_PROMPT_BUDGET_CHARS,
-        ...(override.turn_timeout_s !== undefined ? { turnTimeoutS: override.turn_timeout_s } : {}),
-        ...(standardServicesResolver ? { standardServicesResolver } : {}),
-      }),
-    };
+    const library = options.libraryApp && options.grantsDir
+      ? await projectLibrary(options.grantsDir, tenantId, options.libraryApp, record, async () =>
+          JSON.stringify(await store.get(tenantId)) === JSON.stringify(record) &&
+          env[override.api_key_env]?.trim() === apiKey)
+      : undefined;
+    const runner = new OpenAiConverseRunner({
+      ...(library ? { fetchImpl: library.fetchImpl } : {}),
+      grant, apiKey, model: override.model, baseUrl: override.base_url,
+      identity: { provider: "openai_compatible", label: override.label },
+      promptBudgetChars: TENANT_PROVIDER_PROMPT_BUDGET_CHARS,
+      ...(override.turn_timeout_s !== undefined ? { turnTimeoutS: override.turn_timeout_s } : {}),
+      ...(standardServicesResolver ? { standardServicesResolver } : {}),
+    });
+    if (library) Object.assign(runner, { resolveStudioLibrary: library.resolveStudioLibrary });
+    return { secrets: [apiKey], runner };
   };
   compatible.directChat = async (tenantId, conflict, budget, operation) => {
     const raw = await store.get(tenantId);

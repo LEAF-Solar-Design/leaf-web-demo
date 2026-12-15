@@ -2352,6 +2352,7 @@ export async function startReal(port = 8130): Promise<Server> {
               ...(standardServicesResolver ? { standardServicesResolver } : {}),
             }),
         tenantRunnerFor: createTenantRunnerFor({
+          libraryApp: new HttpAppRunClient({ baseUrl: appUrl, dispatchSecret }),
           grantsDir, env: process.env,
           ...(standardServicesResolver ? { standardServicesResolver } : {}),
         }),

@@ -228,6 +228,7 @@ function spineTurnRunner(
     // `<grantsDir>/<tenant>.provider.json` record routes only that tenant to an allowlisted
     // OpenAI-compatible server; no record keeps Claude; an unhonourable record fails the turn.
     tenantRunnerFor: createTenantRunnerFor({
+      libraryApp: new HttpAppRunClient({ baseUrl: appUrl, dispatchSecret }),
       grantsDir, env: process.env,
       ...(standardServicesResolver ? { standardServicesResolver } : {}),
     }),
