@@ -1,4 +1,4 @@
-import { previewInput, previewRefs } from "./previewInput.js";
+import { directPreview, previewInput, previewRefs } from "./previewInput.js";
 import { calculatedPreview } from "../calculatedProposal.js";
 import { randomBytes } from "node:crypto";
 import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
@@ -70,6 +70,21 @@ function requestedTargets(text:string) {
     }
   }
   return targets;
+}
+
+export function directTargetError(request:string, description:string) {
+  const targets=requestedTargets(request);
+  if (targets && !Object.keys(targets).length) return;
+  const preview=directPreview(description);
+  if (preview===undefined) return;
+  if (!targets || !preview || Object.keys(targets).length>8)
+    return "Clarify the exact numeric targets and calculation before building.";
+  for (const [field,target] of Object.entries(targets)) {
+    if (!Object.hasOwn(preview,field)) return "The preview does not return "+field+". Check the requested output.";
+    const actual=Reflect.get(preview,field);
+    if (actual!==target) return "The preview gives "+field+" = "+actual+", but the requested value is "+target+". Check the inputs or formula.";
+  }
+  return null;
 }
 
 export async function libraryQuery(query: string, tenantId: string, access?: {

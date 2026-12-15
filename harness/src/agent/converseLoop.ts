@@ -17,7 +17,7 @@ import { measuredRoute } from "./measuredRoute.js";
 import { calculatedProposal } from "./calculatedProposal.js";
 import { clashPreview, groupPreview } from "./clashPreview.js";
 import { libraryHint, forScope } from "./library/registry.js";
-import { libraryQuery, matchesCheckedPreview, type ResolveLibrary } from "./library/query.js";
+import { directTargetError, libraryQuery, matchesCheckedPreview, type ResolveLibrary } from "./library/query.js";
 import { composeOperations } from "./composeOperations.js";
 import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -316,6 +316,23 @@ export function namedHeightRequest(input: PreparedInput) {
 // No model-supplied arguments. Only complete, read-only new tool requests
 // qualify. A classifier hint may narrow this path but cannot supply geometry.
 export function explicitTakeoff(input: PreparedInput) {
+  const text=input.text?.trim();
+  if (text && text.length<=4096) {
+    const suffix=/[.!]\s+(?=(?:expected results?:|(?:the )?[a-z][a-z0-9_]{0,31} must be exactly ))/i.exec(text);
+    if (suffix) {
+      const build=takeoffBrief({...input,text:text.slice(0,suffix.index+1)});
+      if (build) {
+        const error=directTargetError(text,build.description);
+        if (error) return {...build,error};
+        // Leave unconsumed clauses on the ordinary path.
+        if (error===null && !/[.!?;]\s+|[\r\n]/.test(text.slice(suffix.index+suffix[0].length))) return build;
+      }
+    }
+  }
+  return takeoffBrief(input);
+}
+
+function takeoffBrief(input: PreparedInput) {
   if (!input.text || input.text.length > 4096 || input.projectExecution || input.instantAssignment ||
       input.standardServicesContext || !standaloneBuild(input, "archicad")) return;
   const packetHint = input.contextPacket.classifier_hint as Record<string, unknown>;
@@ -348,14 +365,14 @@ export async function* runNamedHeight(
 }
 
 async function* runExplicitBuild(
-  command: NonNullable<ReturnType<typeof namedHeightRequest>> | { takeoff: { description: string } },
+  command: NonNullable<ReturnType<typeof namedHeightRequest>> | { takeoff: { description: string; error?: string } },
   input: Pick<ConverseRunInput, "tools" | "canUseTool">,
   meter: UsdBudgetMeter | null,
   status: () => "pending" | "approval" | "other",
 ): AsyncGenerator<ConverseRunnerEvent> {
   const takeoff = "takeoff" in command;
-  let message: string | undefined = !takeoff ? command.error : undefined;
-  if (takeoff || command.edit) {
+  let message: string | undefined = takeoff ? command.takeoff.error : command.error;
+  if ((takeoff || command.edit) && !(takeoff && message)) {
     const args = takeoff
       ? { target: "archicad", mode: "build", description: command.takeoff.description }
       : { target: "revit", target_tool_name: command.edit.name, mode: "build", description: command.edit.description };
@@ -2548,6 +2565,10 @@ export class ConverseLoop {
           if (!matchesCheckedPreview(ctx.turnState,tenantId,args))
             return err("Repeat the preview with the requested targets and use its exact author_tool arguments.");
           const normalizedDescription = description.replace(/\s+/g, " ");
+          if (args.target==="archicad" || args.target===undefined) {
+            const error=directTargetError(ctx.selectionRequest ?? "",normalizedDescription);
+            if (error) return err(error);
+          }
           const mode = args.mode === "one_off" ? "one_off" : "build";
           const targetToolName = String(args.target_tool_name ?? "").trim() || undefined;
           const target = args.target === "branch" || args.target === "archicad" || args.target === "revit" ? args.target : undefined;
