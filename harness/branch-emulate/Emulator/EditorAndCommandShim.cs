@@ -308,8 +308,32 @@ namespace Autodesk.AutoCAD.EditorInput
     public sealed class SelectionFilter
     {
         private readonly TypedValue[] values;
-        public SelectionFilter(TypedValue[] values) { this.values = values ?? Array.Empty<TypedValue>(); }
+        public SelectionFilter(TypedValue[] values) { this.values = (TypedValue[])values?.Clone() ?? Array.Empty<TypedValue>(); }
         public TypedValue[] GetFilter() => (TypedValue[])values.Clone();
+
+        // Reject the entire predicate, including unknown atoms under OR or NOT.
+        internal bool Supported(Action<string> report)
+        {
+            foreach (var tv in values)
+            {
+                switch ((DxfCode)tv.TypeCode)
+                {
+                    case DxfCode.Start:
+                    case DxfCode.LayerName:
+                    case DxfCode.BlockName:
+                    case DxfCode.Color:
+                    case DxfCode.Text:
+                        continue;
+                    case DxfCode.Operator when tv.Value is string s &&
+                        s.Trim().ToUpperInvariant() is "<OR" or "OR>" or "<AND" or "AND>" or "<NOT" or "NOT>":
+                        continue;
+                    default:
+                        report?.Invoke($"Unsupported selection filter DXF code {tv.TypeCode}");
+                        return false;
+                }
+            }
+            return true;
+        }
 
         internal bool Matches(Entity e)
         {
@@ -372,7 +396,7 @@ namespace Autodesk.AutoCAD.EditorInput
                     if (e is MText mt) return WildcardMatch(mt.Text ?? "", tv.Value?.ToString() ?? "");
                     return false;
                 default:
-                    return true;
+                    return false;
             }
         }
 
@@ -389,7 +413,8 @@ namespace Autodesk.AutoCAD.EditorInput
             MText => "MTEXT",
             DBPoint => "POINT",
             BlockReference => "INSERT",
-            AlignedDimension => "DIMENSION",
+            Dimension => "DIMENSION",
+            MLeader => "MULTILEADER",
             _ => e.Kind.ToUpperInvariant(),
         };
 
@@ -411,6 +436,8 @@ namespace Autodesk.AutoCAD.EditorInput
     public sealed class Editor
     {
         private Action<string> logWriter;
+        internal Action<string> ReportLimit { get; set; }
+        private bool hasImpliedSelection;
         private readonly List<JsonNode> promptQueue = new List<JsonNode>();
         private readonly Dictionary<string, JsonNode> namedPrompts = new Dictionary<string, JsonNode>(StringComparer.OrdinalIgnoreCase);
         private readonly List<string> impliedHandles = new List<string>();
@@ -425,6 +452,7 @@ namespace Autodesk.AutoCAD.EditorInput
             promptQueue.Clear();
             namedPrompts.Clear();
             impliedHandles.Clear();
+            hasImpliedSelection = false;
             promptCursor = 0;
             if (promptsNode is JsonArray arr)
             {
@@ -436,6 +464,7 @@ namespace Autodesk.AutoCAD.EditorInput
                 {
                     if (string.Equals(kv.Key, "implied", StringComparison.OrdinalIgnoreCase) && kv.Value is JsonArray imp)
                     {
+                        hasImpliedSelection = true;
                         foreach (var h in imp) if (h is JsonValue v && v.TryGetValue<string>(out var s)) impliedHandles.Add(s);
                     }
                     else
@@ -444,7 +473,11 @@ namespace Autodesk.AutoCAD.EditorInput
                     }
                 }
             }
-            if (implied != null) impliedHandles.AddRange(implied.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (!hasImpliedSelection && implied != null)
+            {
+                hasImpliedSelection = true;
+                impliedHandles.AddRange(implied.Where(s => !string.IsNullOrWhiteSpace(s)));
+            }
         }
 
         public void WriteMessage(string message)
@@ -461,11 +494,14 @@ namespace Autodesk.AutoCAD.EditorInput
 
         public PromptSelectionResult SelectAll(SelectionFilter filter)
         {
+            if (filter?.Supported(ReportLimit) == false)
+                return new PromptSelectionResult(PromptStatus.Error, new SelectionSet(Array.Empty<ObjectId>()));
             var db = Owner.Database;
             var matched = new List<ObjectId>();
             foreach (var h in db.Model().EntityHandles())
             {
                 if (!(db.Lookup(h) is Entity e) || e.IsErased) continue;
+                if (db.Lookup(e.LayerId.H) is LayerTableRecord layer && (layer.IsFrozen || layer.IsOff)) continue;
                 if (filter == null || filter.Matches(e)) matched.Add(e.ObjectId);
             }
             return matched.Count > 0
@@ -496,10 +532,10 @@ namespace Autodesk.AutoCAD.EditorInput
                     ? new PromptSelectionResult(PromptStatus.OK, new SelectionSet(ids))
                     : new PromptSelectionResult(PromptStatus.None, new SelectionSet(Array.Empty<ObjectId>()));
             }
-            if (impliedHandles.Count > 0)
+            if (hasImpliedSelection)
             {
                 var ids = ResolveHandles(impliedHandles, filter);
-                if (ids.Length > 0) return new PromptSelectionResult(PromptStatus.OK, new SelectionSet(ids));
+                return new PromptSelectionResult(ids.Length > 0 ? PromptStatus.OK : PromptStatus.None, new SelectionSet(ids));
             }
             // Fall back to SelectAll(filter) in headless emulation so non-interactive selection commands still work.
             return SelectAll(filter);
@@ -599,6 +635,7 @@ namespace Autodesk.AutoCAD.EditorInput
 
         private ObjectId[] ResolveHandles(IEnumerable<string> handles, SelectionFilter filter = null)
         {
+            if (filter?.Supported(ReportLimit) == false) return Array.Empty<ObjectId>();
             var db = Owner.Database;
             var outIds = new List<ObjectId>();
             foreach (var raw in handles)

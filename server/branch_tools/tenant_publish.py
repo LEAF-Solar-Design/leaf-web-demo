@@ -80,7 +80,8 @@ def refresh_revocations(root, tenant_id, signer, now, *, entries=None):
         if entries is None:
             entries = _entries(root, tenant_id)
         try:
-            raw = online_signer.sign_revocations(signer, entries=entries, issued_at=timestamp(now))
+            raw = online_signer.sign_revocations(
+                signer, entries=entries, audience_tenant=tenant_id, issued_at=timestamp(now))
         except online_signer.SignerUnavailable as exc:
             raise TenantPublishError("signer_unavailable") from exc
         tenant_catalog.write_revocations(root, tenant_id, raw)

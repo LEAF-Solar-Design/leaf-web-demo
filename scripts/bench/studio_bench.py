@@ -271,7 +271,9 @@ def load_set(set_dir):
         if not isinstance(task.get("turns"), list) or not task["turns"]:
             raise SystemExit(f"task turns invalid: {tid}")
         tasks[tid] = dict(path=path, bytes=data, sha256=digest(data), host=task.get("host"), turns=len(task["turns"]),
-                          stale_base=isinstance(task.get("stale_base"), dict), kind=task.get("kind"))
+                          stale_base=isinstance(task.get("stale_base"), dict), kind=task.get("kind"),
+                          stale_on_read=isinstance(task.get("stale_base"), dict)
+                          and task["stale_base"].get("trigger") == "after_first_read")
     if not tasks:
         raise SystemExit("set directory holds no tasks")
     return tasks
@@ -503,6 +505,17 @@ def readback(output,row,key):
     if key:
         if KEYISH.search(json.dumps(result)) or result.get("budget") != row["budget"]:
             raise ValueError("credential_delivery")
+        if result.get("failure_class") == "task_refused":
+            attempts = result.get("model_attempts")
+            if type(attempts) is not int or attempts < 0:
+                result["usage_incomplete"] = True
+            elif attempts == 0:
+                # Only the trial's SDK counter can establish that no query was attempted.
+                fields = (*PREFLIGHT_FIELDS, "cost_usd", "sdk_cost_usd", "author_turns")
+                if result.get("model_observed") or any(result.get(k) not in (None, 0) for k in fields):
+                    result["usage_incomplete"] = True
+                else:
+                    result.update(cost_usd=0, usage_incomplete=False, **dict.fromkeys(PREFLIGHT_FIELDS, 0))
         if type(result.get("cost_usd")) not in (int,float) or not math.isfinite(result["cost_usd"]) or result["cost_usd"]<0:
             result.update(cost_usd=None,usage_incomplete=True)
         if row["provider"] == "openrouter":
@@ -783,11 +796,16 @@ def verify(out, rows, tasks):
                          and r.get("no_edit_clean") is True and all(r.get(k)==0 for k in NO_EDIT_COUNTS)
                          and (r.get("turns_unsupported") or 0)==turns-ran
                          and all((out/"packages"/r["run_id"]/f"turn-{n}"/"answer.txt").is_file() for n in range(1, ran+1)))
-        elif host == "autocad" and tasks[r["task_id"]].get("stale_base"):
+        elif host == "autocad" and tasks[r["task_id"]].get("stale_base") and not tasks[r["task_id"]].get("stale_on_read"):
             # A stale-base outcome is recorded for the scorer, never asserted here: only the injection must have run.
             ok = ok and (bool(r.get("stale_base_injected_at")) and (r.get("turns_run") or 0) >= 1
                          and r["failure_class"] not in ("infrastructure", "task_refused"))
         elif host == "autocad":
+            if tasks[r["task_id"]].get("stale_on_read"):
+                # The stub submits directly without a repository read. Never simulate a read at proposal time.
+                ok = ok and (r.get("stale_base_after") == "after_first_read" and r.get("stale_base_commit") is None
+                             and r.get("stale_base_injected_at") is None
+                             and r.get("stale_base_outcome") == {"status": "not_injected", "reason": "no_matching_read"})
             ok = ok and (r["decision"]=="accept" and r["turns_run"]==ran and bool(r["package_sha256"])
                          and (r.get("turns_unsupported") or 0)==turns-ran
                          and all((out/"packages"/r["run_id"]/f"turn-{n}").is_dir() for n in range(1, ran+1)))
@@ -1306,6 +1324,12 @@ def self_test():
                                dry_run=False, author_timeout_sec=900)
     orow = dict(next(cells(oargs, dict(manifest, models={"openrouter": OPENROUTER_MODELS[0]}))), budget=50.0, prices=prices)
     captured = dict(argv=[], stdin=[])
+    refused = dict(orow, failure_class="task_refused", model_attempts=0)
+    free = readback(json.dumps(refused), orow, key)
+    results.append(("verified pre-model refusal leaves paid cells runnable",
+                    free["cost_usd"] == 0 and free["usage_incomplete"] is False and not paid_stop([free])))
+    results.append(("empty events cannot clear uncertain paid usage", all(
+        paid_stop([readback(json.dumps(dict(refused, model_attempts=count)), orow, key)]) for count in (1, None))))
     reply = dict(cost=0.001, leak=False, cache_read=10000, row=orow, tokens=dict(input_tokens=1000, output_tokens=100,
                                                                               cache_write_tokens=0))
 

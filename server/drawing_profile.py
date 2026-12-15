@@ -351,6 +351,80 @@ def format_drawing_facts(profile: Mapping[str, Any], *, max_chars: int = 1500) -
     return text[:max_chars]
 
 
+def _catalogue(intake: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = intake.get(key)
+    return value if isinstance(value, Mapping) else {}
+
+
+def _display_row(intake: Mapping[str, Any], handle: str) -> Mapping[str, Any]:
+    row = _catalogue(intake, "display_properties").get(handle)
+    if handle and isinstance(row, Mapping) and not row.get("block") and not _paper_row(row):
+        return row
+    return {}
+
+
+def _add_text_style(item: Dict[str, Any], row: Mapping[str, Any], intake: Mapping[str, Any]) -> None:
+    display = _display_row(intake, row.get("handle", ""))
+    style = row.get("style") or display.get("style")
+    definition = _catalogue(intake, "text_styles").get(str(style or "Standard").casefold())
+    if style or definition:
+        item["style"] = str(style or "Standard")[:255]
+    if isinstance(definition, Mapping):
+        details = {}
+        for key in ("name", "flags", "height", "width", "oblique", "generation_flags",
+                    "last_height", "font", "bigfont"):
+            value = definition.get(key)
+            if isinstance(value, str):
+                # STYLE font records can contain absolute Windows or POSIX paths.
+                if key in ("font", "bigfont"):
+                    value = value.replace("\\", "/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+                if value:
+                    details[key] = value[:128]
+        if details:
+            item["text_style"] = details
+
+
+def _add_appearance(item: Dict[str, Any], intake: Mapping[str, Any],
+                    layer_types: Mapping[str, Any], patterns: Mapping[str, Any]) -> None:
+    layer = item["layer"] if "kind" in item else item["name"]
+    linetype = layer_types.get(layer.casefold())
+    if "kind" in item:
+        handle = item["handle"]
+        display = _display_row(intake, handle)
+        writable = _catalogue(intake, "properties").get(handle)
+        props = {}
+        for source in (display, writable):
+            if not handle or not isinstance(source, Mapping) or _paper_row(source) or source.get("block"):
+                continue
+            for key in ("aci", "lineweight", "ltscale"):
+                value = source.get(key)
+                if isinstance(value, (int, float)) and math.isfinite(value):
+                    props[key] = value
+            rgb = source.get("rgb")
+            if isinstance(rgb, list) and len(rgb) == 3 and all(isinstance(c, int) and 0 <= c <= 255 for c in rgb):
+                props["rgb"] = rgb
+            if isinstance(source.get("linetype"), str) and source["linetype"]:
+                props["linetype"] = source["linetype"][:255]
+        if props:
+            item["properties"] = props
+        # Retain the authored ByLayer value in properties alongside the resolved pattern.
+        if props.get("linetype", "ByLayer").casefold() != "bylayer":
+            linetype = props["linetype"]
+    else:
+        weight = _catalogue(intake, "layer_lineweights").get(layer)
+        if isinstance(weight, int):
+            item["lineweight"] = weight
+    if isinstance(linetype, str) and linetype:
+        item["linetype"] = linetype[:255]
+        pattern = patterns.get(linetype.casefold())
+        if isinstance(pattern, list) and pattern:
+            dashes = pattern[:32]
+            if all(isinstance(d, (int, float)) and math.isfinite(d) for d in dashes):
+                item["dash_pattern"] = dashes
+                if len(pattern) > len(dashes):
+                    item["dash_pattern_truncated"] = True
+
+
 def inspect_intake(
     intake: Mapping[str, Any],
     *,
@@ -369,6 +443,12 @@ def inspect_intake(
     layer_cf = layer.strip().casefold()
 
     all_items: List[Dict[str, Any]] = []
+    if op in ("layers", "entities"):
+        layer_types = {k.casefold(): v for k, v in _catalogue(intake, "layer_linetypes").items()}
+        patterns = {k.casefold(): v for k, v in _catalogue(intake, "linetypes").items()}
+    if op in ("blocks", "texts"):
+        paper_handles = {str(r["handle"]).casefold() for r in intake.get("paper_entity_locations") or ()
+                         if isinstance(r, Mapping) and r.get("handle")}
 
     if op == "layers":
         layer_counts: Dict[str, Dict[str, int]] = {}
@@ -395,6 +475,8 @@ def inspect_intake(
 
     elif op == "blocks":
         raw_blocks = intake.get("blocks") if isinstance(intake.get("blocks"), Mapping) else {}
+        unresolved = {str(r["name"]).casefold() for r in intake.get("xrefs_unresolved") or ()
+                      if isinstance(r, Mapping) and r.get("name") and not _paper_row(r)}
         counts: Dict[str, int] = {}
         tags_map: Dict[str, set[str]] = {}
         for ins in intake.get("inserts") or ():
@@ -407,13 +489,16 @@ def inspect_intake(
                 continue
             counts[bname] = counts.get(bname, 0) + 1
             for attr in ins.get("attribs") or ():
-                if isinstance(attr, Mapping) and not _paper_row(attr) and attr.get("tag"):
+                if (isinstance(attr, Mapping) and not _paper_row(attr) and attr.get("tag")
+                        and str(attr.get("handle", "")).casefold() not in paper_handles):
                     tags_map.setdefault(bname, set()).add(str(attr["tag"]))
         names = set(counts) | (set(raw_blocks) if not layer_cf else set())
         for bname in sorted(names, key=lambda n: (-counts.get(n, 0), n)):
             if q_cf and q_cf not in bname.casefold():
                 continue
             item = {"name": bname, "insert_count": counts.get(bname, 0)}
+            if item["insert_count"] and bname.casefold() in unresolved:
+                item["xref_unresolved"] = True
             bdef = raw_blocks.get(bname)
             if isinstance(bdef, Mapping):
                 size = _block_bbox_size(bdef)
@@ -438,12 +523,15 @@ def inspect_intake(
             item = {"text": val[:160], "layer": lyr, "pt": tx.get("pt"), "handle": tx.get("handle", "")}
             if "height" in tx:
                 item["height"] = tx["height"]
+            if len(all_items) < limit:
+                _add_text_style(item, tx, intake)
             all_items.append(item)
         for ins in intake.get("inserts") or ():
             if not isinstance(ins, Mapping):
                 continue
             for attr in ins.get("attribs") or ():
-                if not isinstance(attr, Mapping) or _paper_row(attr):
+                if (not isinstance(attr, Mapping) or _paper_row(attr)
+                        or str(attr.get("handle", "")).casefold() in paper_handles):
                     continue
                 val = str(attr.get("text", "") or "").strip()
                 lyr = str(attr.get("layer", ins.get("layer", "0")) or "0")
@@ -451,14 +539,17 @@ def inspect_intake(
                     continue
                 if q_cf and q_cf not in val.casefold() and q_cf not in str(attr.get("tag", "")).casefold():
                     continue
-                all_items.append({
+                item = {
                     "text": val[:160],
                     "tag": attr.get("tag", ""),
                     "layer": lyr,
                     "pt": attr.get("pt"),
                     "handle": attr.get("handle", ins.get("handle", "")),
                     "source": "attrib",
-                })
+                }
+                if len(all_items) < limit:
+                    _add_text_style(item, attr, intake)
+                all_items.append(item)
 
     elif op == "entities":
         for kind in _ENTITY_KINDS:
@@ -513,6 +604,8 @@ def inspect_intake(
     overhead = 120
     used = overhead
     for item in all_items[:limit]:
+        if op in ("layers", "entities"):
+            _add_appearance(item, intake, layer_types, patterns)
         size = _json_len(item) + 1
         if used + size > max_bytes:
             break

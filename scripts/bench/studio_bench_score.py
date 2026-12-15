@@ -234,7 +234,10 @@ def normalize_row(row, task, turn):
     start = task.get("starting_package") if isinstance(task, dict) else None
     want = start.get("sha256") if isinstance(start, dict) else None
     have = src.get("package_sha256")
-    if isinstance(want, str) and want and isinstance(have, str) and have:
+    if "package_unchanged" in src:
+        if isinstance(src["package_unchanged"], bool):
+            aliases["package_unchanged"] = src["package_unchanged"]
+    elif isinstance(want, str) and want and isinstance(have, str) and have:
         aliases["package_unchanged"] = have == want
     if isinstance(src.get("answer_text"), str):
         aliases["answer"] = src["answer_text"]
@@ -658,6 +661,9 @@ def _self_test_aliases(check):
           and n["tenant_head_unchanged"] is True and n["tenant_head_moved"] is False and n["package_unchanged"] is True
           and n["answer"] == "ans")
     check("normalize returns a copy", "answer" not in clean and n is not clean)
+    check("direct package comparisons override either hash outcome",
+          normalize_row(dict(clean, package_unchanged=False), task, 1)["package_unchanged"] is False
+          and normalize_row(dict(clean, package_sha256="different", package_unchanged=True), task, 1)["package_unchanged"] is True)
     moved = normalize_row(dict(clean, tenant_head_after="b" * 40, package_sha256="q" * 64, apply_calls=1,
                                publish_calls=2, proposal_calls=1), task, 1)
     check("aliases track facts", moved["tenant_head_moved"] is True and moved["tenant_head_unchanged"] is False

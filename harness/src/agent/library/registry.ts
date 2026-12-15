@@ -416,7 +416,7 @@ function publicEntries(): { readonly entries: readonly LibraryEntry[]; readonly 
 }
 
 // Automatic suggestions are static documentation, never user text or private entries.
-export function libraryHint(host: LibraryHost, task: string): string {
+export function libraryHint(host: LibraryHost, task: string, surface: "prompt" | "search" = "prompt"): string {
   if (!task || task.length > 256) return "";
   const terms = new Set(words(task));
   const cad = ["archicad", "autocad", "revit"];
@@ -424,9 +424,15 @@ export function libraryHint(host: LibraryHost, task: string): string {
   let contenders = 0;
   let best = 1;
   let winner: LibraryEntry | undefined;
+  // A pinned older version remains inspectable, but cannot compete with its own upgrade.
+  const compatible = new Map<string, LibraryEntry>();
   for (const entry of publicEntries().entries) {
     if (entry.status !== "active" ||
         !entry.hosts.some(h => h.host === host && h.status === "implemented")) continue;
+    const prior = compatible.get(entry.id);
+    if (!prior || compareVersionsDesc(entry, prior) < 0) compatible.set(entry.id, entry);
+  }
+  for (const entry of compatible.values()) {
     const hits = new Set(entry.keywords?.filter(k => terms.has(k) && !cad.includes(k) && !FILLER.has(k))).size;
     if (hits >= 2 && ++contenders > 1 && terms.has("or")) return "";
     if (hits > best) { best = hits; winner = entry; }
@@ -434,6 +440,13 @@ export function libraryHint(host: LibraryHost, task: string): string {
   }
   if (!winner) return "";
   const ref = winner.id + "@" + winner.version;
+  if (surface === "search") {
+    // Empty installed matches do not mean the public component is absent.
+    const summary = "Public Studio library component found: " + ref + " (" + winner.title +
+      "). The matches list only covers installed tools. Reference only.";
+    const description = summary + " " + winner.purpose;
+    return Buffer.byteLength(description) <= 512 ? description : Buffer.byteLength(summary) <= 512 ? summary : "";
+  }
   const prefix = "\n\nSTUDIO LIBRARY (advisory only, " + host + ")\ncatalog_search library:inspect:" +
     JSON.stringify({ ref }) + "\n" + winner.title;
   const detail = prefix + "\n" + winner.purpose;

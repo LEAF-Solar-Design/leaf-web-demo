@@ -42,6 +42,7 @@ import {
   ProjectPageProposalRequest,
 } from "../ports/impl/appRunClient.js";
 import type { IntegrationTool } from "../ports/impl/appRunClient.js";
+import { withTurnCapture } from "../ports/impl/turnCapture.js";
 import { UsdBudgetMeter } from "../vendor/mushy-author/ports/impl/usdBudget.js";
 import type { ByokEffort } from "./byokEffort.js";
 import type { PlanGateCheckContext } from "../ports/index.js";
@@ -624,8 +625,9 @@ export class ConverseLoop {
     const intentMs = Date.now() - intentStartedAtMs;
 
     const userMessage = this.buildTurnPrompt(prepared, resolvedConfirmation, input.contextPacket, intent);
-    const done = this.runTurn(session, turnId, prepared, userMessage, resolvedConfirmation, intent,
-      { receivedAtMs, intentMs });
+    const done = withTurnCapture(turnId, () =>
+      this.runTurn(session, turnId, prepared, userMessage, resolvedConfirmation, intent,
+        { receivedAtMs, intentMs }));
     return { turnId, done };
   }
 
@@ -2152,7 +2154,11 @@ export class ConverseLoop {
           // params_schema for the TOP match only (wire contract section 5).
           ...(i === 0 && entry.params_schema ? { params_schema: entry.params_schema } : {}),
         }));
-        return ok(JSON.stringify({ matches }));
+        // Models often ask in ordinary words even when shown an inspect reference.
+        // Keep public suggestions outside the executable tenant matches.
+        const referenceHint = ctx.studioDirect && !query.includes(":") && !/^drawing\.(read|write)$/i.test(query.trim())
+          ? libraryHint("studio", query, "search") : "";
+        return ok(JSON.stringify({ matches, ...(referenceHint ? { library_reference: referenceHint } : {}) }));
       }
 
       case "drawing_state": {

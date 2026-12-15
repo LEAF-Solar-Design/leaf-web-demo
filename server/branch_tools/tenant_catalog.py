@@ -129,16 +129,28 @@ def _envelope(value: object, tenant_id: str, name: str, version: str) -> bool:
     return tool_envelopes._envelope(value, name, version)
 
 
+def _revocation_entries(raw: bytes, tenant_id: str) -> list[dict]:
+    try:
+        value = _json(raw)
+    except _READ_ERRORS as exc:
+        raise TenantCatalogError("invalid_revocations") from exc
+    # Only legacy lists omit the audience. Validate the remaining exact v1 shape.
+    if isinstance(value, dict) and "audience_tenant" in value:
+        if value.pop("audience_tenant") != tenant_id:
+            raise TenantCatalogError("invalid_revocations")
+    if not tool_envelopes._revocations(value):
+        raise TenantCatalogError("invalid_revocations")
+    return value["entries"]
+
+
 def _revocations(directory: Path) -> tuple[bytes | None, set[str]]:
     path = directory / "revocations.json"
     _safe_path(path)
     if not path.exists():
         return None, set()
     raw = _read(path, REVOCATIONS_LIMIT)
-    value = _json(raw)
-    if not tool_envelopes._revocations(value):
-        raise TenantCatalogError("invalid_revocations")
-    return raw, {entry["package_digest"] for entry in value["entries"]}
+    entries = _revocation_entries(raw, directory.name)
+    return raw, {entry["package_digest"] for entry in entries}
 
 
 def _entry(root: str | Path, tenant_id: str, name: str, version: str,
@@ -606,6 +618,8 @@ def write_revocations(root: str | Path, tenant_id: str, data: bytes) -> None:
     directory = _tenant(root, tenant_id)
     if len(data) > REVOCATIONS_LIMIT:
         raise TenantCatalogError("size_limit")
+    _revocation_entries(data, tenant_id)
+    _revocations(directory)
     destination = directory / "revocations.json"
     _safe_path(destination)
     directory.mkdir(parents=True, exist_ok=True)

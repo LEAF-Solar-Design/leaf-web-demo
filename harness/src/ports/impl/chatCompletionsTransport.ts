@@ -1,6 +1,7 @@
 import { onlineModel, ProviderError, responseError, upstreamError, type Gateway } from "./gatewayProvider.js";
 import { ProviderSpend } from "./providerSpend.js";
 import { readResponseStream } from "./openaiConverseRunner.js";
+import { nextCaptureStep } from "./turnCapture.js";
 
 type Item = Record<string, unknown>;
 type Step = Awaited<ReturnType<typeof readResponseStream>>;
@@ -39,15 +40,23 @@ function messages(system: unknown, input: Item[]) {
 async function decode(response: Response, text: (fragment: string) => void,
     failedUsage: (usage: Step["usage"]) => void): Promise<Step> {
   const calls = new Map<number, Call>();
-  let content = "", finish = "", usage: Chunk["usage"], done = false;
+  let content = "", finish = "", usage: Chunk["usage"], done = false, repeated = false;
   const invalid = () => new ProviderError("provider_response_incomplete");
   function consume(chunk: Chunk) {
-    if (chunk.usage) usage = chunk.usage;
+    if (chunk.usage && !(finish && repeated)) usage = chunk.usage;
     if (done || chunk.error || !Array.isArray(chunk.choices) || chunk.choices.length > 1) throw invalid();
     const choice = chunk.choices[0];
     if (!choice) return;
-    if (finish || (choice.index ?? 0) !== 0) throw invalid();
+    if ((choice.index ?? 0) !== 0) throw invalid();
     const delta = choice.delta ?? choice.message;
+    if (finish) {
+      // OpenRouter repeats the finish with an empty delta to carry usage; accept only that, nothing new.
+      const late = delta?.tool_calls;
+      if (delta?.content || delta?.refusal || (late != null && !(Array.isArray(late) && late.length === 0))
+        || (choice.finish_reason != null && choice.finish_reason !== finish) || repeated) throw invalid();
+      repeated = true;
+      return;
+    }
     if (delta?.refusal) throw invalid();
     if (delta?.content) {
       if (typeof delta.content !== "string") throw invalid();
@@ -109,6 +118,24 @@ function gatewayField(key: string, value: unknown) {
   return /^(plugins|web_search(?:_.*)?|cache_control)$/i.test(key) ? undefined : value;
 }
 
+function captureGatewayRequest(model: string, serialized: string) {
+  const env = process.env.LEAF_STANDARD_SERVICES_ENV?.trim().toLowerCase();
+  if ((env !== "staging" && env !== "local") || process.env.LEAF_GATEWAY_CAPTURE === "0") return;
+  try {
+    const capture = nextCaptureStep();
+    const metadata = {
+      turn_id: capture?.turnId ?? null, step: capture?.step ?? null, model, captured_at: new Date().toISOString(),
+    };
+    const line = "[gateway-capture] " + JSON.stringify({ ...metadata, body: JSON.parse(serialized) });
+    const bytes = Buffer.byteLength(line);
+    console.log(bytes > 240000
+      ? "[gateway-capture] " + JSON.stringify({ ...metadata, skipped: "too large", bytes })
+      : line);
+  } catch {
+    // A broken log sink must never fail a turn.
+  }
+}
+
 export type Direct = { failure?: ProviderError; spend: ProviderSpend; gateway?: Gateway; apiKey: string };
 export async function directStep({ spend, gateway, apiKey }: Direct, instructions: unknown,
     input: Item[], tools: Item[], signal: AbortSignal, onText: (text: string) => void,
@@ -133,8 +160,10 @@ export async function directStep({ spend, gateway, apiKey }: Direct, instruction
     : { model, instructions, input, tools, parallel_tool_calls: false, store: false, stream: true,
     include: ["reasoning.encrypted_content"], max_output_tokens: spend.reserve() };
   try {
+    const serialized = JSON.stringify(body, gateway ? gatewayField : undefined);
+    if (chat) captureGatewayRequest(model, serialized);
     const response = await fetch(gateway?.endpoint ?? "https://api.openai.com/v1/responses", {
-      method: "POST", redirect: "error", signal, body: JSON.stringify(body, gateway ? gatewayField : undefined),
+      method: "POST", redirect: "error", signal, body: serialized,
       headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json", Accept: "text/event-stream" },
     });
     if (!response.ok) {
