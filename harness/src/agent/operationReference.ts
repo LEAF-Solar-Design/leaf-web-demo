@@ -109,7 +109,12 @@ export function operationReference(query: string) {
     const entry = takeoffs.find(e => recipeQuery(e.id) === key);
     if (!entry) return { reference_only: true, error: "Unknown recipe reference." };
     const { id, version, digest, guidance, avoid_when, ports, verification, hosts } = entry;
+    const measures = id.endsWith("solar-field") ? "panels, skipped, capacity_kw_dc"
+      : id.endsWith("grid-takeoff") ? "pieces, skipped, area_m2, order_quantity"
+      : "length_m, segment_count, stock_lengths (only with stock)";
     return { reference_only: true, host: "archicad", id, version, digest, guidance, avoid_when,
+      calculation: "For a requested numeric output append '. Also calculate field = expression' to the complete build request. " +
+        "Use a new lowercase field name, parentheses, + - *, division by a positive constant and verified values only. Measures: " + measures,
       ports, verification, hosts, usage: "Read-only author_tool description format. Use only supplied values. Ask for missing dimensions. Never omit extra requirements." };
   }
   if (host === "find") {

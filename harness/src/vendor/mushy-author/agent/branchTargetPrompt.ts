@@ -18,6 +18,7 @@ import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/bran
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
 import { repositoryReader } from "../../../agent/repositoryReader.js";
+import { calculatedProposal } from "../../../agent/calculatedProposal.js";
 import { selectionProposal, archicadGuide } from "../../../agent/archicadRecipes.js";
 import { revitProposal, revitHeightRevision } from "../../../agent/revitRecipes.js";
 import { ductProposal, ductUpgradeProposal } from "../../../agent/ductConstruction.js";
@@ -525,7 +526,7 @@ export async function runBranchTargetSession(
     // vetted library injection, compiler and stage submission as the SDK.
     const recipe = input.revision
       ? revit ? revitHeightRevision(input) : ductUpgradeProposal(input)
-      : archicad ? selectionProposal(input.description, input.toolName)
+      : archicad ? calculatedProposal(input.description, input.toolName) ?? selectionProposal(input.description, input.toolName)
       : revit ? revitProposal(input.description, input.toolName)
       : ductProposal(input.description, input.toolName ?? undefined)
         ?? roofProposal(input.description, input.toolName ?? undefined, process.env);
