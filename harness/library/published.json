@@ -72,10 +72,12 @@
     "leaf.recipe.revit.footprint-clashes@1.0.1": "sha256:01cf883f2e8005462515f51a51b6f8fab516ad354b5a5eccf81bae878087176c",
     "leaf.recipe.revit.footprint-storeys@1.0.0": "sha256:08143c6044e6f743b5e647fb511e69cd924b1034def30e17e5a73777bf784be7",
     "leaf.recipe.revit.footprint-storeys@1.0.1": "sha256:91ec8329804197206445f94c9c749188d22f5f178fb8fdb9c8f0edbfa1104817",
+    "leaf.ui.grid-selection@1.0.0": "sha256:b67b5ee3010e372b0d315fb3fa70e159c0d68706ee669c19fd4996ce45896693",
     "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f",
     "leaf.ui.linked-footprints@1.0.0": "sha256:ced3c0982380b750045327e7562a8355981f3b634790728d922b1ad1ef3d8fe2",
     "leaf.ui.project-presets@1.0.0": "sha256:06eda2d494b5240daa0659a4a24403619d47df516c69a611d2e8c00f2ed9c2a0",
     "leaf.ui.project-presets@1.1.0": "sha256:955484c8b58c975718693d7adebd7aface9e20889135bf2edcd40b40e1e9beb8",
+    "leaf.ui.quantity-rules@1.0.0": "sha256:a08b156b68168f7ada0a360ecb1b7f33bd765d4b1f4f0494f1c8b27d526aaf3f",
     "leaf.ui.quantity-schedule@1.0.0": "sha256:70d88b2bde07d053411415c8e4dda1023052ebb979f910fc34337402304de37e"
   }
 }
