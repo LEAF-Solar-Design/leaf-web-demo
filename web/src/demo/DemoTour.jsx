@@ -275,6 +275,10 @@ export default function DemoTour({
     ? 'Staging did not finish here, so this step shows no tool. Select Next to continue the tour.'
     : 'Staging the tool. Next unlocks when the staged card or an error appears.'
   const readout = landed && !busy ? summarizeTourResult(step, result) : null
+  const compact = narrow && !coachOpen
+  // Counts and edits end with the total. Area and proximity lead with the measurement.
+  const totalLast = step?.tool === 'count-by-layer' || step?.tool === 'delete-marked-panel'
+  const visibleRows = compact && readout ? (totalLast ? readout.slice(-1) : readout.slice(0, 1)) : readout
   // A stable key, so the card re-measures when the readout changes and not on every render.
   const readoutKey = readout ? readout.map((row) => `${row.label}=${row.value}`).join('|') : ''
   const isLast = index >= steps.length - 1
@@ -436,11 +440,11 @@ export default function DemoTour({
               : 'Running it for real. Next unlocks when the result lands.') : ''}
         </div>
 
-        {readout && (!narrow || coachOpen) && (
+        {visibleRows && (
           <div className="tour-card-result" role="group" aria-label="Result computed live">
-            <div className="tour-card-result-head">Computed live on this drawing</div>
+            {!compact && <div className="tour-card-result-head">Computed live on this drawing</div>}
             <dl>
-              {readout.map((row) => (
+              {visibleRows.map((row) => (
                 <div key={row.label} className="tour-card-result-row">
                   <dt>{row.label}</dt>
                   <dd>{row.value}</dd>
