@@ -47,3 +47,34 @@ function checkedLayout(values:number[],boxes:unknown){
   if(!count) return;
   return {description:expected,count,skipped,capacity:count*watts/1000};
 }
+
+// Parse only complete preview requests with an explicit coordinate origin.
+// The pinned parser still owns the site, panel dimensions, gaps and optional aisle.
+const corner = String.raw`\( *(\d{1,9}(?:\.\d{1,3})?) *(mm|cm|m) *, *(\d{1,9}(?:\.\d{1,3})?) *(mm|cm|m) *\)`;
+const rectangle = new RegExp("^from "+corner+" to "+corner+"$","i");
+
+export function solarExclusionRequest(text:string) {
+  const parts = text.split(/\. (?:exclude|leave out) (?:the )?rectangles? /i);
+  if (parts.length !== 2 || !/ measured from the lower left\.?$/i.test(parts[1])) return;
+  const site = solarDefaults(parts[0]);
+  if (!site) return;
+  const exclusions = site.blocked.map(box => box.map(mm => mm/1000));
+  for (const clause of parts[1].replace(/ measured from the lower left\.?$/i,"").split(/ and |; /i)) {
+    const match = rectangle.exec(clause);
+    if (!match || exclusions.length >= 33) return;
+    const box = [];
+    for (const i of [1,3,5,7]) {
+      const [whole, fraction=""] = match[i].split(".");
+      const unit = match[i+1].toLowerCase();
+      const mm = Number(whole+fraction)*(unit==="mm"?1:unit==="cm"?10:1000)/10**fraction.length;
+      if (!Number.isSafeInteger(mm) || mm>100000000) return;
+      box.push(mm/1000);
+    }
+    exclusions.push(box);
+  }
+  const layout = solarBuildInput({
+    site_width_mm:site.w, site_depth_mm:site.h, exclusions,
+    ...Object.fromEntries(keys.map((key,i)=>[key,site.defaults[i]])),
+  });
+  if (layout) return {description:layout.author_tool.description};
+}

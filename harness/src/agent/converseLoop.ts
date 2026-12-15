@@ -23,6 +23,7 @@ import { z } from "zod";
 import { isRevitStoreys, isRevitClashPreview, matchStoreyEdit } from "./revitRecipes.js";
 import { metricDescription } from "./metricDescription.js";
 import { angledDefaults } from "./archicadAngledSolar.js";
+import { solarExclusionRequest } from "./library/solarBuildInput.js";
 import { solarDefaults } from "./archicadSolar.js";
 import { gridDefaults } from "./archicadGrid.js";
 import { routeDefaults } from "./archicadRoute.js";
@@ -331,6 +332,7 @@ export function explicitTakeoff(input: PreparedInput) {
   }
   const metric = metricDescription(description) ?? description;
   if (gridDefaults(metric) || routeDefaults(metric) || solarDefaults(description) || angledDefaults(description)) return { description };
+  return solarExclusionRequest(description);
 }
 
 export async function* runNamedHeight(
