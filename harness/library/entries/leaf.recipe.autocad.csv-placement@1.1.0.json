@@ -1,0 +1,186 @@
+{
+  "schema": "leaf.library-entry.v1",
+  "id": "leaf.recipe.autocad.csv-placement",
+  "version": "1.1.0",
+  "aliases": [
+    "STUDIOPLACECSV",
+    "R08"
+  ],
+  "keywords": [
+    "csv",
+    "placement",
+    "blocks",
+    "insert",
+    "import",
+    "autocad",
+    "place",
+    "block",
+    "placements"
+  ],
+  "title": "Review CSV block placements",
+  "purpose": "Preview local Panel and Column rows with -STUDIOPLACECSV. Add only after review. Skip existing IDs.",
+  "avoid_when": [
+    "Customer drawings or automatic execution. The development bundle requires local loading and Studio cannot invoke it.",
+    "Paper space, unsupported units, or moving existing source IDs."
+  ],
+  "kind": "recipe",
+  "backlog_ids": [
+    "R08",
+    "G06",
+    "H05"
+  ],
+  "ports": {
+    "inputs": [
+      {
+        "name": "csv",
+        "type": "String",
+        "unit": "none",
+        "frame": "none"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "added",
+        "type": "Integer",
+        "unit": "count",
+        "frame": "none"
+      },
+      {
+        "name": "skipped",
+        "type": "Integer",
+        "unit": "count",
+        "frame": "none"
+      }
+    ]
+  },
+  "dependencies": [
+    {
+      "id": "leaf.data.placement-csv",
+      "range": "^1.0.0"
+    }
+  ],
+  "hosts": [
+    {
+      "host": "autocad",
+      "min": 2025,
+      "status": "unrouted"
+    }
+  ],
+  "side_effects": {
+    "drawing": "add",
+    "files": "read-local",
+    "network": "none"
+  },
+  "permissions": [
+    "drawing.read",
+    "drawing.write",
+    "file.read"
+  ],
+  "undo": {
+    "mode": "host-transaction",
+    "verified_on": "native"
+  },
+  "cost": {
+    "class": "seconds",
+    "max_elements": 2000
+  },
+  "sources": [
+    {
+      "repo": "Branch2025",
+      "revision": "ff56f4a7696540bb755e1675855f5d535a7eaf6b",
+      "target": "autocad",
+      "files": [
+        {
+          "path": "tools/StudioPlacement/Engine.cs",
+          "sha256": "sha256:d92b1f341d5a7e52cfeb870ee5e8bf1cfeb964a848f89bba745a3dc24b09c2e0",
+          "bytes": 6374
+        },
+        {
+          "path": "tools/StudioPlacement/PlacementCommand.cs",
+          "sha256": "sha256:e061281c595c4b2166cc1b31e19b0387ecd00707407b16a870bb1486e9ce9195",
+          "bytes": 7535
+        },
+        {
+          "path": "tools/StudioPlacement/PlacementCsv.cs",
+          "sha256": "sha256:4fdcbca8d9c45354bc455395bd96d101072c815cd0298a152f95356ee406bae2",
+          "bytes": 4703
+        },
+        {
+          "path": "tools/StudioPlacement/README.md",
+          "sha256": "sha256:fbbf9c27af5dac0696e02f1dc641639d650c7270af6e514250b02048df312268",
+          "bytes": 3575
+        },
+        {
+          "path": "tools/StudioPlacement/sample.csv",
+          "sha256": "sha256:6ce00a3a463a24214a3294b8c57fd304f2733c61905f296ce3704384bfedd59b",
+          "bytes": 101
+        },
+        {
+          "path": "tools/StudioPlacement/StudioPlacement.csproj",
+          "sha256": "sha256:9b0a6b9ea753f50d6d3a112f086e87f3e2abda59be5c6ea7c7117fd1b356f762",
+          "bytes": 1393
+        },
+        {
+          "path": "tools/StudioPlacement/PackageContents.xml",
+          "sha256": "sha256:0074d76aa550d93da5e3860132915a286786040e72d3d6b60c5153dedd30f17e",
+          "bytes": 874
+        },
+        {
+          "path": "ScriptHostPlugin/ToolUserBreak.cs",
+          "sha256": "sha256:d11f8a9e54a327192b242cb1284629edd443ed2e824c5b8bcfba0123b7a097d3",
+          "bytes": 1031
+        }
+      ]
+    },
+    {
+      "repo": "leaf-studio",
+      "revision": "a2d1679879fd6a1c60978d0f776c8ae43d9ed292",
+      "target": "studio",
+      "files": [
+        {
+          "path": "web/src/components/PlacementRecipe.tsx",
+          "sha256": "sha256:4cefbb902df1d8f6f5660da0d5bb6513c548f9caccc6002017c48378a1c7217f",
+          "bytes": 11187
+        },
+        {
+          "path": "web/src/lib/placementCsv.ts",
+          "sha256": "sha256:cedac24648b358d3f6e8b8dbe487bf10b33b3c5b7e5c19ef02f75a85faa1b974",
+          "bytes": 6206
+        },
+        {
+          "path": "web/src/lib/mappedCsv.ts",
+          "sha256": "sha256:b454641fe3121a0fcda98703d732c36bd3a5fe8f525df4ef61896a65d0f85333",
+          "bytes": 2128
+        }
+      ]
+    }
+  ],
+  "license": {
+    "spdx": "LicenseRef-Leaf-Proprietary",
+    "redistribution": "ship"
+  },
+  "digest": "sha256:f320794dd5508160d94b1c8fbde2630bf0d452469d1fd6b1ffc9c2f45407c939",
+  "known_failures": [
+    {
+      "code": "manual_load",
+      "summary": "Core Console required NETLOAD. Automatic discovery, graphical review and AutoCAD 2025 are unverified."
+    }
+  ],
+  "owner": "team:leaf-studio",
+  "verification": {
+    "state": "verified-native",
+    "last_verified": {
+      "host": "autocad",
+      "host_version": "2026 Core Console",
+      "date": "2026-12-15",
+      "receipt": "harness/library/receipts/autocad-placement-2026.json sha256:da72f55391915e28564d4153680fc0252a8584fdec4ccf5701677850ab2ff78e"
+    }
+  },
+  "visibility": "public",
+  "status": "active",
+  "guidance": [
+    "In Studio choose Place blocks from CSV, check units and edit by ID. Download reviewed CSV. Keep rows local.",
+    "On a disposable AutoCAD model use the test plugin. Review every page with Next. Add commits one batch. Enter cancels.",
+    "Use ID, Block, X, Y, Unit, RotationDeg, Scale. Supported units are mm, cm, m, in and ft."
+  ]
+}
