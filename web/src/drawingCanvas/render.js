@@ -18,6 +18,43 @@ export function wideStroke(lines, width, color, fixedColor = true) {
   return wide
 }
 
+function linearHatchColors(gradient, positions) {
+  if (gradient?.enabled !== true || gradient.name !== 'LINEAR' || gradient.single_color !== false ||
+      gradient.shift !== 0 || !Number.isFinite(gradient.angle) ||
+      (gradient.reserved !== undefined && gradient.reserved !== 0) ||
+      (gradient.tint !== undefined && !Number.isFinite(gradient.tint)) ||
+      !Array.isArray(gradient.colors) || gradient.colors.length !== 2) return null
+
+  const [a, b] = gradient.colors
+  const [start, end] = a?.position === 1 ? [b, a] : [a, b]
+  if (start?.position !== 0 || end?.position !== 1 || start.rgb === end.rgb) return null
+  for (const { rgb, aci } of gradient.colors) {
+    if (!Number.isInteger(rgb) || rgb < 0 || rgb > 0xffffff ||
+        (aci !== undefined && (!Number.isInteger(aci) || aci < 0 || aci > 256))) return null
+  }
+
+  // Use one projection range across all triangles and islands in the local frame.
+  const dx = Math.cos(gradient.angle), dy = Math.sin(gradient.angle)
+  const project = i => (positions[i] - positions[0]) * dx + (positions[i + 1] - positions[1]) * dy
+  let min = Infinity, max = -Infinity
+  for (let i = 0; i < positions.length; i += 3) {
+    const p = project(i)
+    min = Math.min(min, p)
+    max = Math.max(max, p)
+  }
+  const span = max - min
+  if (!Number.isFinite(span) || span <= 0) return null
+
+  // Three converts packed sRGB hex colors to linear RGB before interpolation.
+  const from = new THREE.Color(start.rgb), to = new THREE.Color(end.rgb)
+  const color = new THREE.Color()
+  const colors = new Float32Array(positions.length)
+  for (let i = 0; i < positions.length; i += 3) {
+    color.lerpColors(from, to, (project(i) - min) / span).toArray(colors, i)
+  }
+  return new THREE.BufferAttribute(colors, 3)
+}
+
 export function drawHatches(drawing, origin, groupFor, fallback) {
   for (const hatch of drawing.hatches) {
     const group = groupFor(hatch.layer)
@@ -27,6 +64,14 @@ export function drawHatches(drawing, origin, groupFor, fallback) {
       const geometry = new THREE.BufferGeometry()
       geometry.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(data, origin), 3))
       const material = { color, transparent: true, depthWrite: false }
+      if (fill && hatch.solid === true) {
+        const colors = linearHatchColors(hatch.gradient, geometry.attributes.position.array)
+        if (colors) {
+          geometry.setAttribute('color', colors)
+          material.vertexColors = true
+          material.color = 0xffffff
+        }
+      }
       const object = fill
         ? new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ ...material, opacity: 0.15, side: THREE.DoubleSide }))
         : new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ ...material, opacity: 0.55 }))
