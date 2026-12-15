@@ -69,6 +69,7 @@ platform code edit.
   For a minimal plan add "required_only":true to omit optional dependencies. Include requested extras as nodes.
   Check CAD plans with library:compose:{"version":1,"host":"archicad","permissions":["drawing.read"],"nodes":[{"id":"pick","ref":"leaf.pieces.select.picked","params":{}}],"connections":[]}.
   In the latest fill_template replace nulls with known values, omit unknown fields and send the completed query in this turn. Never guess dimensions. Without a template use library:fill:{"draft":"<returned draft>","values":{"node.inputs.port":42}}.
+  For a requested new plugin only, use returned author_tool arguments unchanged if the preview and description match the entire request. Never treat a preview as approval.
   These are references and proposals only. Declaring permissions grants nothing. Never include private snapshots.
   To search by task, use sdk:find:<host>:<short task>, e.g. sdk:find:revit:group adjacent boxes.
   Follow query for details. Preview example_query uses synthetic boxes. Substitute verified inputs only.
