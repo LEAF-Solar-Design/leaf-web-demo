@@ -1,11 +1,7 @@
 """Studio Stripe billing (P4-S5). Money path: signed webhook, Decimal, fail closed.
 
-The first four tests open no database connection; the rest share the session
-database the conftest migrates and skip without DATABASE_URL (through
-``make_org``). Nothing is truncated: every test owns a fresh org, fresh Stripe
-ids and fresh event ids, and asserts only on rows carrying them. Stripe itself
-is a fake behind the module's ``http`` seam that replays responses per
-Idempotency-Key, the way Stripe does.
+DB cases use fresh orgs and skip without DATABASE_URL. FakeStripe replays
+responses by Idempotency-Key.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -141,9 +137,7 @@ def event(kind, obj, event_id=None):
             "data": {"object": obj}}
 
 
-# --------------------------------------------------------------------------- #
 # No database
-# --------------------------------------------------------------------------- #
 def test_signature_verification_rejects_every_bad_header():
     raw, header = signed({"id": "evt_1"})
     now = int(header.split(",")[0][2:])
@@ -333,10 +327,9 @@ def test_legal_accept_requires_a_write_actor_and_explicit_current_acceptance(
 
 def test_portal_route_refuses_non_owner_bad_origin_extra_fields_and_live_key_before_stripe(
         client, secrets, monkeypatch):
-    from types import SimpleNamespace
+    from contextlib import nullcontext
 
-    from leaf_platform import db, store
-    from leaf_platform import deps as platform_deps
+    from leaf_platform import store
 
     def no_db():
         raise AssertionError("the portal route took a database connection before its gates")
@@ -376,20 +369,28 @@ def test_portal_route_refuses_non_owner_bad_origin_extra_fields_and_live_key_bef
     org = uuid.uuid4()
     roles = {}
     monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
-    monkeypatch.setattr(platform_deps, "_verified_identity", lambda _authz: SimpleNamespace(
+    monkeypatch.setattr(deps, "_verified_identity", lambda _authz: SimpleNamespace(
         platform_tenant_id=org, binding_id=roles["binding"]))
     monkeypatch.setattr(store, "active_identity_role", lambda org_id, binding_id: roles["role"])
-    client.app.dependency_overrides[platform_deps.require_auth_when_live] = lambda: {"sub": "x"}
+    client.app.dependency_overrides[deps.require_auth_when_live] = lambda: {"sub": "x"}
     for role in ("editor", "viewer"):
         roles.update(role=role, binding=uuid.uuid4())
         response = client.post(url, json=good, headers={"Authorization": "Bearer test"})
         assert response.status_code == 403, (role, response.text)
+    monkeypatch.setattr(db, "connection", nullcontext)
+    monkeypatch.setattr(billing, "account_summary", lambda _, tenant: {"same": tenant == org})
+    headers["Authorization"] = "Bearer test"
+    for role in ("owner", "editor", "viewer"):
+        roles["role"] = role
+        r = client.get("/api/studio/billing/account", headers=headers)
+        assert r.headers["cache-control"] == "private, no-store"
+        assert r.json() == {"same": True, "billing_access": "owner" if role == "owner" else "read_only"}
+    del roles["role"]
+    assert client.get("/api/studio/billing/account", headers=headers).json()["billing_access"] == "unknown"
     assert stripe.calls == []
 
 
-# --------------------------------------------------------------------------- #
 # PostgreSQL
-# --------------------------------------------------------------------------- #
 class Org:
     """One test org with its own connection and Stripe ids."""
 
