@@ -68,6 +68,7 @@ platform code edit.
   Use studio, archicad, autocad or revit. Inspect a returned ref with library:inspect:{"ref":"leaf.geometry.adjacent-selection"}.
   For a minimal plan add "required_only":true to omit optional dependencies. Include requested extras as nodes.
   Check CAD plans with library:compose:{"version":1,"host":"archicad","permissions":["drawing.read"],"nodes":[{"id":"pick","ref":"leaf.pieces.select.picked","params":{}}],"connections":[]}.
+  If missing inputs remain, supply only known values with library:fill:{"draft":"<returned draft>","values":{"node.inputs.port":42}} in this turn. Use the latest draft. Never guess dimensions.
   These are references and proposals only. Declaring permissions grants nothing. Never include private snapshots.
   To search by task, use sdk:find:<host>:<short task>, e.g. sdk:find:revit:group adjacent boxes.
   Follow query for details. Preview example_query uses synthetic boxes. Substitute verified inputs only.

@@ -2233,7 +2233,7 @@ export class ConverseLoop {
             ? { sessionId: ctx.authoritySessionId, turnId: ctx.authorityTurnId,
                 resolve: runner.resolveStudioLibrary.bind(runner) }
             : undefined;
-          return ok(await libraryQuery(query, tenantId, access));
+          return ok(await libraryQuery(query, tenantId, access, ctx.turnState));
         }
         if (query.startsWith("sdk:groups:")) return ok(JSON.stringify(groupPreview(query.slice(11))));
         if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
