@@ -239,6 +239,20 @@ function standaloneBuild(input: PreparedInput, target: "studio" | "archicad" | "
     && hint?.target === target && (!input.classifierHint || input.classifierHint.target === target);
 }
 
+// The composer sends its CAD target even for questions about Studio itself.
+// Only a fresh question with an unambiguous public match can narrow the tool set.
+function studioLookup(input: PreparedInput): boolean {
+  const target = (input.contextPacket.classifier_hint as Record<string, unknown> | undefined)?.target;
+  if (target !== "studio" && target !== "branch" && target !== "archicad" && target !== "revit") return false;
+  const text = input.text?.trim();
+  return !!text && text.length <= 256 && !input.standardServicesContext && !input.priorMessages?.length &&
+    !input.contextPacket.prior_messages && !input.instantAssignment && !input.projectExecution &&
+    standaloneBuild(input, target) &&
+    /^(?:which|what) studio (?:library )?component [^?!;\r\n.]+\?$/i.test(text) &&
+    !/\b(?:then|also|install|build|run|publish|create|execute|update|edit|apply|delete|my|our)\b/i.test(text) &&
+    !!libraryHint("studio", text);
+}
+
 // A caller-supplied hint can constrain a call, never supply its authority or arguments.
 export function storeyEdit(input: PreparedInput) {
   if (!standaloneBuild(input, "revit") || !input.text || !matchStoreyEdit(input.text)) return;
@@ -845,7 +859,7 @@ export class ConverseLoop {
     if (!recipe && !confirmation && !input.standardServicesContext && input.text) {
       const target = (input.contextPacket.classifier_hint as Record<string, unknown> | undefined)?.target;
       if ((target === "branch" || target === "archicad" || target === "revit" || target === "studio") && standaloneBuild(input, target)) {
-        const host = target === "branch" ? "autocad" : target;
+        const host = studioLookup(input) ? "studio" : target === "branch" ? "autocad" : target;
         const hint = (host === "studio" ? "" : taskReference(host, input.text)) || libraryHint(host, input.text);
         const budget = this.ports.runner?.promptBudgetChars;
         if (hint && (budget === undefined || before.length + message.length + Buffer.byteLength(hint) <= budget))
@@ -1023,7 +1037,9 @@ export class ConverseLoop {
         state.authorToolUseSeen = true;
         logTurnTiming(turnId, "author_tool_use_seen", startedAtMs, ` emitted_text_before=${emittedText}`);
       };
-      const runInput: ConverseRunInput & ToolUseStartObserver & { directStudio?: boolean } = {
+      const catalogLookup = !resumeSdkSessionId && !confirmation && studioLookup(input);
+      const runInput: ConverseRunInput & ToolUseStartObserver & { directStudio?: boolean; catalogLookup?: boolean } = {
+        ...(catalogLookup ? { catalogLookup: true } : {}),
         ...(isStudioDirect(input.contextPacket) && !planMode ? { directStudio: true } : {}),
         onToolUseStart,
         onServiceApproval: reference => emit("standard_service_approval_required", reference),
