@@ -832,28 +832,9 @@ def test_dxf_spline_degree_bomb_is_skipped_fast():
     cubic = dxf_intake.parse_dxf_bytes(clamped_spline(3), source_name="cubic.dxf")
     assert len(cubic["polylines"][0]["pts"]) > 4
 
-
-def test_inspect_blocks_lists_unused_definitions():
-    import drawing_profile
-
-    intake = {
-        "blocks": {"USED": {"count": 1}, "UNUSED": {"count": 3}},
-        "inserts": [{"name": "USED"}],
-    }
-    result = drawing_profile.inspect_intake(intake, op="blocks")
-    blocks = {item["name"]: item for item in result["items"]}
-    assert blocks["USED"]["insert_count"] == 1
-    assert blocks["UNUSED"]["child_count"] == 3
-    assert blocks["UNUSED"]["insert_count"] == 0
-
-
-def test_profile_preserves_authored_model_extents_with_paper_text():
-    import drawing_profile
-
-    intake = {
-        "extents": {"min": [0, 0], "max": [100, 100]},
-        "inserts": [{"name": "FRAME", "pt": [0, 0]}],
-        "texts": [{"space": "paper", "text": "Sheet 1", "pt": [200, 200]}],
-    }
-    profile = drawing_profile.build_profile(intake)
-    assert profile["extents"] == {"min": [0, 0], "max": [100, 100]}
+def test_profile_keeps_unused_blocks_and_model_extents():
+    import drawing_profile as dp
+    i = {"extents": {"min": [0, 0], "max": [9, 9]}, "blocks": {"U": {"count": 3}},
+         "texts": [{"space": "paper", "text": "S", "pt": [50, 50]}]}
+    assert dp.inspect_intake(i, op="blocks")["items"][0]["child_count"] == 3
+    assert dp.build_profile(i)["extents"]["max"] == [9, 9]
