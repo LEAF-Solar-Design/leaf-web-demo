@@ -677,7 +677,7 @@ const Viewer = forwardRef(function Viewer(
         if (bridge) { lineMat.depthWrite = false; lines.renderOrder = 1 }
         group.add(lines)
         if (weight > 1 && linePos.length) {
-          const wide = drawingRenderer.wideStroke(lines, weight, color)
+          const wide = drawingRenderer.wideStroke(lines, weight, color, isFixedColor)
           wideStrokes.set(lines, wide)
           group.add(wide)
         }

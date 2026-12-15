@@ -151,7 +151,8 @@ export function projectAnnotations(intake = {}) {
     if (!label) return
     for (const frame of frames) {
       if (frame.clip) {
-        const clipped = frame.clip({ pts: [label.pt], closed: true })
+        // A zero-length open path is either wholly kept or wholly clipped away; null means the clip itself failed.
+        const clipped = frame.clip({ pts: [label.pt, label.pt], closed: false })
         if (clipped === null) { result.truncated++; return }
         if (!clipped.length) return
       }

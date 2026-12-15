@@ -8,12 +8,12 @@ import { paintLabels } from './labels.js'
 
 // Keep the thin line geometry and its segment attribution for Full Studio
 // picking. WebGL's native line primitive does not support portable wide strokes.
-export function wideStroke(lines, width, color) {
+export function wideStroke(lines, width, color, fixedColor = true) {
   const geometry = new LineSegmentsGeometry()
   geometry.setPositions(lines.geometry.attributes.position.array)
   const material = new LineMaterial({ color, linewidth: width, transparent: true, opacity: 0.9 })
   const wide = new LineSegments2(geometry, material)
-  wide.userData.fixedColor = true
+  wide.userData.fixedColor = fixedColor
   lines.material.visible = false
   return wide
 }
