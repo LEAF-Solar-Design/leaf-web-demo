@@ -84,7 +84,7 @@ export function prepareDrawing(raw, supplement = null) {
     hatches.push({ ...hatch, ...geometry })
   }
   const hide = new Set(engine ? view.suppressHandles?.filter(id => blocks.dimensionHandles.has(id)) : [])
-  const polylines = select(raw.polylines).filter(row => !hide.has(row.handle))
+  const polylines = select(raw.polylines).map(row => hide.has(row.handle) ? { ...row, pickOnly: true } : row)
   if (engine) {
     blocks.inserts = list(raw.inserts).filter(model)
     // Supplemental geometry must never become an editable pick target.

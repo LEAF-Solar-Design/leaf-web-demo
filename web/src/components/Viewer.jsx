@@ -606,6 +606,7 @@ const Viewer = forwardRef(function Viewer(
           minDisplayZ = Math.min(minDisplayZ, bottomZ)
           maxDisplayZ = Math.max(maxDisplayZ, topZ)
           if (!pl.readOnly) addPickDescriptor(pickIndex, pl.sourceHandle ?? pl.handle, { kind: 'poly', layer: pl.layer, pts, strokeOnly: bridge || !!pl.strokeOnly, closed: !!pl.closed })
+          if (pl.pickOnly) continue
           // fan-triangulate (panels are convex quads) for a subtle fill; an
           // engine document's OPEN polyline (a line, an arc) is a stroke only.
           // AutoCAD shows bridge drawings as wireframe, including closed shapes.
@@ -1279,6 +1280,7 @@ const Viewer = forwardRef(function Viewer(
     ro.observe(mount)
 
     const sceneState = {
+      drawing,
       labels,
       intake: activeIntake, drawingKey: sceneDrawingKey,
       renderStats: {
@@ -1464,7 +1466,10 @@ const Viewer = forwardRef(function Viewer(
 
   useEffect(() => {
     if (paletteRevision === undefined || !stateRef.current) return
-    recolorLayerGroups(stateRef.current.layerGroups, colorForLayerRef.current)
+    const { drawing, layerGroups } = stateRef.current
+    recolorLayerGroups(layerGroups, drawing
+      ? name => drawing.layer(name, colorForLayerRef.current(name))
+      : colorForLayerRef.current)
     stateRef.current.labels?.invalidate()
   }, [paletteRevision])
 

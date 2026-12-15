@@ -149,10 +149,17 @@ export function projectAnnotations(intake = {}) {
   const addLabel = (row, source, frames = [], parent = {}, owner, insert) => {
     let label = labelOf(row, source, styles)
     if (!label) return
-    for (const frame of frames) label = { ...label, pt: frame.point(label.pt),
-      fitEnd: label.fitEnd ? frame.point(label.fitEnd) : undefined,
-      height: label.height * frame.heightScale, rotDeg: label.rotDeg + frame.rotation,
-      ...(finiteNum(label.width) ? { width: label.width * frame.heightScale } : {}) }
+    for (const frame of frames) {
+      if (frame.clip) {
+        const clipped = frame.clip({ pts: [label.pt], closed: true })
+        if (clipped === null) { result.truncated++; return }
+        if (!clipped.length) return
+      }
+      label = { ...label, pt: frame.point(label.pt),
+        fitEnd: label.fitEnd ? frame.point(label.fitEnd) : undefined,
+        height: label.height * frame.heightScale, rotDeg: label.rotDeg + frame.rotation,
+        ...(finiteNum(label.width) ? { width: label.width * frame.heightScale } : {}) }
+    }
     if (!label.pt.every(finiteNum) || !finiteNum(label.height) || !finiteNum(label.rotDeg)) return
     if (result.labels.length >= MAX_LABELS) { result.truncated++; return }
     result.labels.push({ ...label, ...appearance(row, parent), ...identity(row, owner, insert),
