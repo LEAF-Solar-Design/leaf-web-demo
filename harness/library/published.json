@@ -74,6 +74,7 @@
     "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f",
     "leaf.ui.linked-footprints@1.0.0": "sha256:ced3c0982380b750045327e7562a8355981f3b634790728d922b1ad1ef3d8fe2",
     "leaf.ui.project-presets@1.0.0": "sha256:06eda2d494b5240daa0659a4a24403619d47df516c69a611d2e8c00f2ed9c2a0",
+    "leaf.ui.project-presets@1.1.0": "sha256:955484c8b58c975718693d7adebd7aface9e20889135bf2edcd40b40e1e9beb8",
     "leaf.ui.quantity-schedule@1.0.0": "sha256:70d88b2bde07d053411415c8e4dda1023052ebb979f910fc34337402304de37e"
   }
 }
