@@ -162,6 +162,7 @@ export default function Toast({ toast, onDone, result, tool }) {
       ref={rootRef}
       className={`toast ${exiting ? 'exit' : 'enter'}`}
       data-dp-case="toast"
+      data-undo={toast.action?.undo === true ? 'true' : undefined}
       data-has-action={toast.action ? 'true' : undefined}
       role="status"
       tabIndex={-1}

@@ -223,6 +223,21 @@ export default function DemoTour({
     if (el && el.scrollIntoView) {
       try { el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) } catch { /* older browsers */ }
     }
+    // An Undo notice expires while the visitor reads. Keep History in reach
+    // even when it starts outside the visible part of the drawing tab strip.
+    const notice = step?.id === 'undo' && el?.matches('.toast[data-undo="true"]') ? el : null
+    const expiry = notice?.parentElement && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          if (notice.isConnected && notice.matches('[data-undo="true"]')) return
+          expiry.disconnect()
+          resolveTourTarget(step, anchors)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+          measure()
+        })
+      : null
+    if (expiry) {
+      expiry.observe(notice.parentElement, { childList: true })
+      expiry.observe(notice, { attributes: true, attributeFilter: ['data-undo'] })
+    }
     const id = setTimeout(measure, 320) // re-measure after the smooth scroll settles
     // A spotlit section can expand AFTER we measured it (the author section is
     // collapsed on arrival and grows to hold the authored tool + its code). Without
@@ -241,6 +256,7 @@ export default function DemoTour({
     return () => {
       clearTimeout(id)
       if (ro) ro.disconnect()
+      expiry?.disconnect()
       drawers?.disconnect()
       window.removeEventListener('resize', measure)
       window.removeEventListener('scroll', measure, true)
@@ -396,6 +412,7 @@ export default function DemoTour({
       ref={rootRef}
       tabIndex={-1}
       className="tour-root"
+      data-tour-step={step.id}
       role="dialog"
       aria-modal="false"
       aria-label="Guided demo tour"

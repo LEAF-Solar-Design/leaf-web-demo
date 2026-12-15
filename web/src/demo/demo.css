@@ -276,3 +276,15 @@
     min-height: 44px;
   }
 }
+
+/* The drawing pane can clip the notice behind the ribbon on short phones. */
+@media (max-width: 700px) {
+  body:has(.tour-root[data-tour-step="undo"]) .toast[data-undo="true"] {
+    position: fixed;
+    top: 16vh;
+    bottom: auto;
+  }
+  body:has(.tour-root[data-tour-step="undo"]) .vh-anchor > button {
+    scroll-margin-inline: 8px;
+  }
+}

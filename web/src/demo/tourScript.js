@@ -110,9 +110,9 @@ export const TOUR_STEPS = [
   },
   {
     id: 'undo',
-    title: 'Choose Undo in the version notice',
-    body: 'Undo restores the panel. If the notice has closed, open History to review the drawing versions.',
-    target: '.bar-dock, .workspace-card',
+    title: 'Undo the edit or review History',
+    body: 'Choose Undo in the version notice to restore the panel. Open History to review versions. Next continues without changing the drawing.',
+    target: '.toast[data-undo="true"], .vh-anchor > button',
     action: null,
   },
   {
