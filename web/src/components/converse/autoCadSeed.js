@@ -15,12 +15,18 @@ const tooLarge = () => new Error('This drawing is too large for a full simulatio
 
 export function buildEmulatorDrawingSeed(intake, visibleLayers = {}) {
   if (!intake) throw new Error('Open a drawing to test this tool.')
-  if (intake.truncated > 0) throw tooLarge()
   const hidden = new Set(rows(intake.hidden_layers))
   const shown = name => visibleLayers?.[name] ?? !hidden.has(name)
   const visible = row => row && row.space !== 'paper' && row.modelSpace !== false
     && (!row.layout || String(row.layout).toLowerCase() === 'model')
     && !row.hidden && !row.invisible && row.visible !== false && !row.erased && shown(layerOf(row))
+  if (intake.faces3d_truncated > 0 || intake.faces3d_invalid > 0) {
+    throw new Error('Some model-space 3DFACE objects could not be loaded. Open a DXF without those faces or test in AutoCAD.')
+  }
+  if (rows(intake.faces3d).some(visible)) {
+    throw new Error('Studio cannot simulate 3DFACE objects. Hide their layers or test in AutoCAD.')
+  }
+  if (intake.truncated > 0) throw tooLarge()
   const seed = { layers: [], polylines: [], inserts: [] }
   let remaining = MAX_SEED_BYTES - compactBytes(seed)
   function add(list, row) {
