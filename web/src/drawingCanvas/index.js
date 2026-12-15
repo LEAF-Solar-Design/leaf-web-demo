@@ -1,6 +1,7 @@
 // Adapted from leaf-studio 8866e851 (Lite), lib/intake.ts block projection
 // and normalizeIntake annotation collection. No visibility filtering or bounds.
 import { MAX_POINTS, finiteNum, serverPoint, serverBlockChild, ocsBasisForNormal, ocsToWcs } from './geometry.js'
+import { styleTable, textStyle, textWidth, textOblique } from './fonts.js'
 import { MAX_CLIP_EDGE_CHECKS, prepareBlockClip } from '../cadedit/clipBlockPolyline.js'
 export { paintLabels, projectLabelsToScreen, tessellateDashedSegments } from './labels.js'
 
@@ -34,20 +35,35 @@ function appearance(row, parent = {}) {
   return out
 }
 
-function labelOf(row, source) {
+function labelOf(row, source, styles) {
   if (!visibleEntity(row)) return null
   const text = typeof row.text === 'string' ? row.text.replace(/^\\A\d+;/, '').replace(/\\P/g, '\n').trim() : ''
-  const pt = serverPoint(row.pt ?? row.vertices?.[0])
+  const style = textStyle(styles, row.textstyle ?? row.style)
+  const isText = ['TEXT', 'ATTRIB', 'ATTDEF'].includes(kindOf(row))
+  const anchor = value => {
+    const p = serverPoint(value)
+    const basis = ocsBasisForNormal(row.normal ?? row.nrm ?? [0, 0, 1])
+    return p && basis ? ocsToWcs(p, basis) : p
+  }
+  const aligned = isText && (row.halign || row.valign)
+  const fit = isText && [3, 5].includes(row.halign)
+  const start = fit ? anchor(row.insertion_point) : null
+  const end = aligned ? anchor(row.alignment_point) : null
+  const pt = (fit && start && end ? start : end) || serverPoint(row.pt ?? row.vertices?.[0])
   if (!text || !pt || ((kindOf(row) === 'ATTRIB' || kindOf(row) === 'ATTDEF') && (row.flags & 1))) return null
   const lines = Array.isArray(row.lines) ? row.lines.filter(line => typeof line === 'string') : text.split('\n')
   return {
     text: text.replace(/\n/g, ' '), lines, pt,
-    height: finiteNum(row.height) && row.height > 0 ? row.height : 2.5,
+    height: finiteNum(row.height) && row.height > 0 ? row.height : textWidth(style.height, 2.5),
     rotDeg: row.rot ?? row.rotDeg ?? row.rotationDeg ?? 0,
     width: row.width, attach: row.attach,
     bgMask: row.bg_mask === true || row.bgMask === true,
     bgOffset: row.bg_offset ?? row.bgOffset,
-    style: row.textstyle ?? row.style, width_factor: row.width_factor, oblique: row.oblique,
+    style: row.textstyle ?? row.style,
+    width_factor: textWidth(row.width_factor, textWidth(style.width)),
+    oblique: textOblique(row.oblique, textOblique(style.oblique)),
+    halign: isText ? row.halign : undefined, valign: isText ? row.valign : undefined,
+    fitEnd: fit && start && end ? end : undefined,
     ...appearance(row), handle: handleOf(row), source,
   }
 }
@@ -100,6 +116,7 @@ export function projectAnnotations(intake = {}) {
   const result = { polylines: [], inserts: [], labels: [], truncated: 0, dimensionHandles: new Set() }
   let points = 0, visits = 0, sampledPoints = 0
   const cache = new WeakMap()
+  const styles = styleTable(intake.text_styles)
   const definitions = new Map()
   // No 500-definition cut: late anonymous *D and dynamic *U blocks matter.
   for (const catalog of [intake.blockdefs, intake.blocks]) {
@@ -130,9 +147,10 @@ export function projectAnnotations(intake = {}) {
     ...(row.handle ? { childHandle: String(row.handle) } : {}),
   })
   const addLabel = (row, source, frames = [], parent = {}, owner, insert) => {
-    let label = labelOf(row, source)
+    let label = labelOf(row, source, styles)
     if (!label) return
     for (const frame of frames) label = { ...label, pt: frame.point(label.pt),
+      fitEnd: label.fitEnd ? frame.point(label.fitEnd) : undefined,
       height: label.height * frame.heightScale, rotDeg: label.rotDeg + frame.rotation,
       ...(finiteNum(label.width) ? { width: label.width * frame.heightScale } : {}) }
     if (!label.pt.every(finiteNum) || !finiteNum(label.height) || !finiteNum(label.rotDeg)) return

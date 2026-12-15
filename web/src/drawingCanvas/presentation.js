@@ -21,7 +21,8 @@ function styled(row, prop) {
   if (!prop || !row) return row
   const result = { ...row }
   if (prop.rgb || prop.aci != null) result.color = color(prop)
-  for (const key of ['linetype', 'lineweight', 'ltscale', 'width_factor', 'oblique', 'halign', 'valign']) {
+  for (const key of ['linetype', 'lineweight', 'ltscale', 'style', 'height', 'width_factor', 'oblique',
+    'halign', 'valign', 'insertion_point', 'alignment_point', 'normal']) {
     if (prop[key] != null) result[key] = prop[key]
   }
   return result

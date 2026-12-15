@@ -3,6 +3,7 @@ import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js'
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js'
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js'
 import { localPositions } from '../components/viewerLocalFrame.js'
+import { fontResolver } from './fonts.js'
 import { paintLabels } from './labels.js'
 
 // Keep the thin line geometry and its segment attribution for Full Studio
@@ -45,6 +46,7 @@ export function labelOverlay(mount, drawing, fallback) {
   Object.assign(canvas.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', pointerEvents: 'none' })
   const ctx = canvas.getContext('2d')
   if (!ctx) return null
+  const resolveFont = fontResolver(ctx, drawing.styles)
   mount.appendChild(canvas)
   let lastKey, lastLayers
   return {
@@ -68,9 +70,12 @@ export function labelOverlay(mount, drawing, fallback) {
       for (const label of drawing.blocks.labels) {
         if (layers?.[label.layer] === false) continue
         const x = label.pt[0] - position.x, y = label.pt[1] - position.y
-        labels.push({ ...label, pt: [x * e[0] + y * e[1], x * e[4] + y * e[5]], rotDeg: label.rotDeg - roll })
+        const end = label.fitEnd
+        const fitEnd = end ? [(end[0] - position.x) * e[0] + (end[1] - position.y) * e[1],
+          (end[0] - position.x) * e[4] + (end[1] - position.y) * e[5]] : undefined
+        labels.push({ ...label, fitEnd, pt: [x * e[0] + y * e[1], x * e[4] + y * e[5]], rotDeg: label.rotDeg - roll })
       }
-      paintLabels(ctx, labels, view, width, height, (name, row) => drawing.ink(row, fallback(name)))
+      paintLabels(ctx, labels, view, width, height, (name, row) => drawing.ink(row, fallback(name)), resolveFont)
     },
   }
 }
