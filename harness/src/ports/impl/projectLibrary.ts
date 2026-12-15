@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { ResolveLibrary } from "../../agent/library/query.js";
+import type { LibraryAuthority, ResolveLibrary } from "../../agent/library/query.js";
 import type { AppRunClient } from "../index.js";
 import { tenantBase } from "./tenantProviderStore.js";
 
@@ -38,7 +38,7 @@ async function readPack(file: string) {
 export async function projectLibrary(
   dir: string, tenantId: string, app: AppRunClient,
   record: unknown, stillCurrent: () => Promise<boolean>,
-): Promise<ResolveLibrary | undefined> {
+): Promise<{ resolveStudioLibrary: ResolveLibrary; fetchImpl: typeof fetch } | undefined> {
   try {
     if (!app.forTurn || !record || typeof record !== "object" || !("updated_at" in record) ||
         typeof record.updated_at !== "string" || !record.updated_at) return;
@@ -50,7 +50,7 @@ export async function projectLibrary(
         Date.parse(pack.expires_at) > Date.now() ? pack : null;
     };
     if (!await load()) return;
-    return async authority => {
+    const resolve: ResolveLibrary = async authority => {
       if (authority.tenantId !== tenantId) return null;
       // The app rechecks active turn, actor membership and the pinned project
       // on every call. Never trust a cached or model-provided drawing summary.
@@ -61,6 +61,27 @@ export async function projectLibrary(
           !pack.project_ids.includes(state.binding.project_id)) return null;
       return { ...authority, projectIds: [state.binding.project_id],
         pack: { ownerTenantId: tenantId, entries: pack.entries } };
+    };
+    // A Responses continuation repeats earlier tool outputs and model text.
+    // Pin the first authorization for this turn and recheck before every send,
+    // including retries. Never forward even a summary after a grant change.
+    let pinned: { authority: LibraryAuthority; digest: string } | undefined;
+    const fingerprint = (grant: unknown) => createHash("sha256").update(JSON.stringify(grant)).digest("hex");
+    return {
+      async resolveStudioLibrary(authority) {
+        const grant = await resolve(authority);
+        if (grant && !pinned) pinned = { authority: { ...authority }, digest: fingerprint(grant) };
+        return grant && fingerprint(grant) === pinned?.digest ? grant : null;
+      },
+      async fetchImpl(url, init) {
+        if (pinned) {
+          const current = await resolve(pinned.authority).catch(() => null);
+          if (!current || fingerprint(current) !== pinned.digest) {
+            return new Response(null, { status: 403 });
+          }
+        }
+        return fetch(url, init);
+      },
     };
   } catch {
     // Absent or invalid opt-in leaves ordinary public discovery available.

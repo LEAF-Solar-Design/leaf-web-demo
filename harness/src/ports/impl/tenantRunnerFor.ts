@@ -47,19 +47,20 @@ export function createTenantRunnerFor(options: TenantRunnerForOptions): TenantRu
     const resolved = await resolveTenantProvider({ get: async () => record }, tenantId, env);
     if (!resolved || resolved.override.provider !== "openai_compatible") return null;
     const { override, apiKey } = resolved;
-    const resolveStudioLibrary = options.libraryApp && options.grantsDir
+    const library = options.libraryApp && options.grantsDir
       ? await projectLibrary(options.grantsDir, tenantId, options.libraryApp, record, async () =>
           JSON.stringify(await store.get(tenantId)) === JSON.stringify(record) &&
           env[override.api_key_env]?.trim() === apiKey)
       : undefined;
     const runner = new OpenAiConverseRunner({
+      ...(library ? { fetchImpl: library.fetchImpl } : {}),
       grant, apiKey, model: override.model, baseUrl: override.base_url,
       identity: { provider: "openai_compatible", label: override.label },
       promptBudgetChars: TENANT_PROVIDER_PROMPT_BUDGET_CHARS,
       ...(override.turn_timeout_s !== undefined ? { turnTimeoutS: override.turn_timeout_s } : {}),
       ...(standardServicesResolver ? { standardServicesResolver } : {}),
     });
-    if (resolveStudioLibrary) Object.assign(runner, { resolveStudioLibrary });
+    if (library) Object.assign(runner, { resolveStudioLibrary: library.resolveStudioLibrary });
     return { secrets: [apiKey], runner };
   };
   compatible.directChat = async (tenantId, conflict, budget, operation) => {
