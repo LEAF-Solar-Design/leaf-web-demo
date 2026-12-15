@@ -279,9 +279,9 @@
 
 /* The drawing pane can clip the notice behind the ribbon on short phones. */
 @media (max-width: 700px) {
-  body:has(.tour-root[data-tour-step="undo"]) .toast[data-undo="true"] {
+  body:has(.tour-root[data-tour-step="undo"]) .toast[data-has-action="true"] {
     position: fixed;
-    top: 16vh;
+    top: min(16vh, 180px);
     bottom: auto;
   }
   body:has(.tour-root[data-tour-step="undo"]) .vh-anchor > button {
