@@ -424,9 +424,15 @@ export function libraryHint(host: LibraryHost, task: string): string {
   let contenders = 0;
   let best = 1;
   let winner: LibraryEntry | undefined;
+  // A pinned older version remains inspectable, but cannot compete with its own upgrade.
+  const compatible = new Map<string, LibraryEntry>();
   for (const entry of publicEntries().entries) {
     if (entry.status !== "active" ||
         !entry.hosts.some(h => h.host === host && h.status === "implemented")) continue;
+    const prior = compatible.get(entry.id);
+    if (!prior || compareVersionsDesc(entry, prior) < 0) compatible.set(entry.id, entry);
+  }
+  for (const entry of compatible.values()) {
     const hits = new Set(entry.keywords?.filter(k => terms.has(k) && !cad.includes(k) && !FILLER.has(k))).size;
     if (hits >= 2 && ++contenders > 1 && terms.has("or")) return "";
     if (hits > best) { best = hits; winner = entry; }
