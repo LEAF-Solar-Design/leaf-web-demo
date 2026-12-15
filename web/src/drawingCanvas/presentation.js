@@ -101,8 +101,10 @@ export function prepareDrawing(raw, supplement = null) {
     faces3d: [...list(raw.faces3d).filter(model), ...(engine ? select(view.faces3d).map(f => ({ ...f, readOnly: true })) : [])] }
   const patterns = new Map(Object.entries(view.linetypes || {}).map(([name, values]) => [name.toUpperCase(), values]))
   const layer = (name, fallback) => layerColor(view.layer_colors?.[name], fallback)
+  const directInk = row => polylineDrawColor(row, row.childHandle ? null : props)
+  const isFixedInk = row => directInk(row) != null
   function ink(row, fallback) {
-    const direct = polylineDrawColor(row, row.childHandle ? null : props)
+    const direct = directInk(row)
     return direct == null ? layer(row.colorLayer || row.layer, fallback) : css(direct)
   }
   function weight(row) {
@@ -126,5 +128,5 @@ export function prepareDrawing(raw, supplement = null) {
     dashBudget -= count
     return count
   }
-  return { data, blocks, hatches, ink, layer, weight, segments, styles: view.text_styles || {} }
+  return { data, blocks, hatches, ink, isFixedInk, layer, weight, segments, styles: view.text_styles || {} }
 }

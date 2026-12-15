@@ -49,6 +49,7 @@ export function labelOverlay(mount, drawing, fallback) {
   let lastKey, lastLayers
   return {
     dispose: () => canvas.remove(),
+    invalidate() { lastKey = undefined },
     paint(camera, layers, width, height, ratio) {
       const { left, right, top, bottom, zoom, position, matrixWorld } = camera
       const e = matrixWorld.elements

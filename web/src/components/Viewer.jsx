@@ -691,11 +691,12 @@ const Viewer = forwardRef(function Viewer(
         for (const pl of polys) {
           const color = drawing.ink(pl, colorForLayerRef.current(pl.colorLayer || layer))
           const weight = drawing.weight(pl)
-          const key = color + '/' + weight
-          if (!buckets.has(key)) buckets.set(key, { color, weight, paths: [] })
+          const fixed = drawing.isFixedInk(pl)
+          const key = color + '/' + weight + '/' + fixed
+          if (!buckets.has(key)) buckets.set(key, { color, weight, fixed, paths: [] })
           buckets.get(key).paths.push(pl)
         }
-        for (const { paths, color, weight } of buckets.values()) drawBucket(paths, new THREE.Color(color), true, weight)
+        for (const { paths, color, weight, fixed } of buckets.values()) drawBucket(paths, new THREE.Color(color), fixed, weight)
       } else {
         const buckets = partitionByDrawColor(polys, activeIntake.properties)
         for (const [color, bucketPolys] of buckets) {
@@ -1214,7 +1215,7 @@ const Viewer = forwardRef(function Viewer(
     dom.addEventListener('pointermove', onPickMove)
 
     let raf
-    const labels = drawingRenderer?.labelOverlay(mount, drawing, colorForLayerRef.current)
+    const labels = drawingRenderer?.labelOverlay(mount, drawing, name => colorForLayerRef.current(name))
     const renderScene = () => {
       renderer.render(scene, camera)
       labels?.paint(camera, marqueeRef.current.visibleLayers, rendererWidth, rendererHeight, renderer.getPixelRatio())
@@ -1278,6 +1279,7 @@ const Viewer = forwardRef(function Viewer(
     ro.observe(mount)
 
     const sceneState = {
+      labels,
       intake: activeIntake, drawingKey: sceneDrawingKey,
       renderStats: {
         paths: polylines.length,
@@ -1463,6 +1465,7 @@ const Viewer = forwardRef(function Viewer(
   useEffect(() => {
     if (paletteRevision === undefined || !stateRef.current) return
     recolorLayerGroups(stateRef.current.layerGroups, colorForLayerRef.current)
+    stateRef.current.labels?.invalidate()
   }, [paletteRevision])
 
   useEffect(() => {
