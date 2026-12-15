@@ -1,4 +1,5 @@
-import { solarBuildInput } from "./solarBuildInput.js";
+import { previewInput, previewRefs } from "./previewInput.js";
+import { calculatedProposal } from "../calculatedProposal.js";
 import { randomBytes } from "node:crypto";
 import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
 import { forScope, type LibraryPrivateSet } from "./registry.js";
@@ -42,7 +43,7 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
 }, turn?: object): Promise<string> {
   const invalid = (message: string) => JSON.stringify({ error: "invalid_input", message, reference_only: true });
   if (Buffer.byteLength(query) > 8192) return invalid("Keep the library query within 8192 bytes.");
-  const match = /^library:(find|inspect|compose|fill):([\s\S]+)$/.exec(query);
+  const match = /^library:(find|inspect|compose|fill|preview):([\s\S]+)$/.exec(query);
   if (!match) return invalid("Use library:find:, library:inspect: or library:compose: followed by JSON.");
   try {
     let source = match[2]!;
@@ -64,7 +65,15 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
     if (match[1] === "find") return JSON.stringify(handle.find(input));
     if (match[1] === "inspect") return JSON.stringify(handle.inspect(input));
     if (!input || typeof input !== "object" || Array.isArray(input)) return invalid("Expected a graph object.");
-    const {permissions, required_only, ...graph} = input as Record<string, unknown>;
+    if (match[1] === "preview") {
+      const {recipe, params, calculate, ...extra} = input as Record<string,unknown>;
+      const ref = typeof recipe === "string" && previewRefs.get(recipe);
+      if (!ref || Object.keys(extra).length) return invalid("Use recipe, params and optional calculate only.");
+      source = JSON.stringify({version:1,host:"archicad",permissions:[],nodes:[{id:"preview",ref,params}],calculate});
+      if (Buffer.byteLength("library:compose:"+source)>8192) return invalid("Reduce the preview inputs.");
+      input=JSON.parse(source);
+    }
+    const {permissions, required_only, calculate, ...graph} = input as Record<string, unknown>;
     if (required_only !== undefined && typeof required_only !== "boolean")
       return invalid("Use true or false for required_only.");
     if (!Array.isArray(permissions) || permissions.some(p => typeof p !== "string"))
@@ -76,15 +85,25 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
       const missing = result.required_permissions.filter(p => !permissions.includes(p));
       if (missing.length) return JSON.stringify({valid:false, proposal_only:true, path:"permissions",
         error:"Required permissions are undeclared.", missing_permissions:missing});
-      const solar = "leaf.recipe.archicad.solar-field";
-      if (graph.host === "archicad" && result.order.length === 1 && !result.missing.length &&
-          result.nodes?.[0]?.ref === solar + "@1.0.0" && Array.isArray(graph.nodes)) {
-        const build = solarBuildInput(graph.nodes[0].params);
-        if (!build) return JSON.stringify({valid:false, proposal_only:true, path:result.order[0],
-          error:"Check positive panel size and power, nonnegative gaps and setback, and up to 33 in-site [left,bottom,right,top] exclusions in metres. Require at most 2000 candidate panels and at least one clear panel."});
+      const ref = result.nodes?.[0]?.ref;
+      const supported = graph.host === "archicad" && result.order.length===1 &&
+        ref && [...previewRefs.values()].includes(ref);
+      if (calculate!==undefined && (!supported || typeof calculate!=="string" ||
+          !/^[a-z][a-z0-9_]{0,31} *= *[a-z0-9_ .()+*/-]{1,160}$/.test(calculate)))
+        return invalid("Use a single supported preview and calculate as field = expression.");
+      if (supported && !result.missing.length && Array.isArray(graph.nodes)) {
+        const build = previewInput(ref,graph.nodes[0].params);
+        if (!build) return JSON.stringify({valid:false,proposal_only:true,path:result.order[0],
+          error:"Check dimensions, spacing, coordinates and exclusions. Limit the layout or route to 2000 positions."});
+        if (typeof calculate==="string") {
+          const description=build.author_tool.description+" Also calculate "+calculate+".";
+          if (description.length>4096 || !calculatedProposal(description)) return invalid("Use available numeric outputs and bounded arithmetic.");
+          build.author_tool.description=description;
+        }
         if (turn) drafts.delete(turn);
         const enriched = JSON.stringify({...result, ...build});
         if (Buffer.byteLength(enriched) <= 8192) return enriched;
+        if (calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
       }
       if (turn) {
         const paths = new Set(result.missing.filter(m => m.decision === "input").map(m => m.path));

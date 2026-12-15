@@ -113,6 +113,9 @@ export function operationReference(query: string) {
       : id.endsWith("grid-takeoff") ? "pieces, skipped, area_m2, order_quantity"
       : "length_m, segment_count, stock_lengths (only with stock)";
     return { reference_only: true, host: "archicad", id, version, digest, guidance, avoid_when,
+      preview_query: "library:preview:"+JSON.stringify({recipe:id.split(".").at(-1),params:
+        Object.fromEntries(ports.inputs.filter(p=>!("optional" in p && p.optional)).map(p=>[p.name,null]))}),
+      preview_help: "Replace nulls with confirmed values in the listed units. Omit unknown inputs. Optional calculate is a string: field = expression. Preview totals exclude the custom result until compilation.",
       calculation: "For a requested numeric output append '. Also calculate field = expression' to the complete build request. " +
         "Use a new lowercase field name, parentheses, + - *, division by a positive constant and verified values only. Measures: " + measures,
       ports, verification, hosts, usage: "Read-only author_tool description format. Use only supplied values. Ask for missing dimensions. Never omit extra requirements." };
