@@ -70,6 +70,7 @@
     "leaf.recipe.revit.footprint-storeys@1.0.0": "sha256:08143c6044e6f743b5e647fb511e69cd924b1034def30e17e5a73777bf784be7",
     "leaf.recipe.revit.footprint-storeys@1.0.1": "sha256:91ec8329804197206445f94c9c749188d22f5f178fb8fdb9c8f0edbfa1104817",
     "leaf.ui.length@1.0.0": "sha256:40a523aaf993554a5824f431d5f96feab0bb812d1e04a67262efe6793faf546f",
+    "leaf.ui.linked-footprints@1.0.0": "sha256:ced3c0982380b750045327e7562a8355981f3b634790728d922b1ad1ef3d8fe2",
     "leaf.ui.quantity-schedule@1.0.0": "sha256:70d88b2bde07d053411415c8e4dda1023052ebb979f910fc34337402304de37e"
   }
 }
