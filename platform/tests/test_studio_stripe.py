@@ -385,7 +385,7 @@ def test_portal_route_refuses_non_owner_bad_origin_extra_fields_and_live_key_bef
         r = client.get("/api/studio/billing/account", headers=headers)
         assert r.headers["cache-control"] == "private, no-store"
         assert r.json() == {"same": True, "billing_access": "owner" if role == "owner" else "read_only"}
-    roles.clear()
+    del roles["role"]
     assert client.get("/api/studio/billing/account", headers=headers).json()["billing_access"] == "unknown"
     assert stripe.calls == []
 
