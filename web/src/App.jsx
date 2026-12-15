@@ -5794,6 +5794,7 @@ export default function App() {
           projectName={currentProjectName || projectName}
           inputRef={barInputRef}
           routeActive={!!route}
+          hideRun={mock && tourOn && route?.tool === 'delete-marked-panel'}
           mcpDiscoveryEnabled={!mock && !knownGuest}
           liveCallsAllowed={signedIn && !mock && !knownGuest && !signedOut}
           starter={signedIn && !mock && !knownGuest && !signedOut && drafting ? BUILD_TOOL_STARTER : null}
@@ -7312,6 +7313,7 @@ export default function App() {
             </div>
           )}
           <RoutePanel
+            guidedSample={mock && tourOn}
             route={route}
             tools={tools}
             running={running || !!previewing}

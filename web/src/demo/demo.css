@@ -288,3 +288,19 @@
     scroll-margin-inline: 8px;
   }
 }
+
+/* Keep the sample confirmation legible beside its touch target. */
+@media (max-width: 600px) {
+  .app .strip-decision[data-sample-edit] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+  }
+  .app .strip-decision[data-sample-edit] > :is(.dot, .key) { display: none; }
+  .app .strip-decision[data-sample-edit] > .dim { grid-column: 1 / -1; }
+  .app .strip-decision[data-sample-edit] > button {
+    grid-area: 1 / 2;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

@@ -176,6 +176,7 @@ export default function PromptBox({
   // runLabel / routingLabel: the chip's copy at rest and while routing. The
   //   stage says "Send" in the public demo and "Routing" without the ellipsis,
   //   both asserted by e2e rows.
+  hideRun = false,
   runLabel = 'Run',
   routingLabel = 'Routing…',
   placeholder,
@@ -1188,7 +1189,7 @@ export default function PromptBox({
           {keycap != null
             ? (typeof keycap === 'function' ? keycap({ focused }) : keycap)
             : (focused ? <span className="key hot">Enter</span> : <span className="key">{modChord('K')}</span>)}
-          <button
+          {!hideRun && <button
             type="button"
             className={withAlias('chip-act', classNames.run)}
             onClick={() => dispatchPrompt()}
@@ -1197,7 +1198,7 @@ export default function PromptBox({
             aria-describedby={disabledReason ? runReasonId : undefined}
           >
             {routing ? routingLabel : runLabel}
-          </button>
+          </button>}
           {disabledReason && (
             <span
               id={runReasonId}
