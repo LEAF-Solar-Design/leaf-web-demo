@@ -17,7 +17,7 @@ import { measuredRoute } from "./measuredRoute.js";
 import { calculatedProposal } from "./calculatedProposal.js";
 import { clashPreview, groupPreview } from "./clashPreview.js";
 import { libraryHint, forScope } from "./library/registry.js";
-import { libraryQuery, type ResolveLibrary } from "./library/query.js";
+import { libraryQuery, matchesCheckedPreview, type ResolveLibrary } from "./library/query.js";
 import { composeOperations } from "./composeOperations.js";
 import { operationReference, taskReference } from "./operationReference.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -2545,6 +2545,8 @@ export class ConverseLoop {
         } else {
           const description = String(args.description ?? "").trim();
           if (!description) return err("author_tool requires args.description");
+          if (!matchesCheckedPreview(ctx.turnState,tenantId,args))
+            return err("Repeat the preview with the requested targets and use its exact author_tool arguments.");
           const normalizedDescription = description.replace(/\s+/g, " ");
           const mode = args.mode === "one_off" ? "one_off" : "build";
           const targetToolName = String(args.target_tool_name ?? "").trim() || undefined;
