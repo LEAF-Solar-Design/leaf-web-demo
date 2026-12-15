@@ -26,6 +26,20 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
   const maxItems = Math.max(0, Math.min(DEFAULT_MAX_ITEMS, Number.isFinite(options.maxItems) ? Math.floor(options.maxItems) : DEFAULT_MAX_ITEMS));
   const marginPx = options.marginPx ?? DEFAULT_MARGIN_PX;
   const candidates = [];
+  const windows = new Map();
+  const screenPolygon = polygon => {
+    if (!windows.has(polygon)) {
+      const points = polygon.map(([x, y]) => [
+        ((x - camera.originX - camera.posX) / halfW + 1) * 0.5 * viewportW,
+        (1 - (y - camera.originY - camera.posY) / halfH) * 0.5 * viewportH
+      ]);
+      const outside = points.some(p => !p.every(Number.isFinite))
+        || points.every(p => p[0] < 0) || points.every(p => p[0] > viewportW)
+        || points.every(p => p[1] < 0) || points.every(p => p[1] > viewportH);
+      windows.set(polygon, outside ? null : points);
+    }
+    return windows.get(polygon);
+  };
   for (let i = 0; i < labels.length; i += 1) {
     const label = labels[i];
     if (!label?.text || !Array.isArray(label.pt)) continue;
@@ -39,7 +53,11 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
     const ndcY = (localY - camera.posY) / halfH;
     const sx = (ndcX + 1) * 0.5 * viewportW;
     const sy = (1 - ndcY) * 0.5 * viewportH;
-    if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx < -marginPx || sx > viewportW + marginPx || sy < -marginPx || sy > viewportH + marginPx) {
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+    const clipPolygons = label.clipPolygons?.map(screenPolygon);
+    if (clipPolygons?.length) {
+      if (clipPolygons.includes(null)) continue;
+    } else if (sx < -marginPx || sx > viewportW + marginPx || sy < -marginPx || sy > viewportH + marginPx) {
       continue;
     }
     const fontPx = Math.min(rawFontPx, maxFontPx);
@@ -51,6 +69,7 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
       lines,
       sx,
       sy,
+      ...(clipPolygons?.length ? { clipPolygons } : {}),
       fontPx,
       ...(widthPx ? {
         widthPx
@@ -150,6 +169,14 @@ export function paintLabels(ctx, labels, view, width, height, colorForLayer, res
   const items = projectLabelsToScreen(labels, view, width, height, colorForLayer);
   for (const item of items) {
     ctx.save();
+    // Intersect windows in screen space before text alignment, rotation and shear.
+    for (const polygon of item.clipPolygons || []) {
+      ctx.beginPath();
+      ctx.moveTo(...polygon[0]);
+      for (let i = 1; i < polygon.length; i++) ctx.lineTo(...polygon[i]);
+      ctx.closePath();
+      ctx.clip();
+    }
     ctx.translate(item.sx, item.sy);
     const face = resolveFont?.(item.style) || { family: MONOSPACE, weight: 'normal', slant: 'normal' };
     ctx.font = canvasFont(face, item.fontPx.toFixed(1));

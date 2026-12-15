@@ -443,6 +443,20 @@ const Viewer = forwardRef(function Viewer(
     for (const label of blocks.labels || []) {
       const [x, y] = label.pt
       const width = label.width || label.height * label.text.length * 0.6
+      if (label.clipPolygons?.length) {
+        // Bound the fit estimate by every kept window. An aligned or rotated
+        // label can extend back into the window from either side.
+        const span = label.fitEnd ? Math.hypot(label.fitEnd[0] - x, label.fitEnd[1] - y) : width
+        const radius = Math.hypot(span, label.height * Math.max(1, label.lines.length) * 1.25)
+        let left = x - radius, right = x + radius, bottom = y - radius, top = y + radius
+        for (const polygon of label.clipPolygons) {
+          const xs = polygon.map(p => p[0]), ys = polygon.map(p => p[1])
+          left = Math.max(left, Math.min(...xs)); right = Math.min(right, Math.max(...xs))
+          bottom = Math.max(bottom, Math.min(...ys)); top = Math.min(top, Math.max(...ys))
+        }
+        if (left < right && bottom < top) extraBounds.push({ ...label, pts: [[left, bottom], [right, top]] })
+        continue
+      }
       extraBounds.push({ ...label, pts: [[x, y], [x + width, y + label.height]] })
     }
     const origin = drawingOrigin(extraBounds.length ? polylines.concat(extraBounds) : polylines, inserts, faces3d)

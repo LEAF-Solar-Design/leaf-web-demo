@@ -84,13 +84,23 @@ export function prepareDrawing(raw, supplement = null) {
     hatches.push({ ...hatch, ...geometry })
   }
   const hide = new Set(engine ? view.suppressHandles?.filter(id => blocks.dimensionHandles.has(id)) : [])
-  const polylines = select(raw.polylines).map(row => hide.has(row.handle) ? { ...row, pickOnly: true } : row)
+  const dimensionSources = new Map()
+  const polylines = select(raw.polylines).filter(row => {
+    if (!hide.has(row.handle)) return true
+    dimensionSources.set(row.handle, row.readOnly ? null : row.sourceHandle ?? row.handle)
+    return false
+  })
   if (engine) {
     blocks.inserts = list(raw.inserts).filter(model)
-    // Supplemental geometry must never become an editable pick target.
-    for (const path of [...blocks.polylines, ...select(view.polylines)]) {
+    // Only an admitted dimension may proxy its displayed strokes for picking.
+    // Some engine dimension types have no schematic to replace.
+    for (const path of blocks.polylines) {
       polylines.push({ ...path, readOnly: true, strokeOnly: true })
+      if (!path.dimensionPath || !hide.has(path.handle)) continue
+      const sourceHandle = dimensionSources.has(path.handle) ? dimensionSources.get(path.handle) : path.handle
+      if (sourceHandle) polylines.push({ ...path, sourceHandle, pickOnly: true, strokeOnly: true })
     }
+    for (const path of select(view.polylines)) polylines.push({ ...path, readOnly: true, strokeOnly: true })
     blocks.polylines = []
   }
   for (const circle of select(raw.circles)) {
