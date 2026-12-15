@@ -50,6 +50,7 @@ import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
 import { isByokEffort, type ByokEffort } from "./byokEffort.js";
 import { hasRequestGatewayKey } from "../ports/impl/gatewayProvider.js";
+import { GrantRequiredError } from "../ports/impl/oauthGrantProvider.js";
 import type {
   IntentSynthesizer,
   AgentGrant,
@@ -205,26 +206,29 @@ export class SpineTurnAdapter implements ConverseRunner {
     // when configured, but never attribute Responses usage to its Claude account.
     const direct = await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
       JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
-    // A gateway turn carrying its own per-turn key (the platform free-grant key or the user's
-    // OpenRouter key) needs no Claude lease even when standard services are configured: the
-    // lease only feeds standardServicesContext, which the gateway runner never reads.
-    const skipClaude = !!direct && (!this.ports.standardServicesResolver
-      || (direct.spend.identity.provider === "gateway" && hasRequestGatewayKey()));
+    // A per-turn gateway key covers chat. Keep an available Claude lease for the services mount.
+    const skipClaude = !!direct && !this.ports.standardServicesResolver;
+    const keyedGateway = !!this.ports.standardServicesResolver
+      && direct?.spend.identity.provider === "gateway" && hasRequestGatewayKey();
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
     //    on the wire ("mount your LLM") is used for THIS turn instead of the
     //    tenant's linked grant — mapped to the internal AgentGrant, injected into
     //    the runner's scrubbed env, never logged, never persisted. Otherwise the
-    //    tenant's linked grant is resolved; a missing one must surface as the
+    //    tenant's linked grant is resolved; a missing required grant must surface as the
     //    non-stream 401 {grant_required:true}, never a half-open 200 stream.
-    let lease: GrantLease | null;
+    let lease: GrantLease | null = null;
     let grant: AgentGrant;
     try {
-      lease = !skipClaude && !input.credential_grant && this.ports.oauth.acquireGrant
-        ? await this.ports.oauth.acquireGrant(input.tenant_id)
-        : null;
+      if (!skipClaude && !input.credential_grant && this.ports.oauth.acquireGrant) {
+        try {
+          lease = await this.ports.oauth.acquireGrant(input.tenant_id);
+        } catch (err) {
+          if (!keyedGateway || !(err instanceof GrantRequiredError)) throw err;
+        }
+      }
       grant = input.credential_grant
         ? wireGrantToAgentGrant(input.credential_grant)
-        : skipClaude ? { kind: "api_key", apiKey: "" }
+        : skipClaude || (keyedGateway && !lease) ? { kind: "api_key", apiKey: "" }
         : lease?.grant ?? await this.ports.oauth.getGrant(input.tenant_id);
     } catch (err) {
       if ((err as Error)?.name === "TenantProviderUnavailableError") {
@@ -242,7 +246,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       }
       throw err;
     }
-    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !skipClaude) {
+    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway) {
       throw new Error("standard_services_subscription_mount_missing");
     }
     const tenantRunner = direct ?? (this.ports.tenantRunnerFor
