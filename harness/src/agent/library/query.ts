@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { composeLibrary, PERMISSION_ORDER } from "./compose.js";
 import { forScope, type LibraryPrivateSet } from "./registry.js";
 
@@ -14,17 +15,46 @@ export type ResolveLibrary = (authority: Readonly<LibraryAuthority>) => Promise<
   LibraryAuthority & { projectIds: readonly string[]; pack: LibraryPrivateSet }
 ) | null>;
 
+// One bounded, public-catalog proposal per turn. Never persist it on a session or in a transcript.
+const drafts = new WeakMap<object, { id: string; tenant: string; source: string; paths: Set<string> }>();
+
+function fill(turn: object, tenant: string, input: unknown): string | undefined {
+  const prior = drafts.get(turn);
+  if (!prior || prior.tenant !== tenant || !input || typeof input !== "object") return;
+  const {draft, values, ...extra} = input as Record<string, unknown>;
+  if (draft !== prior.id || Object.keys(extra).length || !values || typeof values !== "object" || Array.isArray(values)) return;
+  const updates = Object.entries(values);
+  if (!updates.length || updates.some(([path]) => !prior.paths.has(path))) return;
+  // Parse a fresh copy so failed edits leave the previous proposal intact.
+  const graph = JSON.parse(prior.source) as {nodes: {id:string; params?: Record<string,unknown>}[]};
+  for (const [path, value] of updates) {
+    const [id, , port] = path.split(".");
+    const node = graph.nodes.find(n => n.id === id);
+    if (!node || !port || Object.hasOwn(node.params ?? {}, port)) return;
+    node.params = {...node.params, [port]: value};
+  }
+  return JSON.stringify(graph);
+}
+
 export async function libraryQuery(query: string, tenantId: string, access?: {
   sessionId: string; turnId: string; resolve: ResolveLibrary;
-}): Promise<string> {
+}, turn?: object): Promise<string> {
   const invalid = (message: string) => JSON.stringify({ error: "invalid_input", message, reference_only: true });
   if (Buffer.byteLength(query) > 8192) return invalid("Keep the library query within 8192 bytes.");
-  const match = /^library:(find|inspect|compose):([\s\S]+)$/.exec(query);
+  const match = /^library:(find|inspect|compose|fill):([\s\S]+)$/.exec(query);
   if (!match) return invalid("Use library:find:, library:inspect: or library:compose: followed by JSON.");
   try {
-    const input = JSON.parse(match[2]!) as unknown;
+    let source = match[2]!;
+    let input = JSON.parse(source) as unknown;
+    if (match[1] === "fill") {
+      const updated = turn && fill(turn, tenantId, input);
+      if (!updated) return invalid("Use the current draft and only its missing input paths, or compose again.");
+      if (Buffer.byteLength("library:compose:" + updated) > 8192) return invalid("Split the graph into smaller proposals.");
+      source = updated;
+      input = JSON.parse(source) as unknown;
+    }
     // A private reference is never a grant to build or execute a graph.
-    const grant = access && match[1] !== "compose"
+    const grant = access && (match[1] === "find" || match[1] === "inspect")
       ? await access.resolve({tenantId, sessionId: access.sessionId, turnId: access.turnId}).catch(() => null)
       : null;
     const scoped = grant && access && grant.tenantId === tenantId && grant.sessionId === access.sessionId &&
@@ -45,6 +75,18 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
       const missing = result.required_permissions.filter(p => !permissions.includes(p));
       if (missing.length) return JSON.stringify({valid:false, proposal_only:true, path:"permissions",
         error:"Required permissions are undeclared.", missing_permissions:missing});
+      if (turn) {
+        const paths = new Set(result.missing.filter(m => m.decision === "input").map(m => m.path));
+        drafts.delete(turn);
+        if (paths.size) {
+          const id = randomBytes(8).toString("hex");
+          const reply = JSON.stringify({...result, draft:id});
+          if (Buffer.byteLength(reply) <= 8192) {
+            drafts.set(turn, {id, tenant:tenantId, source, paths});
+            return reply;
+          }
+        }
+      }
     }
     return JSON.stringify(result);
   } catch {
