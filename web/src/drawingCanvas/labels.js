@@ -163,7 +163,7 @@ export function paintLabels(ctx, labels, view, width, height, colorForLayer, res
       const factor = item.fitWidthPx / (advance * widthFactor);
       if (Number.isFinite(factor) && factor > 0 && factor <= 100) {
         widthFactor *= factor;
-        if (item.halign === 3) heightFactor = factor;
+        if (item.halign === 3) heightFactor = Math.min(factor, DEFAULT_MAX_FONT_PX / item.fontPx);
       }
     }
     const rotation = fit ? item.fitRotRad : item.rotRad;
