@@ -117,7 +117,7 @@ function validatePick(field) {
   }
 }
 
-export function selectedObject(seed, selectedHandle, field) {
+export function selectedObject(seed, selectedHandle, field, { impliedOnly = false } = {}) {
   if (field) validatePick(field)
   if (selectedHandle == null || selectedHandle === '') {
     if (field?.required) throw new Error(field.canvasPick.prompt + '. Select a visible model object and test again.')
@@ -127,6 +127,7 @@ export function selectedObject(seed, selectedHandle, field) {
   const matches = row => handleKey(row.handle) === key
   const polyline = key && seed.polylines.find(matches)
   if (!key || (!polyline && !seed.inserts.some(matches))) {
+    if (impliedOnly && !field) return null
     throw new Error('Select a visible model polyline or block insert and test again, or test in AutoCAD.')
   }
   const spec = field?.canvasPick

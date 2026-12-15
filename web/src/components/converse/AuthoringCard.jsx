@@ -748,7 +748,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       try {
         seed = buildEmulatorDrawingSeed(model?.intake, model?.visibleLayers)
         // Only the original selection supplies the field. Later prompts have their own answers.
-        original = selectedObject(seed, pending ? pending.original : pick, pickField)
+        original = selectedObject(seed, pending ? pending.original : pick, pickField, { impliedOnly: !pending && !pickField })
         handle = pending ? selectedObject(seed, pick) : original
       } catch (e) {
         setHostRunError(e.message)
