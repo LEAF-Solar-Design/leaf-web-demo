@@ -426,7 +426,7 @@ function publicEntries(): { readonly entries: readonly LibraryEntry[]; readonly 
 
 // Automatic suggestions are static documentation, never user text or private entries.
 export function libraryHint(host: LibraryHost, task: string, surface: "prompt" | "search" = "prompt"): string {
-  if (!task || task.length > 256) return "";
+  if (!task || task.length > (surface === "prompt" ? 4096 : 256)) return "";
   const terms = new Set(words(task));
   const cad = ["archicad", "autocad", "revit"];
   if (cad.some(name => terms.has(name) && name !== host)) return "";

@@ -56,7 +56,7 @@ const takeoffs = LIBRARY_INDEX.entries.filter(e =>
   !e.permissions.length && Object.values(e.side_effects).every(v => v === "none"));
 const recipeQuery = (id: string) => "sdk:recipe:archicad:" + id.split(".").at(-1);
 
-function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
+function findReferences(host: "archicad" | "autocad" | "revit", task: string, detailed = false) {
   const terms = new Set(task.split(/[^a-z0-9]+/).filter(t => t.length > 1));
   const score = (words: string) => [...new Set(words.split(" "))].filter(t => terms.has(t)).length;
   const cards = registry.verbs.flatMap(v => {
@@ -81,16 +81,19 @@ function findReferences(host: "archicad" | "autocad" | "revit", task: string) {
       if (!anchor.test(task) || hits < 2) return [];
       return [{ hits: hits + 2, card: { kind: "recipe", query: recipeQuery(e.id), summary: e.purpose } }];
     });
-  return [...tools, ...cards, ...recipes].sort((a, b) => b.hits - a.hits).slice(0, 5).map(p => p.card);
+  const ranked = [...tools, ...cards, ...recipes].sort((a,b) => b.hits-a.hits);
+  // Longer specifications often mention unrelated verbs. Avoid single-word hits and ties.
+  if (detailed && (!ranked.length || ranked[0].hits < 2 || ranked[0].hits === ranked[1]?.hits)) return [];
+  return ranked.slice(0,5).map(p => p.card);
 }
 
 // Match only against public SDK metadata. Do not put the search text, tenant
 // tools, or any customer arguments into the reference block.
 export function taskReference(host: "archicad" | "autocad" | "revit", text: string): string {
-  if (!text || text.length > 256) return "";
+  if (!text || text.length > 4096) return "";
   const task = text.trim().toLowerCase();
   if (task.match(/\b(?:archicad|autocad|revit)\b/g)?.some(name => name !== host)) return "";
-  const card = findReferences(host, task)[0];
+  const card = findReferences(host, task, text.length > 256)[0];
   if (!card) return "";
   // Full examples remain available on explicit lookup. Automatic hints should
   // not suggest synthetic geometry as a substitute for missing user input.
