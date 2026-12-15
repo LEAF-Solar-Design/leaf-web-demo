@@ -938,10 +938,17 @@ describe("model route & offline fallback", () => {
       .rejects.toBeInstanceOf(GrantRequiredError);
     expect(acquireGrant).toHaveBeenCalledTimes(2);
 
+    // Direct OpenAI route with a per-turn key: not a gateway route, so the lease is still required.
+    const openaiRoute = { ...gatewayRoute,
+      spend: { identity: { provider: "openai", model: "gpt-5" } } as unknown as ProviderSpend };
+    await expect(withGatewayKey("sk-or-per-turn-test", () => drain(adapterFor(openaiRoute))))
+      .rejects.toBeInstanceOf(GrantRequiredError);
+    expect(acquireGrant).toHaveBeenCalledTimes(3);
+
     // Claude-route tenant with no grant still fails grant_required, even when a gateway key rides along.
     await expect(withGatewayKey("sk-or-per-turn-test", () => drain(adapterFor(null))))
       .rejects.toMatchObject({ name: "GrantRequiredError", grantRequired: true });
-    expect(acquireGrant).toHaveBeenCalledTimes(3);
+    expect(acquireGrant).toHaveBeenCalledTimes(4);
     expect(seen).toHaveLength(1);
   });
 });

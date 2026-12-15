@@ -208,7 +208,8 @@ export class SpineTurnAdapter implements ConverseRunner {
     // A gateway turn carrying its own per-turn key (the platform free-grant key or the user's
     // OpenRouter key) needs no Claude lease even when standard services are configured: the
     // lease only feeds standardServicesContext, which the gateway runner never reads.
-    const skipClaude = !!direct && (!this.ports.standardServicesResolver || hasRequestGatewayKey());
+    const skipClaude = !!direct && (!this.ports.standardServicesResolver
+      || (direct.spend.identity.provider === "gateway" && hasRequestGatewayKey()));
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
     //    on the wire ("mount your LLM") is used for THIS turn instead of the
     //    tenant's linked grant — mapped to the internal AgentGrant, injected into
