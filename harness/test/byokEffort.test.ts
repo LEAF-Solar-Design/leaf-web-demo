@@ -1,8 +1,4 @@
 import { selectionProposal as fixedSelection } from "../src/agent/archicadRecipes.js";
-// BYOK model and effort: the harness side of "bring your own key" settings. Covers the wire
-// allowlist (nothing reaches sdk.query unless the org's own api_key grant rides with it), the
-// exact SDK options produced (effort + adaptive thinking, never a token budget), and the
-// server-recorded stamp on turn_usage.
 import { taskReference } from "../src/agent/operationReference.js";
 import { GridPoints, orientedRing } from "../src/agent/geometryPreview.js";
 import { createHash } from "node:crypto";
@@ -104,7 +100,6 @@ describe("BYOK wire allowlist", () => {
     for (const effort of ["ultra", "HIGH", "", 5, null, { budgetTokens: 9000 }]) {
       expect(validateConverseTurnInput({ ...BASE, credential_grant: OWN_KEY, effort }).ok).toBe(false);
     }
-    // The other models keep working without a key, exactly as before.
     expect(validateConverseTurnInput({ ...BASE, model: "claude-sonnet-5-5" }).ok).toBe(true);
   });
 
@@ -436,24 +431,26 @@ it("checks operation proposals through read-only search before any CAD action", 
   ]);
   const large = { ...grid, args: { ...grid.args, rows: 1000, cols: 1000 } };
   expect((await plan([large], [])).preview[0].count).toBe(1_000_000);
-  expect(await plan([large, center], [])).toMatchObject({ valid: false, path: "center.points" });
-  expect(await plan([{ ...grid, args: { ...grid.args, dx: 1e308 } }], [])).toMatchObject({ valid: false, path: "grid" });
+  async function invalidAt(path: string, ...args: Parameters<typeof plan>) {
+    expect(await plan(...args)).toMatchObject({ valid: false, path });
+  }
+  await invalidAt("center.points", [large, center], []);
+  await invalidAt("grid", [{ ...grid, args: { ...grid.args, dx: 1e308 } }], []);
   const region = { id: "region", op: "draw.region", args: { outline: { from: "grid.points" } } };
   expect(await plan([grid, region])).toMatchObject({ valid: false, path: "region", error: expect.stringContaining("perimeter") });
   const crossed = [{ x: 0, y: 0 }, { x: 4, y: 3 }, { x: 0, y: 3 }, { x: 4, y: 0 }];
-  expect(await plan([{ ...region, args: { outline: crossed } }])).toMatchObject({ valid: false, path: "region" });
-  expect(await plan([{ ...grid, args: { ...grid.args, rows: 1, cols: 2 } }, region]))
-    .toMatchObject({ valid: false, path: "region.outline" });
+  await invalidAt("region", [{ ...region, args: { outline: crossed } }]);
+  await invalidAt("region.outline", [{ ...grid, args: { ...grid.args, rows: 1, cols: 2 } }, region]);
   expect(await plan([center, { ...grid, args: { ...grid.args, origin: { from: "center.center" } } }]))
     .toMatchObject({ valid: false, error: expect.stringContaining("Cycle") });
   expect(await plan([circle, center, grid], [])).toMatchObject({ valid: false, error: expect.stringContaining("drawing.write") });
   expect(await plan([area, { ...circle, args: { center: { x: 0, y: 0 }, radius: { from: "area.area" } } }]))
     .toMatchObject({ valid: false, path: "circle.radius", error: expect.stringContaining("units") });
-  expect(await plan([grid], [], "ft")).toMatchObject({ valid: false, path: "units" });
-  expect(await plan([grid, grid])).toMatchObject({ valid: false, path: "grid" });
-  expect(await plan([center])).toMatchObject({ valid: false, path: "center.points" });
-  expect(await plan([{ ...grid, args: { ...grid.args, rows: 0 } }])).toMatchObject({ valid: false, path: "grid.rows" });
-  expect(await plan([{ ...grid, op: "archicad.slab.create" }])).toMatchObject({ valid: false, path: "grid" });
+  await invalidAt("units", [grid], [], "ft");
+  await invalidAt("grid", [grid, grid]);
+  await invalidAt("center.points", [center]);
+  await invalidAt("grid.rows", [{ ...grid, args: { ...grid.args, rows: 0 } }]);
+  await invalidAt("grid", [{ ...grid, op: "archicad.slab.create" }]);
 });
 
 it("returns versioned, host-filtered operation references without running tenant tools", async () => {
@@ -481,7 +478,6 @@ it("returns versioned, host-filtered operation references without running tenant
     .toMatchObject({valid:false,missing_permissions:["drawing.read"]});
   expect(await reference("library:compose:"+JSON.stringify({...plan,permissions:["drawing.read"]})))
     .toMatchObject({valid:true,proposal_only:true,order:["pick"]});
-  // No SDK lowering is available to catch a mistyped literal on this recipe.
   const storeys = (lower_height: unknown, extra: string[] = []) => reference("library:compose:" + JSON.stringify({
     ...plan, host:"revit", permissions:["drawing.read","drawing.write",...extra],
     nodes:[{id:"floor",ref:"leaf.recipe.revit.footprint-storeys",params:{lower_height}}],
