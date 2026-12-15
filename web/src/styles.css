@@ -1608,6 +1608,13 @@ footer .warn-txt { color: var(--status-warning); }
 .ca-library-body input { margin-top: 6px; }
 .ca-library-review { display: grid; gap: 4px; padding: 10px; background: var(--accent-tint); border-radius: var(--leaf-radius-control); }
 .ca-library-review span { font-size: 13px; }
+.ca-standard { min-width: 0; margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--leaf-radius-control); }
+.ca-standard legend { font-weight: 600; }
+.ca-standard label, .ca-expiry { display: block; margin-block: 6px; }
+.ca-standard :is(input, select, textarea), .ca-expiry input {
+  display: block; width: 100%; min-width: 0; box-sizing: border-box; margin-top: 4px; padding: 7px;
+  background: var(--card); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--leaf-radius-key); font: inherit;
+}
 .ca-kindline {
   display: inline-flex; align-items: center; gap: 6px;
   font-size: var(--leaf-size-caption);
