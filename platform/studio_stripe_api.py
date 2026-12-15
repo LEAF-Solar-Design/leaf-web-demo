@@ -76,9 +76,28 @@ def _terms_required(exc: studio_legal.TermsRequiredError) -> JSONResponse:
 
 
 @router.get("/account")
-def studio_billing_account(org_id: uuid.UUID = Depends(get_org_id)):
+def studio_billing_account(
+    request: Request,
+    org_id: uuid.UUID = Depends(get_org_id),
+):
     with db.connection() as conn:
-        return studio_stripe.account_summary(conn, org_id)
+        summary = studio_stripe.account_summary(conn, org_id)
+    if not platform_deps.auth_live():
+        return summary
+    # Display hint only. Read access remains scoped by get_org_id. Both payment
+    # routes still authorize independently, including after a role change.
+    try:
+        owner_org = platform_deps.get_owner_write_org_id(
+            x_org_id=None, authorization=request.headers.get("authorization"),
+            x_demo_session=request.headers.get("x-demo-session"), request=request,
+        )
+        access = "owner" if owner_org == org_id else "unknown"
+    except HTTPException as exc:
+        access = "read_only" if exc.status_code == 403 else "unknown"
+    except Exception:  # noqa: BLE001 - a role lookup outage must not hide usage
+        access = "unknown"
+    return JSONResponse({**summary, "billing_access": access},
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/checkout")
