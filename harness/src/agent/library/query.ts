@@ -1,15 +1,35 @@
 import { composeLibrary } from "./compose.js";
-import { forScope } from "./registry.js";
+import { forScope, type LibraryPrivateSet } from "./registry.js";
 
-// Only server-owned public references are available here. A proposal never grants access.
-export function libraryQuery(query: string, tenantId: string): string {
+export interface LibraryAuthority {
+  readonly tenantId: string;
+  readonly sessionId: string;
+  readonly turnId: string;
+}
+
+/** Only a runner authorized to receive private material may supply this port.
+ * Recheck the active provider connection and actor grants on every lookup.
+ * Never derive grants from model arguments, prompt history or the context packet. */
+export type ResolveLibrary = (authority: Readonly<LibraryAuthority>) => Promise<(
+  LibraryAuthority & { projectIds: readonly string[]; pack: LibraryPrivateSet }
+) | null>;
+
+export async function libraryQuery(query: string, tenantId: string, access?: {
+  sessionId: string; turnId: string; resolve: ResolveLibrary;
+}): Promise<string> {
   const invalid = (message: string) => JSON.stringify({ error: "invalid_input", message, reference_only: true });
   if (Buffer.byteLength(query) > 8192) return invalid("Keep the library query within 8192 bytes.");
   const match = /^library:(find|inspect|compose):([\s\S]+)$/.exec(query);
   if (!match) return invalid("Use library:find:, library:inspect: or library:compose: followed by JSON.");
   try {
     const input = JSON.parse(match[2]!) as unknown;
-    const handle = forScope({tenantId, projectIds: []});
+    // A private reference is never a grant to build or execute a graph.
+    const grant = access && match[1] !== "compose"
+      ? await access.resolve({tenantId, sessionId: access.sessionId, turnId: access.turnId}).catch(() => null)
+      : null;
+    const scoped = grant && access && grant.tenantId === tenantId && grant.sessionId === access.sessionId &&
+      grant.turnId === access.turnId && grant.pack?.ownerTenantId === tenantId ? grant : null;
+    const handle = forScope({tenantId, projectIds: scoped ? scoped.projectIds : []}, scoped?.pack);
     if (match[1] === "find") return JSON.stringify(handle.find(input));
     if (match[1] === "inspect") return JSON.stringify(handle.inspect(input));
     if (!input || typeof input !== "object" || Array.isArray(input)) return invalid("Expected a graph object.");
