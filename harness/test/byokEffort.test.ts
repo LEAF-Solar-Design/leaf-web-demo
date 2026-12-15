@@ -206,7 +206,7 @@ it("keeps grid order and normalizes simple rings at large drawing offsets", () =
   expect(orientedRing({ points: [a, b, c], closed: false }).error).toMatch(/closed/);
 });
 
-it("supplies a bounded static reference before the user message without needing a catalog call", () => {
+it("adds a bounded static hint before the user message", () => {
   function turn(target: string, text: string) {
     return { tenantId: "t", sessionId: "s", text, contextPacket: {
       classifier_hint: { target }, inline_authoring: { studio_direct: true },
@@ -265,7 +265,7 @@ it("supplies a bounded static reference before the user message without needing 
   ]) expect(loop()["buildTurnPrompt"](input, null)).not.toContain("CAD REFERENCE");
 });
 
-it("finds host references and runnable preview examples without touching the tenant catalog", async () => {
+it("finds public host references and previews", async () => {
   const loop = new ConverseLoop({} as ConstructorParameters<typeof ConverseLoop>[0]);
   async function search(query: string) {
     const result = await loop["dispatchAllowed"]("catalog_search", { query }, {
@@ -321,7 +321,9 @@ it("finds host references and runnable preview examples without touching the ten
     expect(JSON.stringify(card)).not.toMatch(/selected elements|type counts only|main_csx|sources/);
     expect(Buffer.byteLength(JSON.stringify(card))).toBeLessThan(3072);
     expect(taskReference("revit", task)).not.toContain("sdk:recipe:");
-    expect(taskReference("archicad", "Draw " + task)).not.toContain("sdk:recipe:");
+    const h=taskReference("archicad","Draw "+task);
+    expect(h).toContain("only previews");
+    expect(h).not.toContain("sdk:");
     expect((await search(query + ":extra")).error).toBeTruthy();
   }
   expect((await search("sdk:find:revit:label text")).results).toEqual([]);
