@@ -132,7 +132,10 @@ export function projectAnnotations(intake = {}) {
     const handle = handleOf(row).toUpperCase()
     const record = intake.insert_clips?.[handle]
     if (record === undefined) return undefined
-    if (!clips.has(handle)) clips.set(handle, prepareBlockClip(record, clipBudget))
+    if (!clips.has(handle)) {
+      const clip = prepareBlockClip(record, clipBudget)
+      clips.set(handle, clip && { clip, clipPoints: record.points })
+    }
     return clips.get(handle)
   }
   const spend = () => {
@@ -149,13 +152,30 @@ export function projectAnnotations(intake = {}) {
   const addLabel = (row, source, frames = [], parent = {}, owner, insert) => {
     let label = labelOf(row, source, styles)
     if (!label) return
-    for (const frame of frames) label = { ...label, pt: frame.point(label.pt),
-      fitEnd: label.fitEnd ? frame.point(label.fitEnd) : undefined,
-      height: label.height * frame.heightScale, rotDeg: label.rotDeg + frame.rotation,
-      ...(finiteNum(label.width) ? { width: label.width * frame.heightScale } : {}) }
+    const clipPolygons = []
+    for (const [index, frame] of frames.entries()) {
+      if (frame.clip) {
+        // Charge each label for the window, even when siblings share its projection.
+        const cost = 2 * frame.clipPoints.length
+        if (cost > clipBudget.remaining) { result.truncated++; return }
+        clipBudget.remaining -= cost
+        if (!frame.worldClip) {
+          let polygon = frame.clipPoints
+          for (let i = index; i < frames.length; i++) polygon = polygon.map(frames[i].point)
+          if (!polygon.every(p => p.every(finiteNum))) { result.truncated++; return }
+          frame.worldClip = polygon
+        }
+        clipPolygons.push(frame.worldClip)
+      }
+      label = { ...label, pt: frame.point(label.pt),
+        fitEnd: label.fitEnd ? frame.point(label.fitEnd) : undefined,
+        height: label.height * frame.heightScale, rotDeg: label.rotDeg + frame.rotation,
+        ...(finiteNum(label.width) ? { width: label.width * frame.heightScale } : {}) }
+    }
     if (!label.pt.every(finiteNum) || !finiteNum(label.height) || !finiteNum(label.rotDeg)) return
     if (result.labels.length >= MAX_LABELS) { result.truncated++; return }
     result.labels.push({ ...label, ...appearance(row, parent), ...identity(row, owner, insert),
+      ...(clipPolygons.length ? { clipPolygons } : {}),
       ...(source === 'attrib' && row.handle ? { handle: String(row.handle) } : {}) })
   }
   const addPath = (path, row, frames = [], parent = {}, owner, insert) => {
@@ -202,15 +222,15 @@ export function projectAnnotations(intake = {}) {
     const name = String(ref.name ?? '').toUpperCase()
     const definition = definitions.get(name)
     if (!definition || ancestors.has(name) || ancestors.size >= 8) return
-    const setup = referenceFrames(ref, definition), clip = clipFor(ref)
-    if (!setup || clip === null) return
+    const setup = referenceFrames(ref, definition), windowClip = clipFor(ref)
+    if (!setup || windowClip === null) return
     if (setup.total > MAX_CELLS) result.truncated++
     const nextAncestors = new Set(ancestors).add(name)
     const tags = new Set(rows(ref.attribs).map(tagOf))
     const extra = rows(definition.extra_children), nested = rows(definition.nested_inserts)
     for (const frame of setup.frames) {
       if (!spend()) break
-      const frames = [{ ...frame, clip }, ...outerFrames]
+      const frames = [{ ...frame, ...windowClip }, ...outerFrames]
       for (const collection of [rows(definition.children), extra]) for (const child of collection) {
         if (!spend()) break
         if (!visibleEntity(child)) continue
@@ -254,9 +274,13 @@ export function projectAnnotations(intake = {}) {
         if (!spend()) break
         if (!visibleEntity(row) || !row.block || (dimension && result.dimensionHandles.has(handleOf(row)))) continue
         const before = result.polylines.length + result.labels.length
+        const firstPath = result.polylines.length
         expand({ ...row, name: row.block, pt: dimension ? [0, 0, 0] : row.pt ?? [0, 0, 0],
           rows: 1, columns: 1, rot: 0, rotationDeg: 0, scale: [1, 1, 1] }, [], {}, row)
-        if (dimension && handleOf(row) && before < result.polylines.length + result.labels.length) result.dimensionHandles.add(handleOf(row))
+        if (dimension && handleOf(row) && before < result.polylines.length + result.labels.length) {
+          result.dimensionHandles.add(handleOf(row))
+          for (let i = firstPath; i < result.polylines.length; i++) result.polylines[i].dimensionPath = true
+        }
       }
     }
   }

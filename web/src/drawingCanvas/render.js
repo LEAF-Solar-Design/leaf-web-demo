@@ -8,12 +8,12 @@ import { paintLabels } from './labels.js'
 
 // Keep the thin line geometry and its segment attribution for Full Studio
 // picking. WebGL's native line primitive does not support portable wide strokes.
-export function wideStroke(lines, width, color) {
+export function wideStroke(lines, width, color, fixedColor = true) {
   const geometry = new LineSegmentsGeometry()
   geometry.setPositions(lines.geometry.attributes.position.array)
   const material = new LineMaterial({ color, linewidth: width, transparent: true, opacity: 0.9 })
   const wide = new LineSegments2(geometry, material)
-  wide.userData.fixedColor = true
+  wide.userData.fixedColor = fixedColor
   lines.material.visible = false
   return wide
 }
@@ -67,13 +67,19 @@ export function labelOverlay(mount, drawing, fallback) {
       const view = { left, right, top, bottom, zoom, posX: 0, posY: 0, originX: 0, originY: 0 }
       const roll = Math.atan2(e[1], e[0]) * 180 / Math.PI
       const labels = []
+      const toView = point => {
+        const x = point[0] - position.x, y = point[1] - position.y
+        return [x * e[0] + y * e[1], x * e[4] + y * e[5]]
+      }
+      const windows = new Map()
+      const viewPolygon = polygon => {
+        if (!windows.has(polygon)) windows.set(polygon, polygon.map(toView))
+        return windows.get(polygon)
+      }
       for (const label of drawing.blocks.labels) {
         if (layers?.[label.layer] === false) continue
-        const x = label.pt[0] - position.x, y = label.pt[1] - position.y
-        const end = label.fitEnd
-        const fitEnd = end ? [(end[0] - position.x) * e[0] + (end[1] - position.y) * e[1],
-          (end[0] - position.x) * e[4] + (end[1] - position.y) * e[5]] : undefined
-        labels.push({ ...label, fitEnd, pt: [x * e[0] + y * e[1], x * e[4] + y * e[5]], rotDeg: label.rotDeg - roll })
+        labels.push({ ...label, pt: toView(label.pt), fitEnd: label.fitEnd && toView(label.fitEnd),
+          clipPolygons: label.clipPolygons?.map(viewPolygon), rotDeg: label.rotDeg - roll })
       }
       paintLabels(ctx, labels, view, width, height, (name, row) => drawing.ink(row, fallback(name)), resolveFont)
     },
