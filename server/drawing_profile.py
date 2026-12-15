@@ -43,9 +43,86 @@ _ENTITY_KINDS: Tuple[str, ...] = (
     "mleaders",
     "tables",
     "hatches",
+    "lines",
+    "dimensions_display",
+    "leaders",
 )
 
 VALID_INSPECT_OPS = frozenset({"layers", "blocks", "texts", "entities", "tables"})
+
+
+def _paper_row(row: Mapping[str, Any]) -> bool:
+    layout = str(row.get("layout") or "").strip().casefold()
+    return (str(row.get("space") or "").casefold() == "paper"
+            or row.get("modelSpace") is False
+            or bool(row.get("paper_space") or row.get("paperspace"))
+            or layout not in ("", "model"))
+
+
+def _entity_rows(intake: Mapping[str, Any]):
+    """Yield independent rows with paper ownership, without changing raw intake.
+
+    Splines and beam_ellipses are measurement evidence for tessellated polylines,
+    not additional display entities. model_entity_counts is an intake census,
+    not a list of additional entities.
+    """
+    locations = {}
+    for row in intake.get("paper_entity_locations") or ():
+        if isinstance(row, Mapping) and row.get("handle"):
+            locations[str(row["handle"]).casefold()] = row
+    seen = set()
+    for kind in _ENTITY_KINDS:
+        for row in intake.get(kind) or ():
+            if not isinstance(row, Mapping):
+                continue
+            if kind == "leaders" and row.get("block"):
+                continue
+            handle = str(row.get("handle") or "").casefold()
+            ownership = locations.get(handle)
+            if ownership is not None:
+                seen.add(handle)
+                row = {**row, "space": "paper", "layout": ownership.get("layout")}
+            yield kind, row
+    # Ownership metadata also records paper entities omitted by the extractor.
+    for handle, row in locations.items():
+        if handle not in seen:
+            yield str(row.get("kind") or "unknown"), {**row, "space": "paper"}
+
+
+def model_rows(intake: Mapping[str, Any]):
+    """The shared row rule for model summaries and read-only inventories."""
+    for kind, row in _entity_rows(intake):
+        if not _paper_row(row):
+            yield kind, row
+
+
+def model_layer_counts(intake: Mapping[str, Any]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for _, row in model_rows(intake):
+        layer = str(row.get("layer") or "0")
+        counts[layer] = counts.get(layer, 0) + 1
+    return counts
+
+
+def _model_view(intake: Mapping[str, Any]) -> Dict[str, Any]:
+    view = dict(intake)
+    for kind in _ENTITY_KINDS:
+        view[kind] = []
+    for kind, row in model_rows(intake):
+        view[kind].append(row)
+    return view
+
+
+def _paper_counts(intake: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    counts: Dict[str, int] = {}
+    for _, row in _entity_rows(intake):
+        if _paper_row(row):
+            layout = str(row.get("layout") or "")
+            if layout.casefold() == "model":
+                layout = ""
+            counts[layout] = counts.get(layout, 0) + 1
+    return [{"layout": name[:80] or None, "count": count}
+            for name, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def _json_len(obj: Any) -> int:
@@ -64,30 +141,34 @@ def _finite_xy(pt: Any) -> Optional[Tuple[float, float]]:
 
 
 def _compute_extents(intake: Mapping[str, Any]) -> Optional[Dict[str, List[float]]]:
-    raw_ext = intake.get("extents")
-    if isinstance(raw_ext, Mapping):
-        lo = _finite_xy(raw_ext.get("min"))
-        hi = _finite_xy(raw_ext.get("max"))
-        if lo and hi and lo[0] <= hi[0] and lo[1] <= hi[1]:
-            return {"min": [round(lo[0], 2), round(lo[1], 2)], "max": [round(hi[0], 2), round(hi[1], 2)]}
     min_x = min_y = float("inf")
     max_x = max_y = float("-inf")
-    for pl in intake.get("polylines") or ():
-        for pt in pl.get("pts") or ():
+    # Prefer authored model bounds because insertion points omit block geometry.
+    raw_ext = intake.get("extents")
+    if isinstance(raw_ext, Mapping):
+        lo, hi = _finite_xy(raw_ext.get("min")), _finite_xy(raw_ext.get("max"))
+        if lo and hi and lo[0] <= hi[0] and lo[1] <= hi[1]:
+            return {"min": [round(v, 2) for v in lo], "max": [round(v, 2) for v in hi]}
+    for kind, row in model_rows(intake):
+        points = list(row.get("pts") or ())
+        points.append(row.get("pt") or [row.get("x"), row.get("y")])
+        if kind == "hatches":
+            for loop in row.get("loops") or ():
+                points.extend(loop)
+        elif kind == "faces3d":
+            points.extend(row.get(key) for key in ("p1", "p2", "p3", "p4"))
+        elif kind in ("dimensions", "dimensions_display"):
+            points.extend(row.get(key) for key in ("p1", "p2", "dimline"))
+        if kind in ("circles", "arcs"):
+            center, radius = _finite_xy(row.get("c")), row.get("r")
+            if center and isinstance(radius, (int, float)) and math.isfinite(radius) and radius >= 0:
+                points.extend(([center[0] - radius, center[1] - radius],
+                               [center[0] + radius, center[1] + radius]))
+        for pt in points:
             xy = _finite_xy(pt)
             if xy:
                 min_x, min_y = min(min_x, xy[0]), min(min_y, xy[1])
                 max_x, max_y = max(max_x, xy[0]), max(max_y, xy[1])
-    for ins in intake.get("inserts") or ():
-        xy = _finite_xy(ins.get("pt") or [ins.get("x"), ins.get("y")])
-        if xy:
-            min_x, min_y = min(min_x, xy[0]), min(min_y, xy[1])
-            max_x, max_y = max(max_x, xy[0]), max(max_y, xy[1])
-    for tx in intake.get("texts") or ():
-        xy = _finite_xy(tx.get("pt"))
-        if xy:
-            min_x, min_y = min(min_x, xy[0]), min(min_y, xy[1])
-            max_x, max_y = max(max_x, xy[0]), max(max_y, xy[1])
     if math.isfinite(min_x) and math.isfinite(max_x):
         return {"min": [round(min_x, 2), round(min_y, 2)], "max": [round(max_x, 2), round(max_y, 2)]}
     return None
@@ -135,6 +216,8 @@ def build_profile(intake: Mapping[str, Any], *, max_bytes: int = 1500) -> Dict[s
     if not isinstance(intake, Mapping):
         return {"counts": {}, "layers": [], "blocks": [], "text_samples": []}
 
+    paper = _paper_counts(intake)
+    intake = _model_view(intake)
     insunits = intake.get("insunits")
     units = _INSUNITS_NAMES.get(insunits, f"code:{insunits}") if isinstance(insunits, int) else "Unknown"
 
@@ -164,7 +247,7 @@ def build_profile(intake: Mapping[str, Any], *, max_bytes: int = 1500) -> Dict[s
             continue
         insert_counts[bname] = insert_counts.get(bname, 0) + 1
         for attr in ins.get("attribs") or ():
-            if isinstance(attr, Mapping) and attr.get("tag"):
+            if isinstance(attr, Mapping) and not _paper_row(attr) and attr.get("tag"):
                 block_attrib_tags.setdefault(bname, set()).add(str(attr["tag"])[:40])
 
     ranked_blocks = sorted(insert_counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -205,6 +288,9 @@ def build_profile(intake: Mapping[str, Any], *, max_bytes: int = 1500) -> Dict[s
         "blocks": blocks,
         "text_samples": text_samples,
     }
+    if paper:
+        profile["paper_layouts"] = paper[:20]
+        profile["paper_layouts_omitted"] = max(0, len(paper) - 20)
     extents = _compute_extents(intake)
     if extents is not None:
         profile["extents"] = extents
@@ -225,6 +311,11 @@ def build_profile(intake: Mapping[str, Any], *, max_bytes: int = 1500) -> Dict[s
             profile["layers"].pop()
         elif profile["blocks"]:
             profile["blocks"].pop()
+        elif profile.get("paper_layouts"):
+            profile["paper_layouts"].pop()
+            profile["paper_layouts_omitted"] += 1
+        elif profile["layers"]:
+            profile["layers"].pop()
         else:
             break
     return profile
@@ -272,6 +363,7 @@ def inspect_intake(
     """Run a bounded read-only query against an intake JSON dict (reply < 8 KB)."""
     if op not in VALID_INSPECT_OPS:
         raise ValueError(f"unsupported inspect op: {op!r}")
+    intake = _model_view(intake)
     limit = max(1, min(int(limit), 200))
     q_cf = q.strip().casefold()
     layer_cf = layer.strip().casefold()
@@ -315,7 +407,7 @@ def inspect_intake(
                 continue
             counts[bname] = counts.get(bname, 0) + 1
             for attr in ins.get("attribs") or ():
-                if isinstance(attr, Mapping) and attr.get("tag"):
+                if isinstance(attr, Mapping) and not _paper_row(attr) and attr.get("tag"):
                     tags_map.setdefault(bname, set()).add(str(attr["tag"]))
         names = set(counts) | (set(raw_blocks) if not layer_cf else set())
         for bname in sorted(names, key=lambda n: (-counts.get(n, 0), n)):
@@ -351,7 +443,7 @@ def inspect_intake(
             if not isinstance(ins, Mapping):
                 continue
             for attr in ins.get("attribs") or ():
-                if not isinstance(attr, Mapping):
+                if not isinstance(attr, Mapping) or _paper_row(attr):
                     continue
                 val = str(attr.get("text", "") or "").strip()
                 lyr = str(attr.get("layer", ins.get("layer", "0")) or "0")
@@ -369,7 +461,7 @@ def inspect_intake(
                 })
 
     elif op == "entities":
-        for kind in ("polylines", "inserts", "circles", "arcs", "dimensions", "mleaders"):
+        for kind in _ENTITY_KINDS:
             for row in intake.get(kind) or ():
                 if not isinstance(row, Mapping):
                     continue
@@ -390,8 +482,11 @@ def inspect_intake(
                 elif kind in ("circles", "arcs"):
                     item["c"] = row.get("c")
                     item["r"] = row.get("r")
-                elif kind == "dimensions":
+                elif kind in ("dimensions", "dimensions_display"):
+                    item["type"] = row.get("type")
                     item["measurement"] = row.get("measurement")
+                    if kind == "dimensions_display":
+                        item["display_only"] = True
                 all_items.append(item)
 
     elif op == "tables":

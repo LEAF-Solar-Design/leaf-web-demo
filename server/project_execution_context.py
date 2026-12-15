@@ -213,15 +213,11 @@ def drawing_state(session_id, turn_id, tenant):
     import solar_project_graph
     graph = solar_project_graph._companion(current.intake)
     graph_revision = None if graph is None else graph["rev"]
-    layers = {}
-    for kind in ("polylines", "inserts", "faces3d"):
-        for entity in current.intake.get(kind) or []:
-            name = str(entity.get("layer", "0"))[:200]
-            layers[name] = layers.get(name, 0) + 1
     import drawing_profile
+    layers = drawing_profile.model_layer_counts(current.intake)
     ranked = sorted(layers.items(), key=lambda row: (-row[1], row[0]))
     return {"binding": value, "revision": revision, "graph_revision": graph_revision,
             "head_version_id": str(binding.head_version_id), "is_head": binding.is_head,
             "summary": {"entity_total": sum(layers.values()),
-                        "layers": [{"name": name, "count": count} for name, count in ranked[:32]],
+                        "layers": [{"name": name[:200], "count": count} for name, count in ranked[:32]],
                         "profile": drawing_profile.build_profile(current.intake)}}

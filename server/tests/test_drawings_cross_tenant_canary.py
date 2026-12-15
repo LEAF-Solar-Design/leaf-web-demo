@@ -831,3 +831,10 @@ def test_dxf_spline_degree_bomb_is_skipped_fast():
 
     cubic = dxf_intake.parse_dxf_bytes(clamped_spline(3), source_name="cubic.dxf")
     assert len(cubic["polylines"][0]["pts"]) > 4
+
+def test_profile_keeps_unused_blocks_and_model_extents():
+    import drawing_profile as dp
+    i = {"extents": {"min": [0, 0], "max": [9, 9]}, "blocks": {"U": {"count": 3}},
+         "texts": [{"space": "paper", "text": "S", "pt": [50, 50]}]}
+    assert dp.inspect_intake(i, op="blocks")["items"][0]["child_count"] == 3
+    assert dp.build_profile(i)["extents"]["max"] == [9, 9]

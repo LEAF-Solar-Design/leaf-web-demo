@@ -249,16 +249,9 @@ def _drawing_sections(tenant_id: str, drawing_id: str) -> Dict[str, Any]:
     total = 0
     try:
         _v, intake = write_loop.read_intake(backend, str(tenant_id), drawing_id, "head")
-        for key in ("polylines", "inserts", "faces3d", "circles", "arcs", "texts",
-                    "dimensions", "splines"):
-            rows = intake.get(key)
-            if not isinstance(rows, list):
-                continue
-            for ent in rows:
-                if not isinstance(ent, dict):
-                    continue
-                layers[str(ent.get("layer", "0"))] = layers.get(str(ent.get("layer", "0")), 0) + 1
-                total += 1
+        import drawing_profile
+        layers = drawing_profile.model_layer_counts(intake)
+        total = sum(layers.values())
     except Exception:  # noqa: BLE001 - digest is best-effort; manifest facts still ship
         pass
     # layers is per-DISTINCT-layer and therefore unbounded — cap it like the
