@@ -330,6 +330,7 @@ const INITIAL_SESSION = Object.freeze({
   documentId: '',
   documentOrigin: null,
   documentLoadIdentity: null,
+  documentSourceIdentity: null,
   entities: NO_ENTITIES,
   entityCount: 0,
   blockBasePatched: false,
@@ -1496,6 +1497,7 @@ export default function useEngineSession({
           documentLoadIdentity,
           documentId: pendingLoad.documentId,
           documentOrigin: pendingLoad.origin,
+          documentSourceIdentity: pendingLoad.sourceIdentity,
           drawingUnit: pendingLoad.drawingUnit,
           entities,
           entityCount: message.entityCount ?? 0,
@@ -1698,7 +1700,7 @@ export default function useEngineSession({
     clearHistory()
     historyRef.current.original = bytes
     snapshotCopiesRef.current.set(bytes, loadBytes)
-    pendingLoadRef.current = { documentId: name, drawingUnit: drawingUnitFromBytes(loadBytes), origin: committedLoadRef.current ? 'head' : opts?.starter === true ? 'starter' : 'import' }
+    pendingLoadRef.current = { sourceIdentity: committedLoadRef.current ? opts?.sourceIdentity ?? null : null, documentId: name, drawingUnit: drawingUnitFromBytes(loadBytes), origin: committedLoadRef.current ? 'head' : opts?.starter === true ? 'starter' : 'import' }
     // Native postMessage clones synchronously. Keep the boundary-facing identity;
     // the private history copy above is independent of later caller mutation.
     let posted
@@ -1800,7 +1802,8 @@ export default function useEngineSession({
       // Two saved versions may share a filename. Retire the previous worker so
       // its delayed same-name parse cannot seat over this immutable selection.
       teardown()
-      openBytes(result.bytes, result.documentId || 'project.dxf', { committed: true, project: true, version: versionId })
+      openBytes(result.bytes, result.documentId || 'project.dxf', { committed: true, project: true, version: versionId,
+        sourceIdentity: versionId === target.headVersion ? `project:${scopeKey}` : null })
       return result
     } catch (error) {
       if (generation !== generationRef.current || saveTargetRef.current?.scopeKey !== scopeKey) return null

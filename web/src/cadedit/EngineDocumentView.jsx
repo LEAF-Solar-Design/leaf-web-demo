@@ -16,16 +16,20 @@
 import { useEffect, useRef } from 'react'
 
 import { engineIntake, hexHandle } from './engineIntake.js'
+import { engineFidelitySupplement, fidelitySourceKey } from './engineFidelitySupplement.js'
 import { SESSION_ERROR } from './engineSession.js'
 import { useEngineSessionContext } from './EngineSessionProvider.jsx'
 
-export default function EngineDocumentView({ viewerRef = null, consoleIntake = null, onShown = null, onHidden = null, selectedHandle = null, onSelectedHandleChange = null, registerCanvasPick = null, registerCanvasMarquee = null }) {
+export default function EngineDocumentView({ viewerRef = null, consoleIntake = null, fidelitySource = null, onShown = null, onHidden = null, selectedHandle = null, onSelectedHandleChange = null, registerCanvasPick = null, registerCanvasMarquee = null }) {
   const { session, highlightedIds } = useEngineSessionContext()
   const showing = session.engineParsed && session.errorKind !== SESSION_ERROR.CRASHED
   const entities = showing ? session.entities : null
   const documentId = showing ? session.documentId : ''
   const lastRef = useRef(null)
   const intakeRef = useRef(null)
+  const displayRef = useRef(null)
+  const displayedViewerRef = useRef(null)
+  const displayInputsRef = useRef([])
   const historyRef = useRef({ documentId: '', undoDepth: 0 })
   const pendingCreationRef = useRef(null)
   // Both mirrors share this ref so each other's writes cannot echo as changes.
@@ -123,6 +127,8 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
       if (lastRef.current !== null) {
         lastRef.current = null
         intakeRef.current = null
+        displayRef.current = null
+        displayInputsRef.current = []
         historyRef.current = { documentId: '', undoDepth: 0 }
         viewer?.applyVersion?.(null)
         onShown?.(null)
@@ -154,8 +160,6 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         ...engineIntake(entities, documentId, entities?.blocks, session.entityCount),
         layers: Array.from(new Set(entities.map((entity) => entity.layer || '0'))),
       }
-      viewer.applyVersion(intakeRef.current)
-      viewer.setHighlight?.(Array.from(highlightedIds || []))
     } else if (previous.undoDepth === session.undoDepth && previous.redoDepth === session.redoDepth && !pendingStatusChanged) {
       return undefined
     }
@@ -171,6 +175,29 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
     onShown?.(intakeRef.current, { undoDepth: session.undoDepth, redoDepth: session.redoDepth, createdResult })
     return undefined
   }, [viewerRef, entities, documentId, onShown, highlightedIds, session.entityCount, session.undoDepth, session.redoDepth, session.selectedId, session.status])
+  // Only the viewer receives the supplement. onShown and editing consumers
+  // retain the original engine intake, including its selection geometry.
+  useEffect(() => {
+    if (!entities || !intakeRef.current) return
+    const inputs = [intakeRef.current, viewerRef?.current, fidelitySource?.intake, fidelitySourceKey(fidelitySource?.identity),
+      session.documentOrigin, session.documentLoadIdentity, session.documentSourceIdentity, session.committedVersion,
+      session.committedEntities, session.engineParsed, session.busy, session.errorKind, session.dirty]
+    if (inputs.every((value, index) => Object.is(value, displayInputsRef.current[index]))) return
+    displayInputsRef.current = inputs
+    const supplement = engineFidelitySupplement(session, fidelitySource, intakeRef.current)
+    if (intakeRef.current !== displayRef.current?.intake || supplement !== displayRef.current?.supplement
+      || inputs[1] !== displayedViewerRef.current) {
+      displayRef.current = { intake: intakeRef.current, supplement }
+      displayedViewerRef.current = inputs[1]
+      viewerRef?.current?.applyVersion?.(intakeRef.current, supplement)
+      viewerRef?.current?.setHighlight?.(Array.from(highlightedIds || []))
+    }
+  }, [viewerRef, entities, documentId, onShown, session.entityCount, highlightedIds, fidelitySource,
+    session.documentOrigin, session.documentLoadIdentity, session.documentSourceIdentity, session.committedVersion,
+    session.committedEntities, session.engineParsed, session.busy, session.errorKind, session.dirty])
+  useEffect(() => {
+    if (entities) viewerRef?.current?.setHighlight?.(Array.from(highlightedIds || []))
+  }, [viewerRef, entities, highlightedIds])
   // Viewer clears its override when the console intake seats. Run after all
   // passive effects so a retained engine document remains the visible drawing.
   const consoleIntakeRef = useRef(consoleIntake)
@@ -179,7 +206,7 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
     consoleIntakeRef.current = consoleIntake
     let cancelled = false
     Promise.resolve().then(() => {
-      if (!cancelled && intakeRef.current) viewerRef?.current?.applyVersion?.(intakeRef.current)
+      if (!cancelled && displayRef.current) viewerRef?.current?.applyVersion?.(displayRef.current.intake, displayRef.current.supplement)
     })
     return () => { cancelled = true }
   }, [consoleIntake, viewerRef])

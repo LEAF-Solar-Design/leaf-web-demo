@@ -1,0 +1,259 @@
+// Adapted from leaf-studio 8866e851 (Lite), lib/intake.ts block projection
+// and normalizeIntake annotation collection. No visibility filtering or bounds.
+import { MAX_POINTS, finiteNum, serverPoint, serverBlockChild, ocsBasisForNormal, ocsToWcs } from './geometry.js'
+import { MAX_CLIP_EDGE_CHECKS, prepareBlockClip } from '../cadedit/clipBlockPolyline.js'
+export { paintLabels, projectLabelsToScreen, tessellateDashedSegments } from './labels.js'
+
+// Preserve off-screen labels until the camera cull. Paint at most 2,000.
+const MAX_LABELS = 50_000
+const MAX_CELLS = 1000
+const rows = value => Array.isArray(value) ? value : []
+const visibleEntity = row => row && row.space !== 'paper' && row.modelSpace !== false
+  && row.invisible !== true && row.invisible !== 1
+const kindOf = row => String(row?.kind === 'OTHER' ? row.type : row?.kind ?? row?.type ?? '').toUpperCase()
+const tagOf = row => String(row?.tag ?? '').toUpperCase()
+const handleOf = row => String(row?.handle ?? row?.sourceHandle ?? '')
+
+// Keep ACI indices and RGB triples, not CSS colors. ByLayer stays unresolved.
+// ByBlock inherits the containing reference's effective value. Layer 0 inherits
+// that reference's layer. Other child layers and explicit appearance win.
+function appearance(row, parent = {}) {
+  const layer = row.layer && row.layer !== '0' ? row.layer : parent.layer || '0'
+  const own = row.trueColor ?? row.color ?? row.aci
+  const byBlockColor = own === 0 || String(own).toUpperCase() === 'BYBLOCK'
+  const color = byBlockColor ? parent.color : own
+  const out = { layer }
+  if (color !== undefined && color !== null) out.color = color
+  if (byBlockColor) out.colorLayer = parent.colorLayer || parent.layer || layer
+  for (const key of ['linetype', 'lineweight', 'ltscale']) {
+    const value = row[key]
+    const byBlock = String(value).toUpperCase() === 'BYBLOCK' || (key === 'lineweight' && value === -2)
+    if (byBlock ? parent[key] !== undefined : value !== undefined) out[key] = byBlock ? parent[key] : value
+    if (byBlock) out[`${key}Layer`] = parent[`${key}Layer`] || parent.layer || layer
+  }
+  return out
+}
+
+function labelOf(row, source) {
+  if (!visibleEntity(row)) return null
+  const text = typeof row.text === 'string' ? row.text.replace(/^\\A\d+;/, '').replace(/\\P/g, '\n').trim() : ''
+  const pt = serverPoint(row.pt ?? row.vertices?.[0])
+  if (!text || !pt || ((kindOf(row) === 'ATTRIB' || kindOf(row) === 'ATTDEF') && (row.flags & 1))) return null
+  const lines = Array.isArray(row.lines) ? row.lines.filter(line => typeof line === 'string') : text.split('\n')
+  return {
+    text: text.replace(/\n/g, ' '), lines, pt,
+    height: finiteNum(row.height) && row.height > 0 ? row.height : 2.5,
+    rotDeg: row.rot ?? row.rotDeg ?? row.rotationDeg ?? 0,
+    width: row.width, attach: row.attach,
+    bgMask: row.bg_mask === true || row.bgMask === true,
+    bgOffset: row.bg_offset ?? row.bgOffset,
+    style: row.textstyle ?? row.style, width_factor: row.width_factor, oblique: row.oblique,
+    ...appearance(row), handle: handleOf(row), source,
+  }
+}
+
+// Lite's INSERT convention: pt/rot uses degrees; legacy x/y/rotation uses
+// radians. DXF array spacing rotates but is not multiplied by insert scale.
+function referenceFrames(row, definition) {
+  const positioned = Array.isArray(row.pt)
+  const ip = serverPoint(positioned ? row.pt : row.ip ?? [row.x, row.y, row.z ?? 0])
+  const base = serverPoint(definition.base ?? [0, 0, 0])
+  const scale = row.scale ?? [1, 1, 1]
+  const rotation = row.rotationDeg ?? ((row.rot ?? row.rotation ?? 0) * (positioned ? 1 : 180 / Math.PI))
+  const normal = row.nrm ?? row.normal ?? [0, 0, 1]
+  const columns = row.columns ?? 1, countRows = row.rows ?? 1
+  const dx = row.columnSpacing ?? row.column_spacing ?? 0
+  const dy = row.rowSpacing ?? row.row_spacing ?? 0
+  if (!ip || !base || definition.baseUnknown || !Array.isArray(scale) || ![2, 3].includes(scale.length)
+    || !scale.every(finiteNum) || !finiteNum(rotation) || !Array.isArray(normal) || normal.length !== 3
+    || !normal.every(finiteNum) || !finiteNum(Math.hypot(...normal)) || Math.hypot(...normal) <= 1e-12
+    || !Number.isSafeInteger(columns) || columns < 1 || !Number.isSafeInteger(countRows) || countRows < 1
+    || !finiteNum(dx) || !finiteNum(dy)) return null
+  const basis = ocsBasisForNormal(normal)
+  const cos = Math.cos(rotation * Math.PI / 180), sin = Math.sin(rotation * Math.PI / 180)
+  const vector = p => basis ? ocsToWcs(p, basis) : p
+  const dxfArray = (row.column_spacing !== undefined || row.row_spacing !== undefined)
+    && row.columnSpacing == null && row.rowSpacing == null
+  const total = columns * countRows
+  return { total, frames: Array.from({ length: Math.min(total, MAX_CELLS) }, (_, cell) => {
+    const x = (cell % columns) * dx, y = Math.floor(cell / columns) * dy
+    const offset = dxfArray ? vector([x * cos - y * sin, x * sin + y * cos, 0]) : [x, y, 0]
+    return {
+      heightScale: Math.max(Math.abs(scale[0]), Math.abs(scale[1])) || 1,
+      rotation,
+      point(p) {
+        const x = (p[0] - base[0]) * scale[0], y = (p[1] - base[1]) * scale[1]
+        const v = vector([x * cos - y * sin, x * sin + y * cos, ((p[2] ?? 0) - base[2]) * (scale[2] ?? 1)])
+        return v.map((n, axis) => n + ip[axis] + offset[axis])
+      },
+    }
+  }) }
+}
+
+/**
+ * Return only annotation/block paths, fallback insert markers and world labels.
+ * Never feed top-level intake.polylines here: engine/bridge paths are expanded.
+ * truncated counts rejected work units, not an exact count of missing entities.
+ */
+export function projectAnnotations(intake = {}) {
+  intake ??= {}
+  const result = { polylines: [], inserts: [], labels: [], truncated: 0, dimensionHandles: new Set() }
+  let points = 0, visits = 0, sampledPoints = 0
+  const cache = new WeakMap()
+  const definitions = new Map()
+  // No 500-definition cut: late anonymous *D and dynamic *U blocks matter.
+  for (const catalog of [intake.blockdefs, intake.blocks]) {
+    if (Array.isArray(catalog)) {
+      for (const def of catalog) if (def?.name) definitions.set(String(def.name).toUpperCase(), def)
+    } else if (catalog && typeof catalog === 'object') {
+      for (const name of Object.keys(catalog)) definitions.set(name.toUpperCase(), catalog[name])
+    }
+  }
+  const clipBudget = { remaining: MAX_CLIP_EDGE_CHECKS }
+  const clips = new Map()
+  const clipFor = row => {
+    const handle = handleOf(row).toUpperCase()
+    const record = intake.insert_clips?.[handle]
+    if (record === undefined) return undefined
+    if (!clips.has(handle)) clips.set(handle, prepareBlockClip(record, clipBudget))
+    return clips.get(handle)
+  }
+  const spend = () => {
+    if (++visits <= MAX_POINTS) return true
+    result.truncated++
+    return false
+  }
+  const identity = (row, owner, insert) => ({
+    handle: handleOf(owner || row),
+    sourceHandle: String(owner?.sourceHandle ?? owner?.handle ?? row.sourceHandle ?? row.handle ?? ''),
+    ...(insert ? { insertHandle: handleOf(insert) } : {}),
+    ...(row.handle ? { childHandle: String(row.handle) } : {}),
+  })
+  const addLabel = (row, source, frames = [], parent = {}, owner, insert) => {
+    let label = labelOf(row, source)
+    if (!label) return
+    for (const frame of frames) label = { ...label, pt: frame.point(label.pt),
+      height: label.height * frame.heightScale, rotDeg: label.rotDeg + frame.rotation,
+      ...(finiteNum(label.width) ? { width: label.width * frame.heightScale } : {}) }
+    if (!label.pt.every(finiteNum) || !finiteNum(label.height) || !finiteNum(label.rotDeg)) return
+    if (result.labels.length >= MAX_LABELS) { result.truncated++; return }
+    result.labels.push({ ...label, ...appearance(row, parent), ...identity(row, owner, insert),
+      ...(source === 'attrib' && row.handle ? { handle: String(row.handle) } : {}) })
+  }
+  const addPath = (path, row, frames = [], parent = {}, owner, insert) => {
+    if (!path || path.pts.length < 2) return
+    let pieces = [path]
+    for (const frame of frames) {
+      const next = []
+      for (const piece of pieces) {
+        const clipped = frame.clip ? frame.clip(piece) : [piece]
+        if (!clipped) { result.truncated++; continue }
+        for (const part of clipped) next.push({ ...part, pts: part.pts.map(frame.point) })
+      }
+      pieces = next
+    }
+    for (const piece of pieces) {
+      if (points + piece.pts.length > MAX_POINTS) { result.truncated++; continue }
+      if (!piece.pts.every(p => p.every(finiteNum))) continue
+      result.polylines.push({ ...piece, ...appearance(row, parent), ...identity(row, owner, insert) })
+      points += piece.pts.length
+    }
+  }
+  const sample = row => {
+    if (cache.has(row)) return cache.get(row)
+    const vertices = row.vertices ?? row.pts ?? row.outline?.pts
+    // Bound the helper's allocation before it samples up to 49 points per bulge.
+    const estimate = Array.isArray(vertices) ? vertices.length * (rows(row.bulges).some(b => b !== 0) ? 50 : 1) : 64
+    if (estimate + sampledPoints > MAX_POINTS) { result.truncated++; cache.set(row, null); return null }
+    const path = serverBlockChild(row)
+    sampledPoints += path?.pts.length ?? 0
+    cache.set(row, path)
+    return path
+  }
+  const attributes = (ref, frames, parent, owner) => {
+    for (const attr of rows(ref.attribs)) {
+      if (!spend()) break
+      if (attr) addLabel({ ...attr, kind: 'ATTRIB' }, 'attrib', frames, parent, owner, ref)
+    }
+  }
+  const expand = (ref, outerFrames, parent, owner, ancestors = new Set()) => {
+    if (!visibleEntity(ref) || !spend()) return
+    const app = appearance(ref, parent)
+    // Attached attributes are already in the reference's parent coordinates.
+    attributes(ref, outerFrames, app, owner)
+    const name = String(ref.name ?? '').toUpperCase()
+    const definition = definitions.get(name)
+    if (!definition || ancestors.has(name) || ancestors.size >= 8) return
+    const setup = referenceFrames(ref, definition), clip = clipFor(ref)
+    if (!setup || clip === null) return
+    if (setup.total > MAX_CELLS) result.truncated++
+    const nextAncestors = new Set(ancestors).add(name)
+    const tags = new Set(rows(ref.attribs).map(tagOf))
+    const extra = rows(definition.extra_children), nested = rows(definition.nested_inserts)
+    for (const frame of setup.frames) {
+      if (!spend()) break
+      const frames = [{ ...frame, clip }, ...outerFrames]
+      for (const collection of [rows(definition.children), extra]) for (const child of collection) {
+        if (!spend()) break
+        if (!visibleEntity(child)) continue
+        const kind = kindOf(child)
+        if (child.kind === 'OTHER' && ((kind === 'INSERT' && nested.length)
+          || (extra.length && ['MTEXT', 'ATTDEF', 'SOLID', 'ELLIPSE', 'SPLINE', 'POLYLINE'].includes(kind)))) continue
+        if (kind === 'INSERT') { expand(child, frames, app, owner, nextAncestors); continue }
+        if (['TEXT', 'MTEXT', 'ATTDEF', 'ATTRIB'].includes(kind)) {
+          if (kind === 'ATTDEF' && tags.has(tagOf(child))) continue
+          addLabel(child, kind === 'ATTRIB' ? 'attrib' : 'block', frames, app, owner, ref)
+        } else addPath(sample(child), child, frames, app, owner, ref)
+      }
+      for (const child of nested) {
+        if (visits >= MAX_POINTS) { result.truncated++; break }
+        expand(child, frames, app, owner, nextAncestors)
+      }
+    }
+  }
+  for (const text of rows(intake.texts)) {
+    if (!spend()) break
+    if (text) addLabel(text, 'text')
+  }
+  const expandedEngine = intake.source === 'engine' || intake.source === 'bridge'
+  for (const ref of rows(intake.inserts)) {
+    if (!spend()) break
+    if (!visibleEntity(ref)) continue
+    const before = result.polylines.length + result.labels.length
+    if (expandedEngine) attributes(ref, [], appearance(ref), ref)
+    else expand(ref, [], {}, ref)
+    if ((!expandedEngine && before === result.polylines.length + result.labels.length)
+      || (expandedEngine && !ref.hasVisualGeometry)) {
+      const setup = referenceFrames(ref, {})
+      if (setup) result.inserts.push({ ...ref, pt: serverPoint(ref.pt ?? [ref.x, ref.y, ref.z ?? 0]),
+        handle: handleOf(ref), sourceHandle: ref.sourceHandle ?? handleOf(ref),
+        rot: setup.frames[0].rotation, hasVisualGeometry: false, incomplete: true })
+    }
+  }
+  if (!expandedEngine) {
+    for (const [collection, dimension] of [[intake.tables, false], [intake.dimensions, true], [intake.dimensions_display, true]]) {
+      for (const row of rows(collection)) {
+        if (!spend()) break
+        if (!visibleEntity(row) || !row.block || (dimension && result.dimensionHandles.has(handleOf(row)))) continue
+        const before = result.polylines.length + result.labels.length
+        expand({ ...row, name: row.block, pt: dimension ? [0, 0, 0] : row.pt ?? [0, 0, 0],
+          rows: 1, columns: 1, rot: 0, rotationDeg: 0, scale: [1, 1, 1] }, [], {}, row)
+        if (dimension && handleOf(row) && before < result.polylines.length + result.labels.length) result.dimensionHandles.add(handleOf(row))
+      }
+    }
+  }
+  for (const [collection, mleader] of [[intake.leaders, false], [intake.mleaders, true]]) {
+    for (const row of rows(collection)) {
+      if (!spend()) break
+      if (!visibleEntity(row)) continue
+      if (!expandedEngine) {
+        const pts = rows(row.pts ?? row.vertices)
+        if (pts.length <= MAX_POINTS && pts.length >= 2 && pts.every(serverPoint)) {
+          addPath({ pts: pts.map(serverPoint), closed: false, strokeOnly: true }, row)
+        } else if (pts.length > MAX_POINTS) result.truncated++
+      }
+      if (mleader) addLabel({ ...row, pt: row.textpt ?? row.text_pt ?? row.textLocation ?? row.pt ?? row.landing }, 'mleader')
+    }
+  }
+  return result
+}

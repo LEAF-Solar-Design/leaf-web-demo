@@ -75,7 +75,9 @@ import { useCatalogPublicationRefresh } from './lib/catalogPublications.js'
 const DRAWER_FRAME_QUERY = '(max-width: 599px), (max-width: 1023px) and (min-height: 500px)'
 // The 3D viewer drags in `three`; loading it lazily (mirroring the auth.js
 // dynamic-import pattern) keeps first paint off the critical path.
-const Viewer = React.lazy(() => import('./components/Viewer.jsx'))
+const Viewer = React.lazy(() => import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1'
+  ? import('./drawingCanvas/StudioViewer.jsx')
+  : import('./components/Viewer.jsx'))
 const WORKSPACE_QUICK_BEFORE = Object.freeze([
   { id: 'new', label: 'New drawing', icon: 'new-file', disabled: true, reason: "Start a new drawing from the project board's Start button" },
   { id: 'quick-import-dxf', dataTool: 'quick-import-dxf', label: 'Open DXF', icon: 'open' },
@@ -2755,6 +2757,16 @@ export default function App() {
       engineObservationBinding: projectScene?.engineObservationBinding ?? null },
   }), [projectDrawingBinding, projectContextView, projectSolvePreview, projectContextCurrent,
     projectSceneIntake, projectSceneKey, projectSceneReady, projectScene?.engineObservationBinding])
+  const drawingFidelity = import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1' && !!studioGround
+  const fidelitySource = useMemo(() => {
+    if (!drawingFidelity || mock) return null
+    if (projectMode) return projectDrawing.mode === 'ready'
+      ? { intake: projectDrawing.intake, identity: projectDrawingBinding } : null
+    if (previewing || unreadableHead || drawingState?.drawing_id !== REQUESTED_DRAWING_ID) return null
+    return { intake: versionIntake || intake, identity: { kind: 'head', sourceKey: 'live',
+      drawingId: drawingState.drawing_id, version: drawingState.version } }
+  }, [drawingFidelity, mock, projectMode, projectDrawing.mode, projectDrawing.intake,
+    projectDrawingBinding, previewing, unreadableHead, drawingState, versionIntake, intake, REQUESTED_DRAWING_ID])
   const [projectStringFocus, setProjectStringFocus] = useState(null)
   const currentStringIds = projectContextCurrent && projectStringFocus
     && projectStringFocus.authorityKey === projectSolar.scope.authorityKey
@@ -6607,6 +6619,7 @@ export default function App() {
             <EngineDocumentView
               viewerRef={viewerRef}
               consoleIntake={intake}
+              fidelitySource={fidelitySource}
               selectedHandle={selectedHandle}
               onSelectedHandleChange={setSelectedHandle}
               registerCanvasPick={registerCanvasPick}
@@ -6927,6 +6940,7 @@ export default function App() {
                 <Suspense fallback={<ViewerSkeleton />}>
                 <Viewer
                   key={projectMode ? projectDrawing.drawingKey : 'standalone'}
+                  drawingFidelity={drawingFidelity}
                   ref={projectMode ? viewerRef : intake ? viewerRef : solarStarterViewerRef}
                   intake={projectMode ? projectDrawing.intake : intake ?? SOLAR_STARTER_EMPTY_INTAKE}
                   drawingKey={projectMode ? projectDrawing.drawingKey : consoleDrawingKey}
