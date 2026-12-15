@@ -2226,7 +2226,10 @@ export class ConverseLoop {
       case "integration_save_element":
         return err(integrationErrorMessage("unavailable"));
       case "catalog_search": {
-        const query = String(args.query ?? "");
+        const rawQuery = String(args.query ?? "");
+        // Some local models quote the whole fill query. Only unwrap this public proposal path.
+        const query = rawQuery.startsWith('"library:fill:{') && rawQuery.endsWith('}"') && Buffer.byteLength(rawQuery) <= 8192
+          ? rawQuery.slice(1, -1) : rawQuery;
         if (query.startsWith("library:")) {
           const { runner } = this.ports;
           const access = ctx.studioDirect && ctx.authoritySessionId && ctx.authorityTurnId && runner?.resolveStudioLibrary
