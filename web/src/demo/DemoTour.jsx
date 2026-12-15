@@ -137,6 +137,20 @@ export function resolveTourTarget(step, anchors = null) {
   return resolveSelectorChain(step.target)
 }
 
+// The public demo runs on sample data. Keep that tab intact and never
+// carry a drawing, a share token or a campaign query into account setup.
+function accountDestination() {
+  if (typeof window === 'undefined' || window.location.pathname !== '/try') return null
+  switch (window.location.origin) {
+    case 'https://studio.leafautomation.ai':
+      return 'https://studio.leafautomation.ai/'
+    case 'https://platform-staging.leafdesign.ai':
+      return 'https://studio-staging.leafdesign.ai/'
+    default:
+      return null
+  }
+}
+
 export default function DemoTour({
   steps = TOUR_STEPS,
   anchors = null,
@@ -282,6 +296,7 @@ export default function DemoTour({
   // A stable key, so the card re-measures when the readout changes and not on every render.
   const readoutKey = readout ? readout.map((row) => `${row.label}=${row.value}`).join('|') : ''
   const isLast = index >= steps.length - 1
+  const accountUrl = isLast && step?.action === 'exit' ? accountDestination() : null
   const titleRef = useRef(null)
 
   const next = useCallback(() => {
@@ -458,6 +473,11 @@ export default function DemoTour({
           {steps.map((s, i) => <span key={s.id} className={`tour-dot${i <= index ? ' on' : ''}`} />)}
         </div>
 
+        {accountUrl && (
+          <a className="tour-account" href={accountUrl} target="_blank" rel="noopener noreferrer">
+            Sign in or create an account (new tab)
+          </a>
+        )}
         <div className="tour-card-actions">
           <button
             type="button"

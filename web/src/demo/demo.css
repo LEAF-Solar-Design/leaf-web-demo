@@ -181,6 +181,16 @@
   flex: none;
 }
 
+.tour-account {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--text);
+  font-size: var(--leaf-size-dense);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .tour-card-actions {
   display: flex;
   align-items: center;
