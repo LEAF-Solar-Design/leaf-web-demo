@@ -35,6 +35,7 @@ from typing import Any, Dict, List
 
 from dxf_intake import MAX_POINTS_PER_ENTITY, _TEXT_MAX_CHARS as MAX_TEXT_CHARS
 from dxf_intake import _TEXT_STYLE_FIELDS, _layout_block_name
+from dxf_intake import _ANONYMOUS_BLOCK, _MAX_NAMED_BLOCKS, _MAX_ANONYMOUS_BLOCKS
 
 # Bounds shared with the write contract (server/mutation_plan.py) so a document
 # the plan could never describe is refused at the same size here.
@@ -1289,10 +1290,14 @@ def _used_text_styles(catalogue, names):
 
 
 def _validated_blocks(blocks, note_layer, real, remaining_entities):
-    if not isinstance(blocks, dict) or len(blocks) > 200:
-        _fail("blocks must be an object of at most 200 definitions")
+    if not isinstance(blocks, dict) or len(blocks) > _MAX_NAMED_BLOCKS + _MAX_ANONYMOUS_BLOCKS:
+        _fail("invalid block catalogue or too many definitions")
     if any(not isinstance(name, str) for name in blocks):
         _fail("block name must be a string")
+    # Match intake's two budgets. Never export an incomplete catalogue.
+    anonymous = sum(_ANONYMOUS_BLOCK.fullmatch(name) is not None for name in blocks)
+    if anonymous > _MAX_ANONYMOUS_BLOCKS or len(blocks) - anonymous > _MAX_NAMED_BLOCKS:
+        _fail("too many named or anonymous block definitions")
     known_names = {name.casefold() for name in blocks}
     result = {}
     for name, block in blocks.items():
