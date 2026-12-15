@@ -30,7 +30,9 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
     const label = labels[i];
     if (!label?.text || !Array.isArray(label.pt)) continue;
     const rawFontPx = label.height * pxPerWorldY;
-    if (!Number.isFinite(rawFontPx) || !(rawFontPx >= minFontPx)) continue;
+    const fitWidthPx = label.fitEnd ? Math.hypot(label.fitEnd[0] - label.pt[0], label.fitEnd[1] - label.pt[1]) * pxPerWorldY : undefined;
+    // paintLabels scales aligned text height to fit the anchor span.
+    if (!Number.isFinite(rawFontPx) || !(rawFontPx >= minFontPx || (label.halign === 3 && fitWidthPx > 0))) continue;
     const localX = label.pt[0] - camera.originX;
     const localY = label.pt[1] - camera.originY;
     const ndcX = (localX - camera.posX) / halfW;
@@ -63,7 +65,7 @@ export function projectLabelsToScreen(labels, camera, viewportW, viewportH, laye
       width_factor: label.width_factor,
       oblique: label.oblique,
       halign: label.halign, valign: label.valign,
-      fitWidthPx: label.fitEnd ? Math.hypot(label.fitEnd[0] - label.pt[0], label.fitEnd[1] - label.pt[1]) * pxPerWorldY : undefined,
+      fitWidthPx,
       fitRotRad: label.fitEnd ? Math.atan2(label.fitEnd[1] - label.pt[1], label.fitEnd[0] - label.pt[0]) : undefined,
       ...(label.handle ? {
         handle: label.handle
