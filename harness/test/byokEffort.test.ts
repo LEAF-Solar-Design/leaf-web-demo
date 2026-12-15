@@ -850,8 +850,9 @@ it("runs a bound recipe once after success across parallel and later calls, inde
 
 it("bounds oversized current catalog batches without truncating a retained schema or replaying calls", async () => {
   const schema = { type:"object", properties:{ height:{ type:"number", minimum:0.1 } } };
+  const library_reference = "Public Studio library component found: leaf.ui.grid-selection@1.0.0. Reference only.";
   const pages = [
-    {matches:[{name:"slab",params_schema:schema,description:"first"}, {name:"wall",description:"壁".repeat(85000)}]},
+    {library_reference,matches:[{name:"slab",params_schema:schema,description:"first"}, {name:"wall",description:"壁".repeat(85000)}]},
     {matches:[{name:"roof",params_schema:{description:"x".repeat(90000)}}]},
     {matches:[{name:"beam",description:"b".repeat(11500),capabilities:["drawing.read"],params_schema:schema}]},
     {matches:[{name:"column",description:"c".repeat(11500)}]},
@@ -884,6 +885,7 @@ it("bounds oversized current catalog batches without truncating a retained schem
   expect(results).toHaveLength(pages.length);
   expect(results.reduce((n,s)=>n+Buffer.byteLength(JSON.stringify(s)),0)).toBeLessThanOrEqual(16000);
   const parsed=results.map(s=>JSON.parse(s));
+  expect(parsed[0].library_reference).toBe(library_reference);
   expect(parsed[0].matches).toEqual([pages[0]!.matches[0]]);
   expect(parsed[0].ranked_names).toEqual(["slab","wall"]);
   expect(parsed[1].matches).toEqual([]);
