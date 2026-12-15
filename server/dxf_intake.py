@@ -247,6 +247,7 @@ def parse_dxf_bytes(
     # (server/routers/drawings.py) can compare a set_color/set_linetype/
     # set_lineweight target's actual DXF groups the same way either source.
     properties: Dict[str, Any] = {}
+    display = _DisplayIntake()
     insert_properties: Dict[str, Any] = {}
     beam_polyline3d_handles = []
     objects = {}
@@ -267,6 +268,8 @@ def parse_dxf_bytes(
     layer_lineweights: Dict[str, int] = {}
     linetypes: Dict[str, List[float]] = {}
     ltscale: Optional[float] = None
+    celtscale: Optional[float] = None
+    lwdisplay: Optional[bool] = None
     tables: List[Dict[str, Any]] = []
     hatches: List[Dict[str, Any]] = []
     hatches_skipped = 0
@@ -325,6 +328,14 @@ def parse_dxf_bytes(
                         ltscale = v
                 except ValueError:
                     pass
+        if section == "HEADER" and code == 9 and i + 1 < n:
+            next_code, raw_value = pairs[i + 1]
+            if value == "$CELTSCALE" and next_code == 40:
+                candidate = _display_number(raw_value)
+                if candidate is not None and candidate > 0:
+                    celtscale = candidate
+            elif value == "$LWDISPLAY" and next_code == 290 and raw_value in ("0", "1"):
+                lwdisplay = raw_value == "1"
         if section == "HEADER" and code == 9 and value in ("$EXTMIN", "$EXTMAX"):
             j = i + 1
             ext_pt = {}
@@ -417,7 +428,7 @@ def parse_dxf_bytes(
                 elif code_j == 370:
                     try:
                         lw_v = int(value_j.strip())
-                        if lw_v > 0:
+                        if lw_v in _LINEWEIGHTS:
                             layer_lw = lw_v
                     except ValueError:
                         pass
@@ -495,7 +506,7 @@ def parse_dxf_bytes(
             name, block, i = _parse_block(
                 pairs, i + 1, parse_errors, include_measurement_evidence,
                 extra_budget=anonymous_extra_budget if anonymous else extra_budget,
-                extra_truncated=extra_truncated, xrefs_unresolved=xrefs_unresolved,
+                extra_truncated=extra_truncated, xrefs_unresolved=xrefs_unresolved, display=display,
             )
             if eligible:
                 # Use the same case-insensitive identity as INSERT resolution.
@@ -543,6 +554,11 @@ def parse_dxf_bytes(
             elif not layout or len(layout) > _LAYOUT_NAME_MAX_CHARS or _CONTROL_RE.search(layout):
                 # Keep paper classification without exporting an invalid name or inventing a tab.
                 space_info.pop("layout", None)
+        if section == "ENTITIES" and code == 0:
+            display.add(record, value, space_info)
+            if value == "LEADER":
+                i = j
+                continue
         if section == "ENTITIES" and code == 0 and value == "3DFACE" and not space_info:
             # Model-space 3DFACE (the APS faces3d shape plus a handle). Paper-space
             # faces keep only the paper-entity location path. Uses its own face_seq so
@@ -650,7 +666,7 @@ def parse_dxf_bytes(
             props = entity.pop("_properties", None)
             has_attribs = entity.pop("_has_attribs", False)
             if has_attribs:
-                attribs, i = _parse_insert_attribs(pairs, i)
+                attribs, i = _parse_insert_attribs(pairs, i, display=display, context=space_info)
                 if attribs:
                     entity["attribs"] = attribs
             if entity["layer"] not in seen_layers:
@@ -848,6 +864,11 @@ def parse_dxf_bytes(
         out["linetypes"] = linetypes
     if ltscale is not None and abs(ltscale - 1.0) > 1e-6:
         out["ltscale"] = round(ltscale, 5)
+    if celtscale is not None:
+        out["celtscale"] = celtscale
+    if lwdisplay is not None:
+        out["lwdisplay"] = lwdisplay
+    display.attach(out, blocks)
     if extmin is not None and extmax is not None and extmin[0] <= extmax[0] and extmin[1] <= extmax[1]:
         out["extents"] = {"min": extmin, "max": extmax}
     if xrefs_unresolved:
@@ -1450,6 +1471,196 @@ def _parse_mleader(record, styles, textstyles, callout_blocks):
         return None
 
 
+def _display_number(value, integer=False):
+    try:
+        result = int(value) if integer else float(value)
+        return result if math.isfinite(result) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _display_string(value):
+    return isinstance(value, str) and len(value) <= 255 and not _CONTROL_RE.search(value)
+
+
+def _legacy_leader(record, groups):
+    """Literal WCS vertices only. No annotation, dimstyle or spline evaluation."""
+    points = []
+    point = None
+    for code, value in record:
+        if code == 10:
+            if point is not None:
+                if point[1] is None:
+                    return None
+                points.append(point)
+            if len(points) >= MAX_POINTS_PER_ENTITY:
+                return None
+            point = [None, None, 0.0]
+        if code in (10, 20, 30):
+            number = _display_number(value)
+            if point is None or number is None:
+                return None
+            point[(code - 10) // 10] = number
+    if point is not None and point[1] is not None:
+        points.append(point)
+    else:
+        return None
+    count = _display_number(groups.get(76), integer=True)
+    path_type = _display_number(groups.get(72, "0"), integer=True)
+    arrow = _display_number(groups.get(71, "1"), integer=True)
+    if (len(points) < 2 or (76 in groups and count != len(points))
+            or path_type not in (0, 1) or arrow not in (0, 1)):
+        return None
+    row = {"pts": points, "arrow": bool(arrow), "display_only": True,
+           "path_type": "spline_control_polygon" if path_type else "straight",
+           "approximate": bool(path_type)}
+    for code, key in ((3, "dimstyle"), (340, "annotation_handle")):
+        if groups.get(code) and _display_string(groups[code]):
+            row[key] = groups[code]
+    return row
+
+
+class _DisplayIntake:
+    """Bounded sidecars. Never extend the writer's entity/property contracts.
+
+    Block locators are zero based: source_child_index is the source ordinal;
+    child_index, extra_child_index and nested_insert_index address stored lists.
+    Raw layer 0 and ByBlock values are intentionally unresolved for instances.
+    """
+
+    kinds = frozenset({"LINE", "LWPOLYLINE", "POLYLINE", "POINT", "CIRCLE", "ARC",
+                       "INSERT", "TEXT", "MTEXT", "ATTRIB", "ATTDEF", "HATCH",
+                       "DIMENSION", "ARC_DIMENSION", "LEADER", "MULTILEADER", "SOLID", "3DFACE",
+                       "SPLINE", "ELLIPSE", "ACAD_TABLE"})
+
+    def __init__(self):
+        self.properties = {}
+        self.handles = {}
+        self.leaders = []
+        self.bytes = 0
+        self.skipped = 0
+        self.leaders_skipped = 0
+
+    def add(self, record, kind, context):
+        if kind not in self.kinds:
+            return
+        # Keep existing drawings small. Plain model geometry already has
+        # writable appearance properties. Only code 48 needs an extra field.
+        if ("block" not in context and kind in ("LINE", "ARC", "CIRCLE", "LWPOLYLINE", "POLYLINE", "INSERT")
+                and not any(code == 48 for code, _ in record)):
+            return
+        if len(self.properties) + len(self.leaders) >= 50000 or self.bytes >= 4 * 1024 * 1024:
+            self.skipped += 1
+            return
+        # Embedded MTEXT and application data may reuse ordinary entity codes.
+        groups = {}
+        primary = []
+        brace_depth = 0
+        for code, value in record:
+            if code == 101 or code >= 1000 or (code == 100 and value == "AcDbXrecord"):
+                break
+            if code == 102:
+                if value.startswith("{"):
+                    brace_depth += 1
+                elif value == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                continue
+            if not brace_depth:
+                groups.setdefault(code, value)
+                primary.append((code, value))
+        handle = groups.get(5, "")
+        layer = groups.get(8, "0") or "0"
+        if not all(_display_string(v) for v in (handle, layer, context.get("block", ""))):
+            self.skipped += 1
+            return
+        row = {"kind": kind, "layer": layer, **context}
+        layout = groups.get(410, "")
+        if groups.get(67) == "1" or (layout and layout.casefold() != "model"):
+            row["space"] = "paper"
+            if layout and _display_string(layout):
+                row["layout"] = layout
+        # Defaults are display semantics only; omitted writer properties stay omitted.
+        row.update(aci=256, rgb=None, linetype="ByLayer", lineweight=-1)
+        aci = _display_number(groups.get(62), integer=True)
+        if aci is not None and 0 <= abs(aci) <= 256:
+            row["aci"] = abs(aci)
+        rgb = _display_number(groups.get(420), integer=True)
+        if rgb is not None and 0 <= rgb <= 0xFFFFFF:
+            row["rgb"] = [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255]
+        if groups.get(6) and _display_string(groups[6]):
+            row["linetype"] = groups[6]
+        weight = _display_number(groups.get(370), integer=True)
+        if weight in _LINEWEIGHTS:
+            row["lineweight"] = weight
+        scale = _display_number(groups.get(48))
+        if scale is not None and scale > 0:
+            row["ltscale"] = scale
+        if kind in ("TEXT", "ATTRIB", "ATTDEF"):
+            vertical_code = 73 if kind == "TEXT" else 74
+            for code, key, allowed in ((72, "halign", range(6)), (vertical_code, "valign", range(4))):
+                value = _display_number(groups.get(code), integer=True)
+                if value in allowed:
+                    row[key] = value
+            for code, key in ((41, "width_factor"), (51, "oblique")):
+                value = _display_number(groups.get(code))
+                if value is not None and (code != 41 or value > 0):
+                    row[key] = value
+            # Keep both OCS anchors for aligned/fit text, independent of text.pt.
+            for code, key in ((10, "insertion_point"), (11, "alignment_point")):
+                if code in groups and code + 10 in groups:
+                    point = [_display_number(groups.get(code + offset, "0")) for offset in (0, 10, 20)]
+                    if None not in point:
+                        row[key] = point
+            normal = [_display_number(groups.get(code, default))
+                      for code, default in ((210, "0"), (220, "0"), (230, "1"))]
+            if None not in normal and any(normal):
+                row["normal"] = normal
+        leader = None
+        if kind == "LEADER":
+            leader = _legacy_leader(primary, groups) if len(self.leaders) < 5000 else None
+            if leader is None:
+                self.leaders_skipped += 1
+            else:
+                leader.update(handle=handle, layer=layer, **context)
+                for key in ("space", "layout"):
+                    if key in row:
+                        leader[key] = row[key]
+        size = len(json.dumps([handle, row, leader], ensure_ascii=True, separators=(",", ":")))
+        if self.bytes + size > 4 * 1024 * 1024:
+            self.skipped += 1
+            return
+        self.bytes += size
+        if handle:
+            # Ambiguous identities must not silently adopt the last entity's style.
+            prior = self.handles.setdefault(handle.casefold(), handle)
+            if prior in self.properties:
+                self.properties[prior] = None
+                self.skipped += 1
+            else:
+                self.properties[handle] = row
+        if leader is not None:
+            self.leaders.append(leader)
+
+    def attach(self, out, blocks):
+        def retained(row):
+            return row is not None and ("block" not in row or row["block"] in blocks)
+        properties = {handle: row for handle, row in self.properties.items() if retained(row)}
+        leaders = [row for row in self.leaders if retained(row)]
+        if properties:
+            out["display_properties"] = properties
+        if leaders:
+            out["leaders"] = leaders
+            seen_layers = set(out["layers"])
+            for row in leaders:
+                if row["layer"] not in seen_layers:
+                    out["layers"].append(row["layer"])
+                    seen_layers.add(row["layer"])
+        if self.skipped:
+            out["display_properties_skipped"] = self.skipped
+        if self.leaders_skipped:
+            out["leaders_skipped"] = self.leaders_skipped
+
+
 def _entity_properties(aci, linetype, lineweight, truecolor,
                        dropped: Optional[List[int]] = None) -> Optional[Dict[str, Any]]:
     """The EP shape (da/intake_parse.py's `properties[handle]`) built from raw
@@ -1614,15 +1825,18 @@ def _parse_hatch(record: List[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
     return {"handle": handle, "layer": layer, "loops": loops}
 
 
-def _parse_insert_attribs(pairs, i, max_attribs=64):
+def _parse_insert_attribs(pairs, i, max_attribs=64, *, display=None, context=None):
     """Consume ATTRIB entities following an INSERT (66=1) up to SEQEND."""
     attribs: List[Dict[str, Any]] = []
     n = len(pairs)
     while i < n:
         code, value = pairs[i]
         if code == 0 and value == "ATTRIB":
-            entity, i = _parse_text(pairs, i + 1, "ATTRIB")
+            start = i + 1
+            entity, i = _parse_text(pairs, start, "ATTRIB")
             if len(attribs) < max_attribs and (entity.get("text") or entity.get("tag")):
+                if display is not None:
+                    display.add(pairs[start:i], "ATTRIB", context or {})
                 attribs.append(entity)
             continue
         if code == 0 and value == "SEQEND":
@@ -2149,7 +2363,7 @@ def _parse_extra_block_child(pairs, start, end, kind):
 
 
 def _parse_block(pairs, i, parse_errors, include_measurement_evidence,
-                 extra_budget=None, extra_truncated=None, xrefs_unresolved=None):
+                 extra_budget=None, extra_truncated=None, xrefs_unresolved=None, display=None):
     groups, i = _entity_groups(pairs, i)
     name = groups.get(2, "")
     base = _group_point(groups)
@@ -2180,6 +2394,7 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence,
         child_start = i + 1
         try:
             path = None
+            nested_insert_index = None
             child, end = _parse_block_child(pairs, child_start, kind)
             # The inverse writer still treats nested INSERTs as unsupported.
             # Preserve their identities separately for read-only instance traversal.
@@ -2198,6 +2413,7 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence,
                 insert.pop("_has_attribs", None)
                 refs = block.setdefault("nested_inserts", [])
                 if len(refs) < 10000:
+                    nested_insert_index = len(refs)
                     refs.append(insert)
                 else:
                     block["nested_inserts_incomplete"] = True
@@ -2226,10 +2442,14 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence,
             parse_errors.append(f"BKE {name} ({kind}): {exc}")
             _, i = _entity_groups(pairs, child_start)
             continue
+        display_context = {"block": name, "source_child_index": block["count"] - 1}
+        if nested_insert_index is not None:
+            display_context["nested_insert_index"] = nested_insert_index
         i = end
         if child["kind"] == "OTHER" or block["count"] > 60:
             block["complete"] = False
         if block["count"] <= 60:
+            display_context["child_index"] = len(block["children"])
             block["children"].append(child)
         # Additive extra_children: preserves geometry past the 60-child writer cap and
         # visual kinds (MTEXT, ATTDEF, SOLID, ELLIPSE, SPLINE, POLYLINE) without
@@ -2243,11 +2463,17 @@ def _parse_block(pairs, i, parse_errors, include_measurement_evidence,
             if extra_row is not None:
                 if extra_budget[0] > 0:
                     extra_budget[0] -= 1
+                    display_context["extra_child_index"] = len(block.get("extra_children", []))
                     block.setdefault("extra_children", []).append(extra_row)
                 else:
                     block["extra_truncated"] = True
                     if extra_truncated is not None:
                         extra_truncated[0] = True
+        if display is not None and not _layout_block_name(name):
+            record_end = child_start
+            while record_end < end and pairs[record_end][0] != 0:
+                record_end += 1
+            display.add(pairs[child_start:record_end], kind, display_context)
     if include_measurement_evidence:
         block["beam_paths_incomplete"] = True
     block["nested_inserts_incomplete"] = True
