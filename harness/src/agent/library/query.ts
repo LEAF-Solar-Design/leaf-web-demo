@@ -66,14 +66,14 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
     if (match[1] === "inspect") return JSON.stringify(handle.inspect(input));
     if (!input || typeof input !== "object" || Array.isArray(input)) return invalid("Expected a graph object.");
     if (match[1] === "preview") {
-      const {recipe, params, calculate, ...extra} = input as Record<string,unknown>;
+      const {recipe, params, calculate, expect, ...extra} = input as Record<string,unknown>;
       const ref = typeof recipe === "string" && previewRefs.get(recipe);
-      if (!ref || Object.keys(extra).length) return invalid("Use recipe, params and optional calculate only.");
-      source = JSON.stringify({version:1,host:"archicad",permissions:[],nodes:[{id:"preview",ref,params}],calculate});
+      if (!ref || Object.keys(extra).length) return invalid("Use recipe, params and optional calculate or expect.");
+      source = JSON.stringify({version:1,host:"archicad",permissions:[],nodes:[{id:"preview",ref,params}],calculate,expect});
       if (Buffer.byteLength("library:compose:"+source)>8192) return invalid("Reduce the preview inputs.");
       input=JSON.parse(source);
     }
-    const {permissions, required_only, calculate, ...graph} = input as Record<string, unknown>;
+    const {permissions, required_only, calculate, expect, ...graph} = input as Record<string, unknown>;
     if (required_only !== undefined && typeof required_only !== "boolean")
       return invalid("Use true or false for required_only.");
     if (!Array.isArray(permissions) || permissions.some(p => typeof p !== "string"))
@@ -88,6 +88,11 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
       const ref = result.nodes?.[0]?.ref;
       const supported = graph.host === "archicad" && result.order.length===1 &&
         ref && [...previewRefs.values()].includes(ref);
+      if (expect!==undefined && (!supported || !expect || typeof expect!=="object" || Array.isArray(expect) ||
+          !Object.keys(expect).length || Object.keys(expect).length>8 ||
+          Object.entries(expect).some(([key,value])=>!/^[a-z][a-z0-9_]{0,31}$/.test(key) ||
+            !Number.isFinite(value) || Math.abs(value)>Number.MAX_SAFE_INTEGER)))
+        return invalid("Use expect with one to eight numeric output targets on one supported preview.");
       if (calculate!==undefined && (!supported || typeof calculate!=="string" ||
           !/^[a-z][a-z0-9_]{0,31} *= *[a-z0-9_ .()+*/-]{1,160}$/.test(calculate)))
         return invalid("Use a single supported preview and calculate as field = expression.");
@@ -104,9 +109,20 @@ export async function libraryQuery(query: string, tenantId: string, access?: {
           build.author_tool.description=description;
         }
         if (turn) drafts.delete(turn);
+        if (expect && typeof expect==="object") {
+          for (const [field,target] of Object.entries(expect)) {
+            if (!Object.hasOwn(preview,field)) return invalid("Check the expected output name against the recipe.");
+            const actual=Reflect.get(preview,field);
+            if (!Number.isFinite(actual) || Math.abs(actual)>Number.MAX_SAFE_INTEGER)
+              return invalid("Expected outputs must be finite numbers within the safe range.");
+            if (actual!==target) return JSON.stringify({valid:false,proposal_only:true,
+              error:"preview_mismatch",field,target,actual,
+              message:"Check inputs and formula against the request. Keep the requested target unchanged."});
+          }
+        }
         const enriched = JSON.stringify({...result, ...build, preview});
         if (Buffer.byteLength(enriched) <= 8192) return enriched;
-        if (calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
+        if (expect!==undefined || calculate!==undefined || match[1]==="preview") return invalid("Shorten the preview to fit the response limit.");
       }
       if (turn) {
         const paths = new Set(result.missing.filter(m => m.decision === "input").map(m => m.path));
