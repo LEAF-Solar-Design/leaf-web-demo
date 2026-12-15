@@ -411,7 +411,7 @@ def inspect_intake(
             for attr in ins.get("attribs") or ():
                 if isinstance(attr, Mapping) and not _paper_row(attr) and attr.get("tag"):
                     tags_map.setdefault(bname, set()).add(str(attr["tag"]))
-        names = set(counts)
+        names = set(counts) | (set(raw_blocks) if not layer_cf else set())
         for bname in sorted(names, key=lambda n: (-counts.get(n, 0), n)):
             if q_cf and q_cf not in bname.casefold():
                 continue
