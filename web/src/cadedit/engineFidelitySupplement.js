@@ -31,8 +31,21 @@ function visibleText(row) {
     && !row.hidden && !row.invisible && row.visible !== false && !row.clipped && !row.truncated
     && !row.block && !row.blockChild && !row.ownerBlock && row.childHandle == null && row.sourceHandle == null
     && row.source_child_index == null && row.child_index == null && row.extra_child_index == null
-    && [row.normal, row.nrm, row.extrusion].every(n => n == null || (Array.isArray(n)
-      && n.length === 3 && n[0] === 0 && n[1] === 0 && Number.isFinite(n[2]) && n[2] > 0))
+    && ['normal', 'nrm', 'extrusion'].every(key => {
+      if (!Object.hasOwn(row, key)) return true
+      const n = row[key]
+      return Array.isArray(n) && n.length === 3 && n[0] === 0 && n[1] === 0 && n[2] === 1
+    })
+}
+
+function validTextProperties(catalog, id, layer) {
+  // Missing metadata is allowed. An explicit null marks an ambiguous handle.
+  if (!Object.hasOwn(catalog, id)) return true
+  const prop = catalog[id]
+  return prop !== null && typeof prop === 'object' && !Array.isArray(prop) && visibleText(prop)
+    && (!Object.hasOwn(prop, 'handle') || handle(prop.handle) === id)
+    && (!Object.hasOwn(prop, 'kind') || prop.kind === 'TEXT')
+    && (!Object.hasOwn(prop, 'layer') || prop.layer === layer)
 }
 
 function textLayouts(intake, raw, live, supplement, ambiguous) {
@@ -53,9 +66,8 @@ function textLayouts(intake, raw, live, supplement, ambiguous) {
     if (row.kind !== 'TEXT' || !visibleText(entity) || !visibleText(row)
       || !nonempty(entity.text) || row.text !== entity.text || !nonempty(entity.layer)
       || row.layer !== entity.layer || hidden.has(row.layer.toLowerCase())
-      || [supplement.display_properties[id], supplement.properties[id]].some(prop => prop !== undefined
-        && (!visibleText(prop) || (prop.kind != null && prop.kind !== 'TEXT')
-          || (prop.layer != null && prop.layer !== row.layer)))) continue
+      || !validTextProperties(supplement.display_properties, id, row.layer)
+      || !validTextProperties(supplement.properties, id, row.layer)) continue
     layouts.set(id, { row, origin: entity.vertices?.[0], rotation: entity.rotationDeg ?? 0 })
   }
   return layouts
