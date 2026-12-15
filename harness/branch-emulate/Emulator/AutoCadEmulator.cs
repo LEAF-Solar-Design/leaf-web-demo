@@ -76,11 +76,13 @@ namespace Leaf.AutoCAD.Emulator
         private readonly List<(string Code, string Message)> fidelity = new List<(string, string)>
             { ("emulated_host", "Ran against the Studio AutoCAD emulator, not AutoCAD.") };
         private readonly HashSet<string> fidelityKeys = new HashSet<string>(StringComparer.Ordinal);
+        private string[] selectedHandles;
 
         public AutoCadEmulator()
         {
             Database = new Database();
             Document = new Document(Database);
+            Document.Editor.ReportLimit = message => Note("fidelity_limited", message);
         }
 
         public Database Database { get; }
@@ -89,7 +91,7 @@ namespace Leaf.AutoCAD.Emulator
 
         public IDisposable BindSession(Action<string> logWriter, JsonNode promptsNode = null, IEnumerable<string> implied = null)
         {
-            Document.Editor.Bind(logWriter, promptsNode, implied);
+            Document.Editor.Bind(logWriter, promptsNode, implied ?? selectedHandles);
             return Application.BindActiveDocument(Document);
         }
 
@@ -121,6 +123,10 @@ namespace Leaf.AutoCAD.Emulator
         public void Seed(JsonObject seed)
         {
             if (seed == null) throw new ArgumentNullException(nameof(seed));
+            selectedHandles = seed["selectedIds"] == null ? null : Arr(seed, "selectedIds")
+                .Select(n => n is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s)
+                    ? s.Trim() : throw new FormatException("drawing_seed: selectedIds must contain handle strings"))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var db = Database;
             db.Seeding = true;
             try
@@ -137,6 +143,14 @@ namespace Leaf.AutoCAD.Emulator
                     var name = Str(layer, "name");
                     var rec = db.HasLayer(name) ? (LayerTableRecord)db.Lookup(db.LayerIdOf(name).H)
                         : (LayerTableRecord)db.SeedObject(db.Layers(), NewSeedLayer(name), null);
+                    rec.Write = true;
+                    try
+                    {
+                        rec.IsLocked = (bool?)(layer["locked"] ?? layer["isLocked"] ?? layer["is_locked"]) ?? rec.IsLocked;
+                        rec.IsFrozen = (bool?)(layer["frozen"] ?? layer["isFrozen"] ?? layer["is_frozen"]) ?? rec.IsFrozen;
+                        rec.IsOff = (bool?)(layer["off"] ?? layer["isOff"] ?? layer["is_off"]) ?? rec.IsOff;
+                    }
+                    finally { rec.Write = false; }
                     var color = layer["color"];
                     if (color != null)
                     {
@@ -216,6 +230,72 @@ namespace Leaf.AutoCAD.Emulator
                         : a["end_angle"] != null ? Num(a["end_angle"])
                         : a["end_deg"] != null ? Num(a["end_deg"]) * Math.PI / 180.0 : Math.PI;
                     Place(a, new Arc(Pt(a["center"] ?? a["c"]), Vector3d.ZAxis, Positive(a["radius"] ?? a["r"]), startAngle, endAngle));
+                }
+                foreach (var h in Items(seed, "hatches"))
+                {
+                    var hatch = new Hatch();
+                    hatch.SetHatchPattern(HatchPatternType.PreDefined, (string)(h["patternName"] ?? h["pattern"]) ?? "SOLID");
+                    if ((h["patternScale"] ?? h["scale"]) is JsonNode scale) hatch.PatternScale = Positive(scale);
+                    if ((h["patternAngle"] ?? h["angle"]) is JsonNode angle) hatch.PatternAngle = Num(angle);
+                    hatch.SetBoundaries(h["loops"] != null ? Arr(h, "loops").Select(Points).ToArray()
+                        : new[] { Points(h["points"] ?? h["boundary"] ?? h["pts"]) });
+                    Place(h, hatch);
+                    Note("fidelity_limited", "Hatch preview uses the first boundary only. Area treats subsequent loops as holes.");
+                }
+                foreach (var s in Items(seed, "splines"))
+                {
+                    if (s["spline_error"] != null) { Note("fidelity_limited", "Skipped unsupported SPLINE control net."); continue; }
+                    var pts = Points(s["controlPoints"] ?? s["control_points"] ?? s["fitPoints"] ?? s["points"] ?? s["pts"]);
+                    Place(s, new Spline(pts, (int?)s["degree"] ?? Math.Min(3, pts.Length - 1), (bool?)s["closed"] ?? false));
+                    Note("fidelity_limited", "Spline preview uses the control polygon without NURBS evaluation.");
+                }
+                foreach (var e in Items(seed, "ellipses").Concat(Items(seed, "beam_ellipses")))
+                {
+                    var axis = (e["majorAxis"] ?? e["major"]) is JsonNode major ? Pt(major).GetAsVector()
+                        : Vector3d.XAxis * Positive(e["majorRadius"]);
+                    var normal = (e["normal"] ?? e["nrm"]) is JsonNode n ? Pt(n).GetAsVector() : Vector3d.ZAxis;
+                    var ratio = (e["radiusRatio"] ?? e["ratio"]) is JsonNode r ? Positive(r) : Positive(e["minorRadius"]) / axis.Length;
+                    Place(e, new Ellipse(Pt(e["center"] ?? e["c"]), normal, axis, ratio,
+                        (e["startAngle"] ?? e["start_param"]) is JsonNode start ? Num(start) : 0,
+                        (e["endAngle"] ?? e["end_param"]) is JsonNode end ? Num(end) : Math.Tau));
+                }
+                foreach (var ml in Items(seed, "mleaders").Concat(Items(seed, "mLeaders")))
+                {
+                    var pts = (ml["points"] ?? ml["vertices"] ?? ml["pts"]) is JsonNode vertices
+                        ? Points(vertices) : new[] { Pt(ml["arrowPoint"] ?? ml["start"]), Pt(ml["textLocation"] ?? ml["position"] ?? ml["end"]) };
+                    var leader = new MLeader(pts);
+                    if ((ml["textLocation"] ?? ml["textpt"] ?? ml["position"]) is JsonNode pos) leader.TextLocation = Pt(pos);
+                    leader.MText = new MText { Location = leader.TextLocation, Contents = (string)ml["text"] ?? "",
+                        TextHeight = ml["height"] == null ? 2.5 : Positive(ml["height"]) };
+                    Place(ml, leader);
+                    Note("fidelity_limited", "MLeader preview uses a single leader path and text without style or arrowhead rendering.");
+                }
+                foreach (var d in Items(seed, "dimensions").Concat(Items(seed, "radialDimensions")).Concat(Items(seed, "angularDimensions")))
+                {
+                    var kind = d.Parent == seed["radialDimensions"] ? "RADIAL" : d.Parent == seed["angularDimensions"] ? "ANGULAR"
+                        : ((string)(d["type"] ?? d["kind"]) ?? "aligned").ToUpperInvariant();
+                    var text = (string)(d["dimensionText"] ?? d["text"]) ?? "";
+                    var arc = d["arcPoint"] ?? d["dimLinePoint"] ?? d["dimline"];
+                    switch (kind)
+                    {
+                        case "RADIAL": case "RADIUS": case "RADIALDIMENSION":
+                            Place(d, new RadialDimension(Pt(d["center"] ?? d["p1"]), Pt(d["chordPoint"] ?? d["chord"] ?? d["p2"]),
+                                d["leaderLength"] == null ? 0 : Num(d["leaderLength"]), text, ObjectId.Null));
+                            break;
+                        case "ANGULAR": case "ANGULARDIMENSION": case "ANGULAR3POINT": case "POINT3ANGULARDIMENSION": case "LINEANGULARDIMENSION":
+                            Note("fidelity_limited", "Angular dimensions use the unsigned angle and simplified extension lines.");
+                            if (kind == "LINEANGULARDIMENSION" || d["xLine1Start"] != null)
+                                Place(d, new LineAngularDimension(Pt(d["xLine1Start"]), Pt(d["xLine1End"]),
+                                    Pt(d["xLine2Start"]), Pt(d["xLine2End"]), Pt(arc), text, ObjectId.Null));
+                            else
+                                Place(d, new Point3AngularDimension(Pt(d["centerPoint"] ?? d["center"] ?? d["vertex"]),
+                                    Pt(d["xLine1Point"] ?? d["p1"]), Pt(d["xLine2Point"] ?? d["p2"]), Pt(arc), text, ObjectId.Null));
+                            break;
+                        case "ALIGNED": case "ALIGNEDDIMENSION":
+                            Place(d, new AlignedDimension(Pt(d["xLine1Point"] ?? d["p1"]), Pt(d["xLine2Point"] ?? d["p2"]), Pt(arc), text, ObjectId.Null));
+                            break;
+                        default: Note("fidelity_limited", "Unsupported dimension type " + kind); break;
+                    }
                 }
                 foreach (var t in Items(seed, "texts"))
                 {
@@ -504,6 +584,9 @@ namespace Leaf.AutoCAD.Emulator
             return d > 0 ? d : throw new FormatException("drawing_seed: expected a positive number");
         }
 
+        private static Point3d[] Points(JsonNode n) => n is JsonArray a && a.Count >= 2
+            ? a.Select(Pt).ToArray() : throw new FormatException("drawing_seed: expected at least two points");
+
         private static Point3d Pt(JsonNode n)
         {
             if (n is JsonArray a && (a.Count == 2 || a.Count == 3))
@@ -769,6 +852,11 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal BlockTableRecord Model() => (BlockTableRecord)objects[ModelHandle];
         internal DBObject Lookup(long handle) => objects.TryGetValue(handle, out var o) ? o : null;
         internal bool HasLayer(string name) => Layers().Has(name);
+        internal void CheckLayerWrite(string name)
+        {
+            if (!Seeding && Lookup(LayerIdOf(name).H) is LayerTableRecord layer && layer.IsLocked)
+                throw new InvalidOperationException($"eOnLockedLayer: layer '{name}' is locked");
+        }
         internal ObjectId LayerIdOf(string name) => Layers().Has(name) ? Layers()[name] : ObjectId.Null;
         internal string CurrentLayerName => ((LayerTableRecord)objects[clayer]).Name;
         internal Transaction Top => stack.Count == 0 ? null : stack[stack.Count - 1];
@@ -802,6 +890,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal void Register(DBObject o, long? handle, long owner)
         {
             if (o.Db != null) throw new InvalidOperationException("eAlreadyInDb: the object is already in a drawing");
+            if (o is Entity entity) CheckLayerWrite(entity.Layer);
             var tx = Top;
             if (tx == null && !Seeding)
                 throw new InvalidOperationException("eNoActiveTransactions: add objects inside Ctx.Db.TransactionManager.StartTransaction()");
@@ -820,6 +909,11 @@ namespace Autodesk.AutoCAD.DatabaseServices
         internal void Touch(DBObject o, bool modifying)
         {
             if (Seeding || o.Db != this) return;
+            if (o is Entity entity)
+            {
+                CheckLayerWrite(entity.Layer);
+                if (Lookup(entity.OwnerHandle) is Entity owner) CheckLayerWrite(owner.Layer);
+            }
             var tx = Top ?? throw new InvalidOperationException(
                 "eNoActiveTransactions: open objects inside Ctx.Db.TransactionManager.StartTransaction()");
             if (!tx.Added.Contains(o.H) && !tx.Before.ContainsKey(o.H))
@@ -925,7 +1019,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
             if (!ReferenceEquals(id.Db, db)) throw new ArgumentException("eWrongDatabase: the ObjectId belongs to another drawing");
             var o = db.Lookup(id.H) ?? throw new InvalidOperationException("eUnknownHandle: no object has handle " + id.Handle);
             if (o.IsErased && !openErased) throw new InvalidOperationException("eWasErased: the object was erased");
-            if (mode == OpenMode.ForWrite) { o.Write = true; db.Touch(o, false); }
+            if (mode == OpenMode.ForWrite) { db.Touch(o, false); o.Write = true; }
             return o;
         }
 
@@ -976,8 +1070,8 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public void UpgradeOpen()
         {
             if (Db == null || Write) return;
-            Write = true;
             Db.Touch(this, false);
+            Write = true;
         }
 
         public void DowngradeOpen() { if (Db != null) Write = false; }
@@ -1017,10 +1111,11 @@ namespace Autodesk.AutoCAD.DatabaseServices
             get => layer;
             set
             {
-                W();
                 if (string.IsNullOrEmpty(value)) throw new ArgumentException("eInvalidInput: layer name is empty");
                 var db = Db ?? Database.Working;
                 if (db != null && !db.HasLayer(value)) throw new InvalidOperationException($"eKeyNotFound: layer '{value}' does not exist");
+                db?.CheckLayerWrite(value);
+                W();
                 layer = db?.Layers()[value] is ObjectId id && db.Lookup(id.H) is LayerTableRecord rec ? rec.Name : value;
             }
         }
@@ -1039,6 +1134,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         {
             W();
             if (db == null) throw new ArgumentNullException(nameof(db));
+            db.CheckLayerWrite(db.CurrentLayerName);
             layer = db.CurrentLayerName;
             color = Color.ByLayerColor;
             linetype = "ByLayer";
@@ -1474,6 +1570,122 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private static double Norm(double a) { a %= 2 * Math.PI; return a < 0 ? a + 2 * Math.PI : a; }
     }
 
+    public enum HatchPatternType { UserDefined, PreDefined, CustomDefined }
+
+    public class Hatch : Entity
+    {
+        private Point3d[][] loops = Array.Empty<Point3d[]>();
+        private double scale = 1, angle;
+        public string PatternName { get; private set; } = "SOLID";
+        public HatchPatternType PatternType { get; private set; } = HatchPatternType.PreDefined;
+        public double PatternScale { get => scale; set { W(); Finite(value, "PatternScale"); if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); scale = value; } }
+        public double PatternAngle { get => angle; set { W(); Finite(value, "PatternAngle"); angle = value; } }
+        public int NumberOfLoops => loops.Length;
+        public void SetHatchPattern(HatchPatternType patternType, string patternName)
+        {
+            W();
+            if (string.IsNullOrWhiteSpace(patternName)) throw new ArgumentException("eInvalidInput: missing hatch pattern");
+            PatternType = patternType;
+            PatternName = patternName;
+        }
+        internal void SetBoundaries(Point3d[][] boundaries)
+        {
+            if (boundaries.Length == 0 || boundaries.Any(loop => loop.Length < 3))
+                throw new ArgumentException("eInvalidInput: hatch boundary needs three points");
+            Leaf.AutoCAD.Emulator.Budget.Points(boundaries.Sum(loop => loop.Length));
+            loops = boundaries;
+        }
+        private static double LoopArea(Point3d[] loop)
+        {
+            double twice = 0;
+            for (int i = 0; i < loop.Length; ++i)
+            {
+                var a = loop[i];
+                var b = loop[(i + 1) % loop.Length];
+                twice += a.X * b.Y - a.Y * b.X;
+            }
+            return Math.Abs(twice) / 2;
+        }
+        public double Area => loops.Length == 0 ? 0 : LoopArea(loops[0]) - loops.Skip(1).Sum(LoopArea);
+        internal override string Kind => "Hatch";
+        internal override IReadOnlyList<Point3d> Outline() => loops.FirstOrDefault();
+        internal override bool OutlineClosed => true;
+        internal override void Transform(Matrix3d m) => loops = loops.Select(loop => loop.Select(p => m * p).ToArray()).ToArray();
+        internal override void Describe(JsonObject record) => record["pattern"] = DBText.Clip(PatternName);
+    }
+
+    public class Spline : Curve
+    {
+        private Point3d[] points;
+        public Spline() : this(Array.Empty<Point3d>(), 3, false) { }
+        internal Spline(Point3d[] points, int degree, bool closed)
+        {
+            if (degree < 1) throw new ArgumentOutOfRangeException(nameof(degree));
+            Leaf.AutoCAD.Emulator.Budget.Points(points.Length);
+            this.points = points;
+            Degree = degree;
+            IsClosedCore = closed;
+        }
+        public int Degree { get; }
+        public int NumControlPoints => points.Length;
+        public Point3d GetControlPointAt(int index) => points[index];
+        public void SetControlPointAt(int index, Point3d point) { W(); Finite(point); points[index] = point; }
+        public override Point3d StartPoint => points.FirstOrDefault();
+        public override Point3d EndPoint => Closed ? StartPoint : points.LastOrDefault();
+        internal override bool IsClosedCore { get; }
+        internal override string Kind => "Spline";
+        internal override bool OutlineClosed => Closed;
+        internal override IReadOnlyList<Point3d> Outline() => points;
+        internal override void Transform(Matrix3d m) => points = points.Select(p => m * p).ToArray();
+        internal override DBObject Copy()
+        {
+            var copy = (Spline)base.Copy();
+            copy.points = (Point3d[])points.Clone();
+            return copy;
+        }
+        internal override void Describe(JsonObject record) => record["degree"] = Degree;
+    }
+
+    public class Ellipse : Curve
+    {
+        private Point3d center;
+        private double ratio, start, end;
+        public Ellipse() : this(Point3d.Origin, Vector3d.ZAxis, Vector3d.XAxis, 1, 0, Math.Tau) { }
+        public Ellipse(Point3d center, Vector3d normal, Vector3d majorAxis, double radiusRatio, double startAngle, double endAngle)
+        {
+            Leaf.AutoCAD.Emulator.Budget.Points(2);
+            Center = center;
+            Normal = normal.GetNormal();
+            Finite(majorAxis.Length, "MajorAxis");
+            if (majorAxis.Length == 0 || Normal.CrossProduct(majorAxis).Length == 0)
+                throw new ArgumentException("eInvalidInput: invalid ellipse axis");
+            MajorAxis = majorAxis;
+            RadiusRatio = radiusRatio;
+            StartAngle = startAngle;
+            EndAngle = endAngle;
+        }
+        public Point3d Center { get => center; set { W(); Finite(value); center = value; } }
+        public Vector3d Normal { get; private set; }
+        public Vector3d MajorAxis { get; private set; }
+        public Vector3d MinorAxis => Normal.CrossProduct(MajorAxis).GetNormal() * MinorRadius;
+        public double MajorRadius => MajorAxis.Length;
+        public double MinorRadius => MajorRadius * ratio;
+        public double RadiusRatio { get => ratio; set { W(); if (!(value > 0 && value <= 1)) throw new ArgumentOutOfRangeException(nameof(value)); ratio = value; } }
+        public double StartAngle { get => start; set { W(); Finite(value, "StartAngle"); start = value; } }
+        public double EndAngle { get => end; set { W(); Finite(value, "EndAngle"); end = value; } }
+        private double Sweep => end < start ? end - start + Math.Tau : end - start;
+        private Point3d At(double t) => center + MajorAxis * Math.Cos(t) + MinorAxis * Math.Sin(t);
+        public override Point3d StartPoint => At(start);
+        public override Point3d EndPoint => At(end);
+        public override double Area => MajorRadius * MinorRadius * (Sweep - Math.Sin(Sweep)) / 2;
+        internal override bool IsClosedCore => Math.Abs(Sweep - Math.Tau) < 1e-9;
+        internal override bool OutlineClosed => Closed;
+        internal override string Kind => "Ellipse";
+        internal override IReadOnlyList<Point3d> Outline() => Enumerable.Range(0, Closed ? 64 : 65).Select(i => At(start + Sweep * i / 64)).ToArray();
+        internal override void Transform(Matrix3d m) { center = m * center; MajorAxis = m * MajorAxis; Normal = (m * Normal).GetNormal(); }
+        internal override void Describe(JsonObject record) { record["center"] = Xy(center); record["ratio"] = R(ratio); }
+    }
+
     public class Solid : Entity
     {
         private Point3d[] corners = new Point3d[4];
@@ -1678,6 +1890,60 @@ namespace Autodesk.AutoCAD.DatabaseServices
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
+    public class MLeader : Entity
+    {
+        private Point3d[] vertices;
+        private Point3d location;
+        private string contents = "";
+        private double height = 2.5;
+        public MLeader() : this(Array.Empty<Point3d>()) { }
+        internal MLeader(Point3d[] points)
+        {
+            Leaf.AutoCAD.Emulator.Budget.Points(points.Length + 1);
+            vertices = points;
+            location = points.LastOrDefault();
+        }
+        public int NumLeaders => vertices.Length == 0 ? 0 : 1;
+        public int NumLeaderLines => NumLeaders;
+        public Point3d TextLocation { get => location; set { W(); Finite(value); location = value; } }
+        public double TextHeight { get => height; set { W(); Finite(value, "TextHeight"); if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); height = value; } }
+        public MText MText
+        {
+            get => new MText { Location = location, Contents = contents, TextHeight = height };
+            set
+            {
+                W();
+                if (value == null) throw new ArgumentNullException(nameof(value));
+                contents = value.Contents;
+                height = value.TextHeight;
+                location = value.Location;
+            }
+        }
+        public int VerticesCount(int leaderLineIndex) => leaderLineIndex == 0 && NumLeaders > 0
+            ? vertices.Length : throw new ArgumentOutOfRangeException(nameof(leaderLineIndex));
+        public Point3d GetVertex(int leaderLineIndex, int index)
+        {
+            VerticesCount(leaderLineIndex);
+            return vertices[index];
+        }
+        public Point3d GetFirstVertex(int leaderLineIndex) => GetVertex(leaderLineIndex, 0);
+        public Point3d GetLastVertex(int leaderLineIndex) => GetVertex(leaderLineIndex, vertices.Length - 1);
+        internal override string Kind => "MLeader";
+        internal override IReadOnlyList<Point3d> Outline() => vertices;
+        internal override void Transform(Matrix3d m)
+        {
+            vertices = vertices.Select(p => m * p).ToArray();
+            location = m * location;
+            height *= m.ScaleXY;
+        }
+        internal override void Describe(JsonObject record)
+        {
+            record["position"] = Xy(location);
+            record["text"] = DBText.Clip(contents);
+            record["height"] = R(height);
+        }
+    }
+
     public abstract class Dimension : Entity
     {
         private string text = "";
@@ -1686,6 +1952,66 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public double Dimtxt { get => dimtxt; set { W(); Finite(value, "Dimtxt"); dimtxt = value; } }
         public double Dimasz { get => dimasz; set { W(); Finite(value, "Dimasz"); dimasz = value; } }
         public abstract double Measurement { get; }
+        internal override void Describe(JsonObject record) => record["text"] = DimensionText.Length > 0
+            ? DBText.Clip(DimensionText) : R(Measurement).ToString("0.###", CultureInfo.InvariantCulture);
+    }
+
+    public class RadialDimension : Dimension
+    {
+        private Point3d center, chord;
+        private double length;
+        public RadialDimension() { Leaf.AutoCAD.Emulator.Budget.Points(2); }
+        public RadialDimension(Point3d center, Point3d chordPoint, double leaderLength, string dimensionText, ObjectId dimensionStyle) : this()
+        {
+            Center = center; ChordPoint = chordPoint; LeaderLength = leaderLength; DimensionText = dimensionText;
+        }
+        public Point3d Center { get => center; set { W(); Finite(value); center = value; } }
+        public Point3d ChordPoint { get => chord; set { W(); Finite(value); chord = value; } }
+        public double LeaderLength { get => length; set { W(); Finite(value, "LeaderLength"); length = value; } }
+        public override double Measurement => center.DistanceTo(chord);
+        internal override string Kind => "RadialDimension";
+        internal override IReadOnlyList<Point3d> Outline() => new[] { center, chord };
+        internal override void Transform(Matrix3d m) { center = m * center; chord = m * chord; length *= m.ScaleXY; }
+    }
+
+    public class Point3AngularDimension : Dimension
+    {
+        private Point3d center, x1, x2, arc;
+        public Point3AngularDimension() { Leaf.AutoCAD.Emulator.Budget.Points(4); }
+        public Point3AngularDimension(Point3d centerPoint, Point3d xLine1Point, Point3d xLine2Point, Point3d arcPoint,
+            string dimensionText, ObjectId dimensionStyle) : this()
+        {
+            CenterPoint = centerPoint; XLine1Point = xLine1Point; XLine2Point = xLine2Point; ArcPoint = arcPoint; DimensionText = dimensionText;
+        }
+        public Point3d CenterPoint { get => center; set { W(); Finite(value); center = value; } }
+        public Point3d XLine1Point { get => x1; set { W(); Finite(value); x1 = value; } }
+        public Point3d XLine2Point { get => x2; set { W(); Finite(value); x2 = value; } }
+        public Point3d ArcPoint { get => arc; set { W(); Finite(value); arc = value; } }
+        public override double Measurement => (x1 - center).GetAngleTo(x2 - center);
+        internal override string Kind => "Point3AngularDimension";
+        internal override IReadOnlyList<Point3d> Outline() => new[] { x1, center, x2 };
+        internal override void Transform(Matrix3d m) { center = m * center; x1 = m * x1; x2 = m * x2; arc = m * arc; }
+    }
+
+    public class LineAngularDimension : Dimension
+    {
+        private Point3d a, b, c, d, arc;
+        public LineAngularDimension() { Leaf.AutoCAD.Emulator.Budget.Points(5); }
+        public LineAngularDimension(Point3d xLine1Start, Point3d xLine1End, Point3d xLine2Start, Point3d xLine2End,
+            Point3d arcPoint, string dimensionText, ObjectId dimensionStyle) : this()
+        {
+            XLine1Start = xLine1Start; XLine1End = xLine1End; XLine2Start = xLine2Start; XLine2End = xLine2End;
+            ArcPoint = arcPoint; DimensionText = dimensionText;
+        }
+        public Point3d XLine1Start { get => a; set { W(); Finite(value); a = value; } }
+        public Point3d XLine1End { get => b; set { W(); Finite(value); b = value; } }
+        public Point3d XLine2Start { get => c; set { W(); Finite(value); c = value; } }
+        public Point3d XLine2End { get => d; set { W(); Finite(value); d = value; } }
+        public Point3d ArcPoint { get => arc; set { W(); Finite(value); arc = value; } }
+        public override double Measurement => (b - a).GetAngleTo(d - c);
+        internal override string Kind => "LineAngularDimension";
+        internal override IReadOnlyList<Point3d> Outline() => new[] { a, b, arc, d, c };
+        internal override void Transform(Matrix3d m) { a = m * a; b = m * b; c = m * c; d = m * d; arc = m * arc; }
     }
 
     public class AlignedDimension : Dimension
@@ -1709,7 +2035,6 @@ namespace Autodesk.AutoCAD.DatabaseServices
             var offset = (dimLine - x1) - along * (dimLine - x1).DotProduct(along);
             return new[] { x1, x1 + offset, x2 + offset, x2 };
         }
-        internal override void Describe(JsonObject record) => record["text"] = DimensionText.Length > 0 ? DBText.Clip(DimensionText) : R(Measurement).ToString("0.###", CultureInfo.InvariantCulture);
         internal override void Transform(Matrix3d m) { x1 = m * (x1); x2 = m * (x2); dimLine = m * (dimLine); }
     }
 
