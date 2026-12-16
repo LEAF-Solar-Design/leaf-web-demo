@@ -1194,3 +1194,91 @@ def test_resend_survives_completion_of_inflight_admission_email(waitlist, ledger
         g.record_admission_email_failure(conn, org, generation=0, attempted_at=original["email_attempted_at"])
         assert not g.mark_emailed(conn, org, generation=0, attempted_at=original["email_attempted_at"])
         assert g.mark_emailed(conn, org, generation=1, attempted_at=resend["email_attempted_at"])
+
+
+@pytest.fixture
+def quote_client(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from leaf_platform import studio_stripe_api as billing
+
+    app = FastAPI()
+    app.include_router(billing.router)
+    org = uuid.uuid4()
+    app.dependency_overrides[billing.get_org_id] = lambda: org
+    monkeypatch.setenv("STUDIO_COST_QUOTE", "1")
+    monkeypatch.setenv("LEAF_TURN_BUDGET_MAX_USD", "1")
+    with TestClient(app) as client:
+        yield client, org
+
+
+def test_quote_gate_and_invalid_prices_precede_balance_reads(quote_client, monkeypatch):
+    from leaf_platform import studio_stripe_api as billing
+
+    client, _ = quote_client
+    monkeypatch.setattr(billing.db, "connection", lambda: pytest.fail("unexpected ledger read"))
+    path = "/studio/billing/quote"
+    params = dict(model="claude-sonnet-5", input_tokens=1000, output_tokens=100)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.delenv("STUDIO_COST_QUOTE")
+    assert client.get(path, params=params).status_code == 404
+    monkeypatch.setenv("STUDIO_COST_QUOTE", "false")
+    assert client.get(path).status_code == 404
+    monkeypatch.setenv("STUDIO_COST_QUOTE", "true")
+    for invalid in (dict(model="unknown"), dict(input_tokens=-1), dict(output_tokens=2_000_001)):
+        assert client.get(path, params={**params, **invalid}).status_code == 422
+
+
+def test_quote_reads_only_authenticated_org(quote_client, monkeypatch):
+    from contextlib import nullcontext
+    from leaf_platform import pricebook, studio_free_grants as grants, studio_stripe_api as billing
+
+    client, org = quote_client
+    other = str(uuid.uuid4())
+    reads = []
+
+    def summary(conn, org_id):
+        reads.append(org_id)
+        return {"remaining_usd": D("0"), "exhausted": True}
+
+    monkeypatch.setattr(billing.db, "connection", nullcontext)
+    monkeypatch.setattr(grants, "budget_summary", summary)
+    monkeypatch.setattr(pricebook, "load_pricebook", lambda: {"management_fee_pct": "15"})
+    params = dict(model="claude-sonnet-5", input_tokens=1000, output_tokens=100, org_id=other)
+    response = client.get("/studio/billing/quote", params=params, headers={"X-Org-Id": other})
+    assert reads == [org]
+    assert response.json() == {"low_usd": 0.003, "high_usd": 0.00345,
+                               "source": "openrouter", "balance_after_usd": 0}
+
+
+def test_quote_preserves_balance_and_open_hold(ledger, grant_key, quote_client, monkeypatch):
+    from leaf_platform import pricebook, studio_free_grants as grants
+
+    client, org = quote_client
+    conn = ledger.conn
+    monkeypatch.setattr(grants, "DAILY_CAP_KEY", ledger.cap("free_grant_day"))
+    monkeypatch.setattr(pricebook, "load_pricebook", lambda: {"management_fee_pct": "15"})
+    grants.ensure_free_grant(conn, org, f"auth0|{ledger.tag}")
+    grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref("quote"),
+                              cap_usd=D("0.25"), daily_cap_usd=D("999999"))
+    before = grants.budget_summary(conn, org)
+    assert before["remaining_usd"] == D("0.75")
+
+    def holds():
+        rows = conn.execute("SELECT * FROM studio_credit_holds WHERE principal_kind = 'org' "
+                            "AND principal_id = %s", (grants.principal(org).id,)).fetchall()
+        conn.commit()
+        return rows
+
+    original = holds()
+    assert len(original) == 1
+    params = dict(model="claude-sonnet-5", input_tokens=100_000, output_tokens=0)
+    response = client.get("/studio/billing/quote", params=params)
+    assert response.json() == {"low_usd": 0.2, "high_usd": 0.23,
+                               "source": "free_credit", "balance_after_usd": 0.52}
+    params["input_tokens"] = 2_000_000
+    response = client.get("/studio/billing/quote", params=params)
+    assert response.json() == {"low_usd": 1, "high_usd": 1,
+                               "source": "free_credit", "balance_after_usd": 0}
+    assert grants.budget_summary(conn, org) == before
+    assert holds() == original

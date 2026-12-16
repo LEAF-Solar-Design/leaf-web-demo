@@ -1,6 +1,7 @@
 """HTTP routes for Studio Stripe billing (new Studio P4-S5), mounted under /api.
 
 * ``GET  /api/studio/billing/account``  caller org's plan, status and usage.
+* ``GET  /api/studio/billing/quote``    estimated turn cost without a credit hold.
 * ``POST /api/studio/billing/checkout`` owner-only; a Stripe Checkout URL.
 * ``POST /api/studio/billing/portal``   owner-only; a Stripe Customer Portal URL
   for the org's stored customer (manage payment methods, cancel online).
@@ -11,10 +12,12 @@
 """
 from __future__ import annotations
 
+import os
 import uuid
+from decimal import Decimal
 from typing import Any, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
@@ -98,6 +101,57 @@ def studio_billing_account(
         access = "unknown"
     return JSONResponse({**summary, "billing_access": access},
                         headers={"Cache-Control": "private, no-store"})
+
+
+def _require_cost_quote() -> None:
+    if os.environ.get("STUDIO_COST_QUOTE", "").strip().lower() not in ("1", "true"):
+        raise HTTPException(404, "Not Found")
+
+
+@router.get("/quote", dependencies=[Depends(_require_cost_quote)])
+def studio_billing_quote(
+    model: str = Query(..., min_length=1, max_length=128),
+    input_tokens: int = Query(..., ge=0, le=2_000_000),
+    output_tokens: int = Query(..., ge=0, le=2_000_000),
+    org_id: uuid.UUID = Depends(get_org_id),
+):
+    import api_prices
+    from turn_runner import turn_budget_max_usd
+
+    from . import pricebook, studio_free_grants
+
+    # Flat gateway rates from harness/src/ports/impl/providerSpend.ts.
+    gateway = {
+        "gpt-5": (Decimal("1.25"), Decimal("10")),
+        "gpt-4.1": (Decimal("2"), Decimal("8")),
+    }.get(model.removeprefix("openai/"))
+    if gateway:
+        input_rate, output_rate = gateway
+    else:
+        canonical = api_prices.normalize_model_id(model)
+        if canonical is None:
+            raise HTTPException(422, "Unknown model")
+        rates, _ = api_prices.price_for_model(canonical, prompt_tokens=input_tokens)
+        input_rate, output_rate = rates.input, rates.output
+
+    try:
+        fee = Decimal(pricebook.load_pricebook()["management_fee_pct"]) / 100
+    except ValueError:
+        raise HTTPException(503, "Pricebook unavailable") from None
+    base = (input_rate * input_tokens + output_rate * output_tokens) / 1_000_000
+    cap = turn_budget_max_usd()
+    low, high = min(base, cap), min(base * (1 + fee), cap)
+    with db.connection() as conn:
+        grant = studio_free_grants.budget_summary(conn, org_id)
+    balance = grant["remaining_usd"]
+    # Project the high estimate. An exhausted grant cannot fund a turn.
+    free = not grant["exhausted"]
+    after = max(Decimal(0), balance - high) if free else balance
+    return JSONResponse({
+        "low_usd": float(low), "high_usd": float(high),
+        "source": "free_credit" if free else "openrouter",
+        "balance_after_usd": float(after),
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/checkout")
