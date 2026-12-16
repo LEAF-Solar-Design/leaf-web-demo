@@ -1368,7 +1368,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             grant_turn = paid
 
             def finish_grant(completed_id, usage, reason, error_code=None):
-                grant_turn.finish(usage, error_code)
+                # A capped turn ends turn_complete{cap_hit}; its terminal carries no error code.
+                grant_turn.finish(usage, error_code or ("cap_hit" if reason == "cap_hit" else None))
                 if grant_terminal is not None:
                     grant_terminal(completed_id, usage, reason)
 
