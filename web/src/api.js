@@ -1151,9 +1151,9 @@ export async function getUsage() {
 }
 
 // Monthly transparency, with the same tenant/auth and unavailable semantics as usage.
-export async function getCost(period) {
+export async function getCost(period, { signal } = {}) {
   try {
-    return await http(`/api/cost?period=${encodeURIComponent(period)}`, { headers: { 'X-Tenant-Id': TENANT } })
+    return await http(`/api/cost?period=${encodeURIComponent(period)}`, { headers: { 'X-Tenant-Id': TENANT }, signal })
   } catch {
     return null
   }

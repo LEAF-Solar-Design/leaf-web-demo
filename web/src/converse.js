@@ -18,6 +18,7 @@ import { SecretRefusedError, guardedText } from './lib/secretGuardTransport.js'
 import { composerDraftAccountScope } from './lib/composerDraft.js'
 import { readActiveScope } from './auth/activeScope.js'
 import { announceViewRequest } from './lib/viewControl.js'
+import { recordTurnUsageEnvelope } from './lib/turnUsageStore.js'
 
 const API_BASE = config.apiBase
 const TENANT = config.tenant
@@ -583,6 +584,7 @@ export function openStream(sessionId, afterSeq = 0, handlers = {}) {
     }
     try {
       announceViewRequest(envelope, sessionId)
+      recordTurnUsageEnvelope(envelope, sessionId)
       const h = handlers[envelope.type]
       if (h) h(envelope.data || {}, envelope)
       if (!closed && handlers.onEvent) handlers.onEvent(envelope)
