@@ -138,7 +138,8 @@ def _not_found():
     return LinkError(404, "device_not_found")
 
 
-async def require_link_device(request: Request, context, device_id: str | None = None) -> dict:
+async def require_link_device(request: Request, context, device_id: str | None = None, *,
+                              stream_body: bool = False) -> dict:
     """JWT owner + LEAF-DEVICE-V1 signature + ownership, for the registry and the relay.
 
     `context` is the verified deps.require_active_tenant context. The signing
@@ -146,10 +147,15 @@ async def require_link_device(request: Request, context, device_id: str | None =
     parameter) it must name the same device. Foreign or unknown devices are
     404 `device_not_found`; the owner's own revoked or expired device is 401
     `device_revoked`.
+
+    `stream_body=True` (the relay response upload) never reads the body: the
+    signature covers the method, path, query, timestamp and nonce over the
+    empty-body hash, and the streamed NDJSON is bound instead by the 43-char
+    lease the harness issued to this device at claim.
     """
     _proto(request)
     tenant_id, subject = _owner_pair(context)
-    body = await raw_body(request)
+    body = b"" if stream_body else await raw_body(request)
     header_id = request.headers.get("X-Leaf-Device", "")
     try:
         for name in _SIGNING_HEADERS:

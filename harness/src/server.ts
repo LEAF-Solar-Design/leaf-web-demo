@@ -1280,18 +1280,19 @@ export function createHarness(ports: HarnessPorts, opts?: {
             // that point the response tracks disconnects during the poll.
             req.once("close", () => { if (!req.complete) controller.abort(); });
             res.once("close", () => controller.abort());
-            const { tenantId, subject, waitMs } = await readJsonBody(req, 16 * 1024, true);
-            if (typeof tenantId !== "string" || typeof subject !== "string" ||
+            const { tenantId, subject, deviceId, waitMs } = await readJsonBody(req, 16 * 1024, true);
+            if (typeof tenantId !== "string" || typeof subject !== "string" || typeof deviceId !== "string" ||
                 typeof waitMs !== "number" || !Number.isFinite(waitMs)) throw new LocalRelayError("refused");
-            const claim = await localRelayBroker.claim({ tenantId, subject }, { waitMs, signal: controller.signal });
+            const claim = await localRelayBroker.claim({ tenantId, subject, deviceId }, { waitMs, signal: controller.signal });
             if (claim) return send(res, 200, claim);
           } else {
             const match = /^\/internal\/local-llm\/relay\/requests\/([^/]+)\/response$/.exec(path);
             const token = req.headers["x-relay-lease"];
             const tenantId = requestUrl.searchParams.get("tenantId");
             const subject = requestUrl.searchParams.get("subject");
-            if (!match || !tenantId || !subject || typeof token !== "string") throw new LocalRelayError("refused");
-            await localRelayBroker.respond({ tenantId, subject }, match[1], token, relayLines(req));
+            const deviceId = requestUrl.searchParams.get("deviceId");
+            if (!match || !tenantId || !subject || !deviceId || typeof token !== "string") throw new LocalRelayError("refused");
+            await localRelayBroker.respond({ tenantId, subject, deviceId }, match[1], token, relayLines(req));
           }
           res.writeHead(204).end();
         } catch {
