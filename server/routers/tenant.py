@@ -256,6 +256,15 @@ def _runtime_is_staging() -> bool:
     return os.environ.get("LEAF_RUNTIME_ENV", "").strip().lower() == "staging"
 
 
+def _grant_rail_subjects() -> frozenset:
+    """LEAF_STUDIO_GRANT_ADMIN_SUBJECTS: subjects allowed to call ONLY this rail (staging app task only).
+
+    Narrower than LEAF_PLATFORM_ADMIN_SUBJECTS: membership grants no admin tier, role or other
+    surface. Read at call time; empty or unset means nobody."""
+    raw = os.environ.get("LEAF_STUDIO_GRANT_ADMIN_SUBJECTS", "")
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
 @router.post("/api/admin/studio-free-grant/{org_id}")
 def load_studio_free_grant(org_id: str, req: FreeGrantLoadRequest,
                            tenant=Depends(_require_grant_owner)):
@@ -267,7 +276,9 @@ def load_studio_free_grant(org_id: str, req: FreeGrantLoadRequest,
     """
     if not _runtime_is_staging():
         raise HTTPException(status_code=404, detail="not found")
-    if deps.auth_live() and not deps.is_platform_admin(tenant):
+    subject = getattr(tenant, "subject", None)
+    rail_subject = isinstance(subject, str) and subject.strip() != "" and subject in _grant_rail_subjects()
+    if deps.auth_live() and not (deps.is_platform_admin(tenant) or rail_subject):
         raise HTTPException(status_code=403, detail="platform admin authority required")
     reason = req.reason.strip()
     if not 1 <= len(reason) <= 200:
