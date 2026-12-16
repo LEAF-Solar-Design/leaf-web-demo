@@ -60,6 +60,7 @@ import { subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import { deliverProjectPageProposal } from '../site/projectPageProposalDelivery.js'
 import { getStoredOrgId } from '../api.js'
 import { getStoredActorBindingId } from '../projects/api.js'
+import { useDockPanelReporter } from './DockController.jsx'
 
 const EXAMPLE_PROMPTS = Object.freeze([
   {
@@ -1244,6 +1245,25 @@ export default function ConversePanel({
       setStopping(false)
     }
   }
+
+  const dockReporter = useDockPanelReporter()
+  const stopRef = useRef(stop)
+  stopRef.current = stop
+  const canDockStop = Boolean(busy && stoppableTurnId)
+  useEffect(() => {
+    if (!dockReporter) return undefined
+    dockReporter.reportStopState({
+      canStop: canDockStop,
+      stopping,
+      label: 'Stop',
+      onStop: () => stopRef.current?.(),
+    })
+    return undefined
+  }, [dockReporter, canDockStop, stopping])
+  useEffect(() => {
+    if (!dockReporter) return undefined
+    return () => dockReporter.reportStopState(null)
+  }, [dockReporter])
 
   // Esc interrupts, matching the terminal client, wherever focus is in the page.
   // S27: through the one owner stack at the run layer. Every menu, sheet,

@@ -15,6 +15,7 @@ import {
   version,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { subscribeBeforeLogout } from '../auth.js'
 import { clampFloatPosition, ensureFocusNotOccluded } from '../lib/dockFocusGuard.js'
 import './dockController.css'
 
@@ -23,9 +24,14 @@ const INERT_VALUE = Number(version.split('.')[0]) >= 19 ? true : ''
 export const DOCK_STATES = Object.freeze(['docked', 'floating', 'maximized', 'minimized'])
 
 const DockControllerContext = createContext(null)
+const DockPanelReporterContext = createContext(null)
 
 export function useDockController() {
   return useContext(DockControllerContext)
+}
+
+export function useDockPanelReporter() {
+  return useContext(DockPanelReporterContext)
 }
 
 const SCROLL_CANDIDATE_SELECTOR = '.converse-log, .rail-ledger, textarea, [data-dock-scroll]'
@@ -91,7 +97,7 @@ function normalizeState(next) {
   return DOCK_STATES.includes(next) ? next : 'docked'
 }
 
-export function DockController({ children, initialStates = null }) {
+export function DockController({ children, enabled = true, initialStates = null, projectKey = null }) {
   const [panelStates, setPanelStates] = useState(() => {
     const seed = {}
     if (initialStates && typeof initialStates === 'object') {
@@ -122,6 +128,40 @@ export function DockController({ children, initialStates = null }) {
   const pendingFocusRef = useRef(null)
 
   const bumpHosts = useCallback(() => setHostVersion((v) => v + 1), [])
+
+  const resetAll = useCallback(() => {
+    pendingFocusRef.current = null
+    setTrayPos(null)
+    setPanelStates((current) => (Object.keys(current).length === 0 ? current : {}))
+  }, [])
+
+  // Reset all panel states to docked on sign-out so a new session starts docked.
+  useLayoutEffect(() => {
+    if (!enabled) return undefined
+    return subscribeBeforeLogout(resetAll)
+  }, [enabled, resetAll])
+
+  // Reset all panel states to docked on project switch so a new project starts docked.
+  const prevProjectKeyRef = useRef(projectKey)
+  useLayoutEffect(() => {
+    if (prevProjectKeyRef.current === projectKey) return
+    prevProjectKeyRef.current = projectKey
+    if (!enabled) return
+    resetAll()
+  }, [enabled, projectKey, resetAll])
+
+  // Clear transient dock state whenever the controller is disabled.
+  useLayoutEffect(() => {
+    if (!enabled) {
+      resetAll()
+      stopHandlersRef.current.clear()
+      dockedHostsRef.current.clear()
+      floatingHostsRef.current.clear()
+      maximizedHostsRef.current.clear()
+      parkedHostsRef.current.clear()
+      setPanelMeta((current) => (Object.keys(current).length === 0 ? current : {}))
+    }
+  }, [enabled, resetAll])
 
   const setPanelState = useCallback((panelId, nextState) => {
     const normalized = normalizeState(nextState)
@@ -266,7 +306,7 @@ export function DockController({ children, initialStates = null }) {
 
   // Re-clamp any open floating panels when viewport resizes.
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined
+    if (!enabled || typeof window === 'undefined') return undefined
     const onResize = () => {
       setPanelStates((current) => {
         let changed = false
@@ -288,7 +328,7 @@ export function DockController({ children, initialStates = null }) {
     }
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
-  }, [])
+  }, [enabled])
 
   // Build active occluder list for A11-03 focus visibility.
   const collectOccluders = useCallback(() => {
@@ -323,7 +363,7 @@ export function DockController({ children, initialStates = null }) {
 
   // A11-03: never hide a focused element behind a floating panel or dock.
   useEffect(() => {
-    if (typeof document === 'undefined') return undefined
+    if (!enabled || typeof document === 'undefined') return undefined
     const onFocusIn = (event) => {
       if (draggingRef.current) return
       const target = event.target
@@ -332,11 +372,11 @@ export function DockController({ children, initialStates = null }) {
     }
     document.addEventListener('focusin', onFocusIn, true)
     return () => document.removeEventListener('focusin', onFocusIn, true)
-  }, [collectOccluders])
+  }, [enabled, collectOccluders])
 
   // Keep keyboard focus valid across minimize/restore transitions and guard active focus.
   useLayoutEffect(() => {
-    if (typeof document === 'undefined') return
+    if (!enabled || typeof document === 'undefined') return
     const pending = pendingFocusRef.current
     if (pending) {
       pendingFocusRef.current = null
@@ -354,7 +394,7 @@ export function DockController({ children, initialStates = null }) {
     if (active && active !== document.body && active !== document.documentElement) {
       ensureFocusNotOccluded(active, collectOccluders())
     }
-  }, [panelStates, hostVersion, collectOccluders])
+  }, [enabled, panelStates, hostVersion, collectOccluders])
 
   const trayItems = useMemo(() => {
     const items = []
@@ -389,6 +429,7 @@ export function DockController({ children, initialStates = null }) {
     floatPanel,
     redockPanel,
     restorePanel,
+    resetPanels: resetAll,
     moveFloat,
     setDragging: (flag) => { draggingRef.current = Boolean(flag) },
     registerMeta,
@@ -405,6 +446,7 @@ export function DockController({ children, initialStates = null }) {
     floatPanel,
     redockPanel,
     restorePanel,
+    resetAll,
     moveFloat,
     registerMeta,
     unregisterPanel,
@@ -414,8 +456,9 @@ export function DockController({ children, initialStates = null }) {
   ])
 
   return (
-    <DockControllerContext.Provider value={contextValue}>
+    <DockControllerContext.Provider value={enabled ? contextValue : null}>
       {children}
+      {enabled && (
       <div className="dock-overlay-root" data-testid="dock-overlay-root">
         {panelIds.map((id) => {
           const entry = panelStates[id] || defaultPanelEntry(id)
@@ -557,6 +600,7 @@ export function DockController({ children, initialStates = null }) {
           </div>
         )}
       </div>
+      )}
     </DockControllerContext.Provider>
   )
 }
@@ -593,24 +637,101 @@ export function DockPanel({
   const [hasContent, setHasContent] = useState(true)
   const [stopState, setStopState] = useState(() => ({ canStop: false, stopping: false, label: 'Stop' }))
   const [statusText, setStatusText] = useState('')
+  const directStopReportedRef = useRef(false)
+  const directStopHandlerRef = useRef(null)
+  const directStatusReportedRef = useRef(false)
+
+  const reportStopState = useCallback((next) => {
+    if (!next) {
+      directStopReportedRef.current = false
+      directStopHandlerRef.current = null
+      setStopState((prev) => (
+        !prev.canStop && !prev.stopping && prev.label === 'Stop'
+          ? prev
+          : { canStop: false, stopping: false, label: 'Stop' }
+      ))
+      return
+    }
+    directStopReportedRef.current = true
+    directStopHandlerRef.current = typeof next.onStop === 'function' ? next.onStop : null
+    const canStop = Boolean(next.canStop)
+    const stopping = Boolean(next.stopping)
+    const label = next.label || 'Stop'
+    setStopState((prev) => (
+      prev.canStop === canStop && prev.stopping === stopping && prev.label === label
+        ? prev
+        : { canStop, stopping, label }
+    ))
+  }, [])
+
+  const reportStatusText = useCallback((nextText) => {
+    if (nextText == null) {
+      directStatusReportedRef.current = false
+      setStatusText((prev) => (prev === '' ? prev : ''))
+      return
+    }
+    directStatusReportedRef.current = true
+    const value = String(nextText)
+    setStatusText((prev) => (prev === value ? prev : value))
+  }, [])
+
+  const reporterValue = useMemo(
+    () => ({ reportStopState, reportStatusText }),
+    [reportStopState, reportStatusText],
+  )
 
   const triggerStop = useCallback(() => {
+    if (typeof directStopHandlerRef.current === 'function') {
+      directStopHandlerRef.current()
+      return
+    }
     const btn = bodyRef.current?.querySelector('.converse-stop-btn, [data-dock-stop-source]')
     if (!btn || btn.disabled) return
     btn.click()
   }, [])
 
-  // Observe hosted panel DOM for live Stop button (ConversePanel), live count (JobRail), and empty state.
+  // Observe only direct panel containers needed for empty state and fallback stop/rail detection.
+  // Never observe the transcript subtree or characterData; coalesce updates with requestAnimationFrame.
+  const hasController = Boolean(controller)
   useLayoutEffect(() => {
+    if (!hasController) return undefined
     const body = bodyRef.current
     if (!body) return undefined
+
+    let rafId = null
+    let observedStopContainer = null
+    let observedStopBtn = null
+    let observedRail = null
+
+    const findStopTarget = () => {
+      const composerRow = body.querySelector('.converse-composer-row')
+      if (composerRow) {
+        return {
+          container: composerRow,
+          btn: composerRow.querySelector(':scope > .converse-stop-btn, :scope > [data-dock-stop-source]'),
+        }
+      }
+      const btn = body.querySelector('.converse-stop-btn, [data-dock-stop-source]')
+      return {
+        container: btn?.parentElement && body.contains(btn.parentElement) ? btn.parentElement : null,
+        btn,
+      }
+    }
+
+    const findRail = () => {
+      for (let child = body.firstElementChild; child; child = child.nextElementSibling) {
+        if (child.matches('aside.rail[data-live-count]')) return child
+      }
+      return null
+    }
+
     const inspect = () => {
       if (detectEmpty) {
         const nextHasContent = body.childElementCount > 0
         setHasContent((prev) => (prev === nextHasContent ? prev : nextHasContent))
       }
-      if (detectStop) {
-        const btn = body.querySelector('.converse-stop-btn, [data-dock-stop-source]')
+      if (detectStop && !directStopReportedRef.current) {
+        const { btn } = findStopTarget()
         const canStop = Boolean(btn)
         const stopping = Boolean(btn?.disabled)
         const label = btn?.textContent?.trim() || 'Stop'
@@ -620,32 +741,85 @@ export function DockPanel({
             : { canStop, stopping, label }
         ))
       }
-      const rail = body.querySelector('aside.rail[data-live-count]')
-      if (rail) {
-        const count = Number(rail.getAttribute('data-live-count'))
-        const nextStatus = Number.isFinite(count) && count > 0 ? `${count} live` : ''
-        setStatusText((prev) => (prev === nextStatus ? prev : nextStatus))
-      } else {
-        setStatusText((prev) => (prev === '' ? prev : ''))
+      if (!directStatusReportedRef.current) {
+        const rail = findRail()
+        if (rail) {
+          const count = Number(rail.getAttribute('data-live-count'))
+          const nextStatus = Number.isFinite(count) && count > 0 ? `${count} live` : ''
+          setStatusText((prev) => (prev === nextStatus ? prev : nextStatus))
+        } else {
+          setStatusText((prev) => (prev === '' ? prev : ''))
+        }
       }
     }
+
     inspect()
     if (typeof MutationObserver === 'undefined') return undefined
-    const observer = new MutationObserver(inspect)
-    observer.observe(body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['disabled', 'data-live-count', 'hidden'],
-      characterData: true,
+
+    let observer = null
+    const bindTargets = () => {
+      if (!observer) return
+      const nextStop = detectStop && !directStopReportedRef.current
+        ? findStopTarget()
+        : { container: null, btn: null }
+      const nextStopContainer = nextStop.container && nextStop.container !== body ? nextStop.container : null
+      const nextStopBtn = nextStop.btn || null
+      const nextRail = !directStatusReportedRef.current ? findRail() : null
+
+      if (
+        observedStopContainer === nextStopContainer
+        && observedStopBtn === nextStopBtn
+        && observedRail === nextRail
+      ) {
+        return
+      }
+      observer.disconnect()
+      observer.observe(body, { childList: true })
+      if (nextStopContainer) {
+        observer.observe(nextStopContainer, { childList: true })
+      }
+      if (nextStopBtn) {
+        observer.observe(nextStopBtn, { attributes: true, attributeFilter: ['disabled'] })
+      }
+      if (nextRail) {
+        observer.observe(nextRail, { attributes: true, attributeFilter: ['data-live-count'] })
+      }
+      observedStopContainer = nextStopContainer
+      observedStopBtn = nextStopBtn
+      observedRail = nextRail
+    }
+
+    observer = new MutationObserver(() => {
+      if (rafId != null) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          inspect()
+          bindTargets()
+        })
+      } else {
+        inspect()
+        bindTargets()
+      }
     })
-    return () => observer.disconnect()
-  }, [detectEmpty, detectStop])
+
+    observer.observe(body, { childList: true })
+    bindTargets()
+
+    return () => {
+      if (rafId != null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      observer.disconnect()
+    }
+  }, [hasController, detectEmpty, detectStop])
 
   // Register panel metadata with controller so minimized tray and stop chip stay synchronized.
+  const registerMeta = controller?.registerMeta
   useEffect(() => {
-    if (!controller) return undefined
-    controller.registerMeta(
+    if (!registerMeta) return undefined
+    registerMeta(
       panelId,
       {
         mounted: true,
@@ -660,12 +834,16 @@ export function DockPanel({
       triggerStop,
     )
     return undefined
-  }, [controller, panelId, title, hasContent, hostHidden, stopState, statusText, triggerStop])
+  }, [registerMeta, panelId, title, hasContent, hostHidden, stopState, statusText, triggerStop])
 
-  useEffect(() => {
-    if (!controller) return undefined
-    return () => controller.unregisterPanel(panelId)
-  }, [controller, panelId])
+  // Unregister only on true unmount, never on dock transitions or context updates.
+  const controllerRef = useRef(controller)
+  controllerRef.current = controller
+  const panelIdRef = useRef(panelId)
+  panelIdRef.current = panelId
+  useEffect(() => () => {
+    controllerRef.current?.unregisterPanel(panelIdRef.current)
+  }, [])
 
   // Track user scroll positions continuously while panel is visible.
   useEffect(() => {
@@ -691,16 +869,15 @@ export function DockPanel({
   const hostVersion = controller ? controller.hostVersion : 0
 
   useLayoutEffect(() => {
-    const liveOverlayHost = controller ? controller.getHostForState(panelId, state) : null
-    const liveParkedHost = controller ? controller.getParkedHost(panelId) : null
+    if (!controller) return undefined
+    const liveOverlayHost = controller.getHostForState(panelId, state)
+    const liveParkedHost = controller.getParkedHost(panelId)
     const liveDestination = state === 'docked'
       ? (effectiveDockTarget || liveParkedHost)
       : (liveOverlayHost || liveParkedHost || effectiveDockTarget)
     const isNowVisible = Boolean(liveDestination && liveDestination !== liveParkedHost && state !== 'minimized')
 
-    if (controller) {
-      controller.setDockedHostRef(panelId, state === 'docked' ? effectiveDockTarget : null)
-    }
+    controller.setDockedHostRef(panelId, state === 'docked' ? effectiveDockTarget : null)
     if (prevVisibleRef.current) {
       captureScrollState(portalContainer, scrollMapRef.current)
     }
@@ -869,7 +1046,9 @@ export function DockPanel({
         </div>
       )}
       <div className="dock-panel-body" ref={bodyRef}>
-        {children}
+        <DockPanelReporterContext.Provider value={reporterValue}>
+          {children}
+        </DockPanelReporterContext.Provider>
       </div>
     </div>
   )

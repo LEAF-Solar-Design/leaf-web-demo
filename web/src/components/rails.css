@@ -16,10 +16,9 @@
 }
 .rail-row {
   display: flex; align-items: center; gap: 8px;
-  min-height: 32px; padding: 0 2px; width: 100%;
+  height: 32px; padding: 0 2px; width: 100%;
   border: 0; border-top: 1px solid var(--border);
   background: none; text-align: left; color: inherit; font: inherit;
-  box-sizing: border-box;
 }
 button.rail-row { cursor: pointer; }
 .rail-row:hover { background: var(--hover-tint, rgba(25, 29, 26, .04)); }
@@ -131,11 +130,10 @@ aside.job-inbox {
 
 /* --- slice 11a: the running-count badge in the console toolbar --- */
 .builds-badge {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-width: 24px; min-height: 24px; padding: 0 8px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 22px; padding: 0 8px; border-radius: 999px;
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); font-variant-numeric: tabular-nums;
   color: var(--primary-hover); background: var(--accent-tint); white-space: nowrap;
-  box-sizing: border-box;
 }
 .builds-badge::before {
   content: ''; width: 6px; height: 6px; border-radius: 50%;
@@ -145,23 +143,35 @@ aside.job-inbox {
 @keyframes builds-badge-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 
 /* A11-03: interactive targets in JobRail and Builds panels are >= 24px for fine
-   pointers and >= 44px for coarse pointers, scoped in this panel's own stylesheet. */
-.rail-body[hidden] { display: none; }
-.rail :is(button, a, summary),
-.job-inbox :is(button, a, summary),
-.bq-actions button,
-.rail .spine-btn {
+   pointers and >= 44px for coarse pointers, scoped to Studio shell and docked panels. */
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .builds-badge {
+  justify-content: center;
+  height: auto;
+  min-width: 24px;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail-row {
+  height: auto;
+  min-height: 32px;
+  box-sizing: border-box;
+}
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail-body[hidden] { display: none; }
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail :is(button, a, summary),
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .job-inbox :is(button, a, summary),
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .bq-actions button,
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail .spine-btn {
   min-width: 24px;
   min-height: 24px;
   box-sizing: border-box;
 }
 @media (pointer: coarse) {
-  .rail :is(button, a, summary),
-  .job-inbox :is(button, a, summary),
-  .bq-actions button,
-  .rail .spine-btn,
-  .rail-row,
-  .builds-badge {
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail :is(button, a, summary),
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .job-inbox :is(button, a, summary),
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .bq-actions button,
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail .spine-btn,
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail-row,
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .builds-badge {
     min-width: 44px;
     min-height: 44px;
   }

@@ -5906,7 +5906,7 @@ export default function App() {
         if (event.target instanceof Element && event.target.closest('.drafting-ribbon, .cockpit-quick, #cockpit-import-pane input[type="file"]')) returnToDrawing()
       }}
     >
-      <DockController>
+      <DockController enabled={studioShell} projectKey={`${orgId || ''}:${openProjectId || ''}`}>
       <InviteAccept signedIn={signedIn} onAccepted={async ({ org_id }) => { adoptOrgId(org_id); await workspaceController.loadProjects() }} />
       <header className="top">
         <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
@@ -7192,35 +7192,45 @@ export default function App() {
 
         <PersistentSeat destination={studioShell ? studioActivityHost : activityFallback}>
         <div ref={setConversationSource} />
-        {paneSeats.conversationMounted && (
-          <DockPanel
-            panelId="chat"
-            title="Assistant"
-            detectStop
-            dockTarget={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}
-            hostHidden={studioShell && transcriptDestination !== 'dock' && !boardConversation && browserPanel !== 'studio'}
-          >
-          <ConversePanel
-            costMeterEnabled={meter.enabled}
-            onTurnSettled={meter.onTurnSettled}
-            sessionId={agentSessionId}
-            projectContext={conversationProjectContext}
-            userTurns={agentTurns}
-            onCatalogChanged={refreshCatalog}
-            consumeCatalogPublication={catalogController.consumeCatalogPublication}
-            onHostTestResult={onHostTestResult}
-            onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
-            onNewConversation={startNewConversation}
-            onLinkClaude={() => setClaudeOpen(true)}
-            onAttachJob={onAttachAgentJob}
-            onJobLinked={refreshJobs}
-            onBeforeWriteApproval={closeStartForChange}
-            prepareApprovedProjectRun={prepareApprovedProjectRun}
-            canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
-            engineDirty={engineDirty}
-          />
-          </DockPanel>
-        )}
+        {paneSeats.conversationMounted && (() => {
+          const chatTarget = transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget
+          const converseEl = (
+            <ConversePanel
+              costMeterEnabled={meter.enabled}
+              onTurnSettled={meter.onTurnSettled}
+              sessionId={agentSessionId}
+              projectContext={conversationProjectContext}
+              userTurns={agentTurns}
+              onCatalogChanged={refreshCatalog}
+              consumeCatalogPublication={catalogController.consumeCatalogPublication}
+              onHostTestResult={onHostTestResult}
+              onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
+              onNewConversation={startNewConversation}
+              onLinkClaude={() => setClaudeOpen(true)}
+              onAttachJob={onAttachAgentJob}
+              onJobLinked={refreshJobs}
+              onBeforeWriteApproval={closeStartForChange}
+              prepareApprovedProjectRun={prepareApprovedProjectRun}
+              canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
+              engineDirty={engineDirty}
+            />
+          )
+          return studioShell ? (
+            <DockPanel
+              panelId="chat"
+              title="Assistant"
+              detectStop
+              dockTarget={chatTarget}
+              hostHidden={transcriptDestination !== 'dock' && !boardConversation && browserPanel !== 'studio'}
+            >
+              {converseEl}
+            </DockPanel>
+          ) : (
+            <PersistentSeat destination={chatTarget}>
+              {converseEl}
+            </PersistentSeat>
+          )
+        })()}
 
         <div ref={setAuthorFallback} />
         {labEnabled && (
@@ -7427,14 +7437,18 @@ export default function App() {
           <SurfaceFrame.Frame />
         </>}
         {!mock && !knownGuest && <SurfaceFrame.Conversations />}
-        <DockPanel
-          panelId="builds"
-          title="Builds"
-          detectEmpty
-          hostHidden={studioShell && browserPanel !== 'studio'}
-        >
+        {studioShell ? (
+          <DockPanel
+            panelId="builds"
+            title="Builds"
+            detectEmpty
+            hostHidden={browserPanel !== 'studio'}
+          >
+            <SurfaceFrame.JobRail />
+          </DockPanel>
+        ) : (
           <SurfaceFrame.JobRail />
-        </DockPanel>
+        )}
         <SurfaceFrame.Inbox />
         {/* Standardization slice 8c: the Link-a-service drawer sits in the
             rail column beside the job monitor, never inside <main>'s
