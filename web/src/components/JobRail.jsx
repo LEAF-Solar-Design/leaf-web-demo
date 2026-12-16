@@ -252,7 +252,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
 
   if (spine) {
     return (
-      <aside className="rail" data-spine="true" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}>
+      <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-spine="true" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}>
         <div className="rail-spine" role="toolbar" aria-label="Job monitor" aria-orientation="vertical">
           <button
             type="button"
@@ -270,7 +270,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
     )
   }
   return (
-    <aside className="rail" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined} style={{ minWidth: 240 }}>
+    <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-job-rail={ENV_STUDIO_CONCEPT_C || undefined} style={{ minWidth: 240 }}>
       <h2>
         Job monitor
         <span className="n">{mock ? 'session' : `${liveCount} live`}</span>

@@ -133,7 +133,7 @@ export default function EstimatorGround({ active, projectId, accountScope, signe
           : view === 'failed' || status?.state === 'off' || status?.state === 'unavailable' ? FAILURE
             : reopen ? 'Reopen the Estimator tab to continue.' : 'Loading estimator…'
   const frameVisible = frame && current(frame) && !['denied', 'failed', 'throttled'].includes(view)
-  return <section ref={board} data-ground="estimator" className="estimator-ground" hidden={!active}
+  return <section ref={board} data-ground="estimator" className="estimator-ground" role="region" hidden={!active}
     aria-label="Estimator workspace" data-studio-shell={studioShell ? 'cockpit' : undefined}>
     <div className="estimator-window" data-measured={Boolean(win)} style={win ? windowStyle(win) : undefined}>
       {(!frameVisible || view !== 'ready') && <div className="estimator-status" role="status">
