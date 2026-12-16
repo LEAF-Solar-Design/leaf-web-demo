@@ -405,7 +405,7 @@ const Viewer = forwardRef(function Viewer(
       controlsEnabledRef.current,
       rotateEnabledRef.current,
     )
-    const detachDoubleMiddleFit = attachDoubleMiddleFit(renderer.domElement, () => fitToBounds(), {
+    const detachDoubleMiddleFit = attachDoubleMiddleFit(renderer.domElement, () => fitToBounds(true), {
       isEnabled: () => controlsEnabledRef.current !== false,
     })
 
