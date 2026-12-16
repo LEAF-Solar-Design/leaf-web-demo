@@ -1307,7 +1307,7 @@ html[data-studio-concept="c"] .stage-root {
     #0d100e;
 }
 :is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] { list-style: none; padding: 0; min-width: 0; }
-:is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; box-sizing: border-box; }
+:is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] :is(button, a) { max-width: 100%; overflow-wrap: anywhere; white-space: normal; box-sizing: border-box; }
 .studio-ground-device { background: radial-gradient(ellipse at 50% 45%, var(--leaf-raised) 0%, var(--leaf-ground) 68%); }
 .ground-desk, .ground-device-stage {
   position: absolute; top: var(--ground-top); left: var(--ground-left); right: var(--ground-right);

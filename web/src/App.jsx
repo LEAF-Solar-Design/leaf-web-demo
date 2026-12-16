@@ -51,7 +51,7 @@ import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileE
 import { isWriteTool } from './lib/toolRecord.js'
 import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
-import { pushOnOpen, useAsyncScope, useCameraViewParam, useViewParamSeat } from './lib/urlState.js'
+import { parse, pushOnOpen, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParamSeat } from './lib/urlState.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
 import { useLoadingPhase } from './lib/loadingTiming.js'
 import SolarToolForm from './solar/SolarToolForm.jsx'
@@ -1688,6 +1688,8 @@ export default function App() {
     mock,
     readsPaused: knownGuest,
     services: workspaceServices,
+    readRouteProjectId: () => parse().projectId,
+    readRouteDrawingId: () => parse().drawingId,
     formatError: humanizeError,
     autoProvision: {
       enabled: autoProvisionEnabled,
@@ -1698,6 +1700,7 @@ export default function App() {
     orgId,
     projects,
     projectsError: projectsErr,
+    openReason,
     projectsLoading,
     openProjectId,
     workspace,
@@ -1880,6 +1883,22 @@ export default function App() {
   const projectEditorKey = projectDrawingEditorScopeKey(projectEditorBinding)
   const projectSelectedDrawingVersion = workspace?.drawing_versions?.find((row) => row.version_id === canonicalVersionId)
   useLandOnQueryDrawing({ mock, openProjectId, workspace, canonicalVersionId, selectCanonicalVersion })
+  useStudioRoute({
+    mock,
+    projectId: openProjectId,
+    drawingId: openProjectId ? (projectSelectedDrawingVersion?.drawing_id ?? null) : DRAWING_SOURCE,
+    canonicalVersionId,
+    surface: activeSurface,
+    pane: projectPane,
+    workspace,
+    openReason,
+    openProject: onOpenProject,
+    closeProject: onCloseProject,
+    selectDrawingVersion: selectCanonicalVersion,
+    selectSurface: setActiveSurface,
+    selectPane: setProjectPane,
+    selectStandaloneDrawing: selectNoticeDrawing,
+  })
   const canUndo = projectMode ? !!projectSelectedDrawingVersion && !!projectEditorTarget?.restoreVersion
     && workspace.drawing_versions.some((row) => row.drawing_id === projectSelectedDrawingVersion.drawing_id
       && row.seq < projectSelectedDrawingVersion.seq) : standaloneCanUndo
