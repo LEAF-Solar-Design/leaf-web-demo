@@ -6,6 +6,12 @@ import { projectAnnotations, tessellateDashedSegments } from './index.js'
 import { circlePath, serverPoint } from './geometry.js'
 import { styleTable, textStyle, textWidth, textOblique } from './fonts.js'
 import { hatchGeometry } from './hatch.js'
+import {
+  LARGE_DRAWING_LABEL_CAP,
+  countDrawingEntities,
+  evaluateLargeDrawing,
+  getCachedPreparedDrawing,
+} from '../workers/drawingPrepareCodec.js'
 
 const list = rows => Array.isArray(rows) ? rows : []
 const model = row => row && row.space !== 'paper' && row.modelSpace !== false
@@ -133,9 +139,24 @@ function layoutEngineText(raw, view, paths, props) {
   for (const [id, indices] of groups) layoutContours(paths, indices, layouts.get(id), props[id], styles)
 }
 
-export function prepareDrawing(raw, supplement = null) {
+function simplifiedCirclePath(row) {
+  const center = serverPoint(row?.c ?? row?.center)
+  const r = row?.r ?? row?.radius
+  if (!center || !Number.isFinite(r) || r <= 0) return null
+  const count = 8
+  const pts = Array.from({ length: count }, (_, i) => {
+    const angle = (i / count) * Math.PI * 2
+    return [center[0] + r * Math.cos(angle), center[1] + r * Math.sin(angle), center[2]]
+  })
+  return { ...row, layer: row.layer || '0', pts, closed: true }
+}
+
+export function prepareDrawingData(raw, supplement = null) {
   const engine = raw.source === 'engine'
   const view = engine ? supplement || {} : raw
+  const entityCount = countDrawingEntities(raw, engine ? supplement : null)
+  const largeDrawing = raw.largeDrawing?.simplified ? raw.largeDrawing : evaluateLargeDrawing(entityCount)
+  const simplified = Boolean(largeDrawing?.simplified)
   const props = { ...view.properties, ...view.display_properties }
   const select = collection => list(collection).filter(model).map(row => styled(row, props[row.handle]))
   const leaders = list(view.leaders)
@@ -147,14 +168,22 @@ export function prepareDrawing(raw, supplement = null) {
     inserts: select(view.inserts).map(ref => ref.attribs ? { ...ref, attribs: select(ref.attribs) } : ref),
   }
   const blocks = projectAnnotations(entities)
+  if (simplified && blocks.labels.length > LARGE_DRAWING_LABEL_CAP) {
+    blocks.truncated += blocks.labels.length - LARGE_DRAWING_LABEL_CAP
+    blocks.labels = blocks.labels.slice(0, LARGE_DRAWING_LABEL_CAP)
+  }
   const hatches = []
-  let remaining = 500_000
-  for (const hatch of select(view.hatches)) {
-    if (remaining <= 0) { blocks.truncated++; continue }
-    const geometry = hatchGeometry(hatch, Math.min(20000, remaining))
-    if (geometry.truncated) blocks.truncated++
-    remaining -= geometry.triangles.length / 3 + geometry.segments.length / 3
-    hatches.push({ ...hatch, ...geometry })
+  if (!simplified) {
+    let remaining = 500_000
+    for (const hatch of select(view.hatches)) {
+      if (remaining <= 0) { blocks.truncated++; continue }
+      const geometry = hatchGeometry(hatch, Math.min(20000, remaining))
+      if (geometry.truncated) blocks.truncated++
+      remaining -= geometry.triangles.length / 3 + geometry.segments.length / 3
+      hatches.push({ ...hatch, ...geometry })
+    }
+  } else if (list(view.hatches).length) {
+    blocks.truncated += list(view.hatches).filter(model).length
   }
   const hide = new Set(engine ? view.suppressHandles?.filter(id => blocks.dimensionHandles.has(id)) : [])
   const dimensionSources = new Map()
@@ -177,13 +206,22 @@ export function prepareDrawing(raw, supplement = null) {
     for (const path of select(view.polylines)) polylines.push({ ...path, readOnly: true, strokeOnly: true })
     blocks.polylines = []
   }
+  const sampleCircle = simplified ? simplifiedCirclePath : circlePath
   for (const circle of select(raw.circles)) {
-    const path = circlePath(circle)
+    const path = sampleCircle(circle)
     if (path) polylines.push(path)
   }
   const data = { ...raw, polylines, circles: [], arcs: select(raw.arcs),
     dimensions: entities.dimensions.filter(d => !blocks.dimensionHandles.has(d.handle)),
-    faces3d: [...list(raw.faces3d).filter(model), ...(engine ? select(view.faces3d).map(f => ({ ...f, readOnly: true })) : [])] }
+    faces3d: [...list(raw.faces3d).filter(model), ...(engine ? select(view.faces3d).map(f => ({ ...f, readOnly: true })) : [])],
+    ...(largeDrawing ? { largeDrawing } : {}) }
+  return { data, blocks, hatches, styles: view.text_styles || {}, simplified, largeDrawing }
+}
+
+export function attachDrawingHelpers(prepared, raw, supplement = null) {
+  const engine = raw.source === 'engine'
+  const view = engine ? supplement || {} : raw
+  const props = { ...view.properties, ...view.display_properties }
   const patterns = new Map(Object.entries(view.linetypes || {}).map(([name, values]) => [name.toUpperCase(), values]))
   const layer = (name, fallback) => layerColor(view.layer_colors?.[name], fallback)
   const directInk = row => polylineDrawColor(row, row.childHandle ? null : props)
@@ -193,7 +231,7 @@ export function prepareDrawing(raw, supplement = null) {
     return direct == null ? layer(row.colorLayer || row.layer, fallback) : css(direct)
   }
   function weight(row) {
-    if (!view.lwdisplay) return 1
+    if (prepared.simplified || !view.lwdisplay) return 1
     const value = row.lineweight ?? props[row.handle]?.lineweight
     const width = value == null || value === -1 ? view.layer_lineweights?.[row.lineweightLayer || row.layer] : value
     // DXF lineweight is in hundredths of a millimetre. Use CSS reference pixels.
@@ -201,6 +239,7 @@ export function prepareDrawing(raw, supplement = null) {
   }
   let dashBudget = 500_000
   function segments(row, z, out) {
+    if (prepared.simplified) return 0
     const p = props[row.handle]
     let name = String(row.linetype || p?.linetype || 'BYLAYER').toUpperCase()
     if (name === 'BYLAYER') name = String(view.layer_linetypes?.[row.linetypeLayer || row.layer] || '').toUpperCase()
@@ -213,5 +252,22 @@ export function prepareDrawing(raw, supplement = null) {
     dashBudget -= count
     return count
   }
-  return { data, blocks, hatches, ink, isFixedInk, layer, weight, segments, styles: view.text_styles || {} }
+  return {
+    data: prepared.data,
+    blocks: prepared.blocks,
+    hatches: prepared.hatches,
+    ink,
+    isFixedInk,
+    layer,
+    weight,
+    segments,
+    styles: prepared.styles || {},
+    largeDrawing: prepared.largeDrawing || null,
+  }
+}
+
+export function prepareDrawing(raw, supplement = null) {
+  const cached = getCachedPreparedDrawing(raw, supplement)
+  const prepared = cached || prepareDrawingData(raw, supplement)
+  return attachDrawingHelpers(prepared, raw, supplement)
 }

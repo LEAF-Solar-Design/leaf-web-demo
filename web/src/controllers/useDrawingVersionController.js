@@ -1,5 +1,6 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useDrawingIdentityOptional } from '../drawing/DrawingIdentityProvider.jsx'
+import { createRequestGuard } from '../fetchBudget.js'
 
 const identity = (value) => value
 const alwaysCurrent = () => true
@@ -46,6 +47,9 @@ export default function useDrawingVersionController({
   const isScopeCurrent = drawingIdentity?.isScopeCurrent ?? alwaysCurrent
   const operationGenerationRef = useRef(0)
   const previewGenerationRef = useRef(0)
+  const historyGuardRef = useRef(null)
+  if (!historyGuardRef.current) historyGuardRef.current = createRequestGuard()
+  useEffect(() => () => historyGuardRef.current.abort(), [])
   const operationCurrent = useCallback(() => {
     const generation = operationGenerationRef.current
     return () => generation === operationGenerationRef.current && isScopeCurrent()
@@ -61,6 +65,7 @@ export default function useDrawingVersionController({
   const [historyOpen, setHistoryOpen] = useState(false)
   const [history, setHistory] = useState(null)
   const [historyError, setHistoryError] = useState(null)
+  const [historyErrorStatus, setHistoryErrorStatus] = useState(null)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [previewing, setPreviewing] = useState(null)
   const [previewIntake, setPreviewIntake] = useState(null)
@@ -84,6 +89,7 @@ export default function useDrawingVersionController({
     if (!snapshot || !snapshotsRef.current.has(snapshot)) return
     operationGenerationRef.current += 1
     restoreGenerationRef.current += 1
+    historyGuardRef.current.invalidate()
     setIntake(snapshot.intake)
     setVersionIntake(snapshot.versionIntake)
     setDrawingState(snapshot.drawingState)
@@ -93,6 +99,7 @@ export default function useDrawingVersionController({
     setHistoryOpen(snapshot.historyOpen)
     setHistory(snapshot.history)
     setHistoryError(snapshot.historyError)
+    setHistoryErrorStatus(null)
     setPreviewing(snapshot.previewing)
     setPreviewIntake(snapshot.previewIntake)
     setRefreshFailure(snapshot.refreshFailure)
@@ -161,15 +168,19 @@ export default function useDrawingVersionController({
 
   const resetPreview = useCallback(() => {
     previewGenerationRef.current += 1
+    historyGuardRef.current.invalidate()
     setHistoryOpen(false)
     setHistory(null)
     setHistoryError(null)
+    setHistoryErrorStatus(null)
+    setHistoryLoading(false)
     setPreviewing(null)
     setPreviewIntake(null)
   }, [])
 
   const reset = useCallback(() => {
     operationGenerationRef.current += 1
+    historyGuardRef.current.invalidate()
     snapshotsRef.current = new WeakSet()
     setIntake(null)
     setVersionIntake(null)
@@ -181,6 +192,7 @@ export default function useDrawingVersionController({
     setHistoryOpen(false)
     setHistory(null)
     setHistoryError(null)
+    setHistoryErrorStatus(null)
     setHistoryLoading(false)
     setPreviewing(null)
     setPreviewIntake(null)
@@ -292,24 +304,27 @@ export default function useDrawingVersionController({
     const drawingId = drawingState?.drawing_id
     if (drawingId == null || typeof loadVersions !== 'function') return null
 
+    const req = historyGuardRef.current.begin(drawingId)
     setHistoryLoading(true)
     setHistoryError(null)
+    setHistoryErrorStatus(null)
     try {
       // The drawer is the one surface that wants per-row delta chips; the
       // adapter forwards the flag to ?include_deltas=1 (server-side cost:
       // every version payload is loaded, so nothing else requests it).
-      const nextHistory = await loadVersions(drawingId, { includeDeltas: true })
-      if (!current()) return null
+      const nextHistory = await loadVersions(drawingId, { includeDeltas: true, signal: req.signal })
+      if (!req.isCurrent() || !current()) return null
       setHistory(nextHistory)
       return nextHistory
     } catch (error) {
-      if (!current()) return null
+      if (!req.isCurrent() || !current()) return null
       setHistoryError(formatError(error))
+      setHistoryErrorStatus(typeof error?.status === 'number' ? error.status : null)
       setHistory(null)
       onError?.(error, { operation: 'history' })
       return null
     } finally {
-      if (current()) setHistoryLoading(false)
+      if (req.isCurrent() && current()) setHistoryLoading(false)
     }
   }, [operationCurrent, drawingState, formatError, loadVersions, onError])
 
@@ -653,6 +668,7 @@ export default function useDrawingVersionController({
     historyOpen,
     history,
     historyError,
+    historyErrorStatus,
     historyLoading,
     previewing,
     previewIntake,

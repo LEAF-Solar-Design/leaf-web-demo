@@ -14,6 +14,7 @@ import { fmtWhen } from './JobRail.jsx'
 import EscCap from './EscCap.jsx'
 import ArloProjectJob from './ArloProjectJob.jsx'
 import { humanizeError } from '../errorHumanize.js'
+import { describeListState } from '../fetchBudget.js'
 
 const JOB_STATE = {
   succeeded: { dot: 'dot', tint: 'ok', label: 'succeeded' },
@@ -24,18 +25,42 @@ const JOB_STATE = {
 }
 
 export default function WorkspaceSummary({
-  workspace, loading, error, onRetry, selectedVersionId, onSelectVersion, onClose,
+  workspace, loading, error, errorStatus = null, onRetry, selectedVersionId, onSelectVersion, onClose,
 }) {
-  if (!workspace && (loading || error)) return (
-    <section className="card workspace-summary" aria-label="Project opening">
-      {loading ? <p role="status">Opening project...</p> : <>
-        <p role="alert">Could not open this project. {humanizeError(null)}</p>
-        <p>Retry to open the project, or close it and choose another.</p>
-        <button type="button" onClick={onRetry}>Retry</button>
-      </>}
-      <EscCap type="button" onClick={onClose} label="Close" />
-    </section>
-  )
+  if (!workspace && (loading || error)) {
+    const state = describeListState({
+      noun: 'project',
+      loading,
+      loaded: false,
+      error,
+      errorStatus,
+      totalCount: 0,
+      visibleCount: 0,
+      sentences: {
+        loading: 'Opening project...',
+        noAccess: 'You do not have access to this project.',
+        failed: `Could not open this project. ${error || humanizeError(null)}`,
+      },
+      actions: {
+        loading: 'Close',
+        noAccess: 'Close',
+        failed: 'Retry',
+      },
+    })
+    return (
+      <section className="card workspace-summary" aria-label="Project opening" data-list-state={state?.kind}>
+        {state?.kind === 'loading' ? <p role="status">{state.sentence}</p> : state?.kind === 'no-access' ? <>
+          <p role="alert">{state.sentence}</p>
+          <button type="button" onClick={onClose}>{state.actionLabel}</button>
+        </> : <>
+          <p role="alert">{state?.sentence || `Could not open this project. ${humanizeError(null)}`}</p>
+          <p>Retry to open the project, or close it and choose another.</p>
+          <button type="button" onClick={onRetry}>{state?.actionLabel || 'Retry'}</button>
+        </>}
+        <EscCap type="button" onClick={onClose} label="Close" />
+      </section>
+    )
+  }
   if (!workspace) return null
   const project = workspace.project || {}
   const versions = workspace.drawing_versions || []

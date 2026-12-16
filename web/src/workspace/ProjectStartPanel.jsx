@@ -1,12 +1,13 @@
 import { useRef, useState } from 'react'
 import { humanizeError } from '../errorHumanize.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
+import { describeListState } from '../fetchBudget.js'
 import { format, isPlainLeftClick, isRouteSurface, parse } from '../lib/urlState.js'
 
 // First-run project entry for the board. The workspace controller owns all IO.
 export function ProjectStartPanel({
   bootstrapState = 'unknown', projects = [], projectsLoaded = false,
-  projectsLoading = false, openProjectId, projectsError,
+  projectsLoading = false, openProjectId, projectsError, projectsErrorStatus = null,
   orgBusy = false, projectBusy = false, orgDraftError, projectDraftError,
   orgConflict = false, drawingMounted = false,
   onCreateOrg, onCreateProject, onOpenProject, onLoadProjects, onAttachDrawing,
@@ -48,12 +49,29 @@ export function ProjectStartPanel({
   }
 
   if (openProjectId) return null
-  if (bootstrapState === 'unavailable') return (
-    <section aria-label="Workspace projects">
-      <p role="alert">{error || projectsError || 'Workspace projects are unavailable. Please retry.'}</p>
-      <button type="button" onClick={retry}>Retry</button>
-    </section>
-  )
+  if (bootstrapState === 'unavailable') {
+    const unavailableMessage = error || (projectsError ? humanizeError(projectsError) : 'Workspace projects are unavailable. Please retry.')
+    const failedState = describeListState({
+      noun: 'projects',
+      loading: false,
+      loaded: false,
+      error: unavailableMessage,
+      errorStatus: projectsErrorStatus,
+      totalCount: 0,
+      visibleCount: 0,
+      sentences: {
+        noAccess: 'You do not have access to projects in this workspace.',
+        failed: unavailableMessage,
+      },
+      actions: { noAccess: 'Retry', failed: 'Retry' },
+    })
+    return (
+      <section aria-label="Workspace projects" data-list-state={failedState.kind}>
+        <p role={failedState.role}>{failedState.sentence}</p>
+        <button type="button" onClick={retry}>{failedState.actionLabel}</button>
+      </section>
+    )
+  }
   if (bootstrapState === 'unknown') return <p role="status">Loading workspace projects…</p>
   if (bootstrapState === 'unbound') return (
     <section aria-label="Create your workspace">
@@ -71,13 +89,29 @@ export function ProjectStartPanel({
   return (
     <section aria-label="Workspace projects">
       <h2>Open a project</h2>
-      {projectsLoading && <p role="status">Loading projects…</p>}
-      {!projectsLoading && projectsError && (
-        <div role="alert">
-          <p>{humanizeError(projectsError)}</p>
-          <button type="button" onClick={retry}>Retry</button>
-        </div>
-      )}
+      {projectsLoading && <p role="status">Loading projects...</p>}
+      {!projectsLoading && projectsError && (() => {
+        const failedState = describeListState({
+          noun: 'projects',
+          loading: false,
+          loaded: false,
+          error: projectsError,
+          errorStatus: projectsErrorStatus,
+          totalCount: 0,
+          visibleCount: 0,
+          sentences: {
+            noAccess: 'You do not have access to projects in this workspace.',
+            failed: humanizeError(projectsError),
+          },
+          actions: { noAccess: 'Retry', failed: 'Retry' },
+        })
+        return (
+          <div role={failedState.role} data-list-state={failedState.kind}>
+            <p>{failedState.sentence}</p>
+            <button type="button" onClick={retry}>{failedState.actionLabel}</button>
+          </div>
+        )
+      })()}
       {!projectsLoading && !projectsError && projectsLoaded && projects.length === 0 && <p>No projects yet.</p>}
       <ul aria-label="Projects">
         {projects.map((project, index) => {
