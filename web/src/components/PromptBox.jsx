@@ -27,6 +27,8 @@
 
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import EscCap from './EscCap.jsx'
+import ProviderLine from './ProviderLine.jsx'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 import PlanToggle from './converse/PlanToggle.jsx'
 import useExit from '../useExit.js'
 import { digest, trackUsage } from '../telemetry.js'
@@ -125,6 +127,7 @@ const isAttachableImage = (file) => !!file && IMAGE_MEDIA_TYPES.has(file.type)
 const IMAGE_ACCEPT = [...IMAGE_MEDIA_TYPES].join(',')
 
 export default function PromptBox({
+  lastTurnUsage,
   value, onChange, onDispatch: dispatchWithContext, routing, hintLane, projectName, inputRef, routeActive,
   onOpenAuthor, tools = [], skills = [], sessionId = null,
   planMode = false, onTogglePlanMode,
@@ -1239,6 +1242,7 @@ export default function PromptBox({
           </div>
         )}
       </div>
+      {ENV_STUDIO_CONCEPT_C && <ProviderLine lastTurnUsage={lastTurnUsage} />}
     </>
   )
 }
