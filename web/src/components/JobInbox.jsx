@@ -1,21 +1,25 @@
-// JobInbox (standardization slice 13a): the right rail column's "what you
-// missed" card. Reads the ONE notification bus (lib/notifications.js)
-// directly — no props threaded from either scene — so mounting it needs
-// nothing beyond the SurfaceFrame.Inbox slot (site/SurfaceFrame.jsx) both
-// scenes already call beside SurfaceFrame.JobRail (the console's `.rail-stack`
-// column in App.jsx, the stage's `.rail-col` wrapper in ToolCast.jsx).
-//
-// Row grammar borrows JobRail's own ledger classes (.rail-row, .rail-ledger,
-// .rail-note, TM1's fmtWhen — imported, not re-typed) since a notice and a
-// job row already read the same way: a dot, a line of text, a time. The one
-// thing a notice row adds is retry, and the one thing it can take away is
-// itself — both are plain native <button>s, so keyboard (Tab + Enter/Space),
-// mouse and touch all work without any bespoke key handling.
-import { useState } from 'react'
+// Quiet Activity panel (NOT-03 + VER-03): renders server-backed project
+// receipts merged by lib/activityLedger.js in the right-rail Activity column.
+// No bell icon, no unread counter, no client-side toast guesses, and no
+// polling faster than existing refreshes. Persists only a last-seen marker
+// per user and project (never activity content).
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './rails.css'
 
-import { fmtWhen } from './JobRail.jsx'
-import { useNotices } from '../lib/notifications.js'
+import { getStoredOrgId } from '../api.js'
+import { subscribeActiveScope } from '../auth/activeScope.js'
+import {
+  MAX_ACTIVITY_ENTRIES,
+  loadActivityLedger,
+  loadOlderActivity,
+  markActivitySeen,
+  mergeLiveReceipts,
+  partitionActivityBySeen,
+  readLastSeenMarker,
+  resolveActivityUserKey,
+} from '../lib/activityLedger.js'
+import { absoluteWithZone, dayLabel, relativeTime } from '../lib/railTime.js'
+import useRelativeNow from '../lib/useRelativeNow.js'
 import { navigate } from '../site/router.js'
 
 // A notice can survive its scene. Keep one requested preview until the console
@@ -37,70 +41,253 @@ export function takeNoticeVersionView(drawingId) {
   return request
 }
 
-const KIND_DOT = { error: 'dot red', warn: 'dot square', success: 'dot' }
+const TONE_DOT = Object.freeze({
+  ok: 'dot',
+  warn: 'dot square',
+  err: 'dot red',
+  mut: 'dot hollow',
+})
 
-// Every disabled Retry carries a REAL reason in prose (the honesty ladder):
-// a notice that never recorded an action truthfully has nothing to retry.
-const NO_ACTION_REASON = 'This notice recorded no follow-up action, so there is nothing here to retry.'
+const EMPTY_LEDGER = Object.freeze({
+  projectId: null,
+  entries: [],
+  linkedRefs: new Set(),
+  cursors: { materials: null, references: null, engineChanges: null },
+  hasOlder: false,
+  capped: false,
+  unavailable: [],
+})
 
-function InboxRow({ notice, onDismiss }) {
-  const when = fmtWhen(notice.time)
-  const hasAction = !!(notice.action && typeof notice.action.onClick === 'function')
-  const reason = hasAction ? notice.action.disabledReason?.() : NO_ACTION_REASON
+function readStoredProjectId(orgId) {
+  if (!orgId) return null
+  const key = `leaf.project_id:${orgId}`
+  try {
+    const tab = globalThis.sessionStorage?.getItem(key)
+    if (tab) return tab
+  } catch { /* storage unavailable */ }
+  try {
+    return globalThis.localStorage?.getItem(key) || null
+  } catch {
+    return null
+  }
+}
+
+function ActivityRow({ entry, now }) {
+  const whenRel = relativeTime(entry.at, now)
+  const whenAbs = absoluteWithZone(entry.at)
+  const iso = Number.isFinite(entry.at) ? new Date(entry.at).toISOString() : undefined
   return (
-    <div className="inbox-row">
-      <div className="inbox-row-top">
-        <span className={KIND_DOT[notice.kind] || 'dot hollow'} />
-        <span className="rail-ev">
-          <span className="rail-detail">{notice.text}</span>
-        </span>
-        {when && <span className="rail-when" title={when.abs}>{when.clock}</span>}
-      </div>
-      <div className="inbox-row-actions">
-        <button
-          type="button"
-          className="chip-act"
-          disabled={!hasAction || !!reason}
-          onClick={hasAction ? () => { if (!notice.action.disabledReason?.()) notice.action.onClick() } : undefined}
-        >
-          {notice.action?.label || 'Retry'}
-        </button>
-        <button type="button" className="chip-act" onClick={() => onDismiss(notice.id)}>
-          Dismiss
-        </button>
-      </div>
-      {reason && <p className="lock-note">{reason}</p>}
-    </div>
+    <li className="rail-row activity-row" data-activity-id={entry.id} data-activity-kind={entry.kind}>
+      <span className={TONE_DOT[entry.tone] || 'dot hollow'} aria-hidden="true" />
+      <span className="rail-ev">
+        <span className="activity-summary">{entry.summary}</span>
+        {entry.detail && <span className="rail-detail">· {entry.detail}</span>}
+      </span>
+      <time className="rail-when" dateTime={iso} title={whenAbs}>{whenRel}</time>
+    </li>
   )
 }
 
-export default function JobInbox({ bus, hideWhenEmpty = false } = {}) {
-  const notices = useNotices(bus)
+function renderDayGroupedRows(entries, now, prefix) {
+  const nodes = []
+  let lastDay = null
+  for (const entry of entries) {
+    const d = new Date(entry.at)
+    const dayKey = Number.isNaN(d.getTime()) ? null : d.toDateString()
+    if (dayKey && dayKey !== lastDay) {
+      nodes.push(<li key={`${prefix}-day-${dayKey}`} className="rail-day" role="presentation">{dayLabel(d)}</li>)
+      lastDay = dayKey
+    }
+    nodes.push(<ActivityRow key={entry.id} entry={entry} now={now} />)
+  }
+  return nodes
+}
+
+export default function JobInbox({
+  hideWhenEmpty = false,
+  mock = false,
+  signedIn = false,
+  projectId = null,
+  orgId = null,
+  drawingId = null,
+  userId = null,
+  workspace = null,
+  workspaceProject = null,
+  jobs = [],
+  builds = [],
+  mcpServers = [],
+  services = null,
+  storage = undefined,
+} = {}) {
+  const now = useRelativeNow()
   const [expanded, setExpanded] = useState(true)
-  // Dismiss only hides a notice from THIS view — the bus is the kept history
-  // (lib/notifications.js's ring), never mutated here, so a later mount (or
-  // the other scene, over the same singleton bus) still sees the full ring.
-  const [dismissedIds, setDismissedIds] = useState(() => new Set())
-  const visible = notices.filter((n) => !dismissedIds.has(n.id))
-  const dismiss = (id) => setDismissedIds((prev) => new Set(prev).add(id))
-  // hideWhenEmpty (the authoring demo profile): no heading for zero notices.
-  if (hideWhenEmpty && visible.length === 0) return null
+  const [scopeVersion, setScopeVersion] = useState(0)
+  const [ledger, setLedger] = useState(EMPTY_LEDGER)
+  const [loading, setLoading] = useState(false)
+  const [olderLoading, setOlderLoading] = useState(false)
+  const [olderError, setOlderError] = useState(false)
+  const [baselineMarker, setBaselineMarker] = useState(null)
+
+  const requestRef = useRef(0)
+  const olderLatchRef = useRef(false)
+  const abortRef = useRef(null)
+
+  useEffect(() => subscribeActiveScope(() => setScopeVersion((v) => v + 1)), [])
+
+  const effectiveOrgId = orgId || workspace?.project?.org_id || getStoredOrgId() || null
+  const effectiveProjectId = projectId
+    || workspace?.project?.project_id
+    || (!mock && workspaceProject?.kind === 'project' ? readStoredProjectId(effectiveOrgId) : null)
+    || null
+  const effectiveDrawingId = drawingId || workspaceProject?.drawingName || null
+  const effectiveUserId = useMemo(
+    () => resolveActivityUserKey(userId, storage),
+    [userId, storage, scopeVersion],
+  )
+
+  // Read the prior last-seen marker whenever user or project changes.
+  useEffect(() => {
+    setBaselineMarker(readLastSeenMarker(effectiveUserId, effectiveProjectId, storage))
+  }, [effectiveUserId, effectiveProjectId, storage])
+
+  const liveInputsRef = useRef({ workspace, jobs, builds, mcpServers })
+  liveInputsRef.current = { workspace, jobs, builds, mcpServers }
+
+  const refresh = useCallback(async () => {
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const generation = ++requestRef.current
+    olderLatchRef.current = false
+    setOlderLoading(false)
+    setOlderError(false)
+
+    if (mock || (!signedIn && !services)) {
+      setLedger({ ...EMPTY_LEDGER, projectId: effectiveProjectId })
+      setLoading(false)
+      return
+    }
+    if (!effectiveProjectId && !effectiveDrawingId) {
+      setLedger({ ...EMPTY_LEDGER, projectId: null })
+      setLoading(false)
+      return
+    }
+
+    setLoading(true)
+    try {
+      const live = liveInputsRef.current
+      const next = await loadActivityLedger({
+        projectId: effectiveProjectId,
+        orgId: effectiveOrgId,
+        drawingId: effectiveDrawingId,
+        workspace: live.workspace,
+        liveJobs: live.jobs,
+        liveBuilds: live.builds,
+        liveMcpServers: live.mcpServers,
+        signal: controller.signal,
+        services,
+        storage,
+      })
+      if (requestRef.current !== generation || controller.signal.aborted) return
+      setLedger(next)
+    } catch {
+      if (requestRef.current !== generation || controller.signal.aborted) return
+      setLedger((current) => ({ ...current, unavailable: ['activity'] }))
+    } finally {
+      if (requestRef.current === generation) setLoading(false)
+    }
+  }, [effectiveDrawingId, effectiveOrgId, effectiveProjectId, mock, services, signedIn, storage])
+
+  useEffect(() => {
+    void refresh()
+    return () => {
+      abortRef.current?.abort()
+      requestRef.current += 1
+    }
+  }, [refresh])
+
+  // Fold live refreshes from existing controllers without polling faster.
+  const entries = useMemo(() => mergeLiveReceipts(ledger.entries, {
+    projectId: effectiveProjectId,
+    liveJobs: jobs,
+    liveBuilds: builds,
+    liveMcpServers: mcpServers,
+    linkedRefs: ledger.linkedRefs,
+    maxEntries: MAX_ACTIVITY_ENTRIES,
+  }), [builds, effectiveProjectId, jobs, ledger.entries, ledger.linkedRefs, mcpServers])
+
+  const { missed, earlier } = useMemo(
+    () => partitionActivityBySeen(entries, baselineMarker),
+    [baselineMarker, entries],
+  )
+
+  // Persist ONLY the last-seen marker (never content) when expanded with receipts.
+  useEffect(() => {
+    if (!expanded || loading || !effectiveUserId || !effectiveProjectId || entries.length === 0) return
+    markActivitySeen(effectiveUserId, effectiveProjectId, entries, storage)
+  }, [effectiveProjectId, effectiveUserId, entries, expanded, loading, storage])
+
+  const acknowledgeSeen = useCallback(() => {
+    const saved = markActivitySeen(effectiveUserId, effectiveProjectId, entries, storage)
+    if (saved) setBaselineMarker(saved)
+  }, [effectiveProjectId, effectiveUserId, entries, storage])
+
+  const handleLoadOlder = useCallback(async () => {
+    if (!ledger.hasOlder || olderLatchRef.current || loading) return
+    olderLatchRef.current = true
+    setOlderLoading(true)
+    setOlderError(false)
+    const generation = requestRef.current
+    try {
+      const next = await loadOlderActivity({
+        projectId: effectiveProjectId,
+        state: { ...ledger, entries },
+        maxEntries: MAX_ACTIVITY_ENTRIES,
+        signal: abortRef.current?.signal,
+        services,
+      })
+      if (requestRef.current !== generation) return
+      setLedger(next)
+      if (next.unavailable.length > 0 && next.entries.length === entries.length) {
+        setOlderError(true)
+      }
+    } catch {
+      if (requestRef.current === generation) setOlderError(true)
+    } finally {
+      olderLatchRef.current = false
+      if (requestRef.current === generation) setOlderLoading(false)
+    }
+  }, [effectiveProjectId, entries, ledger, loading, services])
+
+  if (hideWhenEmpty && !loading && entries.length === 0) return null
+
+  const emptyMessage = mock
+    ? 'Activity receipts appear here when connected to a live workspace.'
+    : !signedIn && !services
+      ? 'Sign in to see project activity.'
+      : !effectiveProjectId
+        ? 'Open a project to see server activity receipts.'
+        : 'No project activity recorded yet.'
 
   return (
-    <aside className="job-inbox">
+    <aside className="job-inbox" aria-label="Activity" data-testid="activity-ledger">
       <h2>
-        Notifications
-        <span className="n">{visible.length}</span>
-        {/* Its own class, NOT `.spine-btn .spine-collapse`: those are the
-            studio spine's furniture (JobRail / NavRail collapse-to-spine), and
-            the inbox renders wherever the job rail slot is passed, so it must
-            never wear a studio-only marker. The look is shared by
-            selector in landing.css (`.spine-btn, .inbox-toggle`). */}
+        Activity
+        {!mock && (signedIn || services) && expanded && (
+          <button
+            type="button"
+            className="chip-act activity-refresh"
+            disabled={loading}
+            onClick={() => { void refresh() }}
+          >
+            {loading ? 'Refreshing...' : 'Refresh'}
+          </button>
+        )}
         <button
           type="button"
           className="inbox-toggle"
           aria-expanded={expanded}
-          aria-label={expanded ? 'Collapse the notification inbox' : 'Expand the notification inbox'}
+          aria-label={expanded ? 'Collapse activity' : 'Expand activity'}
           title={expanded ? 'Collapse' : 'Expand'}
           onClick={() => setExpanded((v) => !v)}
         >
@@ -108,15 +295,56 @@ export default function JobInbox({ bus, hideWhenEmpty = false } = {}) {
         </button>
       </h2>
       {expanded && (
-        visible.length === 0 ? (
-          <div className="rail-note">
-            No notices yet. Run results and alerts appear here.
-          </div>
-        ) : (
-          <div className="rail-ledger">
-            {visible.map((n) => <InboxRow key={n.id} notice={n} onDismiss={dismiss} />)}
-          </div>
-        )
+        <>
+          {ledger.unavailable.length > 0 && (
+            <div className="rail-note" role="status">
+              Some activity sources could not be reached. Refresh to try again.
+            </div>
+          )}
+          {loading && entries.length === 0 ? (
+            <div className="rail-note" role="status">Loading activity...</div>
+          ) : entries.length === 0 ? (
+            <div className="rail-note">{emptyMessage}</div>
+          ) : (
+            <ol className="rail-ledger activity-list">
+              {missed.length > 0 && (
+                <>
+                  <li className="rail-day activity-divider" role="presentation">
+                    <span>Since last visit</span>
+                    <button type="button" className="chip-act" onClick={acknowledgeSeen}>
+                      Mark caught up
+                    </button>
+                  </li>
+                  {renderDayGroupedRows(missed, now, 'missed')}
+                  {earlier.length > 0 && (
+                    <li className="rail-day activity-divider" role="presentation">
+                      <span>Earlier</span>
+                    </li>
+                  )}
+                </>
+              )}
+              {renderDayGroupedRows(earlier, now, 'earlier')}
+            </ol>
+          )}
+          {olderError && (
+            <div className="rail-note" role="status">Could not load older activity. Try again.</div>
+          )}
+          {ledger.hasOlder && (
+            <div className="activity-foot">
+              <button
+                type="button"
+                className="chip-act"
+                disabled={loading || olderLoading}
+                onClick={() => { void handleLoadOlder() }}
+              >
+                {olderLoading ? 'Loading older...' : olderError ? 'Retry loading older' : 'Load older'}
+              </button>
+            </div>
+          )}
+          {ledger.capped && (
+            <div className="rail-note">Showing the latest {MAX_ACTIVITY_ENTRIES} activity records.</div>
+          )}
+        </>
       )}
     </aside>
   )
