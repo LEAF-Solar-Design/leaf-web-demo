@@ -35,7 +35,7 @@ export default function DetailsDrawer({ data, onClose }) {
   const [phone, setPhone] = useState(() => window.matchMedia?.(PHONE_QUERY).matches ?? false)
   const [detent, setDetent] = useState('medium')
   const dragRef = useRef(null)
-  const suppressHandleClickRef = useRef(false)
+  const suppressHandleClickRef = useRef(null)
   const modal = phone && detent === 'large'
   const [copyLabel, setCopyLabel] = useState('Copy diagnostics')
   const copyTimer = useRef(null)
@@ -68,8 +68,13 @@ export default function DetailsDrawer({ data, onClose }) {
     return () => media.removeEventListener?.('change', update)
   }, [])
 
+  const clearHandleSuppression = () => {
+    clearTimeout(suppressHandleClickRef.current)
+    suppressHandleClickRef.current = null
+  }
   useEffect(() => {
     if (!open) { setDetent('medium'); dragRef.current = null }
+    return clearHandleSuppression
   }, [open])
 
   const changeDetent = (next) => {
@@ -77,8 +82,9 @@ export default function DetailsDrawer({ data, onClose }) {
     if (next === 'large') closeRef.current?.focus()
   }
   const startDrag = (event) => {
+    clearHandleSuppression()
     if (!phone || event.isPrimary === false || event.button !== 0 || event.target.closest('button:not(.drawer-sheet-handle)')) return
-    dragRef.current = { id: event.pointerId, y: event.clientY, captured: false }
+    dragRef.current = { id: event.pointerId, y: event.clientY, captured: false, fromHandle: !!event.target.closest('.drawer-sheet-handle') }
   }
   const moveDrag = (event) => {
     const drag = dragRef.current
@@ -96,12 +102,16 @@ export default function DetailsDrawer({ data, onClose }) {
       event.currentTarget.releasePointerCapture(event.pointerId)
     }
     const distance = event.clientY - drag.y
-    if (Math.abs(distance) >= 40) {
-      suppressHandleClickRef.current = true
-      if (distance < 0) changeDetent('large')
-      else if (detent === 'large') changeDetent('medium')
-      else if (distance >= 72) onClose?.()
+    if (Math.abs(distance) < 40) return
+    const next = distance < 0 ? 'large' : 'medium'
+    if (next === detent) {
+      if (distance >= 72) onClose?.()
+      return
     }
+    if (drag.fromHandle) {
+      suppressHandleClickRef.current = setTimeout(() => { suppressHandleClickRef.current = null }, 300)
+    }
+    changeDetent(next)
   }
 
   useEffect(() => {
@@ -194,7 +204,7 @@ export default function DetailsDrawer({ data, onClose }) {
   </>
   return (
     <div className={`drawer-layer${phone ? ' drawer-sheet-layer' : ''}`}>
-      <dialog ref={drawerRef} className={`drawer ${exiting ? 'exit' : 'enter'}${phone ? ' drawer-sheet' : ''} details-dialog`} data-detent={phone ? detent : undefined} aria-modal={modal ? 'true' : undefined} aria-label={title} onKeyDown={ownKeyboard} onCancel={event => { event.preventDefault(); onClose?.() }}>
+      <dialog ref={drawerRef} className={`drawer ${exiting ? 'exit' : 'enter'}${phone ? ' drawer-sheet' : ''} details-dialog`} data-detent={phone ? detent : undefined} aria-modal={modal ? 'true' : undefined} aria-label={title} onKeyDown={ownKeyboard} onCancel={event => event.preventDefault()}>
         <div className="drawer-head" onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={() => { dragRef.current = null }}>
           {phone && (
             <button
@@ -202,9 +212,9 @@ export default function DetailsDrawer({ data, onClose }) {
               className="drawer-sheet-handle"
               aria-label={detent === 'medium' ? 'Expand details' : 'Condense details'}
               aria-expanded={detent === 'large'}
-              onClick={() => {
-                if (suppressHandleClickRef.current) {
-                  suppressHandleClickRef.current = false
+              onClick={event => {
+                if (event.detail > 0 && suppressHandleClickRef.current !== null) {
+                  clearHandleSuppression()
                   return
                 }
                 changeDetent(detent === 'medium' ? 'large' : 'medium')
