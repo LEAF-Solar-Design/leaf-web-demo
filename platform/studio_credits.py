@@ -335,6 +335,7 @@ def ensure_account(
 def set_granted(
     conn: Any, principal: Any, *, granted_usd: Decimal,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    audit: Optional[Callable[[Any, Decimal, Account], None]] = None,
 ) -> Account:
     """Set an existing account's CUMULATIVE grant ceiling.
 
@@ -351,7 +352,7 @@ def set_granted(
     def operation(c: Any) -> Account:
         with c.cursor(row_factory=dict_row) as cur:
             account = cur.execute(
-                "SELECT settled_usd FROM studio_credit_accounts "
+                "SELECT granted_usd, settled_usd FROM studio_credit_accounts "
                 "WHERE principal_kind = %s AND principal_id = %s FOR UPDATE",
                 (principal.kind, principal.id),
             ).fetchone()
@@ -374,7 +375,11 @@ def set_granted(
             ).fetchone()
         if row is None:
             raise AccountNotFound("studio credit account not found")
-        return Account(principal, row["granted_usd"], row["settled_usd"])
+        updated = Account(principal, row["granted_usd"], row["settled_usd"])
+        if audit is not None:
+            # Same SERIALIZABLE transaction: the audit row and the grant change commit or roll back together.
+            audit(c, account["granted_usd"], updated)
+        return updated
 
     return _serializable(conn, operation, max_attempts=attempts)
 

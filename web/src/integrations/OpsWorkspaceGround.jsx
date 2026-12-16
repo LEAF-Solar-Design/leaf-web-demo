@@ -714,7 +714,7 @@ export function OpsWorkspaceGround({ active = false, projectId = null, projectLa
   const viewError = state.error && state.read && state.previousRead && state.errorOperation?.owner === 'view'
   const message = mock ? 'Integrations are unavailable in demo mode.' : !signedIn ? 'Sign in to view integrations.' :
     !UUID.test(projectId || '') ? 'Open a project to view integrations.' : status !== 'active' ? 'An active session is required to view integrations.' : null
-  return <section ref={boardRef} className="studio-ground-ops" data-ground="ops" hidden={!active && !leaving}
+  return <section ref={boardRef} className="studio-ground-ops" data-ground="ops" role="region" hidden={!active && !leaving}
     data-studio-shell={studioShell ? 'cockpit' : undefined} aria-label="Ops workspace" aria-hidden={leaving ? 'true' : undefined}
     inert={leaving ? '' : undefined} data-ground-phase={leaving ? 'leaving' : active && leavingGround ? 'entering' : undefined}>
     <div className="ops-workspace" style={windowStyle(win)}>

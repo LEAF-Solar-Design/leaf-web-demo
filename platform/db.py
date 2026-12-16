@@ -543,6 +543,13 @@ _REQUIRED_COLUMNS = {
     },
     "studio_free_grant_email_settings": {"id", "admission_emails_paused", "updated_at"},
     "studio_free_grant_cap_days": {"day", "reached_at"},
+    # LocalLink per-user device registry (0144, server/link_device_store.py).
+    "link_devices": {
+        "device_id", "tenant_id", "owner_subject", "public_key", "label", "platform",
+        "link_version", "link_api", "modules", "endpoints", "tool_call_probe",
+        "detect_requested", "created_at", "last_seen", "revoked_at",
+    },
+    "link_device_nonces": {"device_id", "nonce", "seen_at"},
     # New Studio guest trial and tenancy wall (0126, server/studio_trial.py).
     "studio_guests": {
         "guest_id", "ip_hash", "created_at", "expires_at", "claimed_by_org_id",
@@ -1467,6 +1474,17 @@ _REQUIRED_CONSTRAINTS = {
         "studio_free_grant_cap_days", "PRIMARY KEY (day)"),
     "studio_free_grant_cap_days_day_check": _catalog_contract(
         "studio_free_grant_cap_days", "CHECK", "day ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'"),
+    # 0144 LocalLink device registry. One device per public key and one use per
+    # (device, nonce) are the heartbeat replay guarantees, so drift fails readiness.
+    "link_devices_pkey": _catalog_contract("link_devices", "PRIMARY KEY (device_id)"),
+    "link_devices_public_key_key": _catalog_contract(
+        "link_devices", "UNIQUE (public_key)"),
+    "link_devices_label_check": _catalog_contract(
+        "link_devices", "CHECK", "char_length(label) >= 1", "char_length(label) <= 64"),
+    "link_devices_public_key_check": _catalog_contract(
+        "link_devices", "CHECK", "public_key ~ '^[A-Za-z0-9_-]{43}$'"),
+    "link_device_nonces_pkey": _catalog_contract(
+        "link_device_nonces", "PRIMARY KEY (device_id, nonce)"),
     # 0127 Studio Stripe billing.
     "studio_accounts_pkey": _catalog_contract("studio_accounts", "PRIMARY KEY (org_id)"),
     "studio_accounts_org_fkey": _catalog_contract(
@@ -1557,6 +1575,9 @@ _REQUIRED_INDEXES = {
     # 0142: waitlist FIFO order (position, head of queue, admission sweep).
     "studio_free_grant_waitlist_queue_idx": _catalog_contract(
         "studio_free_grant_waitlist", "(queued_at, org_id)", "WHERE", "admitted_at IS NULL"),
+    # 0144: every user-facing LocalLink device read is scoped by owner.
+    "link_devices_owner_idx": _catalog_contract(
+        "link_devices", "(tenant_id, owner_subject)"),
     "org_invitations_pending_org_idx": _catalog_contract(
         "org_invitations", "(org_id)", "WHERE", "accepted_at IS NULL", "revoked_at IS NULL"),
     "idx_tenant_cost_events_org_period": _catalog_contract(

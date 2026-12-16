@@ -144,6 +144,7 @@
       "0141",
       "0142",
       "0143",
+      "0144",
       "0149"
     ],
     "migration_files": [
@@ -290,6 +291,7 @@
       "0141_studio_free_grants.sql",
       "0142_studio_free_grant_waitlist.sql",
       "0143_studio_free_grant_email.sql",
+      "0144_link_devices.sql",
       "0149_service_browser_session_activity.sql"
     ],
     "completeness": "partial",

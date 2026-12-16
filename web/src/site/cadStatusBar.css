@@ -1,0 +1,90 @@
+/* The shared slot owns the prompt. Its portal keeps the dock's 25px layout. */
+html[data-studio-concept="c"] .cad-command-host,
+html[data-studio-concept="c"] .cad-status .cad-slot {
+  display: contents;
+}
+
+html[data-studio-concept="c"] .studio-shell .app[data-cad-mode] footer.foot-bar {
+  display: block;
+  padding-inline-start: 0;
+  border: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+html[data-studio-concept="c"] .studio-shell .app[data-cad-mode] footer.foot-bar::after {
+  content: none;
+}
+
+html[data-studio-concept="c"] .studio-shell .app[data-cad-mode] footer.foot-bar > .cad-status {
+  display: flex;
+  align-items: center;
+  height: var(--ck-status, 31px);
+  gap: 10px;
+  padding-inline: 8px;
+  white-space: nowrap;
+  background: var(--leaf-ground);
+  color: var(--leaf-ink);
+  border-top: 1px solid var(--leaf-line);
+  font: 400 var(--leaf-size-caption) var(--leaf-font-text);
+}
+
+html[data-studio-concept="c"] .cad-status .cad-coords {
+  font-variant-numeric: tabular-nums;
+  white-space: pre;
+}
+
+html[data-studio-concept="c"] .cad-status .cad-extra {
+  color: var(--leaf-ink-muted);
+}
+
+html[data-studio-concept="c"] .cad-status .cad-spacer {
+  flex: 1;
+}
+
+html[data-studio-concept="c"] .cad-status :is(.cad-host, .cad-connection) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding-inline: 6px;
+  border: 0;
+  border-left: 1px solid var(--leaf-line);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  opacity: 1;
+}
+
+html[data-studio-concept="c"] .cad-status :is(.cad-host, .cad-connection):enabled:hover {
+  background: var(--leaf-raised);
+}
+
+html[data-studio-concept="c"] .cad-status .cad-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--leaf-ink-muted);
+}
+
+html[data-studio-concept="c"] .cad-connection[data-tone="ok"] .cad-dot {
+  background: var(--leaf-ok);
+}
+
+html[data-studio-concept="c"] .cad-connection[data-tone="bad"] .cad-dot {
+  background: var(--leaf-warn);
+}
+
+html[data-studio-concept="c"] .cad-status .cad-narrow {
+  display: none;
+}
+
+@media (max-width: 1000px) {
+  html[data-studio-concept="c"] .cad-status :is(.cad-extra, .cad-wide) {
+    display: none;
+  }
+
+  html[data-studio-concept="c"] .cad-status .cad-narrow {
+    display: inline;
+  }
+}
