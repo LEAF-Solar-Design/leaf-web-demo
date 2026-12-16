@@ -11,7 +11,7 @@ export const gatewayPolicy = {
   chat: { prompt: 10, completion: 40, margin: 1.1, output: 16384 },
   routing: { require_parameters: true, allow_fallbacks: false, data_collection: "deny" },
   authors: [
-    { id: "deepseek/deepseek-v4.1-flash", order: ["deepinfra/fp8"], prompt: 0.14, completion: 0.42, context: 262144, output: 16384 },
+    { id: "deepseek/deepseek-v4.1-flash", order: ["deepinfra/fp8"], prompt: 0.14, completion: 0.42, context: 262144, output: 32768 },
     { id: "minimax/minimax-m3", order: ["deepinfra/fp8"], prompt: 0.28, completion: 1.1, context: 262144, output: 16384 },
     { id: "openai/gpt-5-mini", order: ["azure"], prompt: 0.25, completion: 2, context: 400000, output: 16384 },
     { id: "openai/gpt-5", order: ["azure"], prompt: 1.25, completion: 10, context: 400000, output: 16384 },
