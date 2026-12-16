@@ -1,4 +1,5 @@
 import { observationDrawingKey } from '../lib/projectDrawingObservation.js'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from 'react'
 import { applyCameraCarry, applyViewPose, cameraCarry, cameraCarryKey, cameraPose, captureCameraCarry, insertGlyphScale, nextFitState, pickLineThreshold, contentBounds, changedHandles, versionFocusBounds, resizeCameraAction, rollDrawingCamera, safeFitFrustum, safeCenterShift, safeRectCameraAction, unprojectClientToPlane } from './viewerMath.js'
 import { blockDefinitions } from './viewerIntake.js'
@@ -159,7 +160,7 @@ function readTokens() {
     bg: v('--cv-bg', '#0f0f11'),
     insert: v('--cv-insert', '#4f83c2'),
     face: v('--cv-face', '#4b8f68'),
-    select: v('--cv-select', '#e7b643'),
+    select: ENV_STUDIO_CONCEPT_C ? v('--cad-selection', '#00b4ff') : v('--cv-select', '#e7b643'),
     ghost: v('--cv-ghost', '#6b7280'),
     ghostRemove: v('--cv-ghost-remove', '#a05555'),
     danger: v('--cv-danger', '#e24947'),
@@ -2029,7 +2030,7 @@ const Viewer = forwardRef(function Viewer(
   return (
     <div
       ref={mountRef}
-      className="viewer-canvas"
+      className={ENV_STUDIO_CONCEPT_C ? 'viewer-canvas leaf-cad' : 'viewer-canvas'}
       data-tour="viewer"
       data-safe-rect={!panelSculpture && safeRect ? [safeRect.left, safeRect.top, safeRect.width, safeRect.height].join(',') : undefined}
       data-group-highlight={groupHighlight.length ? groupHighlight.join(' ') : undefined}
