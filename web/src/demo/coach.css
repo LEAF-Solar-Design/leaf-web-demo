@@ -1,22 +1,11 @@
-/* HP-01 — first-run coach mark.
-   Uses ONLY the existing dark-emerald tokens from styles.css (--card, --border,
-   --primary, --muted, …), same convention as demo.css's tour overlay. No new
-   color system, no new fonts. */
+/* HP-01 stage first-run coach mark and HLP-02 Full Studio first-run coach.
+   Uses only existing design tokens from styles.css (--card, --border,
+   --primary, --muted, --foreground, --font-sans). */
 
-/* Placement: the card lives INSIDE the command bar's own column and sits
-   ABOVE it, right-aligned. The bar column is the one horizontal band that is
-   clear of both rails at every width, by the app's own layout contract --
-   .coach-root mirrors .tc-bar-wrap's horizontal rules verbatim (landing.css:
-   default = centered 720px; <=1439px = left/right 270, max 720, anchored
-   left). bottom: 188px clears the bar (top edge ~ 18px + ~105px signed-out
-   height) and the caption (.tc-caption bottom: 122px + ~50px of text). The
-   bar only grows taller (.strip-decision/.resolver rows) after an
-   interaction, and the coach's first outside pointerdown hides it, so the
-   two can't coexist. Above 188px the card covers only the stage canvas,
-   which holds no interactive controls for a signed-out visitor.
-   data-cast="tool" (set in FirstRunCoach.jsx) opts the card into the same
-   scene choreography as every other tool pane: hidden, pointer-inert, and
-   inert on the landing scene. */
+/* Stage placement: the card lives INSIDE the command bar's own column and sits
+   ABOVE it, right-aligned. .coach-root mirrors .tc-bar-wrap's horizontal rules
+   verbatim (landing.css). data-cast="tool" (set in FirstRunCoach.jsx) opts the
+   card into the same scene choreography as every other tool pane. */
 .coach-root {
   position: absolute;
   left: 50%;
@@ -24,12 +13,6 @@
   width: 720px;
   bottom: 188px;
   z-index: calc(var(--leaf-layer-toast) + 10);
-  /* !important: the scene rule `.stage-root[data-scene="tool"]
-     [data-cast="tool"]` sets pointer-events: auto at higher specificity,
-     which would make the EMPTY part of this 720px strip eat stage clicks
-     (and read as "inside the coach" to the outside-pointerdown hide). The
-     root stays transparent always; only the card is interactive, and
-     off-scene the inert sweep kills even that. */
   pointer-events: none !important;
   display: flex;
   justify-content: flex-end;
@@ -81,17 +64,50 @@
   justify-content: flex-end;
 }
 
-/* >=1440px: the default rails are 300px wide, so the centered 720px bar
-   column itself slides up to 20px under the right rail's edge (720 + 2*300 >
-   vw). Pull the card left of the rail with an 8px gap: rail left edge =
-   100vw - 300px, column right edge = 50vw + 360px, overhang + gap =
-   668px - 50vw, clamped to 0 from 1336px up. Scoped >=1440 so the <=1439
-   column rules stay exact. */
+/* HLP-02: Full Studio three-act coach card. Fixed-positioned by
+   computeCoachPlacement() so it never overlaps the control it points at. */
+.studio-coach-ring {
+  position: fixed;
+  z-index: calc(var(--leaf-layer-toast, 80) + 8);
+  pointer-events: none;
+  border: 2px solid var(--primary);
+  border-radius: var(--leaf-radius-control, 6px);
+  box-sizing: border-box;
+}
+
+.studio-coach-card {
+  position: fixed;
+  z-index: calc(var(--leaf-layer-toast, 80) + 10);
+  pointer-events: auto;
+  width: 300px;
+  overflow: auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-card, 8px);
+  padding: 12px 14px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  font-family: var(--font-sans);
+  box-sizing: border-box;
+  animation: coach-rise var(--m-enter, 220ms) var(--m-curve, ease-out) both;
+}
+
+.studio-coach-kicker {
+  font-size: var(--leaf-size-caption, 11px);
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.studio-coach-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 @media (min-width: 1440px) {
   .coach-card { margin-right: max(0px, calc(668px - 50vw)); }
 }
 
-/* Mirror of landing.css's <=1439px .tc-bar-wrap rule. */
 @media (max-width: 1439px) {
   .coach-root {
     left: 270px;
@@ -103,21 +119,10 @@
   }
 }
 
-/* <=1023px: landing.css hands the whole bottom half of the viewport to the
-   rails (.tc-rail { top: 54%; bottom: 0; width: 50% }, .tc-rail-r at
-   left: 50%), so there is NO placement for the card in this layout class.
-   Belt only -- FirstRunCoach.jsx's matchMedia gate renders null (and installs
-   no listeners) at these widths. */
 @media (max-width: 1023px) {
   .coach-root { display: none; }
 }
 
-/* Pre-entrance state, released one committed frame after mount (see
-   FirstRunCoach.jsx). Must OUTRANK the active-scene rule
-   `.stage-root[data-scene="tool"] [data-cast="tool"] { opacity: 1 }`
-   ((0,3,0)) so a late-mounting card starts transparent; removing the
-   attribute then lets that rule's own delayed transition run the rank-4
-   fade-in. */
 .stage-root[data-scene="tool"] .coach-root[data-entering] {
   opacity: 0;
 }
@@ -128,7 +133,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .coach-card {
+  .coach-card,
+  .studio-coach-card {
     animation: none;
   }
 }

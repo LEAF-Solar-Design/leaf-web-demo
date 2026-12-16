@@ -50,7 +50,7 @@ export async function discoverRuns({ docId, projectId = '', fetchImpl, signal })
     || !['queued', 'running', 'finished', 'failed', 'cancelled'].includes(row.state))) return { ok: false }
   return result
 }
-export const cancelRun = ({ runId, fetchImpl }) => request(`runs/${encodeURIComponent(runId)}/cancel`, { fetchImpl, body: {} })
+export const cancelRun = ({ runId, fetchImpl, signal }) => request(`runs/${encodeURIComponent(runId)}/cancel`, { fetchImpl, body: {}, signal })
 
 export const readCorpusJobs = ({ runId, fetchImpl, signal }) =>
   request(`runs/${encodeURIComponent(runId)}/corpus-jobs`, { fetchImpl, signal, snapshot: true })

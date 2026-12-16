@@ -1,3 +1,5 @@
+import { humanizeError } from '../errorHumanize.js'
+
 const idle = () => ({ phase: 'idle', target: null, drawing: null, error: null, attached: false, replayed: false, beginRefused: null })
 
 export function createMaterialIntakeController({ services: { importUpload }, isUploadInFlight = () => false } = {}) {
@@ -34,7 +36,7 @@ export function createMaterialIntakeController({ services: { importUpload }, isU
         if (run === generation) publish({ phase: 'attached', drawing: result.drawingVersion, attached: true, replayed: result.replayed, error: null })
         return result
       }, (error) => {
-        if (run === generation) publish({ phase: 'attach-failed', error: String(error?.message || error) })
+        if (run === generation) publish({ phase: 'attach-failed', error: humanizeError(error) })
         return null
       })
   }

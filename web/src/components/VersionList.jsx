@@ -215,7 +215,7 @@ export default function VersionList({
       await restore.run(v)
       setConfirming(null)
     } catch (cause) {
-      setFailure({ version: v, message: humanizeError(cause), cause })
+      setFailure({ version: v, kind: 'restore', message: humanizeError(cause), cause })
     } finally {
       setPending(null)
     }
@@ -231,7 +231,7 @@ export default function VersionList({
     try {
       await rewind.run()
     } catch (cause) {
-      setFailure({ version: v, message: cause?.message || format('versionList.rewindFailed') })
+      setFailure({ version: v, kind: 'rewind', message: humanizeError(cause), cause })
     } finally {
       setPending(null)
     }
@@ -294,7 +294,19 @@ export default function VersionList({
   if (variant === 'tab') {
     return (
       <>
-        {failure && <div className="tc-panel-error" role="alert">{failure.message}</div>}
+        {failure && (
+          <div className="tc-panel-error" role="alert">
+            {failure.message}{' '}
+            <button
+              type={btnType}
+              className="chip-act"
+              disabled={pending != null || (failure.kind === 'rewind' ? rewind?.disabled : restore?.disabled)}
+              onClick={() => (failure.kind === 'rewind' ? runRewind(failure.version) : runRestore(failure.version))}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <div className="tc-version-list">
         {rows.map((row) => {
           const v = Number(row.v)
@@ -375,7 +387,17 @@ export default function VersionList({
               )}
             </div>
             {failure?.version === v && (
-              <div className="field-err vh-restore-err" role="alert">{failure.message}</div>
+              <div className="field-err vh-restore-err" role="alert">
+                {failure.message}{' '}
+                <button
+                  type={btnType}
+                  className="chip-act"
+                  disabled={pending != null || (failure.kind === 'rewind' ? rewind?.disabled : restore?.disabled)}
+                  onClick={() => (failure.kind === 'rewind' ? runRewind(v) : runRestore(v))}
+                >
+                  Retry
+                </button>
+              </div>
             )}
           </li>
         )

@@ -202,6 +202,79 @@
   font-family: var(--sans);
 }
 
+/* Concept C keeps the vendored standard intact. Resolve aliases in each
+   scope so a light board or paper surface does not inherit dark values. */
+html[data-studio-concept="c"] {
+  --leaf-font-text: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-label: var(--leaf-font-text);
+  --font-sans: var(--leaf-font-text);
+  --font-display: 'Inter Tight', var(--leaf-font-text);
+  --sans: var(--leaf-font-text);
+  --cv-select: var(--cad-selection);
+  --cv-bg: var(--leaf-canvas);
+  --studio-flash-ink: var(--primary);
+}
+
+html[data-studio-concept="c"],
+html[data-studio-concept="c"] :is(.leaf-dark, .leaf-light, .leaf-cad, [data-leaf-theme="paper"]) {
+  --leaf-ground: var(--background);
+  --leaf-ink: var(--foreground);
+  --leaf-ink-muted: var(--muted);
+  --leaf-surface: var(--card);
+  --leaf-raised: var(--bar-chip);
+  --leaf-line: var(--border);
+  --leaf-accent: var(--primary);
+  --leaf-accent-text: var(--primary);
+  --leaf-accent-hover: var(--primary-hover);
+  --leaf-on-accent: var(--on-primary);
+  --leaf-ok: var(--status-success);
+  --leaf-focus: var(--focus-ring);
+  --leaf-focus-ring: var(--bar-focus-ring);
+  --leaf-accent-tint: color-mix(in srgb, var(--primary) 12%, transparent);
+  --leaf-accent-tint-strong: color-mix(in srgb, var(--primary) 20%, transparent);
+  --leaf-cad-canvas: var(--leaf-canvas);
+  --leaf-cad-selection: var(--cad-selection);
+  --studio-accent: var(--primary);
+  --on-accent: var(--on-primary);
+  --accent-tint: var(--leaf-accent-tint);
+  --accent-tint-hover: var(--leaf-accent-tint-strong);
+  --muted-2: var(--tertiary);
+  --card-grad: var(--lift);
+  --sheet: var(--card);
+  --input: var(--card);
+  --keycap: var(--keycap-bg);
+  --code-bg: var(--bar-well);
+  --paper: var(--background);
+  --paper-2: var(--bar-well);
+  --ink: var(--foreground);
+  --ink-2: var(--muted);
+  --rule: var(--border);
+  --leaf: var(--primary);
+  --leaf-2: var(--primary-hover);
+  --leaf-tint: var(--accent-tint);
+  --leaf-background: var(--background);
+  --leaf-foreground: var(--foreground);
+  --leaf-card: var(--card);
+  --leaf-border: var(--border);
+  --leaf-primary: var(--primary);
+  --leaf-primary-hover: var(--primary-hover);
+  --leaf-muted: var(--muted);
+  --leaf-muted-2: var(--tertiary);
+}
+
+html[data-studio-concept="c"] [data-leaf-theme="stage"] {
+  --leaf-accent: inherit;
+  --leaf-accent-hover: inherit;
+  --leaf-accent-text: inherit;
+  --leaf-on-accent: inherit;
+  --leaf-ok: inherit;
+}
+
+html[data-studio-concept="c"] .leaf-cad {
+  --leaf-cad-select-warm: var(--cad-selection);
+  --cv-select: var(--cad-selection);
+}
+
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
@@ -255,6 +328,10 @@ header.top {
 }
 .mark-lockup { display: block; height: 20px; width: auto; }
 .mark-lockup-dark { display: none; }
+html[data-studio-concept="c"] a.mark .mark-lockup-light { display: none; }
+html[data-studio-concept="c"] a.mark .mark-lockup-dark { display: block; }
+html[data-studio-concept="c"] :is(.leaf-light, [data-leaf-theme="paper"]) a.mark .mark-lockup-light { display: block; }
+html[data-studio-concept="c"] :is(.leaf-light, [data-leaf-theme="paper"]) a.mark .mark-lockup-dark { display: none; }
 .proj { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .proj .name { font-weight: 600; }
 .proj .meta { font-family: var(--font-mono); font-size: var(--leaf-size-caption); color: var(--muted-2); font-variant-numeric: tabular-nums; }
@@ -579,6 +656,10 @@ h1.home-q em {
   background: var(--cv-panel-glass); backdrop-filter: blur(6px);
   border: 1px solid var(--cv-border); border-radius: var(--leaf-radius-control); padding: 11px 12px;
   color: var(--cv-text); box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
+}
+html[data-studio-concept="c"] :is(.legend, .selection-readout) {
+  background: var(--card);
+  backdrop-filter: none;
 }
 .selection-readout.empty { color: var(--cv-dim); }
 .sel-hint { font-size: var(--leaf-size-caption); color: var(--leaf-cad-ink-dim); opacity: 1; transition: opacity 180ms ease; }
@@ -1785,6 +1866,15 @@ footer .warn-txt { color: var(--status-warning); }
   padding: 3px 7px;
 }
 .key.hot { color: var(--foreground); background: var(--border); } /* tokenized: dark subtrees re-pin --border */
+html[data-studio-concept="c"] .key.hot.esc-cap {
+  padding: 2px 6px;
+  font: 500 var(--label-size)/1.25 var(--font-mono);
+  color: var(--keycap-fg);
+  background: var(--keycap-bg);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  cursor: pointer;
+}
 
 /* ---------------- action chips (the ONLY clickable chip forms) ---------------- */
 .chip-act {
@@ -3394,7 +3484,7 @@ button.bar-add, button.bar-scope { appearance: none; -webkit-appearance: none; }
 .app .tc-continuity-item strong { color: var(--foreground); font-weight: 500; }
 .app .tc-continuity[data-pulse="true"] .tc-continuity-item { animation: appContinuityPulse .6s ease; }
 @keyframes appContinuityPulse {
-  0% { color: #1e6b45; }
+  0% { color: var(--studio-flash-ink, #1e6b45); }
   100% { color: inherit; }
 }
 .app .tc-product-frame {

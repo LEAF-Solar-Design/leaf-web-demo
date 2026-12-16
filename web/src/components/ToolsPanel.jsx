@@ -4,6 +4,7 @@ import ToolHistory from './ToolHistory.jsx'
 import ToolExplanation from './ToolExplanation.jsx'
 import { isWriteTool } from '../lib/toolRecord.js'
 import { format, formatParts } from '../lib/messages.js'
+import { humanizeError } from '../errorHumanize.js'
 import SchemaForm, { defaultsOf, sentence } from './SchemaForm.jsx'
 import './panels.css'
 
@@ -42,8 +43,8 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
     <div className="tools-inner">
       <p className="panel-sub">{subtitle || format('tools.defaultSubtitle')}</p>
       {error && (
-        <div className="inline-error">
-          <span>{format('tools.loadError', { error })}</span>
+        <div className="inline-error" role="alert">
+          <span>{format('tools.loadError', { error: humanizeError(error) })}</span>
           <button className="chip-act" onClick={onRetry || (() => window.location.reload())}>{format('tools.retry')}</button>
           {retryKey && <span className="key" aria-hidden="true">R</span>}
         </div>

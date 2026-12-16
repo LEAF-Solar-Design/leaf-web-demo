@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from '../lib/preferences.js'
 import './authoringGuideDock.css'
 
 // Non-blocking guided exploration dock for the authoring demo profile
@@ -46,26 +47,11 @@ function clampStep(value) {
 }
 
 function readStored() {
-  try {
-    const raw = window.localStorage.getItem(GUIDE_STORAGE_KEY)
-    if (!raw || raw.length > 2048) return null
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return null
-    const completed = Array.isArray(parsed.completed)
-      ? [...new Set(parsed.completed.filter((s) => Number.isInteger(s) && s >= 1 && s <= STEP_COUNT))]
-      : []
-    return { step: clampStep(parsed.step), collapsed: parsed.collapsed === true, completed }
-  } catch {
-    return null
-  }
+  return getPreference('authoringGuide')
 }
 
 function writeStored(state) {
-  try {
-    window.localStorage.setItem(GUIDE_STORAGE_KEY, JSON.stringify(state))
-  } catch {
-    // Storage unavailable: the guide still works for this page view.
-  }
+  setPreference('authoringGuide', state)
 }
 
 function guideParam() {
@@ -85,13 +71,25 @@ function isNarrow() {
   }
 }
 
+function storedState() {
+  return readStored() || { step: 1, collapsed: isNarrow(), completed: [] }
+}
+
 function initialState() {
-  const stored = readStored()
-  const base = stored || { step: 1, collapsed: isNarrow(), completed: [] }
+  const base = storedState()
   const param = guideParam()
   if (param === '1') return { ...base, collapsed: false }
   if (param === '0') return { ...base, collapsed: true }
   return base
+}
+
+function sameGuideState(a, b) {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.step === b.step
+    && a.collapsed === b.collapsed
+    && a.completed.length === b.completed.length
+    && a.completed.every((step, index) => step === b.completed[index])
 }
 
 function focusFirst(selectors) {
@@ -119,8 +117,20 @@ function focusCanvas() {
 export default function AuthoringGuideDock({ active = false, hasDrawing = false, onOpenSample, onPrefillPrompt }) {
   const [state, setState] = useState(initialState)
   const { step, collapsed, completed } = state
+  const persistedStateRef = useRef(state)
 
-  useEffect(() => { if (active) writeStored(state) }, [active, state])
+  useEffect(() => {
+    if (sameGuideState(state, persistedStateRef.current)) return
+    persistedStateRef.current = state
+    writeStored(state)
+  }, [state])
+
+  useEffect(() => subscribePreferences('authoringGuide', (event) => {
+    if (event?.reason !== 'reset' && event?.reason !== 'signout' && event?.reason !== 'scope') return
+    const next = storedState()
+    persistedStateRef.current = next
+    setState((current) => (sameGuideState(current, next) ? current : next))
+  }), [])
 
   useEffect(() => {
     if (!hasDrawing) return

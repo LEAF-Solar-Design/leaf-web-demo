@@ -7,6 +7,7 @@ import {
   projectActivityProjection,
   resetSession,
 } from '../converse.js'
+import { stopOwner } from '../lib/stopOwner.js'
 
 const EMPTY_ACTIVITY = Object.freeze({ queued: 0, executing: 0, total: 0 })
 
@@ -64,6 +65,7 @@ export default function useConverseSessionController({ drawingId, retryNotFound 
     setTurns([])
     setActiveRequests(EMPTY_ACTIVITY)
     setRequestStatus(null)
+    stopOwner.reset()
   }, [])
 
   const attach = useCallback(() => {

@@ -26,7 +26,7 @@ import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react
 import GroundSkeleton from '../components/GroundSkeleton.jsx'
 import { markInstant } from '../lib/instant.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
-import { useRoute, navigate } from './router.js'
+import { useRoute, navigate, useRouteTitle } from './router.js'
 import { activeCastForScene, sceneAllowsMarketingEject, sceneForPath } from './routeScene.js'
 import { StudioGroundContext } from './studioGround.js'
 import StageScene from './StageScene.jsx'
@@ -96,6 +96,7 @@ export default function SiteRoot() {
   const { path, hash } = useRoute()
   const authError = authFailure && authFailure.path === path ? authFailure.message : ''
   const scene = bootApp ? 'app' : sceneForPath(path)
+  useRouteTitle({ scene, path, hash }, { merge: scene === 'app' })
   // Sheets leave for the marketing hub on app-only hosts, keeping a valid
   // destination. Like SheetsPage, prefer a recognized path code to the hash.
   useEffect(() => {
@@ -301,7 +302,7 @@ export default function SiteRoot() {
         // session/checkout controller, command bar, or operator provider —
         // the exact duplicate-instance defects the ownership specs pin.
         <div className="studio-shell" data-scene="app" data-mode="console">
-          <div className="studio-ground" ref={setStudioGround} role="region" aria-label="Drawing" aria-hidden={studioGround ? undefined : true} />
+          <div className="studio-ground" ref={setStudioGround} aria-hidden={studioGround ? undefined : true} />
           <StudioGroundContext.Provider value={studioGround}>
             <ConsoleWorkspaceMount>
               <Suspense fallback={<GroundSkeleton label="Studio" />}>

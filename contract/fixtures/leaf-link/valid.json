@@ -1,0 +1,113 @@
+[
+  {
+    "kind": "module_manifest",
+    "schema": "leaf.link-module.v1",
+    "id": "ai.local",
+    "display_name": "Local AI",
+    "version": "1.0.3",
+    "module_kind": "inproc",
+    "entry": "Leaf.Link.LocalAi.dll",
+    "requires_link_api": "^1.2",
+    "provides": ["ai.local.chat"],
+    "sha256": {
+      "Leaf.Link.LocalAi.dll": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "editions": ["hosted", "localstudio"]
+  },
+  {
+    "kind": "module_manifest",
+    "schema": "leaf.link-module.v1",
+    "id": "cad.archicad",
+    "display_name": "Archicad connector",
+    "version": "2.4.0",
+    "module_kind": "external",
+    "entry": "LeafArchicadBridge.exe",
+    "requires_link_api": "^1.0",
+    "provides": ["cad.archicad.session"],
+    "sha256": {
+      "LeafArchicadBridge.exe": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    }
+  },
+  {
+    "kind": "device_register",
+    "public_key": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "label": "EVAN-DESKTOP",
+    "platform": "windows-x64",
+    "link_version": "1.0.0",
+    "link_api": "1.2"
+  },
+  {
+    "kind": "heartbeat",
+    "link_version": "1.0.0",
+    "link_api": "1.2",
+    "modules": [
+      {"id": "ai.local", "version": "1.0.3", "state": "ready"},
+      {"id": "cad.revit", "version": "2.0.1", "state": "needs_core_update"}
+    ],
+    "endpoints": [
+      {"preset": "ollama", "port": 11434, "reachable": true, "models": ["qwen3-coder:30b", "llama3.1:8b"]},
+      {"preset": "lmstudio", "port": 1234, "reachable": false, "models": []}
+    ],
+    "tool_call_probe": {"model": "qwen3-coder:30b", "result": "pass"}
+  },
+  {
+    "kind": "heartbeat",
+    "link_version": "1.0.0",
+    "link_api": "1.2",
+    "modules": []
+  },
+  {
+    "kind": "device_summary",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "label": "EVAN-DESKTOP",
+    "platform": "windows-x64",
+    "link_version": "1.0.0",
+    "modules": [
+      {"id": "ai.local", "version": "1.0.3", "state": "ready"}
+    ],
+    "online": true,
+    "last_seen": "2026-12-16T15:41:00Z",
+    "revoked": false
+  },
+  {
+    "kind": "local_device_route",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "label": "LocalLink",
+    "offline_policy": "ask"
+  },
+  {
+    "kind": "local_device_route",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "llama3.1:8b",
+    "label": "LocalLink",
+    "offline_policy": "credit_model"
+  },
+  {
+    "kind": "error",
+    "code": "local_turn_busy",
+    "message": "A local turn is already running for this user."
+  },
+  {
+    "kind": "usage_row",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "prompt_tokens": 812,
+    "completion_tokens": 204,
+    "duration_ms": 15230,
+    "credit_usd": "0"
+  },
+  {
+    "kind": "usage_row",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "prompt_tokens": null,
+    "completion_tokens": null,
+    "duration_ms": 4100,
+    "credit_usd": "0"
+  }
+]

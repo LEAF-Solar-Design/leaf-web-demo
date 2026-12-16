@@ -1,0 +1,20 @@
+.progress-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.progress-strip-phase {
+  font-weight: 500;
+}
+
+.progress-strip-elapsed {
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-strip-cancel {
+  margin-left: 2px;
+}

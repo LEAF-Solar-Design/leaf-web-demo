@@ -56,12 +56,17 @@ export default function AuditPanel({ onSignedOut }) {
               </td>
             </tr>
           ))}
-          {rows.length === 0 && (
+          {rows.length === 0 && !error && (
             <tr><td colSpan={5} className="dim">No audit rows yet.</td></tr>
           )}
         </tbody>
       </table>
-      {error && <p className="operator-panel-error" role="alert">{error}</p>}
+      {error && (
+        <p className="operator-panel-error" role="alert">
+          {error}{' '}
+          <button type="button" className="chip-act" onClick={load}>Retry</button>
+        </p>
+      )}
     </section>
   )
 }

@@ -20,7 +20,7 @@
   border: 0; border-block-start: 1px solid var(--border);
   background: none; text-align: start; color: inherit; font: inherit;
 }
-button.rail-row { cursor: pointer; }
+button.rail-row { cursor: pointer; border-top-color: var(--leaf-line-control, var(--border)); }
 .rail-row:hover { background: var(--hover-tint, rgba(25, 29, 26, .04)); }
 /* SL1 selected/current row: 2px accent inline-start bar + accent tint */
 .rail-row.current {
@@ -107,6 +107,19 @@ aside.job-inbox {
   min-height: 0;
 }
 .job-inbox h2 .n { margin-inline-start: 6px; }
+.activity-section { margin-block-start: 12px; padding-block-start: 10px; border-block-start: 1px solid var(--border); }
+.activity-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  margin-block: 0 8px; margin-inline: 0;
+  font-family: var(--font-mono); font-size: var(--leaf-size-caption);
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted-2);
+}
+.activity-head .activity-refresh { margin-inline-start: auto; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.activity-list { list-style: none; margin: 0; padding: 0; }
+.activity-row { min-height: 32px; height: auto; padding-block: 5px; padding-inline: 2px; }
+.activity-summary { color: var(--foreground); font-size: var(--leaf-size-dense); min-width: 0; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
+.activity-divider { justify-content: space-between; gap: 8px; }
+.activity-foot { display: flex; justify-content: flex-start; padding-block-start: 8px; }
 .inbox-row { border-block-start: 1px solid var(--border); padding-block: 8px; padding-inline: 2px; display: flex; flex-direction: column; gap: 4px; }
 .inbox-row:first-child { border-block-start: 0; }
 .inbox-row-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -129,7 +142,7 @@ aside.job-inbox {
 .bq-stages { display: inline-flex; align-items: center; gap: 2px; margin-inline-start: 4px; }
 .bq-mark {
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); line-height: 1;
-  color: var(--muted-2); opacity: .45; font-variant-numeric: tabular-nums;
+  color: var(--muted-2); font-variant-numeric: tabular-nums;
 }
 .bq-mark.on { opacity: 1; }
 .bq-mark.verified.on { color: var(--primary); }

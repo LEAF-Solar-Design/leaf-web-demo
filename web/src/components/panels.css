@@ -101,6 +101,10 @@ div.legend {
   max-width: min(260px, calc(100% - 28px));
   box-sizing: border-box;
 }
+.drawing-rail-layer-list div.legend {
+  inset: auto;
+  max-width: none;
+}
 .legend .legend-name { text-align: start; min-width: 0; overflow-wrap: anywhere; }
 
 div.selection-readout {

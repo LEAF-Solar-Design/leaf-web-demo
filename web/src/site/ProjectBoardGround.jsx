@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { BOARD_THEME_KEY, readBoardTheme, writeBoardTheme } from '../lib/themePreference.js'
+import { readBoardTheme, writeBoardTheme } from '../lib/themePreference.js'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
+import { subscribe as subscribePreferences } from '../lib/preferences.js'
 import WorldSpaceBoard from './WorldSpaceBoard.jsx'
 import { BoardTiles } from './BoardTiles.jsx'
 import { START_BOARD_COPY } from './startBoardCopy.js'
@@ -20,21 +22,14 @@ export function ProjectBoardGround({
 }) {
   const state = workspaceProject || EMPTY_WORKSPACE_PROJECT
   const [theme, setTheme] = useState(() => readBoardTheme())
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined
-    const onStorage = (event) => {
-      if (event.key === BOARD_THEME_KEY || event.key === null) setTheme(readBoardTheme())
-    }
-    window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, [])
+  useEffect(() => subscribePreferences('boardTheme', () => setTheme(readBoardTheme())), [])
   const lightBoard = themeable && theme === 'light'
   const themeToggle = themeable && (
     <button
       type="button"
       className="ground-theme-toggle"
       aria-pressed={theme === 'light'}
-      title={theme === 'light' ? 'Switch the board back to the dark theme' : 'Switch the board to the light paper theme'}
+      title={theme === 'light' ? 'Switch the board back to the dark theme' : ENV_STUDIO_CONCEPT_C ? 'Switch the board to the light theme' : 'Switch the board to the light paper theme'}
       onClick={() => {
         const next = theme === 'light' ? 'dark' : 'light'
         setTheme(next)
@@ -59,7 +54,7 @@ export function ProjectBoardGround({
     <div
       className={`studio-ground-board${lightBoard ? ' leaf-light' : ''}`}
       data-board-theme={lightBoard ? 'light' : undefined}
-      data-leaf-theme={lightBoard ? 'paper' : undefined}
+      data-leaf-theme={lightBoard && !ENV_STUDIO_CONCEPT_C ? 'paper' : undefined}
       ref={boardRef}
       data-ground="browser"
       data-studio-shell={studioShell ? 'cockpit' : undefined}

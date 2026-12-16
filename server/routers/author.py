@@ -889,6 +889,10 @@ def _customization_error(
         **({"harness_not_called": True} if exc.harness_not_called else {}),
         **({"failures": exc.failures} if exc.code in {"branch_package_invalid", "capability_not_allowed"} else {}),
         **({"author_cost_usd": author_cost} if author_cost is not None else {}),
+        **({"change_set_id": exc.change_set_id, "poll_url": exc.poll_url}
+           if isinstance(getattr(exc, "poll_url", None), str)
+           and isinstance(getattr(exc, "change_set_id", None), str) else {}),
+        **({"retry_now": True} if getattr(exc, "retry_now", False) is True else {}),
     }))
 
 
@@ -1021,8 +1025,17 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
            authority_session_id: str | None = Header(
                default=None, alias="X-Authority-Session-Id"),
            authority_turn_id: str | None = Header(
-               default=None, alias="X-Authority-Turn-Id")) -> Dict[str, Any]:
-    """Use the controlled R5 path only after that tenant's rollout is enabled."""
+               default=None, alias="X-Authority-Turn-Id"),
+           author_async: str | None = Header(default=None, alias="X-Author-Async"),
+           author_poll_change_set: str | None = Header(
+               default=None, alias="X-Author-Poll-Change-Set")) -> Dict[str, Any]:
+    """Use the controlled R5 path only after that tenant's rollout is enabled.
+
+    ``X-Author-Async: 1`` (the harness back-edge) runs a budgeted live-turn build
+    off the request thread and answers 202 with a poll URL; re-sending the same
+    request (with ``X-Author-Poll-Change-Set``) collects it. No request stays open
+    for the author job, so the edge proxy never cuts one (2026-12-16 524).
+    """
     authority_session_id = (
         authority_session_id if isinstance(authority_session_id, str) else None
     )
@@ -1052,8 +1065,9 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
         tool_record_fields.validate_optional_fields({"icon": req.icon, "placement": req.placement})
     except ToolRecordFieldError as exc:
         return _record_fields_error(exc)
-    _emit_author_event("author.requested", tenant, {
-        "mode": req.mode, "desc_len": len(req.description or "")})
+    if not (isinstance(author_poll_change_set, str) and author_poll_change_set):
+        _emit_author_event("author.requested", tenant, {
+            "mode": req.mode, "desc_len": len(req.description or "")})
     if not deps.auth_live() and not customization_enabled(5, str(tenant).strip()):
         if req.target in ("branch", "archicad", "revit"):
             return _customization_error(
@@ -1127,6 +1141,10 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
                 "credential_grant": _server_credential_grant(
                     tenant_id, authority_session_id, authority_turn_id),
             }
+            if author_async == "1" and authority_session_id and authority_turn_id:
+                budget_kwargs["live_turn_async"] = True
+                if isinstance(author_poll_change_set, str) and author_poll_change_set:
+                    budget_kwargs["poll_change_set_id"] = author_poll_change_set
         result = enqueue(
             tenant=tenant, description=req.description, mode=req.mode,
             idempotency_key=_subject_scoped_key(idempotency_key.strip(), tenant),

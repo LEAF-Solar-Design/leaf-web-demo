@@ -700,7 +700,8 @@ describe("library compose", () => {
 });
 
 describe("local relay ownership and resource limits", () => {
-  const owner = { tenantId: "T", subject: "A" };
+  const deviceB = "00000000-0000-4000-8000-0000000000b2";
+  const owner = { tenantId: "T", subject: "A", deviceId: "00000000-0000-4000-8000-0000000000a1" };
   async function* lines(...values: string[]) { yield* values; }
 
   describe("broker with simulated timers", () => {
@@ -876,6 +877,37 @@ describe("local relay ownership and resource limits", () => {
         await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: "too_large" });
       }
     });
+
+    it("binds work to one device of one user and refuses malformed device ids", async () => {
+      broker.enqueue(owner, { prompt: "device A" });
+      // Same user on device B, and user V presenting the same device id.
+      for (const other of [{ ...owner, deviceId: deviceB }, { ...owner, subject: "V" }]) {
+        expect(await broker.claim(other, { waitMs: 0 })).toBeNull();
+      }
+      expect((await broker.claim(owner, { waitMs: 0 }))?.body).toEqual({ prompt: "device A" });
+      for (const deviceId of ["", "device-a", owner.deviceId.toUpperCase()]) {
+        expect(() => broker.enqueue({ ...owner, deviceId }, {})).toThrow("refused");
+      }
+    });
+
+    it("bounds firstTokenMs to 1..180000 and applies it after claim", async () => {
+      for (const firstTokenMs of [0, 180_001]) {
+        expect(() => broker.enqueue(owner, {}, { firstTokenMs })).toThrow("refused");
+      }
+      const stream = broker.enqueue(owner, {}, { firstTokenMs: 180_000 })[Symbol.asyncIterator]();
+      const lease = (await broker.claim(owner))!;
+      const upload = broker.respond(owner, lease.requestId, lease.leaseToken, (async function* () {
+        await new Promise<void>(() => {});
+      })());
+      const next = stream.next();
+      const failed = vi.fn();
+      next.catch(failed);
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(failed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await expect(next).rejects.toMatchObject({ code: "first_token_timeout" });
+      await expect(upload).rejects.toMatchObject({ code: "first_token_timeout" });
+    });
   });
 
   it("binds an authenticated response to both query fields before reading the upload", async () => {
@@ -894,10 +926,13 @@ describe("local relay ownership and resource limits", () => {
       await harness.handler(req, res);
       return writeHead.mock.calls[0][0];
     }
-    expect(await upload("tenantId=T&subject=B")).toBe(409);
-    expect(await upload("tenantId=T2&subject=A")).toBe(409);
+    const device = "&deviceId=" + owner.deviceId;
+    expect(await upload("tenantId=T&subject=B" + device)).toBe(409);
+    expect(await upload("tenantId=T2&subject=A" + device)).toBe(409);
+    expect(await upload("tenantId=T&subject=A&deviceId=" + deviceB)).toBe(409);
+    expect(await upload("tenantId=T&subject=A")).toBe(409);
     expect(iterator).not.toHaveBeenCalled();
-    expect(await upload("tenantId=T&subject=A")).toBe(204);
+    expect(await upload("tenantId=T&subject=A" + device)).toBe(204);
     expect((await output.next()).value).toBe("ok\n");
     expect((await output.next()).done).toBe(true);
   });
@@ -918,5 +953,83 @@ describe("local relay ownership and resource limits", () => {
         expect(read).not.toHaveBeenCalled();
       }
     }
+  });
+});
+
+describe("live-turn author back-edge never outlives the edge proxy (2026-12-16 524)", () => {
+  const TENANT_ID = "1b60bef6-0000-4000-8000-000000000001";
+  const CHANGE = "a8bd2e57-0000-4000-8000-000000000002";
+  const AUTHORITY = { sessionId: "sess-live", turnId: "turn-live" };
+  const job = (status: "running" | "queued") => Response.json({
+    contract: "leaf.customization-stage-job.v1", change_set_id: CHANGE, status,
+    poll_url: `/api/author/stages/${CHANGE}`,
+  }, { status: 202 });
+
+  async function client(replies: Array<() => Response>) {
+    const { HttpAppRunClient } = await import("../src/ports/impl/appRunClient.js");
+    const sent: Array<Record<string, string>> = [];
+    const fetchImpl = (async (_url: string, init: RequestInit) => {
+      sent.push(init.headers as Record<string, string>);
+      const next = replies.shift();
+      if (!next) throw new Error("unexpected request");
+      return next();
+    }) as unknown as typeof fetch;
+    return { app: new HttpAppRunClient({ baseUrl: "http://app.invalid", dispatchSecret: "s", fetchImpl }), sent };
+  }
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("starts with 202, polls through an edge 524, and returns the exact receipt and spend", async () => {
+    vi.useFakeTimers();
+    const { app, sent } = await client([
+      () => job("running"),
+      () => new Response("<html>524</html>", { status: 524, headers: { "content-type": "text/html" } }),
+      () => job("running"),
+      () => Response.json({ receipt: { change_set_id: CHANGE }, author_cost_usd: 0.12 }),
+    ]);
+    const done = app.authorTool(TENANT_ID, "a box tool", "build", "author:k", AUTHORITY, undefined, undefined, 0.5);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(done).resolves.toEqual({ receipt: { change_set_id: CHANGE }, author_cost_usd: 0.12 });
+    expect(sent.map(h => h["x-author-async"])).toEqual(["1", "1", "1", "1"]);
+    expect(sent.map(h => h["x-author-poll-change-set"])).toEqual([undefined, CHANGE, CHANGE, CHANGE]);
+    expect(new Set(sent.map(h => h["idempotency-key"]))).toEqual(new Set(["author:k"]));
+  });
+
+  it("waits on this turn's running attempt instead of failing, and keeps the failure's spend", async () => {
+    vi.useFakeTimers();
+    const { AppRunClientError } = await import("../src/ports/impl/appRunClient.js");
+    const { app, sent } = await client([
+      () => Response.json({ reason_code: "customization_stage_previous_attempt", harness_not_called: true,
+        author_cost_usd: 0, change_set_id: CHANGE, poll_url: `/api/author/stages/${CHANGE}` }, { status: 409 }),
+      () => Response.json({ reason_code: "customization_author_job_failed", author_cost_usd: 0.07,
+        error: { message: "Build failed" } }, { status: 502 }),
+    ]);
+    const done = app.authorTool(TENANT_ID, "a box tool", "build", "author:k", AUTHORITY, undefined, undefined, 0.5);
+    const settled = done.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const error = await settled;
+    expect(error).toBeInstanceOf(AppRunClientError);
+    expect([(error as InstanceType<typeof AppRunClientError>).errorCode,
+      (error as InstanceType<typeof AppRunClientError>).authorCostUsd]).toEqual(["customization_author_job_failed", 0.07]);
+    expect(sent[1]["x-author-poll-change-set"]).toBe(CHANGE);
+  });
+
+  it("ends the wait on abort and keeps unbudgeted calls to one request", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const { app } = await client([() => job("running")]);
+    const done = app.authorTool(TENANT_ID, "a box tool", "build", "author:k", AUTHORITY, undefined, undefined, 0.5,
+      controller.signal).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(((await done) as { status: number }).status).toBe(499);
+
+    vi.useRealTimers();
+    const unbudgeted = await client([() => job("queued")]);
+    await expect(unbudgeted.app.authorTool(TENANT_ID, "a box tool", "build", "author:k", AUTHORITY))
+      .resolves.toMatchObject({ status: "queued" });
+    expect(unbudgeted.sent).toHaveLength(1);
+    expect(unbudgeted.sent[0]["x-author-async"]).toBeUndefined();
   });
 });

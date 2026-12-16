@@ -4,6 +4,7 @@
 // off with the reason shown until the client would send the file, and the answer is either the
 // stored terrain's summary or the refusal sentence for its code.
 import { useEffect, useRef, useState } from 'react'
+import ProgressStrip from '../components/ProgressStrip.jsx'
 import { LANDXML_DRAWING_UNITS } from './solarLandxmlClient.js'
 import {
   LANDXML_UPLOAD_CELLS_HINT, LANDXML_UPLOAD_CRS_HINT, LANDXML_UPLOAD_DEFAULT_CELLS, LANDXML_UPLOAD_UNIT_LABELS,
@@ -137,7 +138,13 @@ function UploadForDrawing({ drawingId, projectId, upload, checkoutHeld, busy, on
           </dl>
         )}
         <button type="submit" disabled={reason !== null}>Import terrain</button>
-        {uploading && <button type="button" onClick={cancel}>Cancel import</button>}
+        <ProgressStrip
+          active={uploading}
+          phase="Importing LandXML terrain"
+          onCancel={cancel}
+          cancelLabel="Cancel import"
+          testId="landxml-progress"
+        />
       </form>
       {typeof onClose === 'function' && (
         <button type="button" onClick={() => {

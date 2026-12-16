@@ -1,27 +1,34 @@
 import { useRef } from 'react'
-
-// The http helper's Error message is the request itself ("GET /api/x -> 404",
-// api.js). That is a diagnostic, not a sentence for a stranger on /try, so a
-// transport-shaped error renders one fixed line and keeps the raw text in the
-// title attribute. The controller's own human messages (file type, size
-// limit, extraction failure) are already sentences and pass through as they are.
-const TRANSPORT_ERROR = /^(GET|POST|PUT|PATCH|DELETE) \/\S* -> \d{3}$/
-const UPLOADS_UNAVAILABLE = 'Uploads are unavailable right now.'
+import { humanizeError } from '../errorHumanize.js'
+import ProgressStrip from './ProgressStrip.jsx'
 
 function presentError(error) {
-  const raw = String(error)
-  return TRANSPORT_ERROR.test(raw) ? { text: UPLOADS_UNAVAILABLE, title: raw } : { text: raw, title: undefined }
+  return humanizeError(error)
+}
+
+function uploadPhaseLabel(phase) {
+  if (phase === 'preparing') return 'Checking upload settings...'
+  if (phase === 'uploading') return 'Uploading drawing'
+  if (phase === 'loading') return 'Loading drawing'
+  return 'Extracting drawing'
 }
 
 export default function DrawingUploadControl({ policy, policyLoading, busy, phase, error, engine, onEngineChange, onUpload, onCancel, disabled = false }) {
   const inputRef = useRef(null)
+  const lastFileRef = useRef(null)
   const accepted = (policy?.accepted || ['.dwg', '.dxf']).join(',')
   const maxMb = policy?.max_bytes ? Math.ceil(policy.max_bytes / 1024 / 1024) : null
   const choose = () => inputRef.current?.click()
   const selected = (event) => {
     const file = event.target.files?.[0]
-    if (file && !disabled) onUpload(file)
+    if (file && !disabled) {
+      lastFileRef.current = file
+      onUpload(file)
+    }
     event.target.value = ''
+  }
+  const retryLastFile = () => {
+    if (lastFileRef.current && !disabled && !busy) onUpload(lastFileRef.current)
   }
   // The DWG extraction-engine toggle (operator mandate 2026-08-10): plainly
   // visible AT the point of upload, never buried in settings. Rendered from
@@ -61,13 +68,23 @@ export default function DrawingUploadControl({ policy, policyLoading, busy, phas
       )}
       <input ref={inputRef} type="file" accept={accepted} onChange={selected} aria-label="Drawing file" disabled={disabled} />
       <button type="button" className="chip-act" onClick={choose} disabled={disabled || policyLoading || busy || policy?.enabled === false}>
-        {busy ? (phase === 'uploading' ? 'Uploading drawing' : 'Extracting drawing') : 'Upload DWG or DXF'}
+        {busy ? uploadPhaseLabel(phase) : 'Upload DWG or DXF'}
       </button>
-      {busy && <button type="button" className="tc-bar-chip" onClick={onCancel}>Cancel</button>}
+      <ProgressStrip active={Boolean(busy)} phase={uploadPhaseLabel(phase)} onCancel={onCancel} testId="upload-progress" />
       <span className="drawing-upload-note">
         {policyLoading ? 'Checking upload policy' : policy?.sign_in_required === true ? 'Sign in to upload' : policy?.enabled === false ? 'Uploads unavailable' : maxMb ? `${maxMb} MB max` : ''}
       </span>
-      {shownError && <span className="drawing-upload-error" role="alert" title={shownError.title}>{shownError.text}</span>}
+      {shownError && (
+        <span className="drawing-upload-error" role="alert">
+          {shownError}
+          {lastFileRef.current && !busy && !disabled && (
+            <>
+              {' '}
+              <button type="button" className="chip-act" onClick={retryLastFile}>Retry</button>
+            </>
+          )}
+        </span>
+      )}
       {phase === 'ready' && <span className="drawing-upload-ready" role="status">Drawing ready</span>}
     </div>
   )

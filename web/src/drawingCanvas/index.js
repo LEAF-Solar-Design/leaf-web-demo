@@ -15,6 +15,22 @@ const kindOf = row => String(row?.kind === 'OTHER' ? row.type : row?.kind ?? row
 const tagOf = row => String(row?.tag ?? '').toUpperCase()
 const handleOf = row => String(row?.handle ?? row?.sourceHandle ?? '')
 
+// Decode DXF AcCmEntityColor (group 93) into the appearance schema:
+// 0xc0 = ByLayer (undefined), 0xc1 = ByBlock (0), 0xc2 = RGB, 0xc3 = ACI.
+function decodeAcCmColor(value) {
+  if (!Number.isInteger(value) || value < -0x80000000 || value > 0xffffffff) return undefined
+  const raw = value >>> 0
+  const method = (raw >>> 24) & 0xff
+  if (method === 0xc1) return 0
+  if (method === 0xc0) return undefined
+  if (method === 0xc2) return [(raw >>> 16) & 0xff, (raw >>> 8) & 0xff, raw & 0xff]
+  if (method === 0xc3) {
+    const aci = raw & 0xff
+    return aci === 0 ? 0 : aci >= 1 && aci <= 255 ? aci : undefined
+  }
+  return undefined
+}
+
 // Keep ACI indices and RGB triples, not CSS colors. ByLayer stays unresolved.
 // ByBlock inherits the containing reference's effective value. Layer 0 inherits
 // that reference's layer. Other child layers and explicit appearance win.
@@ -130,6 +146,7 @@ export function projectAnnotations(intake = {}) {
   const clips = new Map()
   const clipFor = row => {
     const handle = handleOf(row).toUpperCase()
+    if (!handle) return undefined
     const record = intake.insert_clips?.[handle]
     if (record === undefined) return undefined
     if (!clips.has(handle)) {
@@ -312,26 +329,84 @@ export function projectAnnotations(intake = {}) {
       [x + dx - dy / 2, y + dy + dx / 2, z],
       [x + dx + dy / 2, y + dy - dx / 2, z]] }, row)
   }
+  const leaderDogleg = (row, landingValue, dirValue, length, hasDogleg, hasLanding) => {
+    if (hasLanding === 0 || hasLanding === false || hasDogleg === 0 || hasDogleg === false) return
+    if (!finiteNum(length) || length <= 0) return
+    const landing = serverPoint(landingValue)
+    const dir = serverPoint(dirValue)
+    if (!landing || !dir) return
+    const mag = Math.hypot(dir[0], dir[1], dir[2])
+    if (!finiteNum(mag) || mag <= 1e-12) return
+    const end = [
+      landing[0] + length * dir[0] / mag,
+      landing[1] + length * dir[1] / mag,
+      landing[2] + length * dir[2] / mag,
+    ]
+    if (!end.every(finiteNum)) return
+    if (2 > MAX_POINTS - points || 2 > MAX_POINTS - leaderPoints) { result.truncated++; return }
+    leaderPoints += 2
+    addPath({ pts: [landing, end], closed: false, strokeOnly: true }, row)
+  }
+  const expandMleaderBlock = row => {
+    const content = row.block_content
+    if (!content || typeof content !== 'object' || typeof content.name !== 'string' || !content.name) return
+    const insert = serverPoint(content.insert)
+    if (!insert) return
+    const rotation = content.rotation == null ? 0 : content.rotation * 180 / Math.PI
+    if (!finiteNum(rotation)) return
+    const color = decodeAcCmColor(content.color)
+    const parent = appearance(row)
+    const ref = {
+      name: content.name,
+      layer: row.layer,
+      pt: insert,
+      scale: content.scale ?? [1, 1, 1],
+      rotationDeg: rotation,
+      normal: content.extrusion ?? [0, 0, 1],
+      rows: 1,
+      columns: 1,
+      ...(row.handle ? { handle: row.handle } : {}),
+      ...(color !== undefined ? { color } : {}),
+      ...(row.linetype !== undefined ? { linetype: row.linetype } : {}),
+      ...(row.lineweight !== undefined ? { lineweight: row.lineweight } : {}),
+      ...(row.ltscale !== undefined ? { ltscale: row.ltscale } : {}),
+    }
+    expand(ref, [], parent, row)
+  }
   const addBranches = (row, primary) => {
+    const roots = rows(row.leader_geometry?.roots)
+    if (!roots.length) {
+      // Only draw a top-level dogleg when landing still agrees with primary pts.
+      const landing = serverPoint(row.landing)
+      const tail = primary.length ? serverPoint(primary[primary.length - 1]) : null
+      if (landing && (!tail || tail.every((v, axis) => v === landing[axis]))) {
+        leaderDogleg(row, landing, row.dogleg_dir, row.dogleg, row.has_dogleg, row.has_landing)
+      }
+      return true
+    }
     // Intake repeats the primary path without its landing. If an edit moved
     // only row.pts, the nested coordinates no longer describe this placement.
     let index = 0
-    for (const root of rows(row.leader_geometry?.roots)) {
-      if (!spend()) return
+    for (const root of roots) {
+      if (!spend()) return false
       const landing = serverPoint(root?.landing)
-      for (const line of rows(root?.lines)) {
-        if (!spend()) return
+      const rootLines = rows(root?.lines)
+      if (!rootLines.length && !index && primary.length) return false
+      for (const line of rootLines) {
+        if (!spend()) return false
         const tipIndex = index++
         if (!tipIndex && primary.length) {
-          if (!landing || rows(line).length + 1 !== primary.length) return
+          if (!landing || rows(line).length + 1 !== primary.length) return false
           for (let i = 0; i < primary.length; i++) {
             const p = serverPoint(primary[i])
             const q = i === primary.length - 1 ? landing : serverPoint(line[i])
-            if (!p || !q || p.some((v, axis) => v !== q[axis])) return
+            if (!p || !q || p.some((v, axis) => v !== q[axis])) return false
           }
         } else if (landing) leaderLine(row, rows(line), landing, tipIndex)
       }
+      if (landing) leaderDogleg(row, landing, root?.dogleg_dir, root?.dogleg, root?.has_dogleg, root?.has_landing)
     }
+    return true
   }
   for (const [collection, mleader] of [[intake.leaders, false], [intake.mleaders, true]]) {
     for (const row of rows(collection)) {
@@ -341,9 +416,13 @@ export function projectAnnotations(intake = {}) {
         const pts = rows(row.pts ?? row.vertices)
         const before = points
         leaderLine(row, pts, null, mleader ? 0 : null)
-        if (mleader && (!pts.length || points > before)) addBranches(row, pts)
+        const validGeometry = mleader && (!pts.length || points > before) ? addBranches(row, pts) : true
+        if (mleader && validGeometry && row.block_content) expandMleaderBlock(row)
       }
-      if (mleader) addLabel({ ...row, pt: row.textpt ?? row.text_pt ?? row.textLocation ?? row.pt ?? row.landing }, 'mleader')
+      if (mleader && !row.block_content) {
+        const attach = row.attach ?? (Number.isInteger(row.attachment) && row.attachment >= 1 && row.attachment <= 9 ? row.attachment : undefined)
+        addLabel({ ...row, attach, pt: row.textpt ?? row.text_pt ?? row.textLocation ?? row.pt ?? row.landing }, 'mleader')
+      }
     }
   }
   return result

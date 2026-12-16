@@ -30,6 +30,7 @@
  */
 
 import { useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 
 /** Suspicious-character exposure for copy the operator is about to approve.
  *  The server already refuses bidi and invisible characters, so anything here
@@ -93,7 +94,7 @@ export default function OverlayDecisionCard({
     } catch (e) {
       // Leave the card OPEN on failure. Clearing it would tell the operator
       // the decision landed when it did not.
-      setError(e?.message || 'The decision did not go through; nothing changed.')
+      setError(humanizeError(e))
       setDeciding(null)
     }
   }
@@ -155,7 +156,7 @@ export default function OverlayDecisionCard({
         </button>
       </div>
 
-      {error && <p className="overlay-card-error">{error}</p>}
+      {error && <p className="overlay-card-error" role="alert">{error}</p>}
     </div>
   )
 }
