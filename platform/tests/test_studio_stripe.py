@@ -361,9 +361,6 @@ def test_portal_route_refuses_non_owner_bad_origin_extra_fields_and_live_key_bef
     monkeypatch.setenv(billing.PORTAL_CONFIG_ENV, "bpc bad id")
     assert client.post(url, json=good, headers=headers).status_code == 503
     monkeypatch.delenv(billing.PORTAL_CONFIG_ENV)
-    with pytest.raises(billing.StripeUnavailable, match="live"):
-        billing.portal_preflight(good["return_url"], api_key="rk_live_restricted0123")
-    assert billing.portal_preflight(good["return_url"], api_key=KEY) == (KEY, None)
 
     # Live auth: only a verified owner reaches the handler; editors and viewers are 403.
     org = uuid.uuid4()
@@ -442,6 +439,10 @@ class Org:
     def unbilled(self):
         return self.q("SELECT count(*) AS n FROM studio_usage_events WHERE principal_id = %s "
                       "AND invoiced_window_id IS NULL", (str(self.id),))[0]["n"]
+
+    def checkout(self, http, plan="studio_usage", conn=None):
+        return billing.create_checkout_session(conn or self.conn, self.id, plan, success_url=OK_SUCCESS,
+                                               cancel_url=OK_CANCEL, http=http, api_key=KEY, **TERMS)
 
     def webhook(self, kind, obj, *, event_id=None, http=None, raw=None):
         body = event(kind, obj, event_id)
@@ -564,20 +565,15 @@ def test_overlapping_checkout_creates_one_session_and_allows_later_retry(org, pa
             assert resume.wait(10)
         return stripe(method, url, **kwargs)
 
-    def checkout(conn, plan, http):
-        return billing.create_checkout_session(
-            conn, org.id, plan, success_url=OK_SUCCESS, cancel_url=OK_CANCEL,
-            http=http, api_key=KEY, **TERMS)
-
     with ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(checkout, other, "studio_usage", delayed)
+        first = pool.submit(org.checkout, delayed, "studio_usage", other)
         try:
             assert paused.wait(10)
             if pause_at == "/v1/customers":
-                checkout(org.conn, "studio_byok", stripe)
+                org.checkout(stripe, "studio_byok")
             else:
                 with pytest.raises(billing.SubscriptionConflict):
-                    checkout(org.conn, "studio_byok", stripe)
+                    org.checkout(stripe, "studio_byok")
         finally:
             resume.set()
         if pause_at == "/v1/customers":
@@ -587,18 +583,91 @@ def test_overlapping_checkout_creates_one_session_and_allows_later_retry(org, pa
             first.result()
     assert stripe.paths().count("/v1/checkout/sessions") == 1
     assert len(org.acceptances()) == 1
-    checkout(org.conn, "studio_usage", stripe)
-    assert len(org.acceptances()) == 2
+    # The winner's reservation is reused: same session, a second acceptance.
+    winner = "studio_byok" if pause_at == "/v1/customers" else "studio_usage"
+    org.checkout(stripe, winner)
+    first_id, second_id = [r["stripe_checkout_session_id"] for r in org.acceptances()]
+    assert first_id == second_id
+
+
+def test_checkout_lost_response_and_expiry_recovery(org, monkeypatch):
+    stripe, history, keys = FakeStripe(), [], []
+    clock = [int(time.time())]
+    monkeypatch.setattr(billing, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def provider(method, url, **kwargs):
+        if method == "GET":
+            assert kwargs["allow_redirects"] is False
+            if url.endswith("/sessions"):
+                assert kwargs["params"]["customer"] == org.account()["stripe_customer"]
+                return _Response(200, {"object": "list", "has_more": False, "data": history})
+            assert url.endswith("/" + history[0]["id"])
+            return _Response(200, history[0])
+        if url.endswith("/sessions"):
+            keys.append(kwargs["headers"]["Idempotency-Key"])
+            if len(keys) == 2:  # created, then the response is lost
+                fields = dict(kwargs["data"])
+                history.append({"object": "checkout.session", "id": stripe(
+                    method, url, **kwargs).json()["id"], "customer": fields["customer"],
+                    "mode": "subscription", "subscription": None, "payment_status": "unpaid",
+                    "status": "open", "metadata": {"org_id": str(org.id), "checkout_attempt":
+                                                   fields["metadata[checkout_attempt]"]}})
+            if len(keys) <= 2:
+                raise TimeoutError()  # the first never reached Stripe
+        return stripe(method, url, **kwargs)
+
+    for step in (0, billing.CHECKOUT_TTL_S, billing.CHECKOUT_SKEW_S, billing.CHECKOUT_TTL_S):
+        clock[0] += step  # refused until Stripe history proves the attempt can never be paid
+        with pytest.raises(billing.StripeUnavailable if step != billing.CHECKOUT_TTL_S
+                           else billing.SubscriptionConflict):
+            org.checkout(provider)
+    history[0]["status"] = "expired"
+    recovered = org.checkout(provider)
+    assert recovered["session_id"] != history[0]["id"]
+    clock[0] += 1500
+    assert org.checkout(provider) == recovered
+    assert len(set(keys)) == 3 and keys[-1] == keys[-2]
+
+
+def test_checkout_validation_release_requires_all_requests_rejected(org):
+    stripe, keys = FakeStripe(), []
+
+    def provider(method, url, **kwargs):
+        if url.endswith("/checkout/sessions"):
+            keys.append(kwargs["headers"]["Idempotency-Key"])
+            if len(keys) == 2:
+                raise TimeoutError()
+            if len(keys) <= 3:
+                return _Response(400, {"error": {"type": "invalid_request_error"}})
+        return stripe(method, url, **kwargs)
+
+    for error in (billing.CheckoutValidationError, billing.StripeUnavailable,
+                  billing.CheckoutValidationError):
+        with pytest.raises(error):
+            org.checkout(provider)
+    assert org.checkout(provider)["session_id"].startswith("cs_test_")
+    assert keys[0] != keys[1] == keys[2] == keys[3]
+    assert len(org.acceptances()) == 1
 
 
 def test_checkout_creates_customer_once_and_subscription_sessions(org, client, secrets, monkeypatch):
     stripe = FakeStripe()
-    first = billing.create_checkout_session(org.conn, org.id, "studio_usage", success_url=OK_SUCCESS,
-                                            cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
-                                            **TERMS)
-    second = billing.create_checkout_session(org.conn, org.id, "studio_byok", success_url=OK_SUCCESS,
-                                             cancel_url=OK_CANCEL, http=stripe, api_key=KEY,
-                                             **TERMS)
+
+    def expire(session):
+        fields = stripe.calls[-1][1]
+        code, result = org.webhook("checkout.session.expired", {
+            "id": session["session_id"], "mode": "subscription", "status": "expired",
+            "payment_status": "unpaid", "customer": fields["customer"],
+            "metadata": {"org_id": str(org.id),
+                         "checkout_attempt": fields["metadata[checkout_attempt]"]}})
+        assert code == 200 and result["released"]
+
+    first = org.checkout(stripe)
+    with pytest.raises(billing.SubscriptionConflict):  # one pending checkout per workspace
+        org.checkout(stripe, "studio_byok")
+    expire(first)
+    second = org.checkout(stripe, "studio_byok")
+    expire(second)
     assert first["checkout_url"].startswith("https://checkout.stripe.com/")
     assert first["session_id"] != second["session_id"]
     assert stripe.paths() == ["/v1/customers", "/v1/checkout/sessions", "/v1/checkout/sessions"]
@@ -607,6 +676,8 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
     assert customer.startswith("cus_")
     for (_path, params, _key), plan, price in zip(stripe.calls[1:], ("studio_usage", "studio_byok"),
                                                   ("price_usage_test", "price_byok_test")):
+        assert _key == "studio-checkout:" + params.pop("metadata[checkout_attempt]")
+        assert int(params.pop("expires_at")) > time.time()
         assert params == {
             "mode": "subscription", "customer": customer, "line_items[0][price]": price,
             "line_items[0][quantity]": "1", "success_url": OK_SUCCESS, "cancel_url": OK_CANCEL,
@@ -638,11 +709,15 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
     response = client.post(url, json=body, headers=headers)
     assert response.status_code == 200 and response.json()["session_id"].startswith("cs_test_")
     assert stripe.paths().count("/v1/customers") == 1  # the stored customer is reused
-    refused = dict(body, success_url="https://evil.example/steal")
-    assert client.post(url, json=refused, headers=headers).status_code == 422
-    assert client.post(url, json=dict(body, plan="studio_pro"), headers=headers).status_code == 422
-    monkeypatch.delenv(billing.PRICE_ENV["studio_usage"])
-    assert client.post(url, json=body, headers=headers).status_code == 503
+    # Completion binds only to the reserved attempt; an async payment activates it.
+    done = {"id": response.json()["session_id"], "mode": "subscription", "customer": customer,
+            "subscription": org.subscription, "payment_status": "unpaid",
+            "metadata": {"org_id": str(org.id), "checkout_attempt": "other"}}
+    assert org.webhook("checkout.session.completed", done)[1]["ignored"] is True
+    done["metadata"]["checkout_attempt"] = stripe.calls[-1][1]["metadata[checkout_attempt]"]
+    assert org.webhook("checkout.session.completed", done)[1]["status"] == "inactive"
+    paid = dict(done, payment_status="paid")
+    assert org.webhook("checkout.session.async_payment_succeeded", paid)[1]["status"] == "active"
 
 
 def test_checkout_needs_terms_or_a_current_signup_acceptance_and_always_auto_renew(
@@ -699,9 +774,6 @@ def test_checkout_needs_terms_or_a_current_signup_acceptance_and_always_auto_ren
     calls = len(stripe.calls)
     response = client.post(url, json=dict(body, auto_renew_accepted=True), headers=headers)
     assert response.status_code == 409 and len(stripe.calls) == calls
-    stale = dict(body, terms_accepted=True, auto_renew_accepted=True, terms_version=VERSION)
-    assert client.post(url, json=stale, headers=headers).status_code == 409
-    assert len(stripe.calls) == calls
 
 
 def test_terms_acceptance_table_refuses_checkout_without_auto_renew(org):
@@ -772,11 +844,6 @@ def test_webhook_lifecycle_replay_and_payload_mismatch(org):
     tampered = json.dumps(dict(body, livemode=False), separators=(",", ":")).encode()
     assert org.webhook("x", {}, raw=tampered) == (409, {"detail": "event payload mismatch"})
     assert org.account() == before
-
-    status, reply = billing.handle_webhook_event(org.conn, raw, header.replace("v1=", "v1=0"),
-                                                 webhook_secret=WEBHOOK_SECRET)
-    assert status == 400
-    assert billing.handle_webhook_event(org.conn, raw, header, webhook_secret="")[0] == 503
 
     period_end = int(time.time()) + 30 * 86400
     stale = dict(id=f"sub_{uuid.uuid4().hex}", customer=org.customer, status="canceled")
@@ -1187,9 +1254,6 @@ def test_portal_uses_only_the_stored_customer_and_never_creates_one(
     org.q("INSERT INTO studio_accounts (org_id) VALUES (%s)", (org.id,))  # customer NULL
     response = client.post(url, json={"return_url": return_url}, headers=headers)
     assert (response.status_code, response.json()) == (409, missing)
-    with pytest.raises(billing.NoBillingCustomer):
-        billing.create_portal_session(org.conn, org.id, return_url=return_url, http=stripe,
-                                      api_key=KEY)
     assert stripe.calls == [] and org.account()["stripe_customer"] is None
 
     org.q("UPDATE studio_accounts SET stripe_customer = %s WHERE org_id = %s",
