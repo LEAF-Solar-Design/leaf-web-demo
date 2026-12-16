@@ -27,11 +27,12 @@ import os
 import re
 import urllib.parse
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, StrictStr, model_validator
 
 import deps
 from envelopes import DEFAULT_HTTP_STATUS, ErrorCode, err_envelope, with_envelope_fields
@@ -236,6 +237,81 @@ def _diagnostic_body(harness_json: Dict[str, Any]) -> Dict[str, Any]:
         },
         "degraded": bool(harness_json.get("degraded", True)),
     })
+
+
+
+# --------------------------------------------------------------------------- #
+# Staging-only free-grant loading (operator 12-16). Money and authority path.
+# --------------------------------------------------------------------------- #
+FREE_GRANT_ADMIN_MAX_USD = Decimal("25")
+
+
+class FreeGrantLoadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    granted_usd: StrictStr
+    reason: StrictStr
+
+
+def _runtime_is_staging() -> bool:
+    return os.environ.get("LEAF_RUNTIME_ENV", "").strip().lower() == "staging"
+
+
+@router.post("/api/admin/studio-free-grant/{org_id}")
+def load_studio_free_grant(org_id: str, req: FreeGrantLoadRequest,
+                           tenant=Depends(_require_grant_owner)):
+    """Set a tenant's free-grant CUMULATIVE ceiling, staging only, with an audit row.
+
+    Fails closed: 404 outside LEAF_RUNTIME_ENV=staging, 403 unless the caller holds
+    grant-admin authority AND is a platform admin (admin tier plus allowlist), 422 on a
+    bad amount, reason or org id. The audit row commits in the same transaction.
+    """
+    if not _runtime_is_staging():
+        raise HTTPException(status_code=404, detail="not found")
+    if deps.auth_live() and not deps.is_platform_admin(tenant):
+        raise HTTPException(status_code=403, detail="platform admin authority required")
+    reason = req.reason.strip()
+    if not 1 <= len(reason) <= 200:
+        raise HTTPException(status_code=422, detail="reason must be 1 to 200 characters")
+    try:
+        amount = Decimal(req.granted_usd.strip()).quantize(Decimal("0.000001"))
+    except (InvalidOperation, ValueError):
+        raise HTTPException(status_code=422, detail="granted_usd must be a decimal string") from None
+    if not amount.is_finite() or not Decimal("0") <= amount <= FREE_GRANT_ADMIN_MAX_USD:
+        raise HTTPException(status_code=422, detail=f"granted_usd must be 0 to {FREE_GRANT_ADMIN_MAX_USD}")
+    import uuid  # noqa: PLC0415
+    import platform_link  # noqa: PLC0415
+    from psycopg.types.json import Jsonb  # noqa: PLC0415
+    platform_link._load_platform()  # registers the leaf_platform package alias
+    from leaf_platform import studio_credits, studio_free_grants  # noqa: PLC0415
+    try:
+        principal = studio_free_grants.principal(org_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="org_id must be a UUID") from None
+    audit_id = str(uuid.uuid4())
+
+    def audit(conn, old_granted, account) -> None:
+        event = {"kind": "studio_free_grant_admin_set", "audit_id": audit_id,
+                 "target_org_id": str(principal.id).split(":", 1)[-1],
+                 "actor_subject": getattr(tenant, "subject", None), "actor_tenant": str(tenant),
+                 "old_granted_usd": str(old_granted), "new_granted_usd": str(account.granted_usd),
+                 "settled_usd": str(account.settled_usd), "reason": reason,
+                 "ts": datetime.utcnow().isoformat(timespec="milliseconds") + "Z"}
+        conn.execute(
+            "INSERT INTO agent_gate_audit_events (tenant_id, session_id, turn_id, kind, event) "
+            "VALUES (%s, NULL, NULL, %s, %s)",
+            (event["target_org_id"], event["kind"], Jsonb(event)))
+
+    try:
+        with platform_link.platform_db().connection() as conn:
+            account = studio_credits.set_granted(conn, principal, granted_usd=amount, audit=audit)
+    except studio_credits.AccountNotFound:
+        raise HTTPException(status_code=404, detail="free grant account not found") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)[:200]) from None
+    logger.warning("studio free grant set by platform admin audit_id=%s", audit_id)
+    return {"audit_id": audit_id, "granted_usd": str(account.granted_usd),
+            "settled_usd": str(account.settled_usd),
+            "remaining_usd": str(account.granted_usd - account.settled_usd)}
 
 
 @router.get("/api/tenant/claude-grant/diagnostic")
