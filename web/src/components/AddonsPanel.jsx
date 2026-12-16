@@ -5,6 +5,7 @@ import useEscapeOwner from '../lib/useEscapeOwner.js'
 import EscCap from './EscCap.jsx'
 import { humanizeError } from '../errorHumanize.js'
 import useFieldValidation from '../lib/useFieldValidation.js'
+import { createRequestGuard } from '../fetchBudget.js'
 import './popovers.css'
 
 const MODES = [['managed', 'Managed'], ['byo', 'Your own'], ['off', 'Off']]
@@ -119,21 +120,23 @@ function AddonsContent({ orgId }) {
   const [statementAttempt, setStatementAttempt] = useState(0)
   const [statementState, setStatementState] = useState({ loading: true })
   useEffect(() => {
-    let active = true
+    const guard = createRequestGuard()
+    const req = guard.begin(orgId)
     setState({ loading: true })
-    getAddons(orgId)
-      .then((addons) => { if (active) setState({ addons }) })
-      .catch((error) => { if (active) setState({ error: humanizeError(error) }) })
-    return () => { active = false }
+    getAddons(orgId, { signal: req.signal })
+      .then((addons) => { if (req.isCurrent()) setState({ addons }) })
+      .catch((error) => { if (req.isCurrent()) setState({ error: humanizeError(error) }) })
+    return () => { guard.abort() }
   }, [orgId, attempt])
   useEffect(() => {
-    let active = true
+    const guard = createRequestGuard()
+    const req = guard.begin(orgId)
     setStatementState({ loading: true })
     const period = new Date().toISOString().slice(0, 7)
-    getStatement(orgId, period)
-      .then((statement) => { if (active) setStatementState({ statement }) })
-      .catch((error) => { if (active) setStatementState({ error: humanizeError(error) }) })
-    return () => { active = false }
+    getStatement(orgId, period, { signal: req.signal })
+      .then((statement) => { if (req.isCurrent()) setStatementState({ statement }) })
+      .catch((error) => { if (req.isCurrent()) setStatementState({ error: humanizeError(error) }) })
+    return () => { guard.abort() }
   }, [orgId, attempt, statementAttempt])
   if (state.loading) return <p className="ca-copy" role="status">Loading add-ons...</p>
   if (state.error) return (

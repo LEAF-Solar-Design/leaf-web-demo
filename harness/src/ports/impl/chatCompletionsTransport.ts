@@ -98,7 +98,11 @@ async function decode(response: Response, text: (fragment: string) => void,
         }
       } finally { void reader.cancel().catch(() => {}); }
     } else consume(await response.json() as Chunk);
-    if (finish !== (calls.size ? "tool_calls" : "stop")) throw invalid();
+    if (finish !== (calls.size ? "tool_calls" : "stop")) {
+      // "length" means the output cap was hit; log the reason so a truncated build is diagnosable.
+      console.error(`[harness] provider stream ended finish_reason=${JSON.stringify(finish.slice(0, 32))} calls=${calls.size}`);
+      throw invalid();
+    }
     const output: Step["output"] = [];
     if (content) output.push({ type: "message", content: [{ type: "output_text", text: content }] });
     for (let i = 0; i < calls.size; i++) {

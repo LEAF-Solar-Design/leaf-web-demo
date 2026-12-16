@@ -62,6 +62,26 @@ for (const junk of [null, undefined, '', {}, new Error('')]) {
 }
 ok('generic fallback for empty/unknown input')
 
+// (5b) Invariant: raw stack traces, runtime exceptions, and bare status codes never survive.
+const STACK_LEAKS = [
+  ['stack frame', (s) => /\bat\s+\S+\s*\(|[\r\n]\s*at\s+/i.test(s)],
+  ['traceback', (s) => /Traceback|File ".*", line \d+/i.test(s)],
+  ['exception name', (s) => /\b(TypeError|ReferenceError|SyntaxError|RuntimeError|ValueError|KeyError)\b/.test(s)],
+  ['status code', (s) => /\bHTTP\s*\d{3}\b|\b50[0234]\b|\b40[1349]\b/.test(s)],
+]
+for (const [label, input] of [
+  ['JS stack text', 'TypeError: Cannot read properties of undefined (reading "id")\n    at send (ConversePanel.jsx:1326:12)\n    at handleClick (App.jsx:42:5)'],
+  ['Python traceback', 'Traceback (most recent call last):\n  File "/app/server/main.py", line 42, in run\nKeyError: "tenant_id"'],
+  ['Raw HTTP 502 status', '502 Bad Gateway'],
+  ['Status code Error object', Object.assign(new Error('Request failed with status code 503'), { status: 503 })],
+]) {
+  const out = assertNoLeak(label, input)
+  if (out === null) continue
+  for (const [name, hit] of STACK_LEAKS) {
+    if (hit(out)) fail(`${label}: output leaks ${name} -> ${JSON.stringify(out)}`)
+  }
+}
+
 // (6) Purity: the module must be import.meta / React free (node ran it, but be
 // explicit so a future edit can't sneak a bundler-only dependency in).
 const src = await (await import('node:fs/promises')).readFile(new URL('../src/errorHumanize.js', import.meta.url), 'utf8')

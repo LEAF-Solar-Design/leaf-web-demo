@@ -1,0 +1,121 @@
+/* Scoped styles for ObjectProperties inside the 250 px properties area
+   and beside SelectionReadout outside the cockpit shell. */
+
+.object-properties {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 250px;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--leaf-line, var(--cv-line, rgba(127, 127, 127, 0.25)));
+  font-family: var(--ck-font, var(--font-sans, inherit));
+  font-size: var(--leaf-size-caption, 11px);
+  color: var(--ck-ink, var(--leaf-ink, inherit));
+}
+
+.object-properties-empty {
+  margin: 0;
+  padding: 2px 0;
+  color: var(--leaf-ink-muted, var(--cv-dim, inherit));
+}
+
+.object-properties-list {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 3px 6px;
+  align-items: center;
+  margin: 0;
+  min-width: 0;
+}
+
+.object-properties-list dt {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--leaf-ink-muted, var(--cv-dim, inherit));
+  font-weight: 400;
+}
+
+.object-properties-list dd {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--ck-ink, var(--leaf-ink, inherit));
+}
+
+.object-properties-value {
+  display: block;
+  min-width: 0;
+  height: 22px;
+  line-height: 20px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--ck-field, transparent);
+  border: 1px solid var(--leaf-line, var(--cv-line, rgba(127, 127, 127, 0.25)));
+  border-radius: var(--leaf-radius-key, 4px);
+}
+
+.object-properties-select {
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  font: inherit;
+  color: inherit;
+  background: var(--ck-field, transparent);
+  border: 1px solid var(--leaf-line, var(--cv-line, rgba(127, 127, 127, 0.35)));
+  border-radius: var(--leaf-radius-key, 4px);
+}
+
+.object-properties-select:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.object-properties-custom-layer {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+
+.object-properties-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  font: inherit;
+  color: inherit;
+  background: var(--ck-field, transparent);
+  border: 1px solid var(--leaf-line, var(--cv-line, rgba(127, 127, 127, 0.35)));
+  border-radius: var(--leaf-radius-key, 4px);
+}
+
+.object-properties-apply {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 6px;
+  font: inherit;
+  color: inherit;
+  background: var(--ck-field, transparent);
+  border: 1px solid var(--leaf-line, var(--cv-line, rgba(127, 127, 127, 0.35)));
+  border-radius: var(--leaf-radius-key, 4px);
+  cursor: pointer;
+}
+
+.object-properties-group-head {
+  margin: 6px 0 3px;
+  font-size: var(--leaf-size-caption, 11px);
+  font-weight: 600;
+  color: var(--leaf-ink-muted, var(--cv-dim, inherit));
+}

@@ -1,3 +1,5 @@
+import { get as getPreference, set as setPreference } from './preferences.js'
+
 export const CAD_MOUSE_PRESETS = ['autocad', 'classic']
 export const CAD_MOUSE_PRESET_KEY = 'leaf.cadMousePreset'
 
@@ -75,23 +77,10 @@ export function attachDoubleMiddleFit(element, onFit, {
 }
 
 export function readCadMousePreset(storage) {
-  try {
-    const target = storage === undefined ? globalThis.localStorage : storage
-    const preset = target?.getItem(CAD_MOUSE_PRESET_KEY)
-    return CAD_MOUSE_PRESETS.includes(preset) ? preset : 'autocad'
-  } catch {
-    return 'autocad'
-  }
+  return getPreference('cadMousePreset', storage === undefined ? undefined : { storage })
 }
 
 export function writeCadMousePreset(preset, storage) {
   if (!CAD_MOUSE_PRESETS.includes(preset)) return false
-  try {
-    const target = storage === undefined ? globalThis.localStorage : storage
-    if (!target) return false
-    target.setItem(CAD_MOUSE_PRESET_KEY, preset)
-    return true
-  } catch {
-    return false
-  }
+  return setPreference('cadMousePreset', preset, storage === undefined ? undefined : { storage })
 }

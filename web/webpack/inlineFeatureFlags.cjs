@@ -7,7 +7,10 @@ const generate = require('@babel/generator').default
 // then remove guarded component dependencies before it creates its chunk graph.
 const FLAGS = {
   'src/cadedit/flag.js': { ENV_CAD_EDIT: 'VITE_CAD_EDIT' },
-  'src/projects/flag.js': { ENV_LIFECYCLE_UI: 'VITE_LIFECYCLE_UI' },
+  'src/projects/flag.js': {
+    ENV_LIFECYCLE_UI: 'VITE_LIFECYCLE_UI',
+    ENV_STUDIO_CONCEPT_C: 'NEXT_PUBLIC_STUDIO_CONCEPT_C',
+  },
   'src/solar/flag.js': {
     ENV_SOLAR_SETTINGS_FORM: 'VITE_SOLAR_SETTINGS_FORM',
     ENV_SOLAR_FLOW_RAIL: 'VITE_SOLAR_FLOW_RAIL',
@@ -15,7 +18,7 @@ const FLAGS = {
 }
 
 module.exports = function inlineFeatureFlags(code, filename, { root, flags, inputMap } = {}) {
-  if (!/ENV_(?:CAD_EDIT|LIFECYCLE_UI|SOLAR_SETTINGS_FORM|SOLAR_FLOW_RAIL)/.test(code)) return null
+  if (!/ENV_(?:CAD_EDIT|LIFECYCLE_UI|STUDIO_CONCEPT_C|SOLAR_SETTINGS_FORM|SOLAR_FLOW_RAIL)/.test(code)) return null
   const modules = new Map(Object.entries(FLAGS).map(([relative, names]) => [path.resolve(root, relative), names]))
   const ast = parse(code, { sourceType: 'module', plugins: ['jsx'] })
   let changed = false

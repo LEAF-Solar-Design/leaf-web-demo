@@ -1,4 +1,5 @@
 import { humanizeError } from '../../errorHumanize.js'
+import { createRequestGuard } from '../../fetchBudget.js'
 import { authorityStorage, authorityKey, serviceState } from '../../lib/serviceAuthSession.js'
 
 export const WORKSPACE_ORG_KEY = 'leaf.org_id'
@@ -64,15 +65,29 @@ function writeStoredVersionId(orgId, projectId, versionId, storage) {
   } catch { /* version persistence is best effort */ }
 }
 
-// The version a plain open selects: the remembered one if still present, else the latest seq
-// (ties go to the later row). Only rows scoped to this org and project are eligible.
-function defaultVersionIdFor(workspace, orgId, projectId, storage) {
+// The version a plain open selects: the URL drawing if present in this project,
+// else the remembered one if still present, else the latest seq (ties go to the
+// later row). Only rows scoped to this org and project are eligible.
+function defaultVersionIdFor(workspace, orgId, projectId, storage, routeDrawingId = null) {
   const rows = Array.isArray(workspace?.drawing_versions) ? workspace.drawing_versions : []
   const projectMatches = workspace?.project?.project_id === projectId
   const eligible = rows.filter((row) => row && typeof row.version_id === 'string' && row.version_id
     && (row.org_id == null ? projectMatches : row.org_id === orgId)
     && (row.project_id == null ? projectMatches : row.project_id === projectId))
   if (!eligible.length) return null
+  if (typeof routeDrawingId === 'string' && routeDrawingId) {
+    const byVersion = eligible.find((row) => row.version_id === routeDrawingId)
+    if (byVersion) return byVersion.version_id
+    const needle = routeDrawingId.toLowerCase()
+    let byDrawing = null
+    let byDrawingSeq = -Infinity
+    for (const row of eligible) {
+      if (typeof row.drawing_id !== 'string' || row.drawing_id.toLowerCase() !== needle) continue
+      const seq = Number.isInteger(row.seq) ? row.seq : -Infinity
+      if (byDrawing === null || seq >= byDrawingSeq) { byDrawing = row; byDrawingSeq = seq }
+    }
+    if (byDrawing) return byDrawing.version_id
+  }
   const remembered = readStoredVersionId(orgId, projectId, storage)
   if (remembered && eligible.some((row) => row.version_id === remembered)) return remembered
   let latest = null
@@ -164,6 +179,8 @@ export function createWorkspaceController({
   services,
   storage,
   tabStorage,
+  readRouteProjectId = null,
+  readRouteDrawingId = null,
   formatError = defaultFormatError,
   isBootstrapRequired = defaultIsBootstrapRequired,
   callbacks = {},
@@ -177,6 +194,8 @@ export function createWorkspaceController({
   let disposed = false
   let readsPaused = false // a known guest: loadProjects publishes the empty, error-free snapshot and reads nothing
   const generations = { projects: 0, workspace: 0, org: 0, project: 0 }
+  const projectsGuard = createRequestGuard()
+  const workspaceGuard = createRequestGuard()
   const authorities = {}
   let inFlightOpen = null
   let resumeAttempted = false
@@ -191,12 +210,15 @@ export function createWorkspaceController({
     projectDraftError: null,
     projects: [],
     projectsError: null,
+    projectsErrorStatus: null,
     projectsLoading: false,
     openProjectId: null,
+    openReason: null,
     workspace: null,
     canonicalVersionId: null,
     workspaceLoading: false,
     workspaceError: null,
+    workspaceErrorStatus: null,
     orgBusy: false,
     projectBusy: false,
     orgErrorStatus: null,
@@ -215,12 +237,17 @@ export function createWorkspaceController({
     if (disposed) return
     if (patch.workspaceLoading === true || patch.workspace || patch.openProjectId === null) {
       patch.workspaceError = null
+      patch.workspaceErrorStatus = null
     }
     state = { ...state, ...patch }
     listeners.forEach((listener) => listener())
   }
   const nextGeneration = (lane) => {
-    if (lane === 'workspace') inFlightOpen = null
+    if (lane === 'projects') projectsGuard.invalidate(state.orgId)
+    if (lane === 'workspace') {
+      inFlightOpen = null
+      workspaceGuard.invalidate(state.openProjectId)
+    }
     authorities[lane] = authorityKey()
     return ++generations[lane]
   }
@@ -248,52 +275,61 @@ export function createWorkspaceController({
     const orgId = state.orgId
     const workspaceRequest = generations.workspace
     if (state.mock || readsPaused || (!authLive && !orgId)) {
-      publish({ projects: [], projectsError: null, projectsLoading: false, projectsLoaded: false, bootstrapState: orgId ? 'bound' : 'unbound', bootstrapMessage: null })
+      publish({ projects: [], projectsError: null, projectsErrorStatus: null, projectsLoading: false, projectsLoaded: false, bootstrapState: orgId ? 'bound' : 'unbound', bootstrapMessage: null })
       return []
     }
-    publish({ projectsLoading: true, projectsError: null })
+    const guard = projectsGuard.begin(orgId)
+    publish({ projectsLoading: true, projectsError: null, projectsErrorStatus: null })
     try {
-      const response = await services.listProjects(orgId)
-      if (!isCurrent('projects', request) || state.orgId !== orgId) return null
+      const response = await services.listProjects(orgId, { signal: guard.signal })
+      if (!guard.isCurrent() || !isCurrent('projects', request) || state.orgId !== orgId) return null
       const projects = Array.isArray(response) ? response : response?.projects || []
-      publish({ projects, projectsLoading: false, projectsLoaded: true, bootstrapState: 'bound',
+      publish({ projects, projectsError: null, projectsErrorStatus: null, projectsLoading: false, projectsLoaded: true, bootstrapState: 'bound',
         bootstrapMessage: null, orgConflict: false, orgDraftError: null })
       // Publication can synchronously trigger a manual selection or another list.
-      if (isCurrent('projects', request) && state.orgId === orgId
+      if (guard.isCurrent() && isCurrent('projects', request) && state.orgId === orgId
         && generations.workspace === workspaceRequest && !state.mock
         && !state.openProjectId && !state.projectBusy && !resumeAttempted) {
-        const projectId = readStoredProjectId(orgId, storage, tabStorage)
-        if (projectId && projects.some((project) => projectIdOf(project) === projectId)) {
+        const routeProjectId = typeof readRouteProjectId === 'function' ? (readRouteProjectId() || null) : null
+        if (routeProjectId) {
           resumeAttempted = true
-          await openProject(projectId)
+          await openProject(routeProjectId, null, { reason: 'route' })
+        } else {
+          const projectId = readStoredProjectId(orgId, storage, tabStorage)
+          if (projectId && projects.some((project) => projectIdOf(project) === projectId)) {
+            resumeAttempted = true
+            await openProject(projectId, null, { reason: 'resume' })
+          }
         }
       }
       return projects || []
     } catch (error) {
-      if (!isCurrent('projects', request) || state.orgId !== orgId) return null
+      if (!guard.isCurrent() || !isCurrent('projects', request) || state.orgId !== orgId) return null
       const message = explain(error)
+      const status = typeof error?.status === 'number' ? error.status : null
       const unbound = isBootstrapRequired(error)
       if (unbound) {
         invalidateAll()
         writeStoredOrgId(null, storage)
-        publish({ projects: [], projectsError: null, projectsLoading: false, projectsLoaded: false,
+        publish({ projects: [], projectsError: null, projectsErrorStatus: null, projectsLoading: false, projectsLoaded: false,
           bootstrapState: 'unbound', bootstrapMessage: message, orgId: null,
           openProjectId: null, workspace: null, canonicalVersionId: null,
           workspaceLoading: false, projectBusy: false, orgBusy: false })
       } else {
-        publish({ projects: [], projectsError: message, projectsLoading: false, projectsLoaded: false,
+        publish({ projects: [], projectsError: message, projectsErrorStatus: status, projectsLoading: false, projectsLoaded: false,
           bootstrapState: 'unavailable', bootstrapMessage: null })
       }
       return null
     }
   }
 
-  function openProject(projectId, revision = null) {
+  function openProject(projectId, revision = null, { reason = 'user' } = {}) {
     if (!projectId || (revision && (revision.organization_id !== state.orgId ||
       revision.project_id !== projectId))) return Promise.resolve(null)
     resumeAttempted = true
     const request = nextGeneration('workspace')
     const orgId = state.orgId
+    const routeDrawingId = typeof readRouteDrawingId === 'function' ? (readRouteDrawingId() || null) : null
     let resolveOpen
     let rejectOpen
     const promise = new Promise((resolve, reject) => { resolveOpen = resolve; rejectOpen = reject })
@@ -313,16 +349,18 @@ export function createWorkspaceController({
     return promise
 
     async function performOpen() {
+      const guard = workspaceGuard.begin(projectId)
       publish({
         openProjectId: projectId,
+        openReason: reason,
         workspace: null,
         canonicalVersionId: null,
         workspaceLoading: true,
         projectsError: null,
       })
       try {
-        const workspace = await services.openProject(projectId, orgId)
-        if (!isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
+        const workspace = await services.openProject(projectId, orgId, { signal: guard.signal })
+        if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
         const settledOrgId = state.orgId
         if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage, tabStorage)
         const selected = revision && workspace?.project?.project_id === projectId &&
@@ -331,19 +369,25 @@ export function createWorkspaceController({
             row.drawing_id === revision.drawing_id && row.version_id === revision.input_version_id)
         const versionId = selected ? revision.input_version_id : null
         if (versionId && !state.mock) writeStoredVersionId(settledOrgId, projectId, versionId, storage)
-        // A plain open (resume, continue, select) defaults to the remembered or latest version,
-        // unless the user already picked one while this open was in flight.
+        // A plain open (resume, continue, select) defaults to the URL drawing,
+        // else the remembered or latest version, unless the user already picked
+        // one while this open was in flight.
         const defaultVersionId = !revision && !state.mock && state.canonicalVersionId === null
-          ? defaultVersionIdFor(workspace, settledOrgId, projectId, storage) : null
+          ? defaultVersionIdFor(workspace, settledOrgId, projectId, storage, reason === 'route' ? routeDrawingId : null) : null
         publish({ workspace, workspaceLoading: false, ...(revision && { canonicalVersionId: versionId }),
           ...(defaultVersionId && { canonicalVersionId: defaultVersionId }) })
         invoke(callbacks.onWorkspaceOpened, { projectId, orgId: settledOrgId, workspace })
         if (versionId) invoke(callbacks.onCanonicalVersionSelected, versionId)
         if (defaultVersionId) invoke(callbacks.onCanonicalVersionSelected, defaultVersionId)
         return revision && !selected ? null : workspace
-      } catch {
-        if (!isCurrentWorkspace(request, projectId, orgId)) return null
-        publish({ workspace: null, workspaceError: humanizeError(null), workspaceLoading: false })
+      } catch (error) {
+        if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId)) return null
+        publish({
+          workspace: null,
+          workspaceError: humanizeError(error),
+          workspaceErrorStatus: typeof error?.status === 'number' ? error.status : null,
+          workspaceLoading: false,
+        })
         return null
       }
     }
@@ -357,19 +401,26 @@ export function createWorkspaceController({
     }
     const request = nextGeneration('workspace')
     const orgId = state.orgId
+    const guard = workspaceGuard.begin(projectId)
     publish({ workspaceLoading: true })
     try {
-      const workspace = await services.openProject(projectId, orgId)
-      if (!isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
+      const workspace = await services.openProject(projectId, orgId, { signal: guard.signal })
+      if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
       const settledOrgId = state.orgId
       if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage, tabStorage)
       publish({ workspace, workspaceLoading: false })
       invoke(callbacks.onWorkspaceRehydrated, { projectId, orgId: settledOrgId, workspace })
       return workspace
-    } catch {
-      if (!isCurrentWorkspace(request, projectId, orgId)) return null
+    } catch (error) {
+      if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId)) return null
       // A transient refresh failure must retain the last good hydration.
-      publish({ workspaceLoading: false, ...(!state.workspace ? { workspaceError: humanizeError(null) } : {}) })
+      publish({
+        workspaceLoading: false,
+        ...(!state.workspace ? {
+          workspaceError: humanizeError(error),
+          workspaceErrorStatus: typeof error?.status === 'number' ? error.status : null,
+        } : {}),
+      })
       return null
     }
   }
@@ -381,6 +432,7 @@ export function createWorkspaceController({
     const projectId = state.openProjectId
     publish({
       openProjectId: null,
+      openReason: null,
       workspace: null,
       canonicalVersionId: null,
       workspaceLoading: false,
@@ -567,23 +619,30 @@ export function createWorkspaceController({
       }
 
       const openRequest = nextGeneration('workspace')
+      const openGuard = workspaceGuard.begin(projectId)
       resumeAttempted = true
       publish({
         openProjectId: projectId,
+        openReason: 'user',
         workspace: null,
         canonicalVersionId: null,
         workspaceLoading: true,
         projectsError: null,
       })
       try {
-        const workspace = await services.openProject(projectId, orgId)
-        if (!isCurrent('workspace', openRequest) || state.openProjectId !== projectId || state.orgId !== orgId) return project
+        const workspace = await services.openProject(projectId, orgId, { signal: openGuard.signal })
+        if (!openGuard.isCurrent() || !isCurrent('workspace', openRequest) || state.openProjectId !== projectId || state.orgId !== orgId) return project
         if (!state.mock) writeStoredProjectId(orgId, projectId, storage, tabStorage)
         publish({ workspace, workspaceLoading: false })
         invoke(callbacks.onWorkspaceOpened, { projectId, orgId, workspace })
-      } catch {
-        if (isCurrent('workspace', openRequest) && state.openProjectId === projectId && state.orgId === orgId) {
-          publish({ workspace: null, workspaceError: humanizeError(null), workspaceLoading: false })
+      } catch (error) {
+        if (openGuard.isCurrent() && isCurrent('workspace', openRequest) && state.openProjectId === projectId && state.orgId === orgId) {
+          publish({
+            workspace: null,
+            workspaceError: humanizeError(error),
+            workspaceErrorStatus: typeof error?.status === 'number' ? error.status : null,
+            workspaceLoading: false,
+          })
         }
       } finally {
         if (isCurrent('project', request)) publish({ projectBusy: false })
@@ -635,6 +694,33 @@ export function createWorkspaceController({
 
   function setReadsPaused(next) { readsPaused = !!next }
 
+  function clearSession() {
+    invalidateAll()
+    resumeAttempted = false
+    publish({
+      orgId: null,
+      bootstrapState: 'unknown',
+      bootstrapMessage: null,
+      projectsLoaded: false,
+      orgDraftError: null,
+      orgConflict: false,
+      projectDraftError: null,
+      projects: [],
+      projectsError: null,
+      projectsLoading: false,
+      openProjectId: null,
+      workspace: null,
+      canonicalVersionId: null,
+      workspaceLoading: false,
+      workspaceError: null,
+      orgBusy: false,
+      projectBusy: false,
+      orgErrorStatus: null,
+      autoProvision: 'idle',
+      autoProvisionError: null,
+    })
+  }
+
   function dispose() {
     disposed = true
     invalidateAll()
@@ -660,6 +746,7 @@ export function createWorkspaceController({
     selectCanonicalVersion,
     setMock,
     setReadsPaused,
+    clearSession,
     start,
     dispose,
   }

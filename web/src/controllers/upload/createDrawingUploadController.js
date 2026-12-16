@@ -1,4 +1,5 @@
 import { humanizeError } from '../../errorHumanize.js'
+import { fileExtension } from '../../composer.js'
 
 const DEFAULT_POLICY = { enabled: false, accepted: ['.dwg', '.dxf'], max_bytes: 25 * 1024 * 1024 }
 const POLICY_RETRY_MS = [2000, 5000]
@@ -27,11 +28,14 @@ function retryablePoll(error) {
 // server never declared — the 60s default did exactly that on 2026-08-10.
 export function createDrawingUploadController({ services, onReady, pollMs = 500, maxPolls = 1800 } = {}) {
   if (!services) throw new TypeError('createDrawingUploadController requires services')
-  let state = { policy: null, policyLoading: false, busy: false, phase: 'idle', error: null, receipt: null, engine: null }
+  let state = { policy: null, policyLoading: false, busy: false, phase: 'idle', error: null, receipt: null, engine: null, fileName: null }
   let snapshot = state
   let sequence = 0
   let policySequence = 0
   let policyTimer = null
+  let cancelPolicyWait = null
+  let policyPromise = null
+  let preparing = false
   let disposed = false
   const listeners = new Set()
   const readyListeners = new Set()
@@ -47,54 +51,100 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
     try { return services.signedIn?.() === true } catch { return false }
   }
 
-  const loadPolicy = async () => {
-    if (disposed) return null
+  const clearPolicyWait = () => {
     clearTimeout(policyTimer)
     policyTimer = null
-    const run = ++policySequence
-    publish({ policyLoading: true, error: null })
-    return readPolicy(run, 0)
+    if (cancelPolicyWait) {
+      const resolve = cancelPolicyWait
+      cancelPolicyWait = null
+      resolve()
+    }
   }
 
-  const readPolicy = async (run, retry) => {
+  const waitPolicyRetry = (ms) => new Promise((resolve) => {
+    clearPolicyWait()
+    cancelPolicyWait = resolve
+    policyTimer = setTimeout(() => {
+      policyTimer = null
+      if (cancelPolicyWait === resolve) cancelPolicyWait = null
+      resolve()
+    }, ms)
+  })
+
+  const loadPolicy = async () => {
+    if (disposed) return null
+    clearPolicyWait()
+    const run = ++policySequence
+    publish({ policyLoading: true, error: null })
+    const request = readPolicy(run, 0)
+    policyPromise = request
     try {
-      const policy = await services.policy()
-      if (run === policySequence) {
-        const merged = { ...DEFAULT_POLICY, ...policy }
-        // Seed the DWG engine toggle from the server default once; a choice
-        // the user already made survives policy refreshes.
-        const engine = state.engine || merged.dwg_engine_default || null
-        publish({ policy: effectivePolicy(merged, isSignedIn()), policyLoading: false, engine })
-      }
-      return policy
-    } catch (error) {
-      if (run === policySequence && !disposed) {
-        if (retry < POLICY_RETRY_MS.length) {
-          policyTimer = setTimeout(() => {
-            policyTimer = null
-            if (run === policySequence && !disposed) void readPolicy(run, retry + 1)
-          }, POLICY_RETRY_MS[retry])
-        } else {
-          publish({ policy: effectivePolicy(DEFAULT_POLICY, isSignedIn()), policyLoading: false, error })
+      return await request
+    } finally {
+      if (policyPromise === request) policyPromise = null
+    }
+  }
+
+  const readPolicy = async (run, startRetry = 0) => {
+    for (let retry = startRetry; ; retry += 1) {
+      try {
+        const policy = await services.policy()
+        if (run === policySequence && !disposed) {
+          const merged = { ...DEFAULT_POLICY, ...policy }
+          // Seed the DWG engine toggle from the server default once; a choice
+          // the user already made survives policy refreshes.
+          const engine = state.engine || merged.dwg_engine_default || null
+          publish({ policy: effectivePolicy(merged, isSignedIn()), policyLoading: false, engine })
+          return policy
         }
+        return null
+      } catch (error) {
+        if (run !== policySequence || disposed) return null
+        if (retry < POLICY_RETRY_MS.length) {
+          await waitPolicyRetry(POLICY_RETRY_MS[retry])
+          if (run !== policySequence || disposed) return null
+          continue
+        }
+        publish({ policy: effectivePolicy(DEFAULT_POLICY, isSignedIn()), policyLoading: false, error })
+        return null
       }
-      return null
     }
   }
 
   const upload = async (file) => {
-    if (!file || state.busy) return null
+    if (!file || state.busy || preparing) return null
+    const fileName = typeof file.name === 'string' && file.name.trim() ? file.name.trim() : null
+    const run = ++sequence
+    if (!state.policy) {
+      preparing = true
+      publish({ busy: true, phase: 'preparing', error: null, receipt: null, fileName })
+      try {
+        while (!state.policy && !disposed && run === sequence) {
+          const pending = policyPromise || loadPolicy()
+          await pending
+          if (disposed || run !== sequence) return null
+          if (!state.policy && !policyPromise) break
+        }
+      } finally {
+        if (run === sequence) preparing = false
+      }
+      if (disposed || run !== sequence) return null
+    }
     const policy = effectivePolicy(state.policy || DEFAULT_POLICY, isSignedIn())
-    const ext = `.${String(file.name || '').split('.').pop().toLowerCase()}`
-    if (!policy.enabled) { publish({ policy, error: policy.sign_in_required ? 'Sign in to upload drawings.' : 'Drawing uploads are not available on this deployment.' }); return null }
+    const ext = fileExtension(file)
+    if (!policy.enabled) {
+      publish({ policy, busy: false, phase: 'idle', fileName, error: policy.sign_in_required ? 'Sign in to upload drawings.' : 'Drawing uploads are not available on this deployment.' })
+      return null
+    }
     if (!(policy.accepted || []).map((item) => item.toLowerCase()).includes(ext)) {
-      publish({ error: `Choose ${policy.accepted.join(' or ')}.` }); return null
+      publish({ busy: false, phase: 'idle', fileName, error: `Choose ${policy.accepted.join(' or ')}.` })
+      return null
     }
     if (file.size > policy.max_bytes) {
-      publish({ error: `The file exceeds the ${Math.ceil(policy.max_bytes / 1024 / 1024)} MB upload limit.` }); return null
+      publish({ busy: false, phase: 'idle', fileName, error: `The file exceeds the ${Math.ceil(policy.max_bytes / 1024 / 1024)} MB upload limit.` })
+      return null
     }
-    const run = ++sequence
-    publish({ busy: true, phase: 'uploading', error: null, receipt: null })
+    publish({ busy: true, phase: 'uploading', error: null, receipt: null, fileName })
     try {
       const receipt = await services.upload(file, state.engine)
       if (run !== sequence) return null
@@ -140,7 +190,7 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     subscribeReady(listener) { readyListeners.add(listener); return () => readyListeners.delete(listener) },
     start() { disposed = false },
-    dispose() { disposed = true; sequence += 1; policySequence += 1; clearTimeout(policyTimer); policyTimer = null; readyListeners.clear() },
+    dispose() { disposed = true; preparing = false; sequence += 1; policySequence += 1; policyPromise = null; clearPolicyWait(); readyListeners.clear() },
     loadPolicy,
     refreshAccess() {
       if (state.policy && !disposed) publish({ policy: effectivePolicy(state.policy, isSignedIn()) })
@@ -149,7 +199,13 @@ export function createDrawingUploadController({ services, onReady, pollMs = 500,
     setEngine(engine) {
       if (engine === 'local' || engine === 'aps') publish({ engine })
     },
-    cancel() { sequence += 1; publish({ busy: false, phase: 'idle', error: null }) },
+    clearError() {
+      if (state.busy || disposed) return
+      if (state.error !== null || state.phase === 'failed' || state.phase === 'ready') {
+        publish({ error: null, phase: 'idle', fileName: null })
+      }
+    },
+    cancel() { preparing = false; sequence += 1; publish({ busy: false, phase: 'idle', error: null, fileName: null }) },
   }
 }
 

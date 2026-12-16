@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import PrivateLibrary from './PrivateLibrary.jsx'
+import LocalModelPanel from './LocalModelPanel.jsx'
 import EscCap from './EscCap.jsx'
 import './popovers.css'
 import useExit from '../useExit.js'
@@ -139,12 +140,14 @@ function ModelSwitch({ active }) {
   const [note, setNote] = useState(null)
   const [saveError, setSaveError] = useState(null)
   const [gatewayOpen, setGatewayOpen] = useState(false)
+  const [localOpen, setLocalOpen] = useState(false)
   useEffect(() => {
     if (!active) return undefined
     let live = true
     setNote(null)
     setSaveError(null)
     setGatewayOpen(false)
+    setLocalOpen(false)
     getModelRoute().then(
       (result) => { if (live) setRoute(result && typeof result.choice === 'string' && Array.isArray(result.options) ? result : null) },
       () => { if (live) setRoute(null) },
@@ -153,18 +156,28 @@ function ModelSwitch({ active }) {
   }, [active])
   if (!active || !route) return null
   const choices = route.options.filter(option => ['claude', 'openai', 'gateway'].includes(option?.id)
-    || (option?.id === 'local_mini' && option.available === true))
+    || (option?.id === 'local_mini' && option.available === true)
+    || option?.id === 'local_device')
   if (route.choice === 'claude' && !choices.some(option => option.id !== 'claude' && option.available === true)) return <PrivateLibrary />
-  const gatewayShown = gatewayOpen || route.choice === 'gateway'
+  const localShown = !gatewayOpen && (localOpen || route.choice === 'local_device')
+  const gatewayShown = !localOpen && (gatewayOpen || route.choice === 'gateway')
   const choose = async (choice) => {
     if (saving || !choices.some(option => option.id === choice && option.available === true)) return
     if (choice === 'gateway') {
       setNote(null)
       setSaveError(null)
+      setLocalOpen(false)
       setGatewayOpen(true)
       return
     }
-    if (choice === route.choice) { setGatewayOpen(false); return }
+    if (choice === 'local_device') {
+      setNote(null)
+      setSaveError(null)
+      setGatewayOpen(false)
+      setLocalOpen(true)
+      return
+    }
+    if (choice === route.choice) { setGatewayOpen(false); setLocalOpen(false); return }
     setSaving(true)
     setNote(null)
     setSaveError(null)
@@ -173,6 +186,7 @@ function ModelSwitch({ active }) {
       if (result && typeof result.choice === 'string' && Array.isArray(result.options)) setRoute(result)
       else setRoute({ ...route, choice })
       setGatewayOpen(false)
+      setLocalOpen(false)
       setNote('Takes effect on your next message.')
     } catch (exc) {
       setSaveError(exc?.status === 409 ? 'This model is unavailable on this deployment.' : 'The model could not be changed. Try again.')
@@ -184,6 +198,12 @@ function ModelSwitch({ active }) {
       : { ...prev, choice: 'gateway', gateway: { ...prev.gateway, ...selection } }))
     setGatewayOpen(false)
   }
+  const onLocalSaved = (result, selection) => {
+    setRoute(prev => (result && typeof result.choice === 'string' && Array.isArray(result.options)
+      ? result
+      : { ...prev, choice: 'local_device', local_device: selection }))
+    setLocalOpen(false)
+  }
   return (
     <>
     <div className="ca-model" role="radiogroup" aria-label="Model">
@@ -194,18 +214,20 @@ function ModelSwitch({ active }) {
       {choices.map((option) => {
         const isLocal = option.id === 'local_mini'
         const isGateway = option.id === 'gateway'
+        const isLocalDevice = option.id === 'local_device'
         const disabled = saving || option.available !== true
-        const checked = isGateway ? gatewayShown : (!gatewayShown && route.choice === option.id)
+        const checked = isLocalDevice ? localShown : isGateway ? gatewayShown : (!gatewayShown && !localShown && route.choice === option.id)
         return (
           <label key={option.id} className="ca-field" style={{ display: 'flex', alignItems: 'center', gap: 6, opacity: option.available !== true ? 0.6 : undefined }}>
             <input type="radio" name={name} value={option.id} checked={checked} disabled={disabled} onChange={() => choose(option.id)} />
-            <span>{option.label}</span>
+            <span>{isLocalDevice ? 'Use my local model' : option.label}</span>
             {option.available !== true && <span className="ca-note">Not available on this deployment</span>}
             {isLocal && option.health === 'down' && <span className="ca-note"><span style={OFFLINE_DOT} aria-hidden="true" />Offline</span>}
           </label>
         )
       })}
       {gatewayShown && <GatewayRoutePicker route={route} onSaved={onGatewaySaved} />}
+      {localShown && <LocalModelPanel saved={route.choice === 'local_device' ? route.local_device : null} onSaved={onLocalSaved} onCancel={() => setLocalOpen(false)} />}
       {note && <p className="ca-note" role="status">{note}</p>}
       {saveError && <p className="field-err" role="alert">{saveError}</p>}
     </div>

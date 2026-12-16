@@ -18,6 +18,7 @@
  * this whole subtree out of a flag-off bundle (see flag.js, bundleFence.test.js).
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 
 import CloneDialog from './CloneDialog.jsx'
 import DangerZone from './DangerZone.jsx'
@@ -29,6 +30,7 @@ import ProjectOptimizerCoverage from './ProjectOptimizerCoverage.jsx'
 import { ENV_LIFECYCLE_UI } from './flag.js'
 import useProjectLifecycle from './useProjectLifecycle.js'
 import useFieldValidation from '../lib/useFieldValidation.js'
+import { describeListState, isNoAccessError } from '../fetchBudget.js'
 
 // The export artifact is JSON (leaf.project-export.v1), already sanitized
 // server-side. Named from the server's project name so a downloaded file is
@@ -48,6 +50,7 @@ function RenameProject({ projectId, name, onRename }) {
   const current = useRef(projectId)
   current.current = projectId
   useEffect(() => { setDraft(''); setBusy(false); setMessage(null); reset() }, [projectId, reset])
+  const proposed = draft.trim()
   const validateName = (value) => {
     const trimmed = String(value || '').trim()
     if (!trimmed) return 'Enter a new project name.'
@@ -62,7 +65,6 @@ function RenameProject({ projectId, name, onRename }) {
       focusFirstInvalid()
       return
     }
-    const proposed = draft.trim()
     const startedFor = projectId
     setBusy(true)
     setMessage(null)
@@ -74,7 +76,7 @@ function RenameProject({ projectId, name, onRename }) {
       reset()
     } catch (error) {
       if (current.current !== startedFor) return
-      setMessage({ ok: false, text: error?.message || 'The project was not renamed.' })
+      setMessage({ ok: false, text: humanizeError(error) })
     } finally {
       if (current.current === startedFor) setBusy(false)
     }
@@ -99,7 +101,17 @@ function RenameProject({ projectId, name, onRename }) {
       <button type="submit" disabled={busy}>
         {busy ? 'Renaming…' : 'Rename project'}
       </button>
-      {message && <p role={message.ok ? 'status' : 'alert'}>{message.text}</p>}
+      {message && (
+        <p role={message.ok ? 'status' : 'alert'}>
+          {message.text}
+          {!message.ok && proposed && proposed !== name && (
+            <>
+              {' '}
+              <button type="submit" className="chip-act" disabled={busy}>Retry</button>
+            </>
+          )}
+        </p>
+      )}
     </form>
   )
 }
@@ -116,6 +128,8 @@ export default function ProjectLifecyclePanel({
   const [results, setResults] = useState([])
   const [loadingIdentities, setLoadingIdentities] = useState(false)
   const [identityError, setIdentityError] = useState(null)
+  const currentProjectRef = useRef(projectId)
+  currentProjectRef.current = projectId
   const lifecycle = useProjectLifecycle(projectId, { enabled: enabled && !!projectId })
 
   const { actions } = lifecycle
@@ -124,8 +138,12 @@ export default function ProjectLifecyclePanel({
   const availableIdentities = ownsIdentities ? lifecycle.identities : identities
   const identityLoader = ownsIdentities ? lifecycle.loadIdentities : onLoadIdentities
   const identitiesBusy = ownsIdentities ? lifecycle.identitiesStatus === 'loading' : loadingIdentities
+  const identitiesNoAccess = ownsIdentities && lifecycle.identitiesStatus === 'error'
+    && isNoAccessError(lifecycle.identitiesErrorStatus)
   const identitiesError = ownsIdentities
-    ? lifecycle.identitiesStatus === 'error' && 'Organization members could not be loaded. Try again.'
+    ? lifecycle.identitiesStatus === 'error' && (identitiesNoAccess
+      ? 'You do not have access to organization members.'
+      : 'Organization members could not be loaded. Try again.')
     : identityError
 
   useEffect(() => {
@@ -155,11 +173,20 @@ export default function ProjectLifecyclePanel({
   // The hook owns the on-demand read unless a parent supplies either override.
   const loadIdentities = async () => {
     if (identitiesBusy || !identityLoader) return
+    const startedFor = projectId
     setLoadingIdentities(true)
     setIdentityError(null)
     try { await identityLoader() }
-    catch { setIdentityError('Organization members could not be loaded. Try again.') }
-    finally { setLoadingIdentities(false) }
+    catch (failure) {
+      if (currentProjectRef.current === startedFor) {
+        setIdentityError(isNoAccessError(failure)
+          ? 'You do not have access to organization members.'
+          : 'Organization members could not be loaded. Try again.')
+      }
+    }
+    finally {
+      if (currentProjectRef.current === startedFor) setLoadingIdentities(false)
+    }
   }
 
   const runExport = useCallback(async ({ signal }) => {
@@ -183,10 +210,31 @@ export default function ProjectLifecyclePanel({
 
   if (!enabled || !projectId) return null
 
+  const coldListState = lifecycle.status !== 'ready' ? describeListState({
+    noun: 'project members',
+    loading: lifecycle.status === 'loading',
+    loaded: lifecycle.status === 'ready',
+    error: lifecycle.error,
+    errorStatus: lifecycle.errorStatus,
+    totalCount: lifecycle.members.length,
+    visibleCount: lifecycle.members.length,
+    sentences: {
+      loading: 'Loading project members and settings...',
+      noAccess: lifecycle.error || 'You do not have access to this project.',
+      failed: lifecycle.error || 'Could not load project members. Try again.',
+    },
+    actions: {
+      loading: 'Reload',
+      noAccess: 'Try again',
+      failed: 'Try again',
+    },
+  }) : null
+
   return (
     <section className="project-lifecycle" data-testid="projects-surface" aria-label="Project lifecycle">
-      {lifecycle.status === 'loading' && (
-        <div className="project-lifecycle-loading" role="status" aria-label="Loading project lifecycle">
+      {coldListState?.kind === 'loading' && (
+        <div className="project-lifecycle-loading" role="status" aria-label="Loading project lifecycle" data-list-state="loading">
+          <p>{coldListState.sentence}</p>
           <div className="skeleton-stack" aria-hidden="true">
             <div className="skeleton-row" />
             <div className="skeleton-row" />
@@ -200,9 +248,12 @@ export default function ProjectLifecyclePanel({
         <div
           className={lifecycle.status === 'error' ? 'project-lifecycle-error' : 'project-lifecycle-stale'}
           role="alert"
+          data-list-state={coldListState?.kind || (isNoAccessError(lifecycle.errorStatus) ? 'no-access' : 'failed')}
         >
-          <p>{lifecycle.error}</p>
-          <button type="button" className="chip-act" onClick={() => lifecycle.refetch({ refresh: lifecycle.status === 'ready' })}>Try again</button>
+          <p>{coldListState?.sentence || lifecycle.error}</p>
+          <button type="button" className="chip-act" onClick={() => lifecycle.refetch({ refresh: lifecycle.status === 'ready' })}>
+            {coldListState?.actionLabel || 'Try again'}
+          </button>
         </div>
       )}
 

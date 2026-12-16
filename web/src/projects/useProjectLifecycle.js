@@ -32,6 +32,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { humanizeError } from '../errorHumanize.js'
+import { createRequestGuard } from '../fetchBudget.js'
 import {
   archiveProject,
   cloneProject,
@@ -104,9 +105,15 @@ export default function useProjectLifecycle(projectId, { enabled = true } = {}) 
   const [refreshing, setRefreshing] = useState(false) // post-mutation revalidation
   const [data, setData] = useState(EMPTY)
   const [error, setError] = useState(null)
+  const [errorStatus, setErrorStatus] = useState(null)
   const [identities, setIdentities] = useState(null)
   const [identitiesStatus, setIdentitiesStatus] = useState('idle')
+  const [identitiesErrorStatus, setIdentitiesErrorStatus] = useState(null)
   const identitiesGenerationRef = useRef(0)
+  const lifecycleGuardRef = useRef(null)
+  if (!lifecycleGuardRef.current) lifecycleGuardRef.current = createRequestGuard()
+  const identitiesGuardRef = useRef(null)
+  if (!identitiesGuardRef.current) identitiesGuardRef.current = createRequestGuard()
   // What the COMMITTED hook shows. Written at commit, never during render: a
   // render React abandons (a transition that suspends) reuses these same ref
   // objects, and an assignment made while rendering would outlive it.
@@ -122,23 +129,31 @@ export default function useProjectLifecycle(projectId, { enabled = true } = {}) 
 
   useEffect(() => {
     identitiesGenerationRef.current += 1
+    identitiesGuardRef.current.invalidate(projectId)
     setIdentities(null)
     setIdentitiesStatus('idle')
-    return () => { identitiesGenerationRef.current += 1 }
+    setIdentitiesErrorStatus(null)
+    return () => {
+      identitiesGenerationRef.current += 1
+      identitiesGuardRef.current.abort()
+    }
   }, [enabled, projectId])
 
   const loadIdentities = useCallback(async () => {
     const generation = ++identitiesGenerationRef.current
+    const req = identitiesGuardRef.current.begin(projectId)
     setIdentitiesStatus('loading')
+    setIdentitiesErrorStatus(null)
     try {
       const orgId = data.project?.project_id === projectId ? data.project.org_id : null
       if (!enabled || !projectId || !orgId) throw new Error('Organization unavailable')
-      const response = await getOrgIdentities(orgId)
-      if (identitiesGenerationRef.current !== generation) return
+      const response = await getOrgIdentities(orgId, { signal: req.signal })
+      if (!req.isCurrent() || identitiesGenerationRef.current !== generation || currentProjectRef.current !== projectId) return
       setIdentities(response.identities)
       setIdentitiesStatus('ready')
-    } catch {
-      if (identitiesGenerationRef.current !== generation) return
+    } catch (e) {
+      if (!req.isCurrent() || identitiesGenerationRef.current !== generation || currentProjectRef.current !== projectId) return
+      setIdentitiesErrorStatus(typeof e?.status === 'number' ? e.status : null)
       setIdentitiesStatus('error')
     }
   }, [data.project, enabled, projectId])
@@ -157,6 +172,8 @@ export default function useProjectLifecycle(projectId, { enabled = true } = {}) 
     return () => {
       mountedRef.current = false
       generationRef.current += 1
+      lifecycleGuardRef.current.abort()
+      identitiesGuardRef.current.abort()
     }
   }, [])
   // A mutation's follow-up read belongs to the instance, project and enabled
@@ -175,18 +192,22 @@ export default function useProjectLifecycle(projectId, { enabled = true } = {}) 
   const load = useCallback(async ({ refresh = false } = {}) => {
     if (!enabled || !projectId) {
       generationRef.current += 1
+      lifecycleGuardRef.current.invalidate(projectId)
       setData(EMPTY)
       setError(null)
+      setErrorStatus(null)
       setStatus('idle')
       return null
     }
     const generation = ++generationRef.current
+    const req = lifecycleGuardRef.current.begin(projectId)
     if (refresh) setRefreshing(true)
     else setStatus('loading')
     setError(null)
+    setErrorStatus(null)
     try {
-      const snapshot = await getProjectLifecycle(projectId)
-      if (generationRef.current !== generation) return null
+      const snapshot = await getProjectLifecycle(projectId, { signal: req.signal })
+      if (!req.isCurrent() || generationRef.current !== generation || currentProjectRef.current !== projectId) return null
       const members = adaptMembers(snapshot.members)
       // Viewer identity is SERVER truth (platform/project_lifecycle.py
       // project_snapshot emits `viewer`). The browser never learns its own
@@ -208,14 +229,15 @@ export default function useProjectLifecycle(projectId, { enabled = true } = {}) 
       setStatus('ready')
       return snapshot
     } catch (e) {
-      if (generationRef.current !== generation) return null
+      if (!req.isCurrent() || generationRef.current !== generation || currentProjectRef.current !== projectId) return null
       setError(humanizeError(e))
+      setErrorStatus(typeof e?.status === 'number' ? e.status : null)
       // A failed REFRESH keeps the last good snapshot readable; only a failed
       // cold load has nothing to show.
       if (!refresh) setStatus('error')
       return null
     } finally {
-      if (generationRef.current === generation && refresh) setRefreshing(false)
+      if (req.isCurrent() && generationRef.current === generation && refresh) setRefreshing(false)
     }
   }, [enabled, projectId])
 
@@ -298,5 +320,5 @@ export default function useProjectLifecycle(projectId, { enabled = true } = {}) 
     deleteArchived: (confirmName) => deleteProject(projectId, { confirmName }), // no refetch: the project is gone
   }), [bindingFor, data.project?.org_id, load, projectId, runThenRefetch, stillCurrent])
 
-  return { status, refreshing, error, refetch: load, actions, identities, identitiesStatus, loadIdentities, ...data }
+  return { status, refreshing, error, errorStatus, refetch: load, actions, identities, identitiesStatus, identitiesErrorStatus, loadIdentities, ...data }
 }

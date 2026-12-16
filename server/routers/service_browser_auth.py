@@ -103,7 +103,8 @@ def poll(challenge: UUID, request: Request):
     cfg = sessions.config()
     sessions.local_request(request, cfg, origin_required=True)
     nonce = sessions.cookie_value(request, sessions.PENDING_COOKIE)
-    result = sessions.store.consume(cfg, str(challenge), nonce)
+    result = sessions.store.consume(cfg, str(challenge), nonce,
+                                    sessions.client_label(request.headers.get("user-agent")))
     if result is None:
         state = sessions.store.status(cfg, str(challenge))
         return response({"pending": state["pending"], "expired": state["expired"]},
@@ -154,3 +155,42 @@ def logout(request: Request, tenant=Depends(deps.require_tenant)):
     res = response({"authenticated": False})
     clear_cookie(res, sessions.SESSION_COOKIE)
     return res
+
+
+def _iso(value):
+    return value.isoformat() if value is not None else None
+
+
+@router.get("/sessions")
+def list_sessions(request: Request, tenant=Depends(deps.require_tenant)):
+    """The caller's own live service browser sessions; no secret column is read."""
+    cfg = sessions.config()
+    sessions.local_request(request, cfg)
+    row = joint_session(request, tenant)
+    current = str(row["binding_id"])
+    items = [{"session_id": str(item["binding_id"]), "kind": "service_browser",
+              "label": item["client_label"] or "Browser",
+              "created_at": _iso(item["created_at"]),
+              "last_active_at": _iso(item["last_seen_at"]),
+              "expires_at": _iso(item["expires_at"]),
+              "current": str(item["binding_id"]) == current}
+             for item in sessions.store.list_owned(cfg, row["subject"])]
+    return response({"sessions": items, "current_session_id": current})
+
+
+@router.delete("/sessions/{session_id}", dependencies=[Depends(require_logout_origin)])
+def revoke_session(session_id: UUID, request: Request, tenant=Depends(deps.require_tenant)):
+    """Revoke one of the caller's own sessions. The current one signs out like /logout."""
+    cfg = sessions.config()
+    sessions.local_request(request, cfg, origin_required=True)
+    row = joint_session(request, tenant)
+    selected = str(session_id)
+    if selected == str(row["binding_id"]):
+        sessions.store.revoke(cfg, selected,
+                              sessions.cookie_value(request, sessions.SESSION_COOKIE))
+        res = response({"revoked": True, "session_id": selected, "current": True,
+                        "authenticated": False})
+        clear_cookie(res, sessions.SESSION_COOKIE)
+        return res
+    sessions.store.revoke_owned(cfg, selected, row["subject"])
+    return response({"revoked": True, "session_id": selected, "current": False})

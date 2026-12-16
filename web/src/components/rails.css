@@ -20,7 +20,7 @@
   border: 0; border-top: 1px solid var(--border);
   background: none; text-align: left; color: inherit; font: inherit;
 }
-button.rail-row { cursor: pointer; }
+button.rail-row { cursor: pointer; border-top-color: var(--leaf-line-control, var(--border)); }
 .rail-row:hover { background: var(--hover-tint, rgba(25, 29, 26, .04)); }
 /* SL1 selected/current row: 2px accent left bar + accent tint */
 .rail-row.current {
@@ -92,6 +92,19 @@ aside.job-inbox {
   min-height: 0;
 }
 .job-inbox h2 .n { margin-left: 6px; }
+.activity-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.activity-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  margin: 0 0 8px;
+  font-family: var(--font-mono); font-size: var(--leaf-size-caption);
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted-2);
+}
+.activity-head .activity-refresh { margin-left: auto; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.activity-list { list-style: none; margin: 0; padding: 0; }
+.activity-row { min-height: 32px; height: auto; padding: 5px 2px; }
+.activity-summary { color: var(--foreground); font-size: var(--leaf-size-dense); overflow: hidden; text-overflow: ellipsis; }
+.activity-divider { justify-content: space-between; gap: 8px; }
+.activity-foot { display: flex; justify-content: flex-start; padding-top: 8px; }
 .inbox-row { border-top: 1px solid var(--border); padding: 8px 2px; display: flex; flex-direction: column; gap: 4px; }
 .inbox-row:first-child { border-top: 0; }
 .inbox-row-top { display: flex; align-items: center; gap: 8px; }
@@ -114,7 +127,7 @@ aside.job-inbox {
 .bq-stages { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
 .bq-mark {
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); line-height: 1;
-  color: var(--muted-2); opacity: .45; font-variant-numeric: tabular-nums;
+  color: var(--muted-2); font-variant-numeric: tabular-nums;
 }
 .bq-mark.on { opacity: 1; }
 .bq-mark.verified.on { color: var(--primary); }
@@ -141,3 +154,38 @@ aside.job-inbox {
 }
 @media (prefers-reduced-motion: reduce) { .builds-badge::before { animation: none; } }
 @keyframes builds-badge-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+
+/* A11-03: interactive targets in JobRail and Builds panels are >= 24px for fine
+   pointers and >= 44px for coarse pointers, scoped to Studio shell and docked panels. */
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .builds-badge {
+  justify-content: center;
+  height: auto;
+  min-width: 24px;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail-row {
+  height: auto;
+  min-height: 32px;
+  box-sizing: border-box;
+}
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail-body[hidden] { display: none; }
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail :is(button, a, summary),
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .job-inbox :is(button, a, summary),
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .bq-actions button,
+:is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail .spine-btn {
+  min-width: 24px;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+@media (pointer: coarse) {
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail :is(button, a, summary),
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .job-inbox :is(button, a, summary),
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .bq-actions button,
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail .spine-btn,
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .rail-row,
+  :is(.app[data-studio-shell="cockpit"], .dock-panel-surface) .builds-badge {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

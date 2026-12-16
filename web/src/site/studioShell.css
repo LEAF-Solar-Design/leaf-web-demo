@@ -41,6 +41,14 @@
   .integration-sheet > * + * { margin-top: 10px; }
 }
 .studio-shell .app[data-studio-shell="cockpit"] .result-block:has(.result-panel > p.panel-sub) { display: none; }
+html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] {
+  --ck-glass-blur: none;
+  --ck-glass-band: var(--leaf-surface);
+  --ck-glass-panel: var(--leaf-raised);
+  --ck-glass-dock: var(--leaf-surface);
+  --ck-spine: 40px;
+}
+
 .studio-shell .app[data-studio-shell="cockpit"][data-surface] {
   --ck-font: var(--leaf-font-text);
   --ck-chrome: var(--leaf-surface);

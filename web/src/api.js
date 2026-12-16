@@ -11,6 +11,7 @@
 // see the same shape the old synchronous /api/run used to return.
 
 import { createRunSubmissionRequest } from './runIntent.js'
+import { compactBytes, MAX_SEED_BYTES } from './components/converse/autoCadSeed.js'
 import { clearInvestorWorkspace, isInvestorToken } from './investorDemo.js'
 import { readSourceFailureBody, sourceInitializationError } from './lib/sourceFailureDiagnostic.js'
 import { isSolarReasonCode } from './solar/solarSettingsWire.js'
@@ -22,7 +23,7 @@ import { CAD_SYNC_SUFFIX, cadSyncForm, hasSyncablePlan, storeRefusalSentence } f
 import { PLAN_REQUIRED_MESSAGE } from './errorPresentation.js'
 import { groupToolsByFamily } from './mock/mockCapabilities.js'
 import { listMockCatalogTools, registerMockCatalogTool } from './mock/mockCatalog.js'
-import { fetchWithBudget } from './fetchBudget.js'
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithBudget } from './fetchBudget.js'
 import * as mockVersions from './mock/mockVersions.js'
 import { track, trackErrorShown } from './telemetry.js'
 // The credential guard rides the WIRE, not the composers (slice 8a round 3).
@@ -37,6 +38,7 @@ import { notifyActiveScopeChanged, readActiveScope } from './auth/activeScope.js
 import { setAccountWorkspace } from './auth/accountIdentity.js'
 import { serviceState, serviceHeaders, serviceRequestAuthority, authorityStorage, rememberServiceResponse, invalidateServiceResponse } from './lib/serviceAuthSession.js'
 import { isHostAuthMode, hostAuthState, hostReauth } from './lib/hostAuthSession.js'
+import { OFFLINE_ACTION_REFUSAL, createOfflineError, isBrowserOffline } from './lib/streamResume.js'
 
 // A deployed static bundle talks to the app through the same public origin.
 // Local stacks pass VITE_API_BASE explicitly from .env or docker-compose.
@@ -403,11 +405,14 @@ export function noteUnauthorized(response, source = 'api', sentAuth = undefined,
   return response
 }
 
-async function apiFetch(input, init, source = 'api') {
+async function apiFetch(input, init, source = 'api', timeoutMs = null) {
   // Every api.js call site passes plain-object headers, so the sent bearer is
   // readable directly; a Headers instance would read as undefined -> no wipe.
   const serviceAuthority = serviceRequestAuthority()
-  return noteUnauthorized(await fetch(input, init), source, init?.headers?.Authorization, { serviceAuthority })
+  const res = timeoutMs == null
+    ? await fetch(input, init)
+    : await fetchWithBudget(fetch, input, init || {}, timeoutMs)
+  return noteUnauthorized(res, source, init?.headers?.Authorization, { serviceAuthority })
 }
 
 export class BindingGrantError extends Error {
@@ -511,11 +516,11 @@ export async function getUsageCost({ limit = 20, period = 'month', signal } = {}
 
 export async function getSessionIdentity(mock) {
   conversationMock = mock === true
-  if (mock) return { tenant: null, tier: null, org: null, workspace: null, costMeterEnabled: false }
+  if (mock) return { tenant: null, tier: null, org: null, workspace: null, costMeterEnabled: false, ticketsEnabled: false }
   // Identity proof must be fresh, independently of any selected drawing.
   const data = await http('/api/session/identity', { cache: 'no-store' }, STARTUP_FETCH_TIMEOUT_MS)
   setAccountWorkspace(data.workspace ?? null)
-  return { costMeterEnabled: data.cost_meter_enabled === true, tenant: data.tenant_id || null, tier: data.tier || null, org: data.org_id || null,
+  return { costMeterEnabled: data.cost_meter_enabled === true, ticketsEnabled: data.tickets_enabled === true, tenant: data.tenant_id || null, tier: data.tier || null, org: data.org_id || null,
     workspace: data.workspace && typeof data.workspace === 'object' ? data.workspace : null }
 }
 
@@ -941,8 +946,8 @@ export async function getOrg(orgId) {
 }
 
 // GET /api/projects -> {projects:[{project_id,name,status,created_at,...}]}. X-Org-Id scoped.
-export async function listProjects(orgId) {
-  const data = await http('/api/projects', { headers: { ...orgHeaders(orgId) } })
+export async function listProjects(orgId, { signal } = {}) {
+  const data = await http('/api/projects', { headers: { ...orgHeaders(orgId) }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   return data.projects || []
 }
 
@@ -1022,8 +1027,8 @@ export async function importUploadedDrawingVersion(projectId, { drawingId, versi
   } finally { clearTimeout(timer) }
 }
 
-export async function openProject(projectId, orgId) {
-  return http(`/api/projects/${encodeURIComponent(projectId)}`, { headers: { ...orgHeaders(orgId) } })
+export async function openProject(projectId, orgId, { signal } = {}) {
+  return http(`/api/projects/${encodeURIComponent(projectId)}`, { headers: { ...orgHeaders(orgId) }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
 }
 
 // --- Operator tenant controls (?ops=1 only) -------------------------------
@@ -1150,9 +1155,9 @@ export async function getUsage() {
 }
 
 // Monthly transparency, with the same tenant/auth and unavailable semantics as usage.
-export async function getCost(period) {
+export async function getCost(period, { signal } = {}) {
   try {
-    return await http(`/api/cost?period=${encodeURIComponent(period)}`, { headers: { 'X-Tenant-Id': TENANT } })
+    return await http(`/api/cost?period=${encodeURIComponent(period)}`, { headers: { 'X-Tenant-Id': TENANT }, signal })
   } catch {
     return null
   }
@@ -1258,6 +1263,38 @@ export async function saveByokSettings(changes) {
   })
 }
 
+// LocalLink devices (owner-bound; the server lists only the caller's own).
+//   GET  /api/link/devices -> {devices:[{device_id,label,platform,link_version,modules,online,
+//        last_seen,revoked,endpoints,tool_call_probe}]}
+//   POST /api/link/devices/{id}/detect -> {detect_requested:true}; the result arrives on the
+//        device's next heartbeat, so callers poll listLinkDevices.
+//   PUT  /api/tenant/model-route {provider:"local_device",device_id,model,label,offline_policy}
+//        Errors carry the server `code` in error.body.code.
+export async function listLinkDevices() {
+  return http('/api/link/devices', { headers: { 'X-Tenant-Id': TENANT }, cache: 'no-store' })
+}
+
+export async function requestLinkDetect(deviceId) {
+  return http(`/api/link/devices/${encodeURIComponent(deviceId)}/detect`, {
+    method: 'POST',
+    headers: { 'X-Tenant-Id': TENANT },
+  })
+}
+
+export async function setLocalDeviceRoute({ deviceId, model, label, offlinePolicy }) {
+  return http('/api/tenant/model-route', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
+    body: JSON.stringify({
+      choice: 'local_device',
+      device_id: deviceId,
+      model,
+      label,
+      offline_policy: offlinePolicy,
+    }),
+  })
+}
+
 // POST the token ONCE. Callers must clear their field immediately after; this
 // layer keeps no reference to it beyond the request body and logs nothing.
 // `kind` ("api_key" = an Anthropic API key billed at API rates) is sent explicitly
@@ -1306,8 +1343,8 @@ export async function unlinkClaudeGrant(accountId) {
 //   GET    /api/tenant/mcp-servers/{id}/health    bounded ping
 //   DELETE /api/tenant/mcp-servers/{id}           unlink
 // List failures must remain distinguishable from a successful empty list.
-export async function listTenantMcpServers() {
-  const body = await http('/api/tenant/mcp-servers', { headers: { 'X-Tenant-Id': TENANT } })
+export async function listTenantMcpServers({ signal } = {}) {
+  const body = await http('/api/tenant/mcp-servers', { headers: { 'X-Tenant-Id': TENANT }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   if (!Array.isArray(body?.servers)) throw new Error('Linked services could not be loaded. Try again.')
   return body.servers
 }
@@ -1378,9 +1415,16 @@ function integrationRow(row) {
     }) }
 }
 
-async function integrationRequest(path, method = 'GET', payload, expected = 200) {
+async function integrationRequest(path, method = 'GET', payload, expected = 200, { signal } = {}) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 30000)
+  let timedOut = false
+  const abortFromUpstream = () => controller.abort(signal?.reason)
+  if (signal?.aborted) abortFromUpstream()
+  else signal?.addEventListener('abort', abortFromUpstream, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 30000)
   let status = 0
   let response
   try {
@@ -1422,22 +1466,23 @@ async function integrationRequest(path, method = 'GET', payload, expected = 200)
       reader.releaseLock()
     }
   } catch {
-    throw Object.assign(new Error('Integration request failed.'), { status })
+    throw Object.assign(new Error('Integration request failed.'), { status: timedOut ? 504 : status })
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abortFromUpstream)
     if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {})
   }
 }
 
 // Reuse the same live _require_grant_owner check as integration writes.
 // The entitlement roles alone do not prove membership in this workspace.
-export async function isIntegrationOwner(workspace) {
-  const result = await integrationRequest('/api/tenant/mcp-servers')
+export async function isIntegrationOwner(workspace, { signal } = {}) {
+  const result = await integrationRequest('/api/tenant/mcp-servers', 'GET', undefined, 200, { signal })
   return !!workspace && result?.tenant_id === workspace && Array.isArray(result.servers)
 }
 
-export async function listIntegrations() {
-  const body = await integrationRequest(integrationsPath)
+export async function listIntegrations({ signal } = {}) {
+  const body = await integrationRequest(integrationsPath, 'GET', undefined, 200, { signal })
   const rows = body?.integrations
   requireIntegration(body?.limit === 25 && Array.isArray(rows) && rows.length <= 25
     && new Set(rows.map(row => row?.id)).size === rows.length)
@@ -1531,6 +1576,7 @@ export async function deleteIntegration(id) {
 export async function approveIntegrationCall(approval_id, argument_digest) {
   requireIntegration(typeof approval_id === 'string' && safeId.test(approval_id)
     && typeof argument_digest === 'string' && hexDigest.test(argument_digest))
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const result = await integrationRequest(integrationsPath + '/tool-call/approve', 'POST', { approval_id, argument_digest })
   requireIntegration(result?.status === 'completed' && typeof result.receipt_id === 'string'
     && hexDigest.test(result.receipt_id) && 'data' in result)
@@ -1547,6 +1593,7 @@ export function onJobApprovalChange(listener) {
 
 export async function resumeJob(jobId) {
   requireIntegration(typeof jobId === 'string' && safeId.test(jobId))
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   await integrationRequest('/api/jobs/' + encodeURIComponent(jobId) + '/resume', 'POST', {}, null)
 }
 
@@ -1587,9 +1634,9 @@ export async function getJob(jobId, { approvalOnly = false } = {}) {
 
 
 // GET recent jobs for a tenant (reconnect-after-tab-close list).
-export async function listJobs(tenantId = TENANT, limit = 20) {
+export async function listJobs(tenantId = TENANT, limit = 20, { signal } = {}) {
   // tenant scope is enforced from the header server-side; the query param is legacy/ignored
-  const data = await http(`/api/jobs?limit=${limit}&summary=1`, { headers: { 'X-Tenant-Id': tenantId } })
+  const data = await http(`/api/jobs?limit=${limit}&summary=1`, { headers: { 'X-Tenant-Id': tenantId }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   return data.jobs || []
 }
 
@@ -1599,9 +1646,9 @@ export async function listJobs(tenantId = TENANT, limit = 20) {
 // ONE record shape (lib/buildQueue.js). Bounded by a timeout so a slow lane
 // upstream never holds the poll; the caller validates every record.
 export const BUILDS_FETCH_TIMEOUT_MS = 8000
-export async function listBuilds(tenantId = TENANT, limit = 20) {
+export async function listBuilds(tenantId = TENANT, limit = 20, { signal } = {}) {
   const bounded = Math.max(1, Math.min(Number(limit) || 20, 200))
-  return http(`/api/builds?limit=${bounded}`, { headers: { 'X-Tenant-Id': tenantId } }, BUILDS_FETCH_TIMEOUT_MS)
+  return http(`/api/builds?limit=${bounded}`, { headers: { 'X-Tenant-Id': tenantId }, signal }, BUILDS_FETCH_TIMEOUT_MS)
 }
 
 // Turn a terminal job record into a §3 result envelope (the shape the UI
@@ -1672,8 +1719,48 @@ function subscribeJob(jobId, onStatus, signal = null) {
     }
     signal?.addEventListener('abort', onAbort, { once: true })
 
+    const onOffline = () => {
+      if (settled) return
+      if (es) { try { es.close() } catch { /* noop */ } es = null }
+    }
+    const openEventSource = () => {
+      if (settled || es || isBrowserOffline() || typeof EventSource === 'undefined') return
+      try {
+        const source = new EventSource(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/stream`)
+        es = source
+        source.onmessage = (ev) => {
+          if (settled || es !== source) return
+          let p
+          try { p = JSON.parse(ev.data) } catch { return }
+          if (!p || p.status === 'unknown') return
+          emit(p)
+          if (TERMINAL.has(p.status)) pollOnce() // fetch the authoritative record (incl. result)
+        }
+        source.onerror = () => {
+          if (es === source && source.readyState === 2) {
+            try { source.close() } catch { /* noop */ }
+            es = null
+          }
+        }
+      } catch { /* EventSource construction failed; poll covers it */ }
+    }
+    const onOnline = () => {
+      if (settled || isBrowserOffline()) return
+      errStreak = 0
+      openEventSource()
+      void pollOnce()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline)
+      window.addEventListener('offline', onOffline)
+    }
+
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline)
+        window.removeEventListener('offline', onOffline)
+      }
       if (es) { try { es.close() } catch { /* noop */ } es = null }
       if (poll) { clearInterval(poll); poll = null }
     }
@@ -1706,15 +1793,18 @@ function subscribeJob(jobId, onStatus, signal = null) {
       if (TERMINAL.has(rec.status)) finish(rec)
     }
     const pollOnce = async () => {
+      if (settled || isBrowserOffline()) return
       try {
         const rec = await getJob(jobId)
         errStreak = 0
         handleRec(rec)
       } catch (e) {
+        if (settled) return
         if (e?.status === 404) {
           fail(Object.assign(new Error(`job ${jobId} not found`), { status: 404 }))
           return
         }
+        if (isBrowserOffline()) return
         errStreak += 1
         if (errStreak >= 12) fail(new Error(`lost job ${jobId}: ${e.message || e}`))
       }
@@ -1725,19 +1815,7 @@ function subscribeJob(jobId, onStatus, signal = null) {
     pollOnce()
 
     // SSE for low-latency transitions; poll covers it if this is unavailable.
-    if (typeof EventSource !== 'undefined') {
-      try {
-        es = new EventSource(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/stream`)
-        es.onmessage = (ev) => {
-          let p
-          try { p = JSON.parse(ev.data) } catch { return }
-          if (!p || p.status === 'unknown') return
-          emit(p)
-          if (TERMINAL.has(p.status)) pollOnce() // fetch the authoritative record (incl. result)
-        }
-        es.onerror = () => { /* rely on the poll fallback */ }
-      } catch { /* EventSource construction failed; poll covers it */ }
-    }
+    openEventSource()
   })
 }
 
@@ -1762,6 +1840,16 @@ export function closeJobBeacon(jobId) {
   }
 }
 
+// Explicit POST /api/jobs/{id}/close with headers and AbortSignal, used by
+// lib/stopOwner.js so Stop cancels linked broker jobs and detects refusals.
+export async function closeJob(jobId, { signal } = {}) {
+  return http(`/api/jobs/${encodeURIComponent(jobId)}/close`, {
+    method: 'POST',
+    headers: { 'X-Tenant-Id': TENANT },
+    signal,
+  })
+}
+
 // P2 wave C-2: the run-lane wall classifier. One call per recognized wall,
 // placed exactly where runToolAsync already classifies the response for the
 // UI, so the event can never disagree with the card the user saw. wall_kind
@@ -1779,6 +1867,7 @@ function trackRunWall(wallKind, toolName, tier) {
 // `opts.onSubmit(job_id)` fires the instant the job_id is known (for durable
 // localStorage persistence); `opts.onStatus` streams progress.
 export async function runToolAsync(tool, params, dwg = 'rooftop_demo', opts = {}) {
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const toolName = typeof tool === 'string' ? tool : tool.name
   // When a project is open, X-Org-Id + X-Project-Id make the backend record a
   // canonical platform Job row (spine_ref-linked) so the workspace jobs[] grows.
@@ -1944,6 +2033,7 @@ export function editedUploadName(fileName) {
 // server's compare-and-set (409 when the head moved). The single-writer
 // checkout capability travels the same header undo/redo use.
 export async function saveEditedDrawingVersion(drawingId, bytes, parentVersion, digest, capability = null, opts = {}) {
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const form = new FormData()
   form.append('file', new Blob([bytes], { type: 'application/dxf' }), editedUploadName(opts.fileName))
   if (['autocad', 'archicad', 'revit'].includes(opts.origin)) form.append('origin', opts.origin)
@@ -1987,6 +2077,7 @@ function clearPlanJob(drawingId) {
 }
 
 export async function saveDrawingVersionPlan(drawingId, bytes, parentVersion, digest, mutations, capability = null, opts = {}) {
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const pending = loadPlanJobPointer(drawingId)
   if (pending) {
     let env
@@ -2208,12 +2299,15 @@ export async function getUploadedDrawingIntake(drawingId, guestSession = null, t
 // `includeDeltas`: opt-in per-row `delta` chips (?include_deltas=1). The
 // server computes them by loading EVERY version payload, so only the history
 // drawer asks; checkout-state reads keep the cheap default shape.
-export async function getDrawingVersions(mock, drawingId, { includeDeltas = false } = {}) {
+export const DRAWING_VERSIONS_DELTAS_TIMEOUT_MS = 60_000
+export async function getDrawingVersions(mock, drawingId, { includeDeltas = false, signal } = {}) {
   if (mock) { await nap(120); return mockVersions.list({ includeDeltas }) }
   const query = includeDeltas ? '?include_deltas=1' : ''
+  const timeoutMs = includeDeltas ? DRAWING_VERSIONS_DELTAS_TIMEOUT_MS : DEFAULT_FETCH_TIMEOUT_MS
   return http(`/api/drawings/${encodeURIComponent(drawingId)}/versions${query}`, {
     headers: { 'X-Tenant-Id': TENANT, ...guestDrawingHeaders(drawingId) },
-  })
+    signal,
+  }, timeoutMs)
 }
 
 export async function getDrawingVersionPlan(drawingId, version) {
@@ -2289,6 +2383,7 @@ export function checkoutHeaders(capability) {
 // resolved value (`acquired:false`) instead of throwing, so the caller just
 // refetches /versions to show the real lock. LIVE only.
 export async function takeCheckout(drawingId, holder, ttlS, capability) {
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const payload = {}
   if (holder) payload.holder = holder
   if (ttlS) payload.ttl_s = ttlS
@@ -2343,6 +2438,7 @@ export async function releaseCheckout(drawingId, capability) {
 // append-only in-memory chain, zero network).
 export async function restoreDrawingVersion(mock, drawingId, version, capability) {
   if (mock) { await nap(180); return mockVersions.restore(version) }
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   return http(`/api/drawings/${encodeURIComponent(drawingId)}/versions/${encodeURIComponent(version)}/restore`, {
     method: 'POST',
     headers: { 'X-Tenant-Id': TENANT, ...checkoutHeaders(capability) },
@@ -2351,6 +2447,7 @@ export async function restoreDrawingVersion(mock, drawingId, version, capability
 
 export async function undoDrawing(mock, drawingId, capability) {
   if (mock) { await nap(180); return mockVersions.undo() }
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   return http(`/api/drawings/${encodeURIComponent(drawingId)}/undo`, {
     method: 'POST',
     headers: { 'X-Tenant-Id': TENANT, ...checkoutHeaders(capability) },
@@ -2359,6 +2456,7 @@ export async function undoDrawing(mock, drawingId, capability) {
 
 export async function redoDrawing(mock, drawingId, capability) {
   if (mock) { await nap(180); return mockVersions.redo() }
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   return http(`/api/drawings/${encodeURIComponent(drawingId)}/redo`, {
     method: 'POST',
     headers: { 'X-Tenant-Id': TENANT, ...checkoutHeaders(capability) },
@@ -2384,6 +2482,7 @@ export async function authorTool(mock, description, { allowSecretOnce = false } 
     await nap(700)
     return authorMock(description)
   }
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const res = await apiFetch(`${API_BASE}/api/author`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT, ...authHeaders() },
@@ -2539,7 +2638,7 @@ export async function getAuthorStageSource(changeSetId, commit, signal) {
   return { path: file, text: await response.text() }
 }
 
-// leaf.host-run/v1 caps: request body <= 16 KiB (C3), overlay <= 5,000 polylines (C3),
+// leaf.host-run/v1 caps: args <= 16 KiB, overlay <= 5,000 polylines (C3),
 // <= 200,000 points (C1 emulator cap). The harness run is bounded at 60 s; the client waits 75 s.
 const HOST_TEST_RUN_BODY_LIMIT = 16 * 1024
 const HOST_TEST_RUN_MAX_POLYLINES = 5000
@@ -2583,18 +2682,26 @@ function checkHostTestRunEnvelope(env) {
 // Runs a STAGED host package (e.g. an Archicad tool) inside Studio against the host
 // emulator (POST /api/author/stages/{id}/test-run, leaf.host-run/v1). Fails closed on a
 // non-object or oversized args body and on an envelope outside the contract.
-export async function testRunAuthorStage(changeSetId, args, signal, drawingSeed) {
+export async function testRunAuthorStage(changeSetId, args, signal, drawingSeed, autoCad = false) {
   if (typeof changeSetId !== 'string' || !changeSetId) throw invalidHostTestRun('No build to test.')
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalidHostTestRun('Tool inputs must be an object.')
   const body = JSON.stringify({ args, drawing_seed: drawingSeed })
-  if (new TextEncoder().encode(body).length > HOST_TEST_RUN_BODY_LIMIT) {
+  if (autoCad && (!drawingSeed || typeof drawingSeed !== 'object' || Array.isArray(drawingSeed)
+    || compactBytes(drawingSeed) > MAX_SEED_BYTES || compactBytes(args) > HOST_TEST_RUN_BODY_LIMIT)) {
+    throw invalidHostTestRun('The drawing or tool inputs are too large to test in Studio.')
+  }
+  if (new TextEncoder().encode(body).length > (autoCad ? 512 * 1024 : HOST_TEST_RUN_BODY_LIMIT)) {
     throw invalidHostTestRun('Tool inputs are too large to test in Studio.')
   }
   const env = await http(`/api/author/stages/${encodeURIComponent(changeSetId)}/test-run`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
     body, signal, cache: 'no-store',
   }, HOST_TEST_RUN_TIMEOUT_MS)
-  return checkHostTestRunEnvelope(env)
+  const checked = checkHostTestRunEnvelope(env)
+  if (autoCad && (checked.result?.host !== 'branch' || checked.result.emulated !== true)) {
+    throw invalidHostTestRun('The Studio test run returned an invalid AutoCAD result.')
+  }
+  return checked
 }
 
 export function reviewContext(changeSetId, signal) {
@@ -2822,6 +2929,7 @@ export async function stageAuthorTool(mock, description, targetToolName = null, 
   if ([opts.authority?.sessionId, opts.authority?.turnId].some((id) => typeof id === 'string' && id.startsWith('demo-'))) {
     throw Object.assign(new Error('Demo authority cannot authorize live tool building.'), { authorTerminal: true })
   }
+  if (!opts.pollUrl && isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   if (opts.pollUrl) {
     return pollAuthorStage({
       poll_url: opts.pollUrl,
@@ -3001,6 +3109,7 @@ export async function publishStagedAuthor(mock, staged) {
     registerMockCatalogTool(staged.tool)
     return { ...staged, published: true, publication_status: 'published', demo: true, demo_session_only: true }
   }
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const receipt = staged.receipt
   const path = '/api/author/publication-requests'
   const res = await apiFetch(`${API_BASE}${path}`, {
@@ -3039,4 +3148,115 @@ export async function submitDemandCapture({ email, interest, org = null }) {
     throw error
   }
   return body
+}
+
+// --- Studio support tickets (/api/studio/tickets) ------------------------
+const STUDIO_TICKET_STATUSES = Object.freeze([
+  'open', 'working', 'submitted', 'ready', 'closed', 'goal', 'planned', 'deferred',
+])
+const STUDIO_TICKET_REPORT_MAX = 2000
+const STUDIO_TICKET_COMMENT_MAX = 1000
+const STUDIO_TICKET_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const DXF_SECTION_RE = /(?:^|\r?\n)\s*0\s*\r?\n\s*SECTION\s*\r?\n\s*2\s*\r?\n\s*(?:HEADER|TABLES|BLOCKS|ENTITIES|OBJECTS)\b/i
+
+function containsDrawingPayload(text) {
+  if (DXF_SECTION_RE.test(text)) return true
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const hasEntities = Array.isArray(parsed.entities) || Array.isArray(parsed.intake?.entities)
+        const hasDrawingFields = 'layers' in parsed || 'bounds' in parsed || 'drawing_id' in parsed || 'intake' in parsed
+        if (hasEntities && hasDrawingFields) return true
+      }
+    } catch { /* plain text */ }
+  }
+  return false
+}
+
+function assertSafeTicketText(text) {
+  const verdict = guardedText(text, { allowSecretOnce: false, credentialMountAvailable: false })
+  if (!verdict.ok) throw new SecretRefusedError(verdict.refusal)
+  if (containsDrawingPayload(text)) {
+    const error = new Error('Remove drawing contents before submitting a support report.')
+    error.code = 'drawing_content_refused'
+    error.drawingContentRefused = true
+    throw error
+  }
+}
+
+function validateStudioTicket(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)
+    || typeof item.id !== 'string' || !item.id.trim()
+    || !STUDIO_TICKET_STATUSES.includes(item.status)
+    || typeof item.report !== 'string'
+    || !Number.isInteger(item.version) || item.version <= 0
+    || typeof item.updated_at !== 'number' || !Number.isFinite(item.updated_at)) {
+    throw new Error('Invalid ticket response')
+  }
+  return {
+    id: item.id,
+    report: item.report,
+    status: item.status,
+    version: item.version,
+    instructions: typeof item.instructions === 'string' ? item.instructions : '',
+    comment: typeof item.comment === 'string' ? item.comment : '',
+    updated_at: item.updated_at,
+  }
+}
+
+export async function listStudioTickets({ signal } = {}) {
+  const list = await http('/api/studio/tickets', {
+    cache: 'no-store',
+    redirect: 'error',
+    signal,
+  })
+  if (!Array.isArray(list)) throw new Error('Invalid ticket list')
+  return list.map(validateStudioTicket)
+}
+
+export async function createStudioTicket({ requestId, report }, { signal } = {}) {
+  if (typeof requestId !== 'string' || !STUDIO_TICKET_UUID_RE.test(requestId)) {
+    throw new Error('Invalid ticket request id')
+  }
+  const trimmed = String(report ?? '').trim()
+  if (!trimmed || trimmed.length > STUDIO_TICKET_REPORT_MAX) {
+    const error = new Error('Describe the action you took in Leaf Automation Studio, what you expected, and what actually happened.')
+    error.status = 422
+    throw error
+  }
+  assertSafeTicketText(trimmed)
+  const saved = await http('/api/studio/tickets', {
+    method: 'POST',
+    cache: 'no-store',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ request_id: requestId, report: trimmed }),
+    signal,
+  })
+  return validateStudioTicket(saved)
+}
+
+export async function submitStudioTicketFeedback(ticketId, { version, worked, comment = '' }, { signal } = {}) {
+  const id = typeof ticketId === 'string' ? ticketId.trim() : ''
+  if (!id || !Number.isInteger(version) || version <= 0 || typeof worked !== 'boolean') {
+    throw new Error('Invalid ticket feedback request')
+  }
+  const trimmedComment = String(comment ?? '').trim()
+  if (trimmedComment.length > STUDIO_TICKET_COMMENT_MAX) {
+    const error = new Error('Feedback note is too long.')
+    error.status = 422
+    throw error
+  }
+  if (trimmedComment) assertSafeTicketText(trimmedComment)
+  const saved = await http(`/api/studio/tickets/${encodeURIComponent(id)}/feedback`, {
+    method: 'POST',
+    cache: 'no-store',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version, worked, comment: trimmedComment }),
+    signal,
+  })
+  return validateStudioTicket(saved)
 }

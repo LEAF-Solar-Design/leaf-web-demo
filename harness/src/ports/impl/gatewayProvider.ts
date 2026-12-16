@@ -141,7 +141,8 @@ function normalize(raw: unknown) {
     efforts: gatewayPolicy.reasoning.some(name => name === m.id) &&
       m.supported_parameters?.includes("reasoning") ? ["low","medium","high"] : [],
     context_length: window, rate: { ...base, tiers, window, reservePrice: { prompt: input, completion },
-      maxOutput: Math.min(chat.output, m.top_provider?.max_completion_tokens ?? window, window) } };
+      // Provider ceiling only; resolveGateway applies the chat clamp or a build's reviewed author output.
+      maxOutput: Math.min(m.top_provider?.max_completion_tokens ?? window, window) } };
 }
 type Model = NonNullable<ReturnType<typeof normalize>>;
 const cache = new Map<string, { expires: number; hash: string; models: Model[] }>();
@@ -207,6 +208,7 @@ export async function resolveGateway(tenant: string, route: Pick<GatewayRecord,"
   return { apiKey: key, endpoint: presets[id].endpoint, preset: id, effort: route.effort, provider,
     authorInputLimit: pin ? window : undefined,
     rate: { ...rate, window, version, reservePrice,
-      maxOutput: Math.min(rate.maxOutput, reviewed?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
+      maxOutput: pin ? Math.min(rate.maxOutput, pin.output)
+        : Math.min(rate.maxOutput, chat.output, reviewed?.output ?? chat.output) }, invalidate: () => invalidate(tenant) };
 }
 export type Gateway = Awaited<ReturnType<typeof resolveGateway>>;

@@ -37,12 +37,14 @@ import { createPortal } from 'react-dom'
 
 import ConnectionBanner from '../components/ConnectionBanner.jsx'
 import ConversationListComponent from '../components/ConversationList.jsx'
+import { useDockController } from '../components/DockController.jsx'
 import EntitlementGate from '../components/EntitlementGate.jsx'
 import JobInboxComponent from '../components/JobInbox.jsx'
 import JobRailComponent from '../components/JobRail.jsx'
 import LinkServiceDrawer from '../components/LinkServiceDrawer.jsx'
 import LinkDeviceDrawer from '../components/LinkDeviceDrawer.jsx'
 import ProductSurfaceTabs, { ProductSurfaceFrame } from '../components/ProductSurfaceTabs.jsx'
+import { useStoppedJobIds } from '../lib/stopOwner.js'
 import ToastComponent from '../components/Toast.jsx'
 
 import { currentJobCountsAsRunning, runningBuildCount } from '../lib/buildQueue.js'
@@ -265,10 +267,14 @@ export default function SurfaceFrame({
   return (
     <SurfaceFrameContext.Provider value={value}>
       {children}
-      <ConnectionBanner
-        headerSelector={isConsole(value) ? '.app > header.top' : '.stage-root .tc-product-nav'}
-        cast={isConsole(value) ? undefined : 'tool'}
-      />
+      {/* Full Studio (console) routes offline into ConditionBanner via lib/conditions.js.
+          Stage (ToolCast) keeps ConnectionBanner directly. */}
+      {!isConsole(value) && (
+        <ConnectionBanner
+          headerSelector=".stage-root .tc-product-nav"
+          cast="tool"
+        />
+      )}
     </SurfaceFrameContext.Provider>
   )
 }
@@ -444,18 +450,24 @@ function JobRail() {
  */
 function Builds() {
   const frame = useSlot()
+  const dockController = useDockController()
+  const stoppedJobIds = useStoppedJobIds()
   if (!frame || !frame.jobRail || !frame.contract.builds || !frame.contract.builds.card) return null
   const rail = frame.jobRail
   const jobs = Array.isArray(rail.jobs) ? rail.jobs : []
-  let count = jobs.filter((j) => j.status === 'running' || j.status === 'submitted').length
-  if (currentJobCountsAsRunning(rail.currentJob, jobs)) count += 1
+  const jobIsLive = (j) => (j.status === 'running' || j.status === 'submitted')
+    && j.progress !== 'closed' && !stoppedJobIds.has(j.job_id)
+  let count = jobs.filter(jobIsLive).length
+  if (rail.currentJob && rail.currentJob.progress !== 'closed' && !stoppedJobIds.has(rail.currentJob.job_id)
+    && currentJobCountsAsRunning(rail.currentJob, jobs)) count += 1
   count += runningBuildCount(Array.isArray(rail.builds) ? rail.builds.filter((r) => r.lane !== 'broker') : [])
   if (count === 0) return null
   const label = count === 1 ? '1 running' : `${count} running`
   const posture = frame.posture
+  const minimizedInDock = dockController?.getPanelState('builds') === 'minimized'
   const spined = !!posture && !!posture.studio && frame.contract.rails.right === 'job-spine'
     && !!posture.wideViewport && !posture.jobRailExpanded && typeof posture.onJobRailExpand === 'function'
-  if (spined) {
+  if (spined || minimizedInDock) {
     return (
       <button
         type="button"
@@ -463,7 +475,10 @@ function Builds() {
         data-testid="builds-badge"
         aria-label={`${label}: open the job monitor`}
         title="Open the job monitor"
-        onClick={posture.onJobRailExpand}
+        onClick={() => {
+          if (minimizedInDock) dockController.restorePanel('builds')
+          if (spined) posture.onJobRailExpand()
+        }}
       >
         {label}
       </button>
@@ -492,8 +507,20 @@ function Builds() {
 function Inbox() {
   const frame = useSlot()
   if (!frame?.jobRail) return null
+  const liveSession = frame.signedIn === true || frame.session?.status === 'active'
   // The scene's hide-when-empty choice for the rail column covers the inbox too.
-  return <JobInboxComponent hideWhenEmpty={frame.jobRail.hideWhenEmpty === true} />
+  return (
+    <JobInboxComponent
+      hideWhenEmpty={frame.jobRail.hideWhenEmpty === true}
+      mock={frame.mock === true}
+      signedIn={liveSession}
+      projectId={frame.devices?.projectId || null}
+      workspaceProject={frame.workspaceProject}
+      jobs={frame.jobRail.jobs}
+      builds={frame.jobRail.builds}
+      mcpServers={frame.integrations?.servers}
+    />
+  )
 }
 
 /** Toast. App.jsx:3502 / ToolCast.jsx:2040. */

@@ -183,15 +183,55 @@ function capContextPacketDepth(value: unknown): unknown {
   return root.value;
 }
 
+type LocalRoute = import("../ports/impl/tenantRunnerFor.js").LocalTurnRoute;
+type LocalRouteFacts = Pick<LocalRoute, "label" | "offline_policy">;
+
+const LOCAL_DEVICE_MESSAGES: Record<string, (label: string) => string> = {
+  local_model_unavailable: label => `Your local model did not answer. Is LocalLink running on ${label}, and is your model server (Ollama, LM Studio or llama.cpp) on?`,
+  first_token_timeout: () => "Your local model took too long to start. Large models can take a few minutes to load; try again.",
+  idle_timeout: () => "Your local model stopped responding.",
+  total_timeout: () => "Your local model stopped responding.",
+  local_turn_busy: () => "Your computer is already answering another turn. Wait for it to finish.",
+  local_device_forbidden: () => "This computer is no longer linked to your account. Pick it again in Settings > AI.",
+};
+
+/** A local_device turn's error detail: route-aware text, the code, and the opt-in fallback flag
+ *  (the UI offers the one-turn credit fallback; the harness never falls back on its own). */
+function localDeviceError(code: string, route: LocalRouteFacts | undefined, fallbackMessage?: string): Record<string, unknown> {
+  return {
+    error_code: code,
+    message: LOCAL_DEVICE_MESSAGES[code]?.(route?.label ?? "your computer") ?? fallbackMessage ?? "Your local model did not answer.",
+    ...(route?.offline_policy === "credit_model" ? { fallback_offered: true } : {}),
+  };
+}
+
 export class SpineTurnAdapter implements ConverseRunner {
   constructor(
     private readonly ports: SpineTurnAdapterPorts,
     private readonly opts: SpineTurnAdapterOptions = {},
   ) {}
 
+  /**
+   * `subject` is the turn user's verified subject (in-process only, never from the wire body). With
+   * it, the user's own local_device route applies before any tenant route. A local turn holds the
+   * user's one local turn slot until this generator ends, by completion, abort or error.
+   */
   async *runTurn(
     input: ConverseTurnInput,
-    opts?: ConverseRunOptions & { projectExecution?: "canonical-read" },
+    opts?: ConverseRunOptions & { projectExecution?: "canonical-read"; subject?: string },
+  ): AsyncGenerator<HarnessTurnEvent> {
+    const held: { local?: LocalRoute } = {};
+    try {
+      yield* this.runTurnRouted(input, opts, held);
+    } finally {
+      held.local?.release();
+    }
+  }
+
+  private async *runTurnRouted(
+    input: ConverseTurnInput,
+    opts: (ConverseRunOptions & { projectExecution?: "canonical-read"; subject?: string }) | undefined,
+    held: { local?: LocalRoute },
   ): AsyncGenerator<HarnessTurnEvent> {
     // Optional per-turn USD budget (P4-S2), shape-checked at the HTTP boundary. A
     // malformed value here fails closed before any grant or stream; absent = no budget.
@@ -202,12 +242,26 @@ export class SpineTurnAdapter implements ConverseRunner {
     }
     const appRun = this.ports.appRun.forTurn?.({ tenantId: input.tenant_id,
       sessionId: input.session_id, turnId: input.turn_id }) ?? this.ports.appRun;
+    // The user's own local_device route wins over every tenant route and never falls back silently.
+    let local: Awaited<ReturnType<NonNullable<NonNullable<SpineTurnAdapterPorts["tenantRunnerFor"]>["localTurn"]>>> = null;
+    if (opts?.subject && this.ports.tenantRunnerFor?.localTurn) {
+      try {
+        local = await this.ports.tenantRunnerFor.localTurn(input.tenant_id, opts.subject, opts.signal);
+      } catch (err) {
+        const code = (err as { code?: unknown })?.code;
+        if (code !== "local_turn_busy" && code !== "local_device_forbidden") throw err;
+        yield { type: "error", data: {
+          error: localDeviceError(code, (err as { localRoute?: LocalRouteFacts }).localRoute), stop_reason: "error" } };
+        return;
+      }
+      held.local = local?.local;
+    }
     // Resolve chat before any Claude lease. Keep the services mount requirement
     // when configured, but never attribute Responses usage to its Claude account.
-    const direct = await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
+    const direct = local ? null : await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
       JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
     // A per-turn gateway key covers chat. Keep an available Claude lease for the services mount.
-    const skipClaude = !!direct && !this.ports.standardServicesResolver;
+    const skipClaude = (!!direct || !!local) && !this.ports.standardServicesResolver;
     const keyedGateway = !!this.ports.standardServicesResolver
       && direct?.spend.identity.provider === "gateway" && hasRequestGatewayKey();
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
@@ -235,7 +289,7 @@ export class SpineTurnAdapter implements ConverseRunner {
         yield {
           type: "error",
           data: {
-            error: {
+            error: local ? localDeviceError("local_model_unavailable", local.local) : {
               error_code: "local_model_unavailable",
               message: "The local model (Qwen4 on the Mac mini) is offline. Switch this workspace to Claude (API) to keep going.",
             },
@@ -249,7 +303,7 @@ export class SpineTurnAdapter implements ConverseRunner {
     if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway) {
       throw new Error("standard_services_subscription_mount_missing");
     }
-    const tenantRunner = direct ?? (this.ports.tenantRunnerFor
+    const tenantRunner = local ?? direct ?? (this.ports.tenantRunnerFor
       ? await this.ports.tenantRunnerFor(input.tenant_id, grant)
       : null);
     // BYOK effort (the org's own key): shape-checked at the HTTP boundary, re-checked here. It is
@@ -367,6 +421,8 @@ export class SpineTurnAdapter implements ConverseRunner {
         },
         store,
         instantExecutor: this.ports.instantExecutor,
+        // A keyed gateway turn without a Claude lease can author Branch tools only.
+        ...(keyedGateway && !lease && !input.credential_grant ? { branchOnlyAuthoring: true } : {}),
         ...(this.ports.intentFor && !tenantRunner ? { intent: this.ports.intentFor(grant) } : {}),
       },
       {
@@ -444,6 +500,15 @@ export class SpineTurnAdapter implements ConverseRunner {
     })();
     const onEvent = (ev: ConverseEvent): void => {
       if (!WIRE_EVENT_TYPES.has(ev.type)) return;
+      if (ev.type === "error" && local) {
+        // A failed relay surfaces from the runner as a generic model failure; the broker code it
+        // recorded is the authoritative reason for a local turn.
+        const prior = ev.data.error as Record<string, unknown> | undefined;
+        const code = local.local.relayError()
+          ?? (typeof prior?.error_code === "string" ? prior.error_code : "local_model_unavailable");
+        ev = { ...ev, data: { ...ev.data, error: { ...prior,
+          ...localDeviceError(code, local.local, typeof prior?.message === "string" ? prior.message : undefined) } } } as ConverseEvent;
+      }
       if (ev.type === "turn_usage") {
         if (typeof ev.data.cost_tokens === "number") {
           routingUsage = { cost_tokens: Math.max(0, Math.trunc(ev.data.cost_tokens)) };

@@ -41,8 +41,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ENV_CAD_EDIT } from './flag.js'
 import { DEFAULT_EDIT_INPUTS, useEngineSessionOptional } from './EngineSessionProvider.jsx'
 import LiveRegion, { HIDE_WITH_STYLE } from '../components/LiveRegion.jsx'
-import DrawingObjectList, { objectGeometryDescription } from './DrawingObjectList.jsx'
-import { engineIntake, projectionSummary, projectionWarning } from './engineIntake.js'
+import DrawingObjectList, { OBJECT_PAGE_SIZE, objectGeometryDescription } from './DrawingObjectList.jsx'
+import { engineIntake, isFullStudioDwgFidelityEnabled, projectionSummary, projectionWarning } from './engineIntake.js'
+import {
+  buildEngineIntakeOffThread,
+  getCachedEngineIntake,
+  isWorkerAvailable,
+} from '../workers/drawingParseClient.js'
+import {
+  countEngineEntities,
+  shouldUseParseWorker,
+} from '../workers/drawingPrepareCodec.js'
 import DrawingCameraControls from '../site/DrawingCameraControls.jsx'
 import { DrawingObjectsMount } from '../site/DrawingNavigationTools.jsx'
 import { profileHidesChrome } from '../site/studioAvailability.js'
@@ -66,6 +75,7 @@ export default function CadEditSurface({
   const setInput = engine?.setInput ?? noop
   const canSave = !!engine?.canSave
   const [objectsOpen, setObjectsOpen] = useState(false)
+  const [workbenchLimit, setWorkbenchLimit] = useState(OBJECT_PAGE_SIZE)
   const [announcement, setAnnouncement] = useState('')
   const announcementFrame = useRef(0)
   useEffect(() => () => {
@@ -87,9 +97,37 @@ export default function CadEditSurface({
     documentId = '', entities = [], entityCount = 0, selectedId = '', selectedIds = [], selected = null,
     status = '', savedBytes = null, busy = false,
   } = session ?? {}
-  const diagnostics = useMemo(() => session?.engineParsed
-    ? engineIntake(entities, documentId).diagnostics : null,
-  [session?.engineParsed, entities, documentId])
+  useEffect(() => {
+    setWorkbenchLimit(OBJECT_PAGE_SIZE)
+  }, [documentId])
+  const useWorkerForDiagnostics = isFullStudioDwgFidelityEnabled()
+    && isWorkerAvailable()
+    && shouldUseParseWorker(countEngineEntities(entities, entityCount))
+  const [workerDiagnostics, setWorkerDiagnostics] = useState({ entities: null, documentId: '', diagnostics: null })
+  const syncDiagnostics = useMemo(() => {
+    if (!session?.engineParsed) return null
+    if (!useWorkerForDiagnostics) {
+      return engineIntake(entities, documentId, entities?.blocks, entityCount).diagnostics
+    }
+    const cached = getCachedEngineIntake(entities, documentId, entityCount)
+    if (cached) return cached.diagnostics
+    return null
+  }, [session?.engineParsed, useWorkerForDiagnostics, entities, documentId, entityCount])
+  useEffect(() => {
+    if (!session?.engineParsed || syncDiagnostics || !useWorkerForDiagnostics) return undefined
+    const controller = new AbortController()
+    buildEngineIntakeOffThread(entities, documentId, entities?.blocks, entityCount, { signal: controller.signal }).then(
+      (intake) => {
+        if (!controller.signal.aborted) {
+          setWorkerDiagnostics({ entities, documentId, diagnostics: intake?.diagnostics ?? null })
+        }
+      },
+      () => {},
+    )
+    return () => controller.abort()
+  }, [session?.engineParsed, syncDiagnostics, useWorkerForDiagnostics, entities, documentId, entityCount])
+  const diagnostics = syncDiagnostics
+    || (workerDiagnostics.entities === entities && workerDiagnostics.documentId === documentId ? workerDiagnostics.diagnostics : null)
   const summary = projectionSummary(diagnostics)
 
   const downloadUrl = useMemo(() => {
@@ -134,7 +172,7 @@ export default function CadEditSurface({
       <summary>Objects</summary>
       {objectsOpen && <div className="drawing-objects-content">
         <DrawingCameraControls viewerRef={viewerRef} announce={announce} />
-        {entities.length > 0 ? <DrawingObjectList session={session} announce={announce} /> : <p>No drawing objects are loaded.</p>}
+        {entities.length > 0 ? <DrawingObjectList session={session} announce={announce} viewerRef={viewerRef} /> : <p>No drawing objects are loaded.</p>}
       </div>}
     </details>
     </DrawingObjectsMount>}
@@ -171,44 +209,65 @@ export default function CadEditSurface({
       {selectedIds.length > 1 && (
         <p data-testid="cad-edit-selection-count">{selectedIds.length} objects selected</p>
       )}
-      {entities.length > 0 && (
-        <ul className="cad-edit-entity-list" data-testid="cad-edit-entity-list">
-          {entities.map((entity) => (
-            <li key={entity.id}
-              data-in-selection={selectedIds.length > 1 && selectedIds.includes(entity.id) ? 'true' : undefined}
-              onClick={(event) => {
-                if (!(event.shiftKey || event.ctrlKey || event.metaKey) || entity.editable === false) return
-                event.preventDefault()
-                session.actions.selectToggle(entity.id)
-              }}
-            >
-              <label>
-                <input
-                  type="radio"
-                  name="cad-edit-entity"
-                  value={entity.id}
-                  checked={selectedIds.length === 1 && selectedId === entity.id}
-                  onChange={(event) => {
-                    const click = event.nativeEvent
-                    if (click.shiftKey || click.ctrlKey || click.metaKey) return
-                    session.actions.select(entity.id)
+      {entities.length > 0 && (() => {
+        const visibleEntities = entities.slice(0, workbenchLimit)
+        const remaining = Math.max(0, entities.length - visibleEntities.length)
+        const nextBatch = Math.min(OBJECT_PAGE_SIZE, remaining)
+        return (
+          <>
+            <ul className="cad-edit-entity-list" data-testid="cad-edit-entity-list">
+              {visibleEntities.map((entity) => (
+                <li key={entity.id}
+                  data-in-selection={selectedIds.length > 1 && selectedIds.includes(entity.id) ? 'true' : undefined}
+                  onClick={(event) => {
+                    if (!(event.shiftKey || event.ctrlKey || event.metaKey) || entity.editable === false) return
+                    event.preventDefault()
+                    session.actions.selectToggle(entity.id)
                   }}
-                  disabled={entity.editable === false}
-                />
-                {entity.type} on layer {entity.layer}
-                {' '}· {objectGeometryDescription(entity)}{entity.closed ? ' · closed' : ''}
-                {entity.editable === false ? ' · read-only' : ''}
-                {entity.vertices?.length > 0 && (
-                  <span className="cad-edit-entity-verts">
-                    {' '}({entity.vertices.slice(0, 2).map((v) => `${fmt(v[0])},${fmt(v[1])}`).join(' → ')}
-                    {entity.vertices.length > 2 ? ' …' : ''})
-                  </span>
-                )}
-              </label>
-            </li>
-          ))}
-        </ul>
-      )}
+                >
+                  <label>
+                    <input
+                      type="radio"
+                      name="cad-edit-entity"
+                      value={entity.id}
+                      checked={selectedIds.length === 1 && selectedId === entity.id}
+                      onChange={(event) => {
+                        const click = event.nativeEvent
+                        if (click.shiftKey || click.ctrlKey || click.metaKey) return
+                        session.actions.select(entity.id)
+                      }}
+                      disabled={entity.editable === false}
+                    />
+                    {entity.type} on layer {entity.layer}
+                    {' '}· {objectGeometryDescription(entity)}{entity.closed ? ' · closed' : ''}
+                    {entity.editable === false ? ' · read-only' : ''}
+                    {entity.vertices?.length > 0 && (
+                      <span className="cad-edit-entity-verts">
+                        {' '}({entity.vertices.slice(0, 2).map((v) => `${fmt(v[0])},${fmt(v[1])}`).join(' -> ')}
+                        {entity.vertices.length > 2 ? ' ...' : ''})
+                      </span>
+                    )}
+                  </label>
+                </li>
+              ))}
+            </ul>
+            <div className="drawing-object-footer">
+              <span className="drawing-object-count">
+                {visibleEntities.length.toLocaleString('en-US')} of {entities.length.toLocaleString('en-US')} {entities.length === 1 ? 'object' : 'objects'}
+              </span>
+              {remaining > 0 && (
+                <button
+                  type="button"
+                  className="drawing-object-load-more"
+                  onClick={() => setWorkbenchLimit((limit) => limit + OBJECT_PAGE_SIZE)}
+                >
+                  Load {nextBatch.toLocaleString('en-US')} more
+                </button>
+              )}
+            </div>
+          </>
+        )
+      })()}
 
       {entities.length > 0 && (
         <div className="cad-edit-workbench-ops" role="group" aria-label="Edit operations">

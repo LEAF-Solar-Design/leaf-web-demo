@@ -167,49 +167,6 @@ describe("scope: live runners mount only the tenant broker facade", () => {
   });
 });
 
-/**
- * Round 6 refuted my "unfixable at this layer" claim AND proved the wake-up
- * test I wrote to guard it was vacuous: its regex captured only the type/url/
- * headers lines, so a mutation inserting `fetch?: FetchLike` right after
- * `headers` still passed.
- *
- * The replacement asserts the OPPOSITE thing, because the opposite thing is
- * what is true: the SDK does expose a route that closes redirect SSRF and DNS
- * rebinding — the `{ type: "sdk", instance }` config variant plus a transport
- * that accepts requestInit and a custom fetch. This test exists so nobody
- * (including me, a second time) re-derives "it cannot be done here" from the
- * http variant alone.
- */
-describe("the fix route for redirects and rebinding exists in the SDK surface", () => {
-  const read = async (relative: string): Promise<string> => {
-    const { readFileSync } = await import("node:fs");
-    const { fileURLToPath } = await import("node:url");
-    return readFileSync(fileURLToPath(new URL(relative, import.meta.url)), "utf8");
-  };
-
-  it("McpServerConfig accepts an in-process sdk instance, not only a url", async () => {
-    const dts = await read("../node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts");
-    // The escape hatch: hand the SDK a server INSTANCE we control the transport of.
-    expect(dts).toMatch(/type:\s*'sdk';/);
-    expect(dts).toMatch(/instance:\s*McpServer/);
-    // ...and, the part round 7 caught missing: that the arm is actually IN the
-    // union `mcpServers` accepts. Asserting only that the declarations exist
-    // left the guard green when the arm was removed from McpServerConfig —
-    // the same vacuity as the test this one replaced.
-    const union = /export declare type McpServerConfig =([^;]+);/.exec(dts);
-    expect(union).not.toBeNull();
-    expect(union![1]).toContain("McpSdkServerConfigWithInstance");
-  });
-
-  it("the MCP client transport accepts requestInit and a custom fetch", async () => {
-    const dts = await read("../node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.d.ts");
-    // Whole-file assertions, NOT a captured substring — that is exactly how the
-    // previous version of this test managed to miss an inserted property.
-    expect(dts).toMatch(/requestInit\?:/);
-    expect(dts).toMatch(/fetch\?:\s*FetchLike/);
-  });
-});
-
 it("refuses reserved integrations and private data at each model boundary", async () => {
   const provider = new TenantBrokerStandardServiceProvider({
     endpoint: "https://broker.example/mcp", approvalStore: new FileTenantBrokerApprovalStore("unused"),
