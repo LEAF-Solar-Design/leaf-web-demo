@@ -133,6 +133,14 @@ export default function CommandLineArmer() {
   }, [armed, ask, index])
   useEffect(() => () => window.dispatchEvent(new CustomEvent('cockpit:armed', { detail: null })), [])
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onMeasureActive = ({ detail }) => {
+      if (detail?.active === true) setArmed(null)
+    }
+    window.addEventListener('cockpit:measure-active', onMeasureActive)
+    return () => window.removeEventListener('cockpit:measure-active', onMeasureActive)
+  }, [setArmed])
+  useEffect(() => {
     const onRefocus = (event) => {
       if (!live.current.prompt || !event.detail || event.detail.complete === true) return
       event.detail.handled = true

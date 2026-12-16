@@ -29,7 +29,7 @@ import { useEstimatorSurfaceStatus } from './estimator/useEstimatorSurfaceStatus
 import { parseLabRoute } from './lab/labRoute.js'
 import { useRoute } from './site/router.js'
 import { START_BOARD_COPY } from './site/startBoardCopy.js'
-import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
+import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, ViewerMeasure, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
 import { createViewHistory } from './lib/viewHistory.js'
 // Slice 4a: the ONE shell wrapper both scenes mount, and the console nav
 // rail it used to spell inline. Every shared chrome gate lives there now.
@@ -44,7 +44,7 @@ import PropertiesDock, { drawingExtents, drawingPropertyName } from './site/Prop
 import { drawingHeaderName, drawingHeaderSource, editedDrawingFileName } from './site/drawingHeaderName.js'
 import { familiesForSurface, familyMonogram } from './lib/surfaceRails.js'
 import { byId, ladderListener, slashCommandHandlers } from './lib/actionRegistry.js'
-import useEscapeOwner from './lib/useEscapeOwner.js'
+import useEscapeOwner, { closeTopEscapeOwner, topEscapeOwnerId } from './lib/useEscapeOwner.js'
 import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
@@ -1285,6 +1285,34 @@ export default function App() {
 
   // --- slice 10b: the shortcut sheet (Shift+? / bar:shortcuts) ---
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  // CAD-12: read-only viewer Measure tool mode (never mutates drawing or history).
+  const [measureActive, setMeasureActive] = useState(false)
+  const measureActiveRef = useRef(false)
+  measureActiveRef.current = measureActive
+  const [cockpitPicking, setCockpitPicking] = useState(false)
+  const cockpitPickingRef = useRef(false)
+  cockpitPickingRef.current = cockpitPicking
+  const [commandArmed, setCommandArmed] = useState(false)
+  const commandArmedRef = useRef(false)
+  commandArmedRef.current = commandArmed
+  const onToggleMeasure = useCallback(() => {
+    if (measureActiveRef.current) {
+      setMeasureActive(false)
+      return
+    }
+    if (topEscapeOwnerId() === 'armed-command') closeTopEscapeOwner()
+    setMeasureActive(true)
+  }, [])
+  const onToggleMeasureKey = useCallback(() => {
+    if (measureActiveRef.current) {
+      setMeasureActive(false)
+      return
+    }
+    if (cockpitPickingRef.current || commandArmedRef.current
+        || workspaceCardRef.current?.dataset.cockpitPicking === '1'
+        || topEscapeOwnerId() === 'armed-command') return
+    setMeasureActive(true)
+  }, [])
 
   // --- Claude account grant (Concern 2 — the user's Claude login) ---
   // Kept strictly apart from the platform identity above (AUTH.md §0). The token
@@ -1861,7 +1889,12 @@ export default function App() {
     }
   }, [armedPromptAsk, returnToDrawing])
   useEffect(() => {
-    const onArmed = (event) => setArmedPromptAsk(typeof event.detail?.ask === 'string' ? event.detail.ask : '')
+    const onArmed = (event) => {
+      const hasArmed = event.detail !== null && event.detail !== undefined
+      commandArmedRef.current = hasArmed
+      setCommandArmed(hasArmed)
+      setArmedPromptAsk(typeof event.detail?.ask === 'string' ? event.detail.ask : '')
+    }
     window.addEventListener('cockpit:armed', onArmed)
     window.dispatchEvent(new CustomEvent('cockpit:armed-request'))
     return () => window.removeEventListener('cockpit:armed', onArmed)
@@ -5001,6 +5034,20 @@ export default function App() {
   // function actionRegistry.test.js walks against the old if/else as literals,
   // and the listener is the registry's `ladderListener`. What stays here is
   // what only this shell can supply: the shell state and the handlers.
+  const drawingHasContent = projectMode ? projectDrawing.mode === 'ready' : !!drawingIntake
+  const canMeasureDrawing = !!studioGround && groundShowsDrawing(activeSurface) && drawingHasContent
+  const measureDrawingKey = projectMode ? projectDrawing.drawingKey : consoleDrawingKey
+  useEffect(() => {
+    setMeasureActive(false)
+  }, [canMeasureDrawing, measureDrawingKey])
+  useEffect(() => {
+    const el = workspaceCardRef.current
+    if (!el) return undefined
+    if (measureActive && canMeasureDrawing) el.dataset.cockpitMeasuring = '1'
+    else delete el.dataset.cockpitMeasuring
+    return () => { delete el.dataset.cockpitMeasuring }
+  }, [measureActive, canMeasureDrawing])
+
   useEffect(() => {
     // The plain shell state the decision reads, built ONCE per subscription
     // (this effect re-runs when any of it changes), never per keystroke: a key
@@ -5019,6 +5066,11 @@ export default function App() {
       selectedHandle,
       openProjectId,
       rTarget,
+      hasDrawing: drawingHasContent,
+      canMeasure: canMeasureDrawing,
+      measureActive,
+      picking: cockpitPicking,
+      armedCommand: commandArmed,
       // S25: the version undo / redo records' own gates, so Mod+Z off the
       // drafting surface answers to exactly the ribbon's Undo and Redo.
       hasVersions,
@@ -5049,6 +5101,7 @@ export default function App() {
       onRetryCatalog: () => loadCatalog(),
       onRetryRefresh: () => onRetryViewerRefresh(),
       onOpenShortcuts: () => setShortcutsOpen(true),
+      onToggleMeasure: onToggleMeasureKey,
       onUndo: () => { void onUndo() },
       onRedo: () => { void onRedo() },
     })
@@ -5059,7 +5112,7 @@ export default function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [startOpen, onReturnToDrawing, drawer, drawerViewport, studioShell, studioDrawer, historyOpen, route, routeErr, runErr, running, selectedHandle,
-      onStopRun, onDispatch, openProjectId, onCloseProject, rTarget,
+      onStopRun, onDispatch, openProjectId, onCloseProject, rTarget, drawingHasContent, canMeasureDrawing, measureActive, cockpitPicking, commandArmed, onToggleMeasureKey,
       closeHistory, loadHistory, retryTools, loadCatalog, onRetryViewerRefresh, dismissRoute, clearRouteError,
       onDismissSolarFlowRoute, drawingState, hasVersions, canUndo, canRedo, versionBusy, previewing, drawingMutationsBlocked, onUndo, onRedo])
   // S27: Escape from inside the typed Solar settings form closes it through
@@ -5344,6 +5397,8 @@ export default function App() {
     const view = viewCluster({
       viewerRef, hasDrawing: projectMode ? projectDrawing.mode === 'ready' : !!shown, paneOpen: drawerViewport ? studioDrawer === 'plan' : paneOpen,
       onTogglePane: () => drawerViewport ? toggleStudioDrawer('plan') : setPaneOpen((open) => !open),
+      measureActive,
+      onToggleMeasure,
       onBeforeJump: pushViewSnapshot,
     })
     const version = versionCluster({
@@ -5509,6 +5564,7 @@ export default function App() {
     shown, drawingState, hasVersions, canUndo, canRedo, versionBusy, running, previewing,
     drawingMutationsBlocked, historyOpen, onUndo, onRedo, onToggleHistoryTracked, layerCounts, shownLayers,
     toggleLayer, railFamilies, onRequestCatalogRun, writeLocked, canRunWrite, canBuild, entOf, ribbonTab, colorForLayer, paneOpen,
+    measureActive, onToggleMeasure,
     pushViewSnapshot, lastAuthoredTool, onUseAuthored, setFamilyOpen, engineDirty])
   const ribbonClusters = (() => {
     if (!projectMode) return ribbon.clusters
@@ -6762,9 +6818,12 @@ export default function App() {
                   ground={studioGround}
                   canvasSelector=".viewer-canvas"
                   onPicking={(live) => {
+                    const active = !!live
+                    cockpitPickingRef.current = active
+                    setCockpitPicking(active)
                     const el = workspaceCardRef.current
                     if (!el) return
-                    if (live) el.dataset.cockpitPicking = '1'
+                    if (active) el.dataset.cockpitPicking = '1'
                     else delete el.dataset.cockpitPicking
                   }}
                 />
@@ -7124,14 +7183,18 @@ export default function App() {
                   // is not a selection (the picker stamps the card while a
                   // point command is live).
                   onSelectEntity={(handle, gesture) => {
+                    if (workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
                     if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
                     if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
                     if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
                     setSelectedHandle(handle)
                   }}
-                  marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function') && workspaceCardRef.current?.dataset.cockpitPicking !== '1'}
+                  marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function')
+                    && workspaceCardRef.current?.dataset.cockpitPicking !== '1'
+                    && workspaceCardRef.current?.dataset.cockpitMeasuring !== '1'}
                   onMarqueeSelect={(handles, gesture) => {
-                    if (workspaceCardRef.current?.dataset.cockpitPicking === '1') return
+                    if (workspaceCardRef.current?.dataset.cockpitPicking === '1'
+                      || workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
                     if (projectMode) {
                       if (gesture?.subtract) {
                         if (!handles.length) return
@@ -7236,7 +7299,20 @@ export default function App() {
                 canBack={viewHistorySize > 0}
                 onBack={viewBack}
                 onUp={viewUp}
+                measureActive={measureActive}
+                onToggleMeasure={onToggleMeasure}
                 announcement={viewAnnouncement}
+              />
+            )}
+            {canMeasureDrawing && (
+              <ViewerMeasure
+                active={measureActive}
+                onActiveChange={setMeasureActive}
+                ground={studioGround}
+                viewerRef={viewerRef}
+                intake={drawingIntake}
+                visibleLayers={shownLayers}
+                canvasSelector=".viewer-canvas"
               />
             )}
           </div>

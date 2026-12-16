@@ -1055,6 +1055,7 @@ const Viewer = forwardRef(function Viewer(
       const wasClick = moved < CLICK_MOVE_PX && dt < CLICK_MAX_MS
       down = null
       if (!wasClick) return
+      if (mount.closest('[data-cockpit-measuring="1"]')) return
       const rect = renderer.domElement.getBoundingClientRect()
       ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1
       ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
