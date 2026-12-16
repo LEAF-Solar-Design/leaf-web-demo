@@ -56,6 +56,7 @@ class FakeStripe:
         self.pay_status = "paid"
         self.portal_body = None
         self.subscriptions = {}  # subscription id -> status for GET; default active
+        self.invoices = {}  # subscription id -> latest invoice status; default paid
         self._replay = {}
         self._next = 0
         self._lock = threading.Lock()
@@ -66,10 +67,12 @@ class FakeStripe:
         assert headers["Authorization"] == f"Bearer {KEY}" and timeout
         path = url[len("https://api.stripe.com"):]
         if method == "GET":
-            assert path.startswith("/v1/subscriptions/") and data is None and not params
-            assert allow_redirects is False
+            assert path.startswith("/v1/subscriptions/") and data is None
+            assert allow_redirects is False and params == {"expand[]": "latest_invoice"}
             sub = path.rsplit("/", 1)[1]
-            return _Response(200, {"id": sub, "status": self.subscriptions.get(sub, "active")})
+            invoice = {"id": f"in_{sub}", "status": self.invoices.get(sub, "paid"), "amount_due": 999}
+            return _Response(200, {"id": sub, "status": self.subscriptions.get(sub, "active"),
+                                   "latest_invoice": invoice})
         params = dict(data)
         key = headers.get("Idempotency-Key")
         with self._lock:
@@ -710,6 +713,11 @@ def test_checkout_webhooks_settle_the_reservation(org):
     done = reserve()
     assert settle("checkout.session.completed", done, payment_status="unpaid") == (
         "inactive", False)
+    # Paid before, but this subscription is still bound unpaid: an update never promotes.
+    org.q("UPDATE studio_accounts SET subscription_paid_count = 1 WHERE org_id = %s", (org.id,))
+    assert settle("customer.subscription.updated", {
+        "id": done["subscription"], "customer": done["customer"], "status": "active"}) == (
+        "inactive", False)
     assert cancel(done) == ("canceled", True)
     # An async payment for another attempt, or on a subscription Stripe does not
     # report live, never activates.
@@ -728,6 +736,10 @@ def test_checkout_webhooks_settle_the_reservation(org):
     # Paid on a subscription that is neither live nor ended keeps the reservation.
     done = reserve()
     org.stripe.subscriptions[done["subscription"]] = "past_due"
+    assert settle("checkout.session.completed", done) == ("inactive", False)
+    # So does active while its latest invoice is unpaid (first ACH debit processing).
+    org.stripe.subscriptions[done["subscription"]], org.stripe.invoices[done["subscription"]] = (
+        "active", "open")
     assert settle("checkout.session.completed", done) == ("inactive", False)
 
 
@@ -984,6 +996,15 @@ def test_new_subscription_deleted_before_completion_never_activates(org):
         assert org.webhook(kind, obj)[1]["status"] == "inactive"
     assert org.account()["status"] == "inactive"
     assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.SUBSCRIPTION_INACTIVE
+    # A returning customer (paid before) records a pre-reservation ACH session's
+    # subscription unbound; active with its first invoice open never activates.
+    ach = f"sub_{uuid.uuid4().hex}"
+    org.stripe.invoices[ach] = "open"
+    for kind, obj in (("checkout.session.completed",
+                       dict(session, subscription=ach, payment_status="unpaid")),
+                      ("customer.subscription.updated", dict(deleted, id=ach, status="active"))):
+        assert org.webhook(kind, obj)[1]["status"] == "inactive"
+    assert org.account()["stripe_subscription_id"] == ach
 
 
 def test_liveness_read_failure_answers_503_and_redelivery_activates(org):
@@ -1005,6 +1026,10 @@ def test_liveness_read_failure_answers_503_and_redelivery_activates(org):
     assert org.account()["stripe_subscription_id"] == org.subscription
     deleted = {"id": org.subscription, "customer": org.customer, "status": "canceled"}
     assert org.webhook("customer.subscription.deleted", deleted)[1]["status"] == "canceled"
+    # A canceled account paying a new live subscription activates and records it.
+    renewed = f"sub_{uuid.uuid4().hex}"
+    assert org.webhook("invoice.paid", dict(paid, subscription=renewed))[1]["status"] == "active"
+    assert org.account()["stripe_subscription_id"] == renewed
 
 
 def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_invoice(org):
@@ -1018,12 +1043,19 @@ def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_inv
     assert org.account()["stripe_subscription_id"] == org.subscription
     # Stripe reports ACH active while the first payment processes: never activates.
     updated = {"id": org.subscription, "customer": org.customer, "status": "active"}
+    org.stripe.invoices[org.subscription] = "open"
     assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "inactive"
     assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.SUBSCRIPTION_INACTIVE
 
     invoice = {"customer": org.customer, "subscription": org.subscription,
                "billing_reason": "subscription_create",
                "lines": {"data": [{"period": {"end": int(time.time()) + 86400}}]}}
+    # The first debit fails: past_due, yet never paid, so no update promotes it,
+    # whether Stripe marked the invoice uncollectible or reports it paid early.
+    assert org.webhook("invoice.payment_failed", invoice)[1]["status"] == "past_due"
+    for latest in ("uncollectible", "paid"):
+        org.stripe.invoices[org.subscription] = latest
+        assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
     assert org.webhook("invoice.paid", invoice)[1] == {
         "received": True, "status": "active", "counted": True}
     gate = billing.check_usage_turn_allowed(org.conn, org.id)
@@ -1041,6 +1073,12 @@ def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_inv
     assert org.webhook("invoice.payment_failed", invoice)[1]["status"] == "past_due"
     gate = billing.check_usage_turn_allowed(org.conn, org.id)
     assert (gate.allowed, gate.reason, gate.headroom_usd) == (False, billing.ACCOUNT_PAST_DUE, D("0"))
+    # Paid before, but the failed renewal was marked uncollectible: still past_due.
+    org.stripe.invoices[org.subscription] = "uncollectible"
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
+    org.stripe.invoices[org.subscription] = "paid"
+    cycle = dict(invoice, billing_reason="subscription_cycle")
+    assert org.webhook("invoice.paid", cycle)[1]["status"] == "active"
 
 
 def test_sync_usage_grant_offsets_previous_month_and_counts_holds_once(org):
