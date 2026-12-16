@@ -1203,12 +1203,16 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
 
     paid = None
 
-    def _release_cas(no_model: bool = False) -> None:
+    def _release_cas(no_model: bool = False, local_error: Optional[str] = None) -> None:
         # `no_model`: the harness provably never called a model (a pre-harness
         # or approval-unredeemed refusal), so a free-grant hold settles at 0;
         # every other synchronous failure settles a grant hold in full.
         if isinstance(paid, studio_paid_turns.GrantTurn):
             paid.finish({}, no_model=no_model)
+        elif isinstance(paid, studio_paid_turns.LocalTurn):
+            # A refused local turn is a failed turn: its one $0 row (or none
+            # for local_turn_busy).
+            paid.finish({}, local_error or "turn_rejected")
         elif paid is not None:
             paid.finish({})
         # Synchronous rejections release the CAS HERE, not through the relay's
@@ -1357,11 +1361,31 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # UTF-8 is valid JSON, is what the browser sent, and makes the forwarded
     # size track the inbound size instead of a 6x worst case.
     try:
+        # LocalLink (S5): the local/hosted decision, made ONCE per turn from the
+        # harness's route record. An unreadable route is hosted: a normal
+        # reservation, so a read failure can never yield an unheld turn.
+        try:
+            turn_route = studio_paid_turns.resolve_turn_route(harness_url, project_principal, subject)
+        except Exception:  # noqa: BLE001 - fail closed for money
+            turn_route = studio_paid_turns.HOSTED_ROUTE
         paid = studio_paid_turns.reserve_turn(
             project_principal, subject, sess, turn_id,
             clamp_turn_budget(budget_usd) or turn_budget_max_usd(), credential_grant,
+            route=turn_route,
         )
-        if isinstance(paid, studio_paid_turns.GrantTurn):
+        if isinstance(paid, studio_paid_turns.LocalTurn):
+            # No hold, no budget rewrite: the terminal writes the one $0 usage row.
+            local_terminal = on_terminal
+            local_turn = paid
+
+            def finish_local(completed_id, usage, reason, error_code=None):
+                local_turn.finish(usage, error_code)
+                if local_terminal is not None:
+                    local_terminal(completed_id, usage, reason)
+
+            finish_local.accepts_error_code = True  # type: ignore[attr-defined]
+            on_terminal = finish_local
+        elif isinstance(paid, studio_paid_turns.GrantTurn):
             # R1: the hold is the harness ceiling, so spend stops at the hold.
             payload["budget_usd"] = float(paid.budget)
             grant_terminal = on_terminal
@@ -1385,6 +1409,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                     previous_terminal(completed_id, usage, reason)
 
             on_terminal = finish_paid
+        # The same decision rides the dispatch; the harness refuses a contradiction.
+        payload.update(turn_route.dispatch_fields())
         body = _encode_turn_body(payload)
     except studio_paid_turns.GrantRefused as exc:
         _release_cas(no_model=True)
@@ -1483,6 +1509,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         _drop_turn_grant(tenant_id, session_id, turn_id)
         if grant_hold is not None:
             grant_hold.finish({})  # outcome unknown: the full hold, key gone
+        elif isinstance(paid, studio_paid_turns.LocalTurn):
+            paid.finish({}, "turn_rejected")  # outcome unknown: a failed $0 row
         raise
 
     if resp.status_code == 401:
@@ -1496,8 +1524,9 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
 
     if resp.status_code == 429:
         body = _safe_json(resp) or {}
-        _release_cas(no_model=_reports_no_spend(body))
         code = body.get("errorCode") or body.get("error_code")
+        _release_cas(no_model=_reports_no_spend(body),
+                     local_error=code if code == "local_turn_busy" else None)
         if code not in (ErrorCode.LLM_QUOTA_EXHAUSTED, ErrorCode.LLM_RATE_LIMITED):
             code = ErrorCode.LLM_RATE_LIMITED
         msg = "Workspace usage limit reached. Try again later."

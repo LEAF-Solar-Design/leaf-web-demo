@@ -1006,3 +1006,146 @@ def test_granted_or_disabled_grant_turn_logs_no_skip(grant_ledger, start_grant, 
         assert start_grant(grant=object()) is None
         assert paid.reserve_turn("demo-namespace", SUBJECT, {}, "t", Decimal("2"), None) is None
     assert _grant_skips(caplog) == []
+
+
+# --------------------------------------------------------------------------- #
+# LocalLink: start_turn decides local/hosted once and sends it with the turn
+# --------------------------------------------------------------------------- #
+import turn_runner  # noqa: E402  (before any test swaps leaf_platform out)
+
+LOCAL_DEVICE = str(uuid.UUID(int=7))
+LOCAL_ROUTE_BODY = {"choice": "local_device",
+                    "local_device": {"device_id": LOCAL_DEVICE, "model": "qwen3:8b"}}
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+
+    def json(self):
+        return self._body
+
+    def close(self):
+        pass
+
+
+def _local_start(ledger, monkeypatch, route):
+    """start_turn for the ledger org with every collaborator faked; `route` is
+    the harness's model-route answer body."""
+    org, credits, stripe = ledger
+    credits.local_turn_outcome.side_effect = (
+        lambda code: "completed" if code is None else None if code == "local_turn_busy" else "failed")
+    rec = {"get": [], "post": [], "relay": {}}
+
+    def fake_get(url, headers=None, **_kw):
+        rec["get"].append((url, dict(headers or {})))
+        return _Resp(200, route)
+
+    def fake_post(url, *, data=None, headers=None, **_kw):
+        rec["post"].append((url, data, dict(headers or {})))
+        return _Resp(200, {})
+
+    tr = turn_runner
+    for target, name, value in [
+        (tr.context_packet, "build_packet", lambda *_a, **_kw: {}),
+        (tr.broker_client, "harness_headers", lambda: {}),
+        (tr.broker_client, "openrouter_gateway_headers", lambda _org: {}),
+        (tr, "_harness_url", lambda: "http://harness.invalid"),
+        (tr, "_prior_messages", lambda *_a, **_kw: []),
+        (tr.session_store, "try_begin_turn", lambda *_a, **_kw: True),
+        (tr.session_store, "append_event", lambda *_a, **_kw: 1),
+        (tr.session_store, "end_turn", lambda *_a, **_kw: None),
+        (tr.session_store, "get_session", lambda sid: {
+            "session_id": sid, "tenant_id": org, "org_id": org, "drawing_id": "dwg-1", "model": None}),
+        (tr, "_auto_confirm_reads", lambda *_a, **_kw: None),
+        (tr, "_kick_queued", lambda *_a, **_kw: None),
+        (tr.session_policy, "get_policy", lambda *_a, **_kw: "confirm_all"),
+        (tr.entitlements, "entitlements_for", lambda *_a, **_kw: {"converse": True}),
+        (tr.requests, "get", fake_get),
+        (tr.requests, "post", fake_post),
+        (tr, "_spawn_relay", lambda *_a, **kwargs: rec["relay"].update(kwargs)),
+    ]:
+        monkeypatch.setattr(target, name, value)
+
+    def start():
+        tr.start_turn(org, "s-local", text="hi", subject=SUBJECT, turn_id="turn-1",
+                      entitlement_tier="hosted_pro", entitlement_roles=(),
+                      entitlement_elevated=False)
+        url, data, headers = rec["post"][-1]
+        return data, json.loads(data.decode("utf-8")), headers
+
+    rec["start"] = start
+    return rec
+
+
+def test_local_route_dispatches_local_with_zero_credit_and_no_hold(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    stripe.sync_usage_grant.return_value = SimpleNamespace(allowed=False, headroom_usd=Decimal("0"))
+    credits.reserve.return_value = _refusal(credits, "insufficient_credit")
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    _raw, body, _headers = rec["start"]()
+    assert body["route_kind"] == "local_device"
+    url, headers = rec["get"][0]
+    assert len(rec["get"]) == 1 and url == f"http://harness.invalid/model-route/{org}"
+    assert headers["x-leaf-subject"] == SUBJECT
+    credits.reserve.assert_not_called()
+    stripe.account_summary.assert_not_called()
+    stripe.sync_usage_grant.assert_not_called()
+
+
+def test_local_terminal_writes_one_zero_usage_row_and_none_on_repeat(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()
+    on_terminal = rec["relay"]["on_terminal"]
+    assert getattr(on_terminal, "accepts_error_code", False) is True
+    on_terminal("turn-1", {"input_tokens": 12, "output_tokens": 7}, "end_turn", None)
+    on_terminal("turn-1", {"input_tokens": 12, "output_tokens": 7}, "end_turn", None)
+    assert credits.record_local_usage.call_count == 1
+    kw = credits.record_local_usage.call_args.kwargs
+    assert kw["turn_ref"] == f"local:{org}:turn-1" and kw["outcome"] == "completed"
+    assert (kw["device_id"], kw["model"]) == (LOCAL_DEVICE, "qwen3:8b")
+    assert (kw["prompt_tokens"], kw["completion_tokens"]) == (12, 7)
+    credits.reserve.assert_not_called()
+    credits.settle.assert_not_called()
+    # A busy device never started the turn: no usage row at all.
+    credits.record_local_usage.reset_mock()
+    rec["start"]()
+    rec["relay"]["on_terminal"]("turn-1", {}, "error", "local_turn_busy")
+    credits.record_local_usage.assert_not_called()
+
+
+def _route_unreachable(*_a, **_kw):
+    raise OSError("route unreadable")
+
+
+@pytest.mark.parametrize("fake_get", [
+    _route_unreachable,
+    lambda *_a, **_kw: _Resp(503, {"choice": "local_device"}),
+    lambda *_a, **_kw: _Resp(200, {"choice": "local_device", "local_device": {"model": "x"}}),
+])
+def test_local_route_read_failure_reserves_normally_as_hosted(ledger, monkeypatch, fake_get):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    monkeypatch.setattr(turn_runner.requests, "get", fake_get)
+    _raw, body, _headers = rec["start"]()
+    assert body["route_kind"] == "hosted"
+    assert credits.reserve.call_count == 1
+    assert credits.reserve.call_args.kwargs["turn_ref"] == f"studio:{org}:turn-1"
+    assert body["budget_usd"] == 0.2  # the hold is the harness ceiling, as before
+    credits.record_local_usage.assert_not_called()
+
+
+def test_local_hosted_route_is_the_old_dispatch_plus_route_kind(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, {"choice": "gateway"})
+    new_raw, new_body, new_headers = rec["start"]()
+    new_reserve = credits.reserve.call_args
+    monkeypatch.setattr(paid.TurnRoute, "dispatch_fields", lambda _self: {})
+    old_raw, old_body, old_headers = rec["start"]()
+    assert "route_kind" not in old_body
+    assert new_raw == old_raw[:-1] + b',"route_kind":"hosted"}'
+    assert list(new_body.items()) == list(old_body.items()) + [("route_kind", "hosted")]
+    assert new_headers == old_headers
+    assert credits.reserve.call_args == new_reserve and credits.reserve.call_count == 2
+    credits.record_local_usage.assert_not_called()
