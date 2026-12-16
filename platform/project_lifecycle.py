@@ -30,6 +30,7 @@ MAX_FILE_BYTES = 1_048_576
 PROJECT_DELETE_CHILD_TABLES = (
     "project_files", "project_materials", "project_reference_materials",
     "project_web_page_revisions", "project_drawing_checkouts", "built_tools",
+    "drawing_comment_pins",  # 0148; replies cascade from their pin
 )
 # Retained in full, including receipt payloads and their artifact references.
 PROJECT_DELETE_RETAINED_AUDIT_COLUMNS = (

@@ -566,6 +566,15 @@ _REQUIRED_COLUMNS = {
         "terms_version", "privacy_version", "context", "auto_renew_accepted",
         "stripe_checkout_session_id", "ip_hash", "accepted_at",
     },
+    # Full Studio COL-02 drawing comment pins (0148, platform/drawing_comments.py).
+    "drawing_comment_pins": {
+        "pin_id", "org_id", "project_id", "drawing_id", "number", "status",
+        "anchor_kind", "anchor_handle", "anchor_x", "anchor_y", "anchor_label", "body",
+        "author_binding_id", "created_at", "updated_at", "resolved_at", "resolved_by_binding_id",
+    },
+    "drawing_comment_replies": {
+        "reply_id", "pin_id", "org_id", "project_id", "body", "author_binding_id", "created_at",
+    },
 }
 
 # Each selector adds the tables its PostgreSQL implementation reads or writes.

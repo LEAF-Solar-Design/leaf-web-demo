@@ -565,6 +565,8 @@ app.include_router(drawings.router)  # M2 write loop: versioned drawing endpoint
 from routers import project_drawings  # noqa: E402
 app.middleware("http")(project_drawings.no_store_responses)
 app.include_router(project_drawings.router)
+from routers import drawing_comments  # noqa: E402
+app.include_router(drawing_comments.router)  # COL-02 shared drawing comment pins
 from routers import x07_profiles  # noqa: E402
 app.middleware("http")(x07_profiles.no_store_responses)
 app.include_router(x07_profiles.router)

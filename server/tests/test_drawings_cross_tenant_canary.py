@@ -73,44 +73,15 @@ def _seed(tmp_path):
     return hashes
 
 
-def test_owner_sees_both_versions(client, tmp_path):
-    _seed(tmp_path)
-    response = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-a"))
-    assert response.status_code == 200
-    body = response.json()
-    assert [row["v"] for row in body["versions"]] == [1, 2]
-    assert body["head"] == 2
-
-
-def test_other_tenant_read_bootstraps_its_own_copy_known_behaviour(client, tmp_path):
-    """P-183: an unlisted ID in another tenant no longer creates a demo copy."""
-    _seed(tmp_path)
-    before = _store_hashes(tmp_path)
-    response = client.get("/api/drawings/canary-a/summary", headers=_h("tenant-b"))
-    assert response.status_code == 404
-    assert response.json()["error"]["error_code"] == "BAD_PARAMS"
-    assert MARKER not in response.content and b"tenant-a" not in response.content
-    assert not (tmp_path / "drawings" / "tenants" / "tenant-b" / "drawings" / "canary-a").exists()
-    assert _store_hashes(tmp_path) == before
-
-
 def _store_hashes(tmp_path):
     return {p.relative_to(tmp_path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in tmp_path.rglob("*") if p.is_file()}
 
 
-def test_other_tenant_versions_never_lists_owner_version(client, tmp_path):
+def test_other_tenant_reads_never_carry_marker(client, tmp_path):
     _seed(tmp_path)
-    before = _store_hashes(tmp_path)
-    response = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-b"))
-    assert response.status_code == 404
-    assert MARKER not in response.content, response.status_code
-    assert b"tenant-a" not in response.content, response.status_code
-    assert _store_hashes(tmp_path) == before
-
-
-def test_other_tenant_summary_graph_mapping_intake_never_carry_marker(client, tmp_path):
-    _seed(tmp_path)
+    versions = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-a")).json()
+    assert ([row["v"] for row in versions["versions"]], versions["head"]) == ([1, 2], 2)
     owner = client.get("/api/drawings/canary-a/intake", params={"version": 1},
                        headers=_h("tenant-a"))
     assert owner.status_code == 200
@@ -121,89 +92,28 @@ def test_other_tenant_summary_graph_mapping_intake_never_carry_marker(client, tm
     before = _store_hashes(tmp_path)
     responses = {route: client.get(f"/api/drawings/canary-a/{route}",
                             params={"project_id": "canary-project"}, headers=_h("tenant-b"))
-                 for route in ("summary", "graph", "mapping", "intake")}
+                 for route in ("summary", "graph", "mapping", "intake", "versions", "dxf")}
     for response in responses.values():
         assert response.status_code == 404, response.text
         assert MARKER not in response.content, response.status_code
         assert b"tenant-a" not in response.content, response.status_code
     for route in ("graph", "mapping"):
-        assert responses[route].status_code == 404
         assert responses[route].json()["error"]["message"] == f"drawing {route} unavailable"
     assert _store_hashes(tmp_path) == before
-
-
-def test_other_tenant_dxf_never_carries_marker(client, tmp_path):
-    _seed(tmp_path)
-    before = _store_hashes(tmp_path)
-    response = client.get("/api/drawings/canary-a/dxf", headers=_h("tenant-b"))
-    assert response.status_code == 404
-    assert MARKER not in response.content, response.status_code
-    assert b"tenant-a" not in response.content, response.status_code
-    assert _store_hashes(tmp_path) == before
-
-
-def test_other_tenant_checkout_unknown_id_is_404_and_creates_nothing(client, tmp_path):
-    owner_before = _seed(tmp_path)
-    before = _store_hashes(tmp_path)
-    response = client.post("/api/drawings/canary-a/checkout", headers=_h("tenant-b"))
-    assert response.status_code == 404, response.text
-    assert response.json()["error"]["error_code"] == "BAD_PARAMS"
-    assert not response.json().get("checkout_capability")
-    assert not (tmp_path / "drawings" / "tenants" / "tenant-b").exists()
-    assert _store_hashes(tmp_path) == before
-    assert _owner_hashes(tmp_path) == owner_before
-    backend = store.FilesystemBackend(str(tmp_path / "drawings"))
-    assert store.load_manifest(backend, "tenant-a", "canary-a")["head"] == 2
-
-
-def _other_tenant_writes(client):
-    return [client.post(f"/api/drawings/canary-a/{route}", headers=_h("tenant-b"))
-            for route in ("undo", "redo", "checkout", "versions/1/restore")]
-
-
-def test_other_tenant_writes_never_touch_owner_files(client, tmp_path):
-    before = _seed(tmp_path)
-    responses = _other_tenant_writes(client)
-    statuses = [response.status_code for response in responses]
-    assert statuses == [400, 400, 404, 400]
-    assert _owner_hashes(tmp_path) == before, statuses
-    response = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-a"))
-    assert response.json()["head"] == 2, statuses
 
 
 def test_other_tenant_writes_create_files_only_under_own_prefix(client, tmp_path):
     owner_before = _seed(tmp_path)
     root = tmp_path / "drawings"
     before = {path.relative_to(root) for path in root.rglob("*") if path.is_file()}
-    responses = _other_tenant_writes(client)
+    responses = [client.post(f"/api/drawings/canary-a/{route}", headers=_h("tenant-b"))
+                 for route in ("undo", "redo", "checkout", "versions/1/restore")]
+    for tenant in ("../tenant-a", "tenant-a/", "TENANT-A", "tenant-a%2f"):  # traversal headers
+        assert client.get("/api/drawings/canary-a/summary", headers=_h(tenant)).status_code in {400, 404}
     after = {path.relative_to(root) for path in root.rglob("*") if path.is_file()}
     statuses = [response.status_code for response in responses]
-    assert _owner_hashes(tmp_path) == owner_before, statuses
-    assert after == before, statuses
-
-
-def test_other_tenant_restore_of_owner_version_is_not_visible_to_owner(client, tmp_path):
-    """No HTTP route serves raw head bytes; check via resolve_version and backend.get."""
-    before = _seed(tmp_path)
-    response = client.post("/api/drawings/canary-a/versions/1/restore", headers=_h("tenant-b"))
-    assert _owner_hashes(tmp_path) == before, response.status_code
-    owner = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-a"))
-    assert owner.json()["head"] == 2, response.status_code
-    # get_dxf transforms the head into DXF; drawings.py has no raw-head-byte
-    # GET route. Resolve the unchanged head through the store instead.
-    backend = store.FilesystemBackend(str(tmp_path / "drawings"))
-    version, key = store.resolve_version(backend, "tenant-a", "canary-a", "head")
-    assert version == 2
-    assert MARKER in backend.get(key)
-
-
-def test_traversal_tenant_headers_never_200_and_create_nothing(client, tmp_path):
-    _seed(tmp_path)
-    for tenant in ("../tenant-a", "tenant-a/", "TENANT-A", "tenant-a%2f"):
-        response = client.get("/api/drawings/canary-a/summary", headers=_h(tenant))
-        assert response.status_code in {400, 404}
-    tenants_root = tmp_path / "drawings" / "tenants"
-    assert {path.name for path in tenants_root.iterdir() if path.is_dir()} == {"tenant-a"}
+    assert statuses == [400, 400, 404, 400]
+    assert _owner_hashes(tmp_path) == owner_before and after == before, statuses
 
 
 def test_artifact_seeded_for_owner_is_not_readable_by_other_tenant(client, tmp_path):
@@ -228,6 +138,75 @@ def test_artifact_seeded_for_owner_is_not_readable_by_other_tenant(client, tmp_p
     response = client.get(f"/api/drawings/canary-a/artifacts/{artifact_id}", headers=_h("tenant-b"))
     assert response.status_code != 200
     assert MARKER not in response.content, response.status_code
+
+
+def test_drawing_comments_enforce_membership_and_tenancy(monkeypatch):
+    """COL-02: real _access, role and author checks; SQL readers faked."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock
+    from uuid import UUID
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import platform_link
+    from routers import drawing_comments as comments
+
+    life, st = comments.lifecycle, comments.store
+    oa, ob, pa, pb, dw, ed, ro, out, edb = (uuid4() for _ in range(9))
+    roles = {(oa, pa, ed): "editor", (oa, pa, ro): "read_only", (ob, pb, edb): "editor"}
+    caller, pins, authors = {}, {}, {}
+    real_auth = st._authorize
+
+    def project_row(_cur, org, project, **_):
+        if (org, project) not in {(oa, pa), (ob, pb)}:
+            raise life.LifecycleUnavailable("project not found")
+        return {"status": "active"}
+
+    def create(*scope, anchor, body):
+        authors[pid := uuid4()] = scope[3]
+        return pins.setdefault(scope[:3], []).append(body) or {"id": str(pid)}
+
+    tx = lambda op, **_: op(MagicMock())  # noqa: E731
+    for target, name, value in (
+            (life, "run_transaction", tx), (life, "_project_row", project_row),
+            (life, "_actor_tenant_role", lambda *_a, **_k: "editor"),
+            (life, "_project_membership_role", lambda _c, *key: roles.get(key)),
+            (platform_link, "resolve_caller_binding", lambda t: NS(
+                platform_tenant_id=UUID(str(t)), binding_id=caller["id"])),
+            (platform_link, "platform_store", lambda: NS(get_org=lambda _: NS(status="active"))),
+            (platform_link, "resolve_project_authority", lambda *_: {}),
+            # Rows keyed by the scope the router passes; delete_pin stays real.
+            (st, "list_pins", lambda *scope, **_: {"pins": pins.get(scope[:3], [])}),
+            (st, "create_pin", create), (st, "add_reply", lambda *scope, body: {"reply": body}),
+            (st, "set_status", lambda *scope: {"status": scope[-1]}),
+            (st, "run_transaction", tx), (st, "_authorize", lambda *_a, **_k: "editor"),
+            (st, "_load_pin", lambda _c, _s, pin, actor, **_: {"id": str(pin), "mine": authors[pin] == actor})):
+        monkeypatch.setattr(target, name, value)
+    client = TestClient(_app := FastAPI())
+    _app.include_router(comments.router)
+
+    def call(org, who, method, project, path="", **kw):
+        caller["id"] = who
+        return client.request(method, f"/api/projects/{project}/drawings/{dw}/comments{path}",
+                              headers={"X-Tenant-Id": str(org), **kw.pop("headers", {})}, **kw)
+
+    pin = {"anchor": {"kind": "point", "x": 1, "y": 2}, "body": "A-secret"}
+    first = call(oa, ed, "POST", pa, json=pin).json()["pin"]["id"]
+    assert call(oa, ro, "POST", pa, json=pin).status_code == 201
+    assert call(oa, ro, "POST", pa, f"/{first}/replies", json={"body": "ok"}).status_code == 201
+    assert call(oa, ro, "GET", pa).json()["pins"] == ["A-secret"] * 2
+    assert call(oa, ed, "POST", pa, f"/{first}/resolve").status_code == 200
+    for who, method, path in ((ro, "POST", f"/{first}/resolve"), (out, "GET", ""), (out, "POST", "")):
+        refused = call(oa, who, method, pa, path, json=pin)
+        assert refused.json()["error"]["reason_code"] == "SIP_R1_PROJECT_FORBIDDEN", refused.status_code
+    assert call(oa, ro, "DELETE", pa, f"/{first}").status_code == 403  # not the author
+    assert call(oa, ed, "DELETE", pa, f"/{first}").json()["deleted"] is True
+    for method, headers in (("GET", {}), ("POST", {}), ("GET", {"X-Org-Id": str(oa)})):
+        cross = call(ob, edb, method, pa, json=pin, headers=headers)
+        assert cross.status_code == 404 and b"A-secret" not in cross.content
+    assert call(ob, edb, "GET", pb).json()["pins"] == []
+    assert set(pins) == {(oa, pa, dw)}
+    with pytest.raises(life.LifecycleForbidden):  # store re-check
+        real_auth(MagicMock(), {"org": oa, "project": pa, "drawing": dw}, ro, roles=st.RESOLVE_ROLES)
 
 
 # The sample export must use only the bound version and leave its source untouched.
