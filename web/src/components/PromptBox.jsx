@@ -146,6 +146,7 @@ export default function PromptBox({
   // verdict that was actually enforced, and nothing else.
   secretRefusal = null,
   starter = null,
+  aiControls = null,
   // W4d Slice E: the reference's one-line docked "Command:" prompt. The DOM
   // is the same well; this only adds a class the studio's drafting-surface
   // CSS lays out as one row, and swaps the caret glyph for the prompt word.
@@ -1056,6 +1057,8 @@ export default function PromptBox({
             style={{ resize: 'none', overflowY: 'auto' }}
           />
         </div>
+        {aiControls && <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '0 13px 9px',
+          color: 'var(--muted)', font: '12px var(--font-label)' }}>{aiControls}</div>}
         {starter && !value.trim() && (
           <button type="button" className="chip-neutral" data-testid="prompt-starter" onClick={() => {
             starterSelectionRef.current = starter
