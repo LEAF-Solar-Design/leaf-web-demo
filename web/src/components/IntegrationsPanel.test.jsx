@@ -95,6 +95,28 @@ it('refuses a reflected credential even in an otherwise successful projection', 
   expect(String(failure).includes(secret)).toBe(false)
 })
 
+it('deletes an integration only once after explicit confirmation', async () => {
+  render(<IntegrationsPanel {...scope} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove' }))
+  const keep = screen.getByRole('button', { name: 'Keep' })
+  expect(document.activeElement).toBe(keep)
+  fireEvent.keyDown(keep, { key: 'Escape' })
+  expect(scope.onClose).not.toHaveBeenCalled()
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Remove' }))
+
+  click('Remove')
+  click('Keep')
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Remove' }))
+  click('Remove')
+  expect(writes()).toHaveLength(0)
+
+  fetch.mockResolvedValueOnce(new Response(null, { status: 204 }))
+  click('Remove')
+  await waitFor(() => expect(screen.queryByRole('article')).toBeNull())
+  expect(writes()).toHaveLength(1)
+  expect(writes()[0][1].method).toBe('DELETE')
+})
+
 it('cannot use owner proof from another workspace', async () => {
   fetch.mockResolvedValueOnce(list(row)).mockResolvedValueOnce(reply({ servers: [], tenant_id: 'other' }))
   const { result } = renderHook(() => useWorkspaceIntegrations(scope))

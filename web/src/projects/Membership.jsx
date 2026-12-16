@@ -17,6 +17,7 @@
  * this component drops the whole project instead of rendering stale rows.
  */
 import { useRef, useState } from 'react'
+import InlineConfirm, { useInlineConfirm } from '../components/InlineConfirm.jsx'
 import { humanizeError } from '../errorHumanize.js'
 
 export const ROLES = ['owner', 'editor', 'reviewer', 'read-only']
@@ -55,6 +56,7 @@ export default function Membership({
   const invitingRef = useRef(false)
   const [pendingRoleIds, setPendingRoleIds] = useState(() => new Set())
   const [pendingRevokeIds, setPendingRevokeIds] = useState(() => new Set())
+  const removal = useInlineConfirm()
   const [labelDrafts, setLabelDrafts] = useState({})
   const [pendingLabelIds, setPendingLabelIds] = useState(() => new Set())
   const pendingLabelsRef = useRef(new Set())
@@ -162,11 +164,8 @@ export default function Membership({
   }
 
   const revoke = (member) => {
+    removal.close()
     if (!canRevokeMember(member) || pendingRevokeIds.has(member.member_id)) return
-    const question = member.member_id === viewerId
-      ? 'Remove your own access? You will no longer be able to open this project.'
-      : `Remove ${memberLabel(member)} from this project? They will lose access.`
-    if (!window.confirm(question)) return
     return withPending(setPendingRevokeIds, member.member_id, async () => {
       await onRevoke(member.member_id)
       panelRef.current?.focus()
@@ -284,15 +283,28 @@ export default function Membership({
                     <option value="" disabled>Change role…</option>
                     {allowedRoles.map((r) => <option key={r} value={r}>{r}</option>)}
                   </select>
-                  <button
-                    type="button"
-                    className="chip-act membership-revoke"
-                    disabled={revokeBusy || !canRevokeMember(member)}
-                    title={!canRevokeMember(member) ? 'Only an owner can remove an owner or editor.' : revokeBusy ? 'Wait for access removal to finish.' : undefined}
-                    onClick={() => revoke(member)}
-                  >
-                    {revokeBusy ? 'Revoking…' : `Revoke ${label}`}
-                  </button>
+                  {removal.confirmingId === id && canRevokeMember(member) ? (
+                    <InlineConfirm
+                      question={id === viewerId
+                        ? 'Remove your own access? You will no longer be able to open this project.'
+                        : `Remove ${label} from this project? They will lose access.`}
+                      confirmLabel="Remove"
+                      busy={revokeBusy}
+                      onCancel={removal.cancel}
+                      onConfirm={() => revoke(member)}
+                    />
+                  ) : (
+                    <button
+                      ref={removal.triggerRef(id)}
+                      type="button"
+                      className="chip-act membership-revoke"
+                      disabled={revokeBusy || !canRevokeMember(member)}
+                      title={!canRevokeMember(member) ? 'Only an owner can remove an owner or editor.' : revokeBusy ? 'Wait for access removal to finish.' : undefined}
+                      onClick={() => removal.open(id)}
+                    >
+                      {revokeBusy ? 'Revoking…' : `Revoke ${label}`}
+                    </button>
+                  )}
                 </>
               ) : (
                 <span className="membership-role-static">{member.role}</span>
