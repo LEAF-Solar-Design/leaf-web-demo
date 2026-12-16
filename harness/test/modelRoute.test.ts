@@ -2231,6 +2231,20 @@ describe("gateway turns with a per-turn key", () => {
     expect(seen).toHaveLength(0);
   });
 
+  it("mounts the leased account and settles without charging Claude for OpenAI usage", async () => {
+    const { acquireGrant, settleGrant, seen, run } = setup(true, "openai");
+    acquireGrant.mockResolvedValueOnce({
+      grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1",
+    });
+    await run(key);
+    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    expect(acquireGrant).toHaveBeenCalledWith("acme");
+    expect(seen[0]).toMatchObject({ standardServicesContext: { subscription_mount_id: "acct-1" } });
+    expect(settleGrant).toHaveBeenCalledWith("acme", "lease-1", {
+      usage: { cost_tokens: 0 }, stop_reason: "end_turn",
+    });
+  });
+
   it("propagates other lease failures before running OpenAI", async () => {
     const { acquireGrant, seen, run } = setup(true, "openai");
     const failure = new Error("grant store unavailable");
