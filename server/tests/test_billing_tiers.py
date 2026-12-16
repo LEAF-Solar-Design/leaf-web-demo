@@ -1149,3 +1149,24 @@ def test_local_hosted_route_is_the_old_dispatch_plus_route_kind(ledger, monkeypa
     assert new_headers == old_headers
     assert credits.reserve.call_args == new_reserve and credits.reserve.call_count == 2
     credits.record_local_usage.assert_not_called()
+
+
+@pytest.mark.parametrize("route, kind", [(LOCAL_ROUTE_BODY, "local_device"), ({"choice": "gateway"}, "hosted")])
+def test_local_turn_payload_carries_no_budget_and_the_subject_the_harness_checks(
+        ledger, monkeypatch, route, kind):
+    """A local turn has no hold, so no budget ceiling rides it; the harness gets the
+    subject its local route is keyed on. A hosted turn is unchanged."""
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, route)
+    turn_runner.start_turn(org, "s-local", text="hi", subject=SUBJECT, turn_id="turn-1",
+                           budget_usd=0.5, entitlement_tier="hosted_pro", entitlement_roles=(),
+                           entitlement_elevated=False)
+    _url, data, headers = rec["post"][-1]
+    body = json.loads(data.decode("utf-8"))
+    assert body["route_kind"] == kind
+    if kind == "local_device":
+        assert "budget_usd" not in body and headers["x-leaf-subject"] == SUBJECT
+        credits.reserve.assert_not_called()
+    else:
+        assert body["budget_usd"] == 0.2 and "x-leaf-subject" not in headers
+        assert credits.reserve.call_count == 1

@@ -2464,4 +2464,50 @@ describe("local_device route per (tenant, subject)", () => {
     expect(again).not.toBeNull();
     again!.local.release();
   });
+
+  it("route_kind reaches the adapter over POST /turn and fails closed on a mismatch", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const enqueue = vi.fn(() => { throw new LocalRelayError("local_model_unavailable"); });
+    const getGrant = vi.fn(async (): Promise<AgentGrant> => { throw new Error("unexpected Claude grant"); });
+    const adapter = new SpineTurnAdapter({
+      oauth: { getGrant }, appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); },
+      tenantRunnerFor: createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV,
+        localDevice: { ownership, gate: new LocalTurnGate(), broker: { enqueue } } }),
+    });
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), converseRunner: adapter }).listen(0);
+    const turn = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "rooftop_demo", text: "hi", messages: [] };
+    const post = async (subject: string, extra: Record<string, unknown>) => fetch(
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}/turn`, { method: "POST",
+        headers: { "content-type": "application/json", "x-leaf-subject": subject }, body: JSON.stringify({ ...turn, ...extra }) });
+    const errorOf = async (subject: string, extra: Record<string, unknown>) => {
+      const r = await post(subject, extra);
+      expect(r.status).toBe(200);
+      const events = (await r.text()).trim().split("\n").map(l => JSON.parse(l) as HarnessTurnEvent);
+      return events.find(e => e.type === "error")?.data.error;
+    };
+    const mismatch = { error_code: "route_mismatch", message: expect.stringContaining("Send it again") };
+    try {
+      // Marked hosted (a hold was reserved) while the user's route is local: no relay call.
+      expect(await errorOf("user-a", { route_kind: "hosted" })).toEqual(mismatch);
+      // Marked local (no hold) while the user's route is hosted: no grant, no provider call.
+      expect(await errorOf("user-b", { route_kind: "local_device" })).toEqual(mismatch);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(getGrant).not.toHaveBeenCalled();
+      const bad = await post("user-a", { route_kind: "free" });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: { message: "converse_turn_route_kind_invalid" } });
+      // A local turn reaches the relay; a stray budget_usd on it is moot, never budget_unsupported.
+      expect(await errorOf("user-a", { route_kind: "local_device", budget_usd: 0.5 }))
+        .toMatchObject({ error_code: "local_model_unavailable" });
+      // The runner retries one transport failure, so count turns, not attempts.
+      const afterLocal = enqueue.mock.calls.length;
+      expect(afterLocal).toBeGreaterThan(0);
+      // Unmarked (no hold was ever skipped): the local route still runs local.
+      expect(await errorOf("user-a", {})).toMatchObject({ error_code: "local_model_unavailable" });
+      expect(enqueue.mock.calls.length).toBeGreaterThan(afterLocal);
+      expect(getGrant).not.toHaveBeenCalled();
+    } finally { await close(server); }
+  });
 });

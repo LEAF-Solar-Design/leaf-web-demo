@@ -812,6 +812,15 @@ export function validateConverseTurnInput(body: Record<string, unknown>): Conver
     }
     (input as ConverseTurnInput & { budget_usd?: number }).budget_usd = body.budget_usd;
   }
+  // The server's one local/hosted billing decision (LocalLink S5). The adapter refuses a turn
+  // whose resolved route contradicts it (route_mismatch); absent keeps the turn unmarked.
+  const routeKind = body.route_kind;
+  if (routeKind !== undefined) {
+    if (routeKind !== "local_device" && routeKind !== "hosted") {
+      return { ok: false, message: "converse_turn_route_kind_invalid" };
+    }
+    (input as ConverseTurnInput & { route_kind?: string }).route_kind = routeKind;
+  }
   return { ok: true, input };
 }
 
@@ -887,7 +896,7 @@ async function streamTurn(
   res: ServerResponse,
   runner: ConverseRunner,
   input: ConverseTurnInput,
-  instant?: Pick<Extract<ConverseTurnValidation, { ok: true }>, "instantAssignment" | "instantDrawingContext"> & { planFirst?: boolean; projectExecution?: "canonical-read" },
+  instant?: Pick<Extract<ConverseTurnValidation, { ok: true }>, "instantAssignment" | "instantDrawingContext"> & { planFirst?: boolean; projectExecution?: "canonical-read"; subject?: string },
 ): Promise<void> {
   const turnAbort = new AbortController();
   const iterator = runner.runTurn(input, { signal: turnAbort.signal, ...instant })[Symbol.asyncIterator]();
@@ -2090,9 +2099,13 @@ export function createHarness(ports: HarnessPorts, opts?: {
         // first event — is caught by THIS function's own try/catch below, not silently
         // dropped: async-function `return somePromise` does not route through a local
         // catch, only `await` does.
+        // The authenticated app forwards the turn user's verified subject (trusted only behind the
+        // harness secret, as on /model-route); it keys the per-user local_device route.
+        const turnSubject = authorityHeader(req, "x-leaf-subject");
         await withGatewayKey(reqGatewayKey, () =>
           streamTurn(req, res, ports.converseRunner!, validated.input,
-            { ...instantTurnOptions(req, auth.enabled), ...planFirstOption(req), ...projectExecutionOption(req, auth.enabled) }),
+            { ...instantTurnOptions(req, auth.enabled), ...planFirstOption(req), ...projectExecutionOption(req, auth.enabled),
+              ...(turnSubject ? { subject: turnSubject } : {}) }),
         );
         return;
       }

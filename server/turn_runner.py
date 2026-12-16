@@ -1375,6 +1375,11 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         )
         if isinstance(paid, studio_paid_turns.LocalTurn):
             # No hold, no budget rewrite: the terminal writes the one $0 usage row.
+            # A local turn spends nothing, so it carries no budget ceiling, and the
+            # harness gets the verified subject its local_device route is keyed on
+            # (without it the harness refuses the turn route_mismatch).
+            payload.pop("budget_usd", None)
+            harness_headers["x-leaf-subject"] = subject
             local_terminal = on_terminal
             local_turn = paid
 
