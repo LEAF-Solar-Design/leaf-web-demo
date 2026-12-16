@@ -1,4 +1,5 @@
 import {privatePreviewAsset} from "./projectBuild/privatePreviewAsset.js";
+import { isDraining } from "./shutdown.js";
 import type {PrivatePreviewReader} from "./projectBuild/privatePreviewAsset.js";
 import type {PrivateBuildLifecycle} from "./projectBuild/privateBuildLifecycle.js";
 import type {DurablePrivateNextViews} from "./projectBuild/durablePrivateNextViews.js";
@@ -2056,6 +2057,12 @@ export function createHarness(ports: HarnessPorts, opts?: {
       }
 
       if (method === "POST" && path === "/turn") {
+        if (isDraining()) {
+          // Refused before the body is read or the runner entered: nothing ran, so the app may retry at once.
+          res.writeHead(503, { "content-type": "application/json", "retry-after": "1", connection: "close" });
+          res.end(JSON.stringify({ errorCode: "harness_draining", error: { message: "harness is shutting down" } }));
+          return;
+        }
         const body = await readJsonBody(req, MAX_TURN_BODY_BYTES);
         const validated = validateConverseTurnInput(body);
         if (!validated.ok) {
