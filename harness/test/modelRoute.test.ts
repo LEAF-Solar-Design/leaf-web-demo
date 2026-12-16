@@ -56,7 +56,7 @@ import {
   probeProviderHealth,
   resetProviderHealthCache,
 } from "../src/ports/impl/tenantProviderStore.js";
-import { GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
+import { GrantPoolUnavailableError, GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = join(HERE, "fixtures", "tenant-repo");
@@ -2180,24 +2180,22 @@ describe("gateway turns with a per-turn key", () => {
     expect(seen).toHaveLength(1);
   });
 
-  it("mounts the leased account and settles without charging Claude for gateway usage", async () => {
+  it("skips an available Claude lease even with a standard services resolver", async () => {
     const { acquireGrant, settleGrant, seen, run } = setup();
     acquireGrant.mockResolvedValueOnce({
       grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1",
     });
     await run(key);
-    expect(acquireGrant).toHaveBeenCalledTimes(1);
-    expect(acquireGrant).toHaveBeenCalledWith("acme");
-    expect(seen[0]).toMatchObject({ standardServicesContext: { subscription_mount_id: "acct-1" } });
-    expect(settleGrant).toHaveBeenCalledWith("acme", "lease-1", {
-      usage: { cost_tokens: 0 }, stop_reason: "end_turn",
-    });
+    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(settleGrant).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).not.toHaveProperty("standardServicesContext");
   });
 
   it("runs without a services mount when the tenant has no Claude grant", async () => {
     const { acquireGrant, settleGrant, seen, run } = setup();
     const events = await run(key);
-    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    expect(acquireGrant).not.toHaveBeenCalled();
     expect(events.some(event => event.type === "error")).toBe(false);
     expect(seen).toHaveLength(1);
     expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({ provider: "gateway", model: "vendor/chat" });
@@ -2206,8 +2204,24 @@ describe("gateway turns with a per-turn key", () => {
     expect(settleGrant).not.toHaveBeenCalled();
   });
 
+  it("runs when the Claude grant pool is unavailable", async () => {
+    const { acquireGrant, seen, run } = setup();
+    acquireGrant.mockRejectedValueOnce(new GrantPoolUnavailableError(60));
+    const events = await run(key);
+    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(events.some(event => event.type === "error")).toBe(false);
+    expect(seen).toHaveLength(1);
+  });
+
+  it.each([undefined, UNAVAILABLE_GATEWAY_KEY])("skips leasing for a resolved gateway with request key %s", async token => {
+    const { run, acquireGrant, seen } = setup();
+    await run(token);
+    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1);
+  });
+
   it.each([
-    ["gateway", undefined], ["gateway", UNAVAILABLE_GATEWAY_KEY], ["openai", key], ["claude", key],
+    ["openai", key], ["claude", key],
   ])("requires a lease for %s with key %s", async (provider, token) => {
     const { run, acquireGrant, seen } = setup(true, provider);
     const rejection = expect(run(token)).rejects;
@@ -2217,8 +2231,8 @@ describe("gateway turns with a per-turn key", () => {
     expect(seen).toHaveLength(0);
   });
 
-  it("propagates other lease failures before running the gateway", async () => {
-    const { acquireGrant, seen, run } = setup();
+  it("propagates other lease failures before running OpenAI", async () => {
+    const { acquireGrant, seen, run } = setup(true, "openai");
     const failure = new Error("grant store unavailable");
     acquireGrant.mockRejectedValueOnce(failure);
     await expect(run(key)).rejects.toBe(failure);

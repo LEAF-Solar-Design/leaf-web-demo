@@ -49,8 +49,6 @@ import { PLAN_CONFIRMATION_TTL_S } from "../ports/index.js";
 import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
 import { isByokEffort, type ByokEffort } from "./byokEffort.js";
-import { hasRequestGatewayKey } from "../ports/impl/gatewayProvider.js";
-import { GrantRequiredError } from "../ports/impl/oauthGrantProvider.js";
 import type {
   IntentSynthesizer,
   AgentGrant,
@@ -202,14 +200,11 @@ export class SpineTurnAdapter implements ConverseRunner {
     }
     const appRun = this.ports.appRun.forTurn?.({ tenantId: input.tenant_id,
       sessionId: input.session_id, turnId: input.turn_id }) ?? this.ports.appRun;
-    // Resolve chat before any Claude lease. Keep the services mount requirement
-    // when configured, but never attribute Responses usage to its Claude account.
+    // Resolve chat before any Claude lease.
     const direct = await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
       JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
-    // A per-turn gateway key covers chat. Keep an available Claude lease for the services mount.
-    const skipClaude = !!direct && !this.ports.standardServicesResolver;
-    const keyedGateway = !!this.ports.standardServicesResolver
-      && direct?.spend.identity.provider === "gateway" && hasRequestGatewayKey();
+    // A gateway turn never leases Claude (Studio Lite rule).
+    const skipClaude = !!direct && (direct.spend.identity.provider === "gateway" || !this.ports.standardServicesResolver);
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
     //    on the wire ("mount your LLM") is used for THIS turn instead of the
     //    tenant's linked grant — mapped to the internal AgentGrant, injected into
@@ -220,15 +215,11 @@ export class SpineTurnAdapter implements ConverseRunner {
     let grant: AgentGrant;
     try {
       if (!skipClaude && !input.credential_grant && this.ports.oauth.acquireGrant) {
-        try {
-          lease = await this.ports.oauth.acquireGrant(input.tenant_id);
-        } catch (err) {
-          if (!keyedGateway || !(err instanceof GrantRequiredError)) throw err;
-        }
+        lease = await this.ports.oauth.acquireGrant(input.tenant_id);
       }
       grant = input.credential_grant
         ? wireGrantToAgentGrant(input.credential_grant)
-        : skipClaude || (keyedGateway && !lease) ? { kind: "api_key", apiKey: "" }
+        : skipClaude ? { kind: "api_key", apiKey: "" }
         : lease?.grant ?? await this.ports.oauth.getGrant(input.tenant_id);
     } catch (err) {
       if ((err as Error)?.name === "TenantProviderUnavailableError") {
@@ -246,7 +237,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       }
       throw err;
     }
-    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway) {
+    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !skipClaude) {
       throw new Error("standard_services_subscription_mount_missing");
     }
     const tenantRunner = direct ?? (this.ports.tenantRunnerFor
