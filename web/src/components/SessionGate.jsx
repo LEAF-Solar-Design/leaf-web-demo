@@ -1,19 +1,40 @@
 import { useState } from 'react'
 import { submitDemandCapture } from '../api.js'
 import { humanizeError } from '../errorHumanize.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
+
+const validateEmail = (value) => {
+  const trimmed = String(value || '').trim()
+  if (!trimmed) return 'Enter your work email.'
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return 'Enter a valid work email address.'
+  return null
+}
+
+const validateInterest = (value) => {
+  const trimmed = String(value || '').trim()
+  if (!trimmed) return 'Tell us what you are trying to automate.'
+  if (trimmed.length > 1200) return 'Keep your description to 1200 characters or fewer.'
+  return null
+}
 
 export function DemandCaptureCard({ compact = false }) {
   const [email, setEmail] = useState('')
   const [interest, setInterest] = useState('')
   const [status, setStatus] = useState('idle')
   const [error, setError] = useState('')
+  const { register, errors, errorId, validateAll, focusFirstInvalid } = useFieldValidation()
 
   async function submit(event) {
     event.preventDefault()
+    if (status === 'submitting') return
+    if (!validateAll()) {
+      focusFirstInvalid()
+      return
+    }
     setStatus('submitting')
     setError('')
     try {
-      await submitDemandCapture({ email, interest, org: null })
+      await submitDemandCapture({ email: email.trim(), interest: interest.trim(), org: null })
       setStatus('success')
     } catch {
       setStatus('idle')
@@ -24,17 +45,35 @@ export function DemandCaptureCard({ compact = false }) {
   if (status === 'success') return <p role="status">Thanks, we’ll notify you.</p>
 
   return (
-    <form className="demand-capture-card" data-testid="demand-capture-card" onSubmit={submit}>
+    <form className="demand-capture-card" data-testid="demand-capture-card" onSubmit={submit} noValidate>
       <h4>{compact ? 'Keep me posted' : 'Need a plan that fits?'}</h4>
       {!compact && <p>Tell us what you need. We’ll contact you when it is available.</p>}
       <label>
         Work email
-        <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
+        <input
+          type="email"
+          value={email}
+          required
+          {...register('email', validateEmail, {
+            value: email,
+            onChange: (event) => setEmail(event.target.value),
+          })}
+        />
       </label>
+      {errors.email && <p id={errorId('email')} role="alert">{errors.email}</p>}
       <label>
         What are you trying to automate?
-        <textarea value={interest} onChange={(event) => setInterest(event.target.value)} maxLength="1200" required />
+        <textarea
+          value={interest}
+          maxLength="1200"
+          required
+          {...register('interest', validateInterest, {
+            value: interest,
+            onChange: (event) => setInterest(event.target.value),
+          })}
+        />
       </label>
+      {errors.interest && <p id={errorId('interest')} role="alert">{errors.interest}</p>}
       {error && <p role="alert">{error}</p>}
       <button type="submit" className="chip-act" disabled={status === 'submitting'}>
         {status === 'submitting' ? 'Saving…' : 'Notify me'}

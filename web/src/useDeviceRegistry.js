@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { authHeaders, config, noteUnauthorized } from './api.js'
+import { DEFAULT_FETCH_TIMEOUT_MS, FetchTimeoutError, fetchWithBudget } from './fetchBudget.js'
 import { humanizeError } from './errorHumanize.js'
 
 const text = (value) => typeof value === 'string' ? value : ''
@@ -117,12 +118,13 @@ export default function useDeviceRegistry({ mock = false, projectId } = {}) {
     try {
       let response
       try {
-        response = await fetch(`${config.apiBase}${path}`, {
+        response = await fetchWithBudget(fetch, `${config.apiBase}${path}`, {
           method, headers, signal: controller.signal, cache: 'no-store',
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        })
-      } catch {
+        }, DEFAULT_FETCH_TIMEOUT_MS)
+      } catch (cause) {
         if (current.current !== scope || life !== lifetime.current) return null
+        if (cause instanceof FetchTimeoutError) throw new DeviceRequestError(0, 'timeout')
         throw new DeviceRequestError(0)
       }
       response = noteUnauthorized(response, path, headers.Authorization)
