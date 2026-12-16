@@ -148,3 +148,50 @@ def test_start_local_compile_checker_needs_binary_and_refs_and_caller_wins(tmp_p
     assert env["LEAF_BRANCH_COMPILE_REFS"] == "/opt/refs"
     assert "dotnet publish harness/branch-compile/ToolCheckPortable.csproj" in \
         start_local.compile_checker_hint()
+
+
+_TENANT = "46b72876-c6c2-4a57-be14-1466cebea4c1"
+_V1_KEYS = {"schema", "issued_at", "key_id", "alg", "entries", "signature"}
+
+
+def _verified(pem, raw):
+    document = json.loads(raw)
+    signature = bytes.fromhex(document.pop("signature"))
+    public_key = serialization.load_pem_private_key(pem.read_bytes(), password=None).public_key()
+    public_key.verify(signature, online_signer.canonical_json(document), ec.ECDSA(hashes.SHA256()))
+    return document
+
+
+def test_served_tenant_revocations_never_block_and_never_lift_a_revocation(tmp_path):
+    from datetime import datetime, timezone
+    from branch_tools import tenant_catalog, tenant_publish
+
+    pem = tmp_path / "signer.pem"
+    online_signer.generate_local_signer(pem, tmp_path / "keyring.json")
+    signer = online_signer.LocalKeySigner(online_signer._load_local_key(pem))
+    root, now = tmp_path / "tenant-tools", datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)
+
+    # No stored list: a fresh signed empty list, unscoped (shipped Branch verifies exactly six fields) or scoped.
+    legacy = json.loads(tenant_publish.served_revocations(root, _TENANT, signer, now, scoped=False))
+    assert set(legacy) == _V1_KEYS and legacy["entries"] == [] and legacy["issued_at"] == "2026-12-16T22:00:00Z"
+    _verified(pem, tenant_publish.served_revocations(root, _TENANT, signer, now, scoped=False))
+    scoped = _verified(pem, tenant_publish.served_revocations(root, _TENANT, signer, now, scoped=True))
+    assert scoped["audience_tenant"] == _TENANT
+    assert tenant_publish.served_revocations(root, _TENANT, None, now, scoped=False) is None
+    assert not (root / _TENANT / "revocations.json").exists()  # minting on read never persists
+
+    # A stored revocation survives both shapes with its own issued_at.
+    entry = {"name": "circle-maker", "version": "2.0.0", "package_digest": "c" * 64,
+             "reason": "bad", "revoked_at": "2026-12-15T00:00:00Z"}
+    tenant_publish.refresh_revocations(root, _TENANT, signer, datetime(2026, 12, 15, tzinfo=timezone.utc),
+                                       entries=[entry])
+    for scope in (False, True):
+        served = _verified(pem, tenant_publish.served_revocations(root, _TENANT, signer, now, scoped=scope))
+        assert served["entries"] == [entry] and served["issued_at"] == "2026-12-15T00:00:00Z"
+        assert ("audience_tenant" in served) == scope
+
+    # A stored list that cannot be read is never replaced by an empty one.
+    (root / _TENANT / "revocations.json").write_bytes(b"{not json")
+    with pytest.raises(tenant_publish.TenantPublishError):
+        tenant_publish.served_revocations(root, _TENANT, signer, now, scoped=False)
+    assert tenant_catalog.revocations_bytes(root, _TENANT) is None

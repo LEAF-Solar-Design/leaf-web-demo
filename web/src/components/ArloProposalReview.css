@@ -11,3 +11,6 @@
 .arlo-review details { margin-top: 1rem; }
 .arlo-review summary { cursor: pointer; }
 .arlo-review th, .arlo-review td { overflow-wrap: anywhere; }
+@media (pointer: coarse) {
+  .arlo-review :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) { font-size: var(--leaf-size-touch, 16px); }
+}

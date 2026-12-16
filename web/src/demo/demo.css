@@ -74,6 +74,7 @@
   border-radius: var(--leaf-radius-sheet);
   padding: 16px;
   /* Backstop: a long body can never clip its own Back/Skip/Next row. */
+  max-height: calc(100vh - 80px);
   max-height: calc(100dvh - 80px);
   overflow-y: auto;
   pointer-events: auto;

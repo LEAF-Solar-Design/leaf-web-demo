@@ -1,7 +1,9 @@
 import { Children } from 'react'
+import './projectBoard.css'
 import { START_BOARD_COPY } from './startBoardCopy.js'
 import { isWriteTool } from '../lib/toolRecord.js'
 import { formatElementId } from '../lib/elementIdentity.js'
+import { format, formatParts } from '../lib/messages.js'
 import { SHARED_WORKSPACE_CAPABILITIES } from './productSurfaces.js'
 import { shortId } from './groundWindow.js'
 import { BOARD_TRANSFER_TYPE, encodeVersionRef } from '../lib/boardTransfer.js'
@@ -69,25 +71,27 @@ export function BoardTiles({ workspace, drawing, catalog, renderTile, studioPres
   const families = catalog?.families || []
   const tiles = (
     <>
-          <section className="ground-tile" data-tile="drawing" aria-label="Drawing" {...drawingTransferProps}>
-            <h3>Drawing</h3>
+          <section className="ground-tile" data-tile="drawing" aria-label={format('board.drawingHeading')} {...drawingTransferProps}>
+            <h3>{format('board.drawingHeading')}</h3>
             {drawing ? (
               <>
-                {actions?.onOpenDrawing ? <button type="button" className="ground-row-action" data-action="drawing" data-id={drawing.drawing_id} onClick={() => actions.onOpenDrawing()}>{drawing.name}</button> : <strong>{drawing.name}</strong>}
-                {drawing.version_id && <p>Version <code>{drawing.version_id}</code></p>}
+                {actions?.onOpenDrawing
+                  ? <button type="button" className="ground-row-action" data-action="drawing" data-id={drawing.drawing_id} title={drawing.name} onClick={() => actions.onOpenDrawing()}><bdi className="i18n-name-trunc" title={drawing.name}>{drawing.name}</bdi></button>
+                  : <strong title={drawing.name}><bdi className="i18n-name-trunc" title={drawing.name}>{drawing.name}</bdi></strong>}
+                {drawing.version_id && <p>{formatParts('board.drawingVersion', { versionId: <code key="versionId">{drawing.version_id}</code> })}</p>}
                 {drawing.pending
-                  ? <p className="ground-empty">This version's drawing facts are not available yet.</p>
-                  : <p>{drawing.polylines} polylines · {drawing.layers} layers</p>}
-                {electricalReviewIncomplete && <p role="status">Electrical review incomplete. Cold-voltage check is missing or unverified for this drawing version.</p>}
+                  ? <p className="ground-empty">{format('board.drawingFactsPending')}</p>
+                  : <p>{format('board.drawingCounts', { polylines: drawing.polylines, layers: drawing.layers })}</p>}
+                {electricalReviewIncomplete && <p role="status">{format('board.electricalIncomplete')}</p>}
               </>
-            ) : <p className="ground-empty">No drawing mounted</p>}
+            ) : <p className="ground-empty">{format('board.noDrawing')}</p>}
             {canTransferVersion && typeof actions.transferStatus === 'string' && actions.transferStatus && <p role="status" data-testid="board-transfer-status">{actions.transferStatus}</p>}
           </section>
-          <section className="ground-tile" data-tile="versions" aria-label="Versions">
-            <h3>Versions</h3>
+          <section className="ground-tile" data-tile="versions" aria-label={format('board.versionsHeading')}>
+            <h3>{format('board.versionsHeading')}</h3>
             {versions.length ? (
               <>
-                <strong>{versions.length} drawing version{versions.length === 1 ? '' : 's'}</strong>
+                <strong>{format(versions.length === 1 ? 'workspace.drawingVersionSingular' : 'workspace.drawingVersionPlural', { count: versions.length })}</strong>
                 <ul>
                   {[...versions].slice(-3).reverse().map((version) => {
                     const ref = canTransferVersion ? encodeVersionRef({ projectId: actions.transferProjectId, drawingId: version.drawing_id, versionId: version.version_id, seq: version.seq }) : null
@@ -101,78 +105,83 @@ export function BoardTiles({ workspace, drawing, catalog, renderTile, studioPres
                     } : undefined
                     return (
                       <li key={version.version_id} data-element-id={formatElementId('version', version.version_id) || undefined}>
-                        {action('version', version.version_id, actions?.onOpenVersion, version, <>v{version.seq} · {shortId(version.drawing_id)}</>, undefined, dragProps)}
-                        {canTransferVersion && ref !== null && <button type="button" className="ground-row-action" aria-label={`Preview v${version.seq} in the drawing`} onClick={() => actions.onTransferVersion(ref)}>Preview in drawing</button>}
+                        {action('version', version.version_id, actions?.onOpenVersion, version, format('board.versionRow', { seq: version.seq, shortId: shortId(version.drawing_id) }), undefined, dragProps)}
+                        {canTransferVersion && ref !== null && <button type="button" className="ground-row-action" aria-label={format('board.previewVersionLabel', { seq: version.seq })} onClick={() => actions.onTransferVersion(ref)}>{format('board.previewInDrawing')}</button>}
                       </li>
                     )
                   })}
                 </ul>
               </>
-            ) : <p className="ground-empty">{workspace ? 'No versions yet' : 'Versions live with a workspace project'}</p>}
+            ) : <p className="ground-empty">{format(workspace ? 'board.noVersions' : 'board.versionsNeedProject')}</p>}
           </section>
-          <section className="ground-tile" data-tile="jobs" aria-label="Jobs">
-            <h3>Jobs</h3>
+          <section className="ground-tile" data-tile="jobs" aria-label={format('board.jobsHeading')}>
+            <h3>{format('board.jobsHeading')}</h3>
             {jobs.length ? (
               <ul>
                 {jobs.map((job) => {
                   const report = savedReportBinding(job, projectId)
+                  const jobName = job.tool_name || job.kind
                   return (
                     <li key={job.job_id} data-element-id={formatElementId('job', job.job_id) || undefined}>
                       {action('job', job.job_id, actions?.onOpenJob, job, <>
-                        <strong>{job.tool_name || job.kind}</strong> · {job.status || 'pending'}
-                        {report.version && <> · Input version <code>{report.version}</code></>}
+                        <strong title={jobName}><bdi className="i18n-name-trunc" title={jobName}>{jobName}</bdi></strong> · {job.status || format('board.jobPending')}
+                        {report.version && <> · {formatParts('board.jobInputVersion', { version: <code key="version">{report.version}</code> })}</>}
                         {report.unverified && <> · {UNVERIFIED_REPORT_VERSION}</>}
                       </>)}
                     </li>
                   )
                 })}
               </ul>
-            ) : <p className="ground-empty">{workspace ? 'No jobs yet' : 'Runs appear here with a project open'}</p>}
+            ) : <p className="ground-empty">{format(workspace ? 'board.noJobs' : 'board.jobsNeedProject')}</p>}
           </section>
-          <section className="ground-tile" data-tile="tools" aria-label="Built tools">
-            <h3>Built tools</h3>
+          <section className="ground-tile" data-tile="tools" aria-label={format('board.builtToolsHeading')}>
+            <h3>{format('board.builtToolsHeading')}</h3>
             {tools.length ? (
               <ul>{tools.map((tool, i) => {
                 const realId = tool.tool_id || tool.name || ''
+                const toolName = tool.name || tool.tool_id
                 return (
                   <li key={realId || i} data-element-id={(realId && formatElementId('tool', realId)) || undefined}>
-                    {action('tool', realId, actions?.onOpenTool, tool, tool.name || tool.tool_id)}
+                    {action('tool', realId, actions?.onOpenTool, tool, <bdi className="i18n-name-trunc" title={toolName}>{toolName}</bdi>, undefined, actions?.onOpenTool ? { title: toolName } : undefined)}
                   </li>
                 )
               })}</ul>
             ) : (
               <>
-                <p className="ground-empty">{workspace ? 'No built tools yet' : 'Authored tools attach to the project'}</p>
-                {workspace && typeof actions?.onOpenTool === 'function' && <button type="button" className="ground-row-action" onClick={() => actions.onOpenTool()}>Open tools</button>}
+                <p className="ground-empty">{format(workspace ? 'board.noBuiltTools' : 'board.builtToolsNeedProject')}</p>
+                {workspace && typeof actions?.onOpenTool === 'function' && <button type="button" className="ground-row-action" onClick={() => actions.onOpenTool()}>{format('board.openTools')}</button>}
               </>
             )}
           </section>
-          <section className="ground-tile" data-tile="catalog" aria-label="Catalog">
-            <h3>Catalog</h3>
+          <section className="ground-tile" data-tile="catalog" aria-label={format('board.catalogHeading')}>
+            <h3>{format('board.catalogHeading')}</h3>
             {families.length ? (
               <>
-                <strong>{families.length} {families.length === 1 ? 'family' : 'families'} · {capabilityTotal(families)} tools</strong>
+                <strong>{format(families.length === 1 ? 'board.catalogFamilySingular' : 'board.catalogFamilyPlural', { families: families.length, tools: capabilityTotal(families) })}</strong>
                 <ul>{families.map((family) => (
-                  <li key={family.family_id} data-element-id={formatElementId('family', family.family_id) || undefined}>{action('family', family.family_id, actions?.onOpenFamily, family, family.label)}
+                  <li key={family.family_id} data-element-id={formatElementId('family', family.family_id) || undefined}>{action('family', family.family_id, actions?.onOpenFamily, family, <bdi className="i18n-name-trunc" title={family.label}>{family.label}</bdi>, undefined, actions?.onOpenFamily ? { title: family.label } : undefined)}
                     {studioPresentation && <ul className="ground-catalog-tools">
-                      {(family.capabilities || []).map((tool) => (
-                        <li key={tool.name} className="ground-catalog-tool">
-                          <strong>{tool.label || tool.name}</strong>
-                          <p>{tool.description || START_BOARD_COPY.missingDescription}</p>
-                          <p>{isWriteTool(tool) ? START_BOARD_COPY.changesDrawing
-                            : Array.isArray(tool.capabilities) && tool.capabilities.includes('drawing.read')
-                              ? START_BOARD_COPY.readsDrawing : START_BOARD_COPY.unspecifiedDrawingEffect}</p>
-                        </li>
-                      ))}
+                      {(family.capabilities || []).map((tool) => {
+                        const capName = tool.label || tool.name
+                        return (
+                          <li key={tool.name} className="ground-catalog-tool">
+                            <strong title={capName}><bdi className="i18n-name-trunc" title={capName}>{capName}</bdi></strong>
+                            <p>{tool.description || START_BOARD_COPY.missingDescription}</p>
+                            <p>{isWriteTool(tool) ? START_BOARD_COPY.changesDrawing
+                              : Array.isArray(tool.capabilities) && tool.capabilities.includes('drawing.read')
+                                ? START_BOARD_COPY.readsDrawing : START_BOARD_COPY.unspecifiedDrawingEffect}</p>
+                          </li>
+                        )
+                      })}
                     </ul>}
                   </li>
                 ))}</ul>
               </>
-            ) : <p className="ground-empty">Loading the live catalog</p>}
+            ) : <p className="ground-empty">{format('board.catalogLoading')}</p>}
           </section>
-          <section className="ground-tile" data-tile="shared" aria-label="Shared everywhere">
-            <h3>Shared everywhere</h3>
-            <ul>{SHARED_WORKSPACE_CAPABILITIES.map((capability) => <li key={capability}>{action('capability', capability, actions?.onOpenCapability, capability, capability, `Open ${capability}`)}</li>)}</ul>
+          <section className="ground-tile" data-tile="shared" aria-label={format('board.sharedHeading')}>
+            <h3>{format('board.sharedHeading')}</h3>
+            <ul>{SHARED_WORKSPACE_CAPABILITIES.map((capability) => <li key={capability}>{action('capability', capability, actions?.onOpenCapability, capability, capability, format('board.openCapability', { capability }))}</li>)}</ul>
           </section>
     </>
   )

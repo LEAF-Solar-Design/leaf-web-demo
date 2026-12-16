@@ -54,6 +54,7 @@
    here: that edge is itself measured below this band. */
 .studio-shell .app[data-surface="solar"] .workspace-card :is(.solar-flow-seat, .solar-flow-host) {
   display: block; box-sizing: border-box; min-width: 0; min-height: 0;
+  max-height: min(64px, calc(100vh - var(--drawer-top, 88px) - var(--environment-controls-bottom, 190px)));
   max-height: min(64px, calc(100dvh - var(--drawer-top, 88px) - var(--environment-controls-bottom, 190px)));
   overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere;
 }
@@ -117,4 +118,10 @@
   background: var(--cv-panel, var(--leaf-raised));
   box-shadow: 0 -8px 0 var(--cv-panel, var(--leaf-raised)), 0 4px 0 var(--cv-panel, var(--leaf-raised));
 }
+}
+@media (pointer: coarse) {
+  #solar-flow-select,
+  .studio-shell .workspace-card .solar-flow-seat :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+    font-size: var(--leaf-size-touch, 16px);
+  }
 }

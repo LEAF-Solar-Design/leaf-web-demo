@@ -2,9 +2,10 @@
   box-sizing: border-box;
   width: 100%;
   max-width: 480px;
+  min-height: 100vh;
   min-height: 100dvh;
   margin: 0 auto;
-  padding: 20px 16px;
+  padding: 20px 16px calc(20px + env(safe-area-inset-bottom, 0px));
   background: var(--leaf-surface);
   color: var(--leaf-ink);
   font: var(--leaf-size-body)/1.5 system-ui, sans-serif;
@@ -41,3 +42,8 @@
 .leaf-platform-fingerprint { display: grid; grid-template-columns: max-content 1fr; gap: 4px 10px; margin: 0 0 12px; font-size: var(--leaf-size-dense); }
 .leaf-platform-fingerprint dt { font-weight: 600; }
 .leaf-platform-fingerprint dd { margin: 0; font-family: ui-monospace, monospace; }
+@media (pointer: coarse) {
+  .leaf-platform :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+    font-size: var(--leaf-size-touch, 16px);
+  }
+}

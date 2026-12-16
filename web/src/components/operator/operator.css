@@ -15,7 +15,10 @@
 .operator-entry-button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 
 .operator-console {
-  position: fixed; inset: 6vh 8vw; z-index: var(--leaf-layer-modal); display: flex; flex-direction: column;
+  position: fixed;
+  inset: 6vh 8vw;
+  inset: max(6dvh, env(safe-area-inset-top, 0px)) max(8vw, env(safe-area-inset-right, 0px)) max(6dvh, env(safe-area-inset-bottom, 0px)) max(8vw, env(safe-area-inset-left, 0px));
+  z-index: var(--leaf-layer-modal); display: flex; flex-direction: column;
   background: var(--leaf-surface); color: inherit;
   border: 1px solid var(--accent-tint); border-radius: var(--leaf-radius-card);
   box-shadow: 0 12px 40px rgba(0, 0, 0, .45); overflow: hidden;

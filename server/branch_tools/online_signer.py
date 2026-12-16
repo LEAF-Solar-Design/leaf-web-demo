@@ -175,6 +175,15 @@ def sign_envelope_v2(signer, *, name, version, package_digest, tiers, audience_t
 
 def sign_revocations(signer, *, entries, audience_tenant, issued_at) -> bytes:
     _validate_audience(audience_tenant)
+    return _sign_revocations(signer, entries, issued_at, {"audience_tenant": audience_tenant})
+
+
+def sign_unscoped_revocations(signer, *, entries, issued_at) -> bytes:
+    """The pre-audience v1 shape, for AutoCAD plugins that verify only the six v1 fields (Branch <= 1.1.4.105)."""
+    return _sign_revocations(signer, entries, issued_at, {})
+
+
+def _sign_revocations(signer, entries, issued_at, scope) -> bytes:
     _timestamp(issued_at)
     if not isinstance(entries, list):
         raise ValueError("invalid revocation entries")
@@ -192,7 +201,7 @@ def sign_revocations(signer, *, entries, audience_tenant, issued_at) -> bytes:
         item.update(reason=entry["reason"], revoked_at=entry["revoked_at"])
         copied.append(item)
     return _signed(signer, {"schema": "leaf.tool-revocations.v1", "entries": copied,
-                            "audience_tenant": audience_tenant, "issued_at": issued_at})
+                            **scope, "issued_at": issued_at})
 
 
 def _load_local_key(path: Path):

@@ -1,0 +1,353 @@
+/* Panel-local styles for DockController, floating/maximized/minimized hosts,
+   and A11-03 pointer target sizing (>= 24px fine, >= 44px coarse) for the
+   docked and hosted Chat and Builds panels. Never modifies tokens.css or cockpit.css. */
+
+.dock-slot {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-slot:empty {
+  display: none;
+}
+
+.dock-portal-node {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.dock-panel-surface {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.dock-panel-surface[data-dock-empty="true"] {
+  display: none;
+}
+
+.dock-panel-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* Chrome bar shared across docked, floating, and maximized states. */
+.dock-chrome-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--ck-chrome, var(--card, #232323));
+  color: var(--ck-ink, var(--foreground, #e8e8e8));
+  border: 1px solid var(--ck-edge, var(--border, #3a3a3a));
+  border-bottom: 1px solid var(--ck-edge, var(--border, #3a3a3a));
+  border-radius: var(--leaf-radius-card, 8px) var(--leaf-radius-card, 8px) 0 0;
+  font-size: var(--leaf-size-caption, 12px);
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.dock-panel-surface[data-dock-state="docked"] .dock-chrome-bar {
+  margin-top: 8px;
+}
+
+.dock-panel-surface[data-dock-state="docked"] .dock-panel-body > .converse-card {
+  margin-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.dock-panel-surface[data-dock-state="floating"] .dock-chrome-bar {
+  cursor: grab;
+  touch-action: none;
+}
+
+.dock-panel-surface[data-dock-state="floating"] .dock-chrome-bar:active {
+  cursor: grabbing;
+}
+
+.dock-chrome-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--ck-ink, var(--foreground, inherit));
+}
+
+.dock-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--primary, #31d68a);
+  animation: dock-live-pulse 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-live-dot {
+    animation: none;
+  }
+}
+
+@keyframes dock-live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.dock-chrome-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.dock-chrome-btn,
+.dock-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--ck-edge, var(--border, #444));
+  border-radius: var(--leaf-radius-control, 6px);
+  background: var(--ck-title, var(--sheet, transparent));
+  color: var(--ck-ink, var(--foreground, inherit));
+  font: 500 var(--leaf-size-caption, 12px)/1.2 var(--ck-font, var(--font-sans, sans-serif));
+  white-space: nowrap;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.dock-chrome-btn:focus-visible,
+.dock-chip-btn:focus-visible {
+  outline: 2px solid var(--ck-sel, var(--primary, #31d68a));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dock-chrome-btn:hover:not(:disabled),
+  .dock-chip-btn:hover:not(:disabled) {
+    background: var(--ck-hover, var(--hover-tint, rgba(255, 255, 255, 0.08)));
+  }
+}
+
+.dock-chrome-btn:disabled,
+.dock-chip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.dock-stop-btn {
+  background: var(--danger-tint, rgba(220, 38, 38, 0.14));
+  border-color: color-mix(in srgb, var(--status-danger, #ef4444) 45%, var(--border, #444));
+  color: var(--status-danger, #ef4444);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dock-stop-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--status-danger, #ef4444) 22%, var(--card, #1e1e1e));
+  }
+}
+
+/* Fixed overlay layer for floating panels, maximized panel, minimized tray, and parked host. */
+.dock-overlay-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: calc(var(--leaf-layer-overlay, 40) + 5);
+}
+
+/* Parked container keeps mounted panels connected with non-zero dimensions so
+   React state, drafts, SSE streams, and scroll offsets survive minimization
+   without triggering zero-height ResizeObserver resets. */
+.dock-parked-host {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 420px;
+  height: 480px;
+  overflow: hidden;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.dock-floating-window {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  width: min(440px, calc(100vw - 24px));
+  height: min(560px, calc(100vh - 120px));
+  height: min(560px, calc(100dvh - 120px));
+  min-width: min(320px, calc(100vw - 24px));
+  min-height: 240px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: hidden;
+  resize: both;
+  background: var(--ck-chrome, var(--card, #1e1e1e));
+  color: var(--ck-ink, var(--foreground, #eee));
+  border: 1px solid var(--ck-edge, var(--border, #444));
+  border-radius: var(--leaf-radius-card, 10px);
+  box-shadow: var(--leaf-shadow-popover, 0 12px 32px rgba(0, 0, 0, 0.35));
+  pointer-events: auto;
+  box-sizing: border-box;
+  z-index: calc(var(--leaf-layer-overlay, 40) + 5);
+}
+
+.dock-floating-window[data-dock-host="builds"] {
+  width: min(380px, calc(100vw - 24px));
+  height: min(480px, calc(100vh - 120px));
+  height: min(480px, calc(100dvh - 120px));
+}
+
+.dock-maximized-window {
+  position: fixed;
+  inset: max(56px, var(--ck-canvas-top-live, 56px)) max(16px, env(safe-area-inset-right, 0px)) max(48px, calc(var(--ck-status, 31px) + 16px + env(safe-area-inset-bottom, 0px))) max(16px, env(safe-area-inset-left, 0px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--ck-chrome, var(--card, #1e1e1e));
+  color: var(--ck-ink, var(--foreground, #eee));
+  border: 1px solid var(--ck-edge, var(--border, #444));
+  border-radius: var(--leaf-radius-card, 10px);
+  box-shadow: var(--leaf-shadow-popover, 0 16px 40px rgba(0, 0, 0, 0.4));
+  pointer-events: auto;
+  box-sizing: border-box;
+  z-index: calc(var(--leaf-layer-overlay, 40) + 7);
+}
+
+.dock-floating-window .dock-panel-surface,
+.dock-maximized-window .dock-panel-surface {
+  height: 100%;
+}
+
+.dock-floating-window .dock-panel-body,
+.dock-maximized-window .dock-panel-body {
+  overflow: hidden;
+}
+
+.dock-floating-window .dock-panel-body > .converse-card,
+.dock-maximized-window .dock-panel-body > .converse-card {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin-top: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.dock-floating-window .dock-panel-body > .converse-card .converse-log,
+.dock-maximized-window .dock-panel-body > .converse-card .converse-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+.dock-floating-window .dock-panel-body > aside.rail,
+.dock-maximized-window .dock-panel-body > aside.rail {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  border: 0;
+  box-sizing: border-box;
+}
+
+/* Minimized dock tray: always visible, compact chips with Restore and Stop. */
+.dock-minimized-tray {
+  position: fixed;
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  bottom: max(calc(44px + env(safe-area-inset-bottom, 0px)), calc(var(--ck-status, 31px) + 12px + env(safe-area-inset-bottom, 0px)));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  pointer-events: auto;
+  z-index: calc(var(--leaf-layer-overlay, 40) + 8);
+}
+
+.dock-minimized-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--ck-chrome, var(--card, #232323));
+  color: var(--ck-ink, var(--foreground, #eee));
+  border: 1px solid var(--ck-edge, var(--border, #444));
+  border-radius: 999px;
+  box-shadow: var(--leaf-shadow-raised, 0 4px 14px rgba(0, 0, 0, 0.25));
+  font: 500 var(--leaf-size-caption, 12px)/1.2 var(--ck-font, var(--font-sans, sans-serif));
+  box-sizing: border-box;
+}
+
+.dock-minimized-chip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  padding-inline: 4px;
+}
+
+.dock-minimized-chip-meta {
+  color: var(--muted, var(--ck-ink-dim, #999));
+  font-variant-numeric: tabular-nums;
+}
+
+/* A11-03: Interactive targets in docked/hosted panels are >= 24px for fine
+   pointers and >= 44px for coarse pointers. Scoped to panel CSS only. */
+.dock-panel-surface :is(button, a, summary, [role="button"], [role="tab"]),
+.dock-chrome-bar button,
+.dock-minimized-tray button {
+  min-width: 24px;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+
+@media (pointer: coarse) {
+  .dock-panel-surface :is(button, a, summary, [role="button"], [role="tab"]),
+  .dock-chrome-bar button,
+  .dock-minimized-tray button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .dock-chrome-bar {
+    padding: 6px 8px;
+  }
+
+  .dock-minimized-chip {
+    border-radius: 14px;
+    padding: 6px 8px;
+  }
+}

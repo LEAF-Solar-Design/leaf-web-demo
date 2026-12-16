@@ -1,29 +1,34 @@
 import { catalogToolDisclaimer } from '../site/studioAvailability.js'
-import { useId, useState } from 'react'
+import { Fragment, useId, useState } from 'react'
 import ToolHistory from './ToolHistory.jsx'
 import ToolExplanation from './ToolExplanation.jsx'
 import { isWriteTool } from '../lib/toolRecord.js'
+import { format, formatParts } from '../lib/messages.js'
 import { humanizeError } from '../errorHumanize.js'
 import SchemaForm, { defaultsOf, sentence } from './SchemaForm.jsx'
 import './panels.css'
 
 // Widget-card spec: agent-authored/sandboxed cards always carry a mono
-// provenance line (run · sha · grants · reviewer) — built only from fields that
+// provenance line (run · sha · grants · reviewer), built only from fields that
 // actually exist on tool.provenance, absent-safe.
-function provenanceLine(t) {
+function provenanceParts(t) {
   const p = t?.provenance
   if (!p || p.author !== 'agent') return null
   const parts = []
   const run = p.run_id || p.run || p.session_id
-  if (run) parts.push(`run ${String(run).slice(0, 12)}`)
+  if (run) parts.push(format('tools.provRun', { run: String(run).slice(0, 12) }))
   const sha = p.sha256 || p.sha || p.hash
   if (sha) parts.push(String(sha).slice(0, 12))
   if (p.grants !== undefined && p.grants !== null) {
-    const grants = Array.isArray(p.grants) ? (p.grants.length ? p.grants.join(' ') : 'none') : String(p.grants)
-    parts.push(`grants ${grants}`)
+    const grants = Array.isArray(p.grants) ? (p.grants.length ? p.grants.join(' ') : format('tools.provGrantsNone')) : String(p.grants)
+    parts.push(format('tools.provGrants', { grants }))
   }
-  if (p.reviewer !== undefined) parts.push(`reviewer ${p.reviewer || 'not set'}`)
-  return parts.length ? parts.join(' · ') : null
+  if (p.reviewer !== undefined) {
+    parts.push(p.reviewer
+      ? formatParts('tools.provReviewer', { reviewer: <bdi key="reviewer" title={p.reviewer}>{p.reviewer}</bdi> })
+      : format('tools.provReviewer', { reviewer: format('tools.provReviewerNotSet') }))
+  }
+  return parts.length ? parts : null
 }
 
 // `retryKey` (App's R ladder): the R keycap renders only while this row is the
@@ -36,11 +41,11 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
 
   return (
     <div className="tools-inner">
-      <p className="panel-sub">{subtitle || 'The classic catalog: click one, set params, run on Leaf. The prompt box above is the primary path.'}</p>
+      <p className="panel-sub">{subtitle || format('tools.defaultSubtitle')}</p>
       {error && (
         <div className="inline-error" role="alert">
-          <span>Couldn’t load tools: {humanizeError(error)}</span>
-          <button className="chip-act" onClick={onRetry || (() => window.location.reload())}>Retry</button>
+          <span>{format('tools.loadError', { error: humanizeError(error) })}</span>
+          <button className="chip-act" onClick={onRetry || (() => window.location.reload())}>{format('tools.retry')}</button>
           {retryKey && <span className="key" aria-hidden="true">R</span>}
         </div>
       )}
@@ -55,7 +60,7 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
           // Real plan gate: a write tool the tenant's plan doesn't include.
           const entBlocked = isWrite && !writeEntitled
           const agentAuthored = (t.provenance?.author || 'agent') === 'agent'
-          const provLine = provenanceLine(t)
+          const prov = provenanceParts(t)
           return (
             <div key={t.name} className={`tool-card ${open ? 'open' : ''}`}>
               <button
@@ -70,12 +75,12 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
                 }}
               >
                 <div className="tool-head-main">
-                  <span className="tool-name">{t.name}</span>
-                  {/* tier status: dot + sentence-case word — hollow for
+                  <span className="tool-name" title={t.name}><bdi>{t.name}</bdi></span>
+                  {/* tier status: dot + sentence-case word; hollow for
                       agent-authored (not in play until reviewed), never a pill */}
                   <span className={`tier-status ${agentAuthored ? 'sandboxed' : 'trusted'}`}>
                     <span className={`dot ${agentAuthored ? 'hollow' : ''}`} aria-hidden="true" />
-                    {agentAuthored ? 'Agent' : 'User'}
+                    {format(agentAuthored ? 'tools.tierAgent' : 'tools.tierUser')}
                   </span>
                 </div>
                 <span className="tool-desc">{sentence(t.description)}</span>
@@ -85,7 +90,13 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
                   ))}
                   <span className="cap kind">{t.kind}</span>
                 </div>
-                {provLine && <span className="prov-line">{provLine}</span>}
+                {prov && (
+                  <span className="prov-line">
+                    {prov.map((part, idx) => (
+                      <Fragment key={idx}>{idx > 0 ? ' · ' : null}{part}</Fragment>
+                    ))}
+                  </span>
+                )}
               </button>
               {open && (
                 <div className="tool-body" id={regionId}>
@@ -105,7 +116,7 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
                     data-availability={catalogToolDisclaimer(t.name) ? 'unavailable' : undefined}
                     onClick={() => { if (!running && !locked && !entBlocked && !runDisabled && validByTool[t.name] !== false && !catalogToolDisclaimer(t.name)) onRequestRun(t, params) }}
                   >
-                    {isRunningThis ? 'Running on Leaf…' : 'Review & run'}
+                    {format(isRunningThis ? 'tools.running' : 'tools.reviewAndRun')}
                   </button>
                   {catalogToolDisclaimer(t.name) && <span className="dim" role="note">{catalogToolDisclaimer(t.name)}</span>}
                   {onReviseTool && (
@@ -116,12 +127,12 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
                       title={runDisabled ? runDisabledNote || undefined : undefined}
                       onClick={() => onReviseTool(t)}
                     >
-                      Revise
+                      {format('tools.revise')}
                     </button>
                   )}
                   {onReviseTool && <ToolHistory tool={t} onCatalogChanged={onCatalogChanged} />}
                   {/* runDisabled (no drawing open yet) is the more fundamental
-                      gate, so it wins over the write-entitlement notes below —
+                      gate, so it wins over the write-entitlement notes below:
                       those describe why a *tool* can't run, this describes why
                       *nothing* can run yet. */}
                   {runDisabled && runDisabledNote ? (
@@ -129,7 +140,7 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
                   ) : (
                     <>
                       {entBlocked && !locked && (
-                        <p className="lock-note">Your plan doesn’t include editing tools. Upgrade to run write tools. Read tools still run.</p>
+                        <p className="lock-note">{format('tools.planLocked')}</p>
                       )}
                       {/* A disabled run chip with no reason is the gap this closes.
                           The note is written mid-sentence for RoutePanel, so lift

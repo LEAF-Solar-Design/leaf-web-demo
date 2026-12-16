@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { readActiveScope } from './auth/activeScope.js'
+import { createRequestGuard, FetchTimeoutError } from './fetchBudget.js'
 import {
   connectIntegration,
   createIntegration,
@@ -37,17 +38,22 @@ const STATUS_TEXT = Object.freeze({
 
 /** Closed status -> sentence map. Never reads a message, a body or a payload. */
 export function integrationErrorText(error) {
+  if (error instanceof FetchTimeoutError) return STATUS_TEXT[504]
   const status = Number(error?.status)
   if (Number.isInteger(status) && STATUS_TEXT[status]) return STATUS_TEXT[status]
   if (error instanceof TypeError) return 'Could not reach the service. Check the connection and retry.'
   return FALLBACK
 }
 
-const initial = { integrations: [], loading: false, loaded: false, busyIds: {}, error: null, owner: false }
+const initial = { integrations: [], loading: false, loaded: false, busyIds: {}, error: null, errorStatus: null, owner: false }
 
 export default function useWorkspaceIntegrations({ enabled = false, account, workspace, entitled = false } = {}) {
   const scope = useMemo(() => ({ account, workspace, enabled, entitled }), [account, workspace, enabled, entitled])
   const active = useRef(null)
+  const refreshGuardRef = useRef(null)
+  if (!refreshGuardRef.current) refreshGuardRef.current = createRequestGuard()
+  const ownerGuardRef = useRef(null)
+  if (!ownerGuardRef.current) ownerGuardRef.current = createRequestGuard()
   const [state, setState] = useState(initial)
   const view = state.scope === scope ? state : initial
   const current = useCallback(() => active.current?.scope === scope && readActiveScope() === scope.account, [scope])
@@ -56,33 +62,55 @@ export default function useWorkspaceIntegrations({ enabled = false, account, wor
     if (!current()) return
     const session = active.current
     const seq = ++session.sequence
-    const latest = () => current() && session === active.current && seq === session.sequence
-    setState(prev => ({ ...prev, loading: true, error: null }))
+    const req = refreshGuardRef.current.begin(scope)
+    const latest = () => req.isCurrent() && current() && session === active.current && seq === session.sequence
+    setState(prev => ({ ...prev, loading: true, error: null, errorStatus: null }))
     try {
-      const { integrations } = await listIntegrations()
-      if (latest()) setState(prev => ({ ...prev, integrations, loaded: true, loading: false }))
+      const { integrations } = await listIntegrations({ signal: req.signal })
+      if (latest()) setState(prev => ({ ...prev, integrations, loaded: true, loading: false, errorStatus: null }))
     } catch (error) {
-      if (latest()) setState(prev => ({ ...prev, loading: false, error: integrationErrorText(error) }))
+      if (latest()) {
+        setState(prev => ({
+          ...prev,
+          loading: false,
+          loaded: prev.integrations.length > 0 ? prev.loaded : false,
+          error: integrationErrorText(error),
+          errorStatus: typeof error?.status === 'number' ? error.status : null,
+        }))
+      }
     }
-  }, [current])
+  }, [current, scope])
 
   useLayoutEffect(() => {
+    refreshGuardRef.current.invalidate(scope)
+    ownerGuardRef.current.invalidate(scope)
     setState({ ...initial, scope })
     if (!enabled || !account || !workspace || readActiveScope() !== account) return
     const session = { scope, sequence: 0, locks: new Set(), owner: false }
     active.current = session
     refresh()
-    if (entitled) isIntegrationOwner(workspace).then(owner => {
-      if (current() && active.current === session) {
-        session.owner = owner
-        setState(prev => ({ ...prev, owner }))
-      }
-    }).catch(error => {
-      if (current() && active.current === session && error.status !== 403) {
-        setState(prev => ({ ...prev, error: integrationErrorText(error) }))
-      }
-    })
-    return () => { active.current = null }
+    if (entitled) {
+      const ownerReq = ownerGuardRef.current.begin(scope)
+      isIntegrationOwner(workspace, { signal: ownerReq.signal }).then(owner => {
+        if (ownerReq.isCurrent() && current() && active.current === session) {
+          session.owner = owner
+          setState(prev => ({ ...prev, owner }))
+        }
+      }).catch(error => {
+        if (ownerReq.isCurrent() && current() && active.current === session && error.status !== 403) {
+          setState(prev => ({
+            ...prev,
+            error: integrationErrorText(error),
+            errorStatus: typeof error?.status === 'number' ? error.status : null,
+          }))
+        }
+      })
+    }
+    return () => {
+      active.current = null
+      refreshGuardRef.current.abort()
+      ownerGuardRef.current.abort()
+    }
   }, [scope, current, refresh, enabled, account, workspace, entitled])
 
   async function mutate(id, action, call) {

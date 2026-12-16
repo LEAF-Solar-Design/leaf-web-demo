@@ -87,6 +87,7 @@
   }
   .studio-shell:has(.workspace-environment:is([data-profile="cad"], [data-profile="solar"])) .app[data-studio-shell][data-drawer][data-surface][data-environment-panel] .drawing-objects-panel[open] {
     top: calc(var(--ck-canvas-top-live) + 148px);
+    max-height: max(0px, calc(100vh - var(--ck-canvas-top-live) - 148px - var(--environment-controls-bottom, 190px) - 8px));
     max-height: max(0px, calc(100dvh - var(--ck-canvas-top-live) - 148px - var(--environment-controls-bottom, 190px) - 8px));
   }
   .studio-shell:has(.workspace-environment:is([data-profile="cad"], [data-profile="solar"])) .app[data-studio-shell][data-drawer][data-surface][data-environment-panel] .drawing-objects-panel > summary {
@@ -99,7 +100,7 @@
   .environment-strip select { max-width: none; }
   .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] header.top { min-height: 88px; }
   .studio-shell .app[data-studio-shell][data-surface][data-environment-panel] > #project-workspace-activity { bottom: calc(148px + env(safe-area-inset-bottom, 0px)); width: min(480px, calc(100vw - 24px)); min-width: min(320px, calc(100vw - 24px)); }
-  .studio-shell .app[data-environment-panel] > .studio-profile-info { display: block !important; position: fixed; top: var(--ck-canvas-top-live); left: 0; right: auto; bottom: auto; width: min(250px, calc(100vw - 24px)); max-height: calc(100dvh - var(--ck-canvas-top-live) - 148px); overflow: auto; }
+  .studio-shell .app[data-environment-panel] > .studio-profile-info { display: block !important; position: fixed; top: var(--ck-canvas-top-live); left: 0; right: auto; bottom: auto; width: min(250px, calc(100vw - 24px)); max-height: calc(100vh - var(--ck-canvas-top-live) - 148px); max-height: calc(100dvh - var(--ck-canvas-top-live) - 148px); overflow: auto; }
   .studio-shell:has(.workspace-environment) .browser-project-panel { bottom: calc(148px + env(safe-area-inset-bottom, 0px)); }
   .studio-shell .app[data-environment-panel] .bar-command-line .bar-controls { flex-shrink: 1; min-width: 0; overflow-x: auto; }
   .studio-shell .app[data-environment-panel] .bar-command-line .bar-controls > * { flex-shrink: 0; }
@@ -124,6 +125,7 @@
    the header on phones while keeping the command dock reachable. */
 @media (max-width: 599px) {
   .studio-shell:has(.workspace-environment[data-profile="browser"]) .browser-project-panel {
+    top: min(calc(var(--drawer-top, 44px) + 49px), max(env(safe-area-inset-top, 0px), calc(100vh - var(--environment-controls-bottom, 190px) - 240px)));
     top: min(calc(var(--drawer-top, 44px) + 49px), max(env(safe-area-inset-top, 0px), calc(100dvh - var(--environment-controls-bottom, 190px) - 240px)));
     z-index: var(--leaf-layer-popover);
   }
@@ -209,6 +211,7 @@
    disclosure and workspace controls available for independent clicks. */
 .studio-shell:has(.workspace-environment:is([data-profile="cad"], [data-profile="solar"])) .app[data-studio-shell][data-drawer][data-surface] .drafting-ribbon[data-overflow-open="true"] .ribbon-panels {
   top: max(var(--ck-canvas-top-live), var(--environment-strip-bottom));
+  max-height: max(0px, calc(100vh - max(var(--ck-canvas-top-live), var(--environment-strip-bottom)) - var(--environment-controls-bottom, 190px)));
   max-height: max(0px, calc(100dvh - max(var(--ck-canvas-top-live), var(--environment-strip-bottom)) - var(--environment-controls-bottom, 190px)));
 }
 @media (max-width: 599px), (max-width: 1023px) and (min-height: 500px) {
@@ -282,4 +285,7 @@
   .studio-shell:has(.workspace-environment[data-canvas-focus="on"]) .app[data-studio-shell][data-surface] :is(.drawing-navigation, .cockpit-view, .result-block, .drawing-objects-panel) {
     left: 8px !important; max-width: calc(100vw - 24px);
   }
+}
+@media (pointer: coarse) {
+  .environment-strip select { font-size: var(--leaf-size-touch, 16px); }
 }

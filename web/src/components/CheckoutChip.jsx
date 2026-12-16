@@ -2,6 +2,7 @@ import './panels.css'
 import { absoluteWithZone, relativeUntil } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
 import { describeLockHolder, getSessionHolderId } from '../checkoutIdentity.js'
+import { format, formatParts } from '../lib/messages.js'
 
 // Single-writer checkout line: shown near the version note when the drawing's
 // version manifest carries a non-null `checkout` lock held by SOMEONE ELSE
@@ -33,14 +34,19 @@ export default function CheckoutChip({ checkout, ownHolderId = getSessionHolderI
   if (!checkout || !checkout.holder) return null
   const expires = Date.parse(checkout.expires)
   const until = relativeUntil(expires, now)
+  const holder = describeLockHolder(checkout.holder, ownHolderId)
   return (
     <span className="checkout-chip" role="status" title={absoluteWithZone(expires)}>
-      Editing locked by <b>{describeLockHolder(checkout.holder, ownHolderId)}</b>
-      {until ? <> until <b className="t-rel">{until}</b></> : null}
+      {formatParts('checkout.lockedBy', {
+        holder: <b key="holder" className="checkout-holder" title={holder}><bdi>{holder}</bdi></b>,
+      })}
+      {until ? formatParts('checkout.until', {
+        horizon: <b key="horizon" className="t-rel">{until}</b>,
+      }) : null}
       {/* No leading punctuation: .checkout-chip is inline-flex with a 6px gap
           (styles.css), so this note is its own flex item and a leading "." or
           "," renders as a mark floating clear of the value before it. */}
-      <span className="dim">Read tools still run</span>
+      <span className="dim">{format('checkout.readToolsStillRun')}</span>
     </span>
   )
 }

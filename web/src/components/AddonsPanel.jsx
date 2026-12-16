@@ -4,6 +4,8 @@ import useExit from '../useExit.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import EscCap from './EscCap.jsx'
 import { humanizeError } from '../errorHumanize.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
+import { createRequestGuard } from '../fetchBudget.js'
 import './popovers.css'
 
 const MODES = [['managed', 'Managed'], ['byo', 'Your own'], ['off', 'Off']]
@@ -16,11 +18,21 @@ function AddonRow({ orgId, addon, setting }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
-  const save = async () => {
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset } = useFieldValidation()
+  const validateByoRef = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return isRunner ? 'Enter a runner reference.' : `Enter a credential name for ${label}.`
+    if (isRunner && !/^kashbot-runner:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(trimmed)) {
+      return 'Runner reference must be kashbot-runner: followed by the runner id.'
+    }
+    return null
+  }
+  const save = async (event) => {
+    event?.preventDefault?.()
     if (busy) return
-    if (isRunner && mode === 'byo' && !/^kashbot-runner:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(name.trim())) {
-      setError('Runner reference must be kashbot-runner: followed by the runner id.')
+    if (mode === 'byo' && !validateAll()) {
       setSaved(false)
+      focusFirstInvalid()
       return
     }
     setBusy(true)
@@ -40,35 +52,62 @@ function AddonRow({ orgId, addon, setting }) {
     <section className="ca-account" aria-label={label}>
       <div className="ca-account-main"><b>{label}</b></div>
       <p className="ca-copy">{description}</p>
-      <div className="ca-choice" role="radiogroup" aria-label={`${label} mode`}>
-        {MODES.filter(([value]) => !isRunner || value !== 'managed').map(([value, text]) => (
-          <button key={value} type="button" role="radio" aria-checked={mode === value}
-            className={`ca-opt${mode === value ? ' on' : ''}`} disabled={busy}
-            onClick={() => { setMode(value); setSaved(false) }}>{text}</button>
-        ))}
-      </div>
-      {mode === 'byo' && isRunner && (
-        <label className="ca-field">
-          <span className="ca-field-k">Runner reference</span>
-          <input type="text" value={name} disabled={busy} autoComplete="off" spellCheck={false} maxLength={128}
-            placeholder="kashbot-runner:<runner id>"
-            onChange={(event) => { setName(event.target.value); setSaved(false) }} />
-        </label>
-      )}
-      {mode === 'byo' && !isRunner && (
-        <>
-          <label className="ca-field">
-            <span className="ca-field-k">Credential name for {label}</span>
-            <input type="text" value={name} disabled={busy} autoComplete="off" spellCheck={false} maxLength={128}
-              placeholder="credential name, for example my-e2b-key" aria-describedby={`${addon}-help`}
-              onChange={(event) => { setName(event.target.value); setSaved(false) }} />
-          </label>
-          <p className="ca-note" id={`${addon}-help`}>Enter only the credential name. The value is stored in your tenant's credential store, not here.</p>
-        </>
-      )}
-      <button type="button" className="btn ca-act" onClick={save} disabled={busy || (mode === 'byo' && !name.trim())}>
-        {busy ? 'Saving...' : 'Save'}
-      </button>
+      <form noValidate onSubmit={save}>
+        <div className="ca-choice" role="radiogroup" aria-label={`${label} mode`}>
+          {MODES.filter(([value]) => !isRunner || value !== 'managed').map(([value, text]) => (
+            <button key={value} type="button" role="radio" aria-checked={mode === value}
+              className={`ca-opt${mode === value ? ' on' : ''}`} disabled={busy}
+              onClick={() => { setMode(value); setSaved(false); setError(''); reset() }}>{text}</button>
+          ))}
+        </div>
+        {mode === 'byo' && isRunner && (
+          <>
+            <label className="ca-field">
+              <span className="ca-field-k">Runner reference</span>
+              <input
+                type="text"
+                value={name}
+                disabled={busy}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={128}
+                placeholder="kashbot-runner:<runner id>"
+                {...register('byoRef', validateByoRef, {
+                  value: name,
+                  onChange: (event) => { setName(event.target.value); setSaved(false) },
+                })}
+              />
+            </label>
+            {errors.byoRef && <div id={errorId('byoRef')} className="field-err" role="alert">{errors.byoRef}</div>}
+          </>
+        )}
+        {mode === 'byo' && !isRunner && (
+          <>
+            <label className="ca-field">
+              <span className="ca-field-k">Credential name for {label}</span>
+              <input
+                type="text"
+                value={name}
+                disabled={busy}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={128}
+                placeholder="credential name, for example my-e2b-key"
+                {...register('byoRef', validateByoRef, {
+                  value: name,
+                  describedBy: `${addon}-help`,
+                  onChange: (event) => { setName(event.target.value); setSaved(false) },
+                })}
+              />
+            </label>
+            {errors.byoRef && <div id={errorId('byoRef')} className="field-err" role="alert">{errors.byoRef}</div>}
+            <p className="ca-note" id={`${addon}-help`}>Enter only the credential name. The value is stored in your tenant's credential store, not here.</p>
+          </>
+        )}
+        <button type="submit" className="btn ca-act" disabled={busy}>
+          {busy ? 'Saving...' : 'Save'}
+        </button>
+      </form>
       {saved && <p className="ca-note" role="status">Saved</p>}
       {error && <div className="field-err" role="alert">{error}</div>}
     </section>
@@ -81,21 +120,23 @@ function AddonsContent({ orgId }) {
   const [statementAttempt, setStatementAttempt] = useState(0)
   const [statementState, setStatementState] = useState({ loading: true })
   useEffect(() => {
-    let active = true
+    const guard = createRequestGuard()
+    const req = guard.begin(orgId)
     setState({ loading: true })
-    getAddons(orgId)
-      .then((addons) => { if (active) setState({ addons }) })
-      .catch((error) => { if (active) setState({ error: humanizeError(error) }) })
-    return () => { active = false }
+    getAddons(orgId, { signal: req.signal })
+      .then((addons) => { if (req.isCurrent()) setState({ addons }) })
+      .catch((error) => { if (req.isCurrent()) setState({ error: humanizeError(error) }) })
+    return () => { guard.abort() }
   }, [orgId, attempt])
   useEffect(() => {
-    let active = true
+    const guard = createRequestGuard()
+    const req = guard.begin(orgId)
     setStatementState({ loading: true })
     const period = new Date().toISOString().slice(0, 7)
-    getStatement(orgId, period)
-      .then((statement) => { if (active) setStatementState({ statement }) })
-      .catch((error) => { if (active) setStatementState({ error: humanizeError(error) }) })
-    return () => { active = false }
+    getStatement(orgId, period, { signal: req.signal })
+      .then((statement) => { if (req.isCurrent()) setStatementState({ statement }) })
+      .catch((error) => { if (req.isCurrent()) setStatementState({ error: humanizeError(error) }) })
+    return () => { guard.abort() }
   }, [orgId, attempt, statementAttempt])
   if (state.loading) return <p className="ca-copy" role="status">Loading add-ons...</p>
   if (state.error) return (
