@@ -173,8 +173,12 @@ export function turnUsageTooltip(usage) {
 export function normalizeTurnRow(raw, { source = 'session', activeSessionId = null } = {}) {
   if (!raw || typeof raw !== 'object') return null
   const usage = raw.usage && typeof raw.usage === 'object' ? raw.usage : raw
-  const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId
-    : typeof raw.session_id === 'string' ? raw.session_id : null
+  const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim()
+    ? raw.sessionId.trim()
+    : (typeof raw.session_id === 'string' && raw.session_id.trim() ? raw.session_id.trim() : null)
+  const activeId = typeof activeSessionId === 'string' && activeSessionId.trim()
+    ? activeSessionId.trim()
+    : null
   const turnId = typeof raw.turnId === 'string' ? raw.turnId
     : typeof raw.turn_id === 'string' ? raw.turn_id
       : typeof raw.id === 'string' ? raw.id : null
@@ -189,11 +193,7 @@ export function normalizeTurnRow(raw, { source = 'session', activeSessionId = nu
   const costSource = usage.list_price?.cost_source ?? usage.cost_source ?? raw.cost_source ?? null
   const unmetered = usage.unmetered === true || usage.list_price?.unmetered === true
   const finished = raw.finished !== false
-  const isCurrentSession = Boolean(
-    raw.isCurrentSession
-    || (activeSessionId && sessionId && sessionId === activeSessionId)
-    || (source === 'session' && !activeSessionId),
-  )
+  const isCurrentSession = Boolean(activeId && sessionId && sessionId === activeId)
   const order = Number.isFinite(raw.order) ? raw.order : 0
   const key = sessionId && turnId ? `${sessionId}:${turnId}`
     : turnId ? `turn:${turnId}`
@@ -320,9 +320,30 @@ export function mergeAndBoundTurns({
 
 /**
  * Aggregate totals for the active session from finished turns.
+ * Only rows whose sessionId is known to equal activeSessionId are counted;
+ * rows with unknown sessionId never count toward the session total.
+ * Returns available: false when the session total cannot be computed exactly.
  */
 export function summarizeSessionTotals(turns = [], { activeSessionId = null } = {}) {
+  const activeId = typeof activeSessionId === 'string' && activeSessionId.trim()
+    ? activeSessionId.trim()
+    : null
+
+  if (!activeId) {
+    return {
+      available: false,
+      turnCount: 0,
+      tokens: null,
+      credits: null,
+      usd: null,
+      partialTokens: false,
+      partialCredits: false,
+      partialUsd: false,
+    }
+  }
+
   let turnCount = 0
+  let unknownSessionCount = 0
   let tokenSum = 0
   let tokenKnownCount = 0
   let creditSum = 0
@@ -333,10 +354,16 @@ export function summarizeSessionTotals(turns = [], { activeSessionId = null } = 
   for (const raw of turns) {
     const row = raw && typeof raw === 'object' && 'isCurrentSession' in raw
       ? raw
-      : normalizeTurnRow(raw, { source: 'session', activeSessionId })
+      : normalizeTurnRow(raw, { source: 'session', activeSessionId: activeId })
     if (!row || !row.finished) continue
-    if (activeSessionId && row.sessionId && row.sessionId !== activeSessionId) continue
-    if (!activeSessionId && !row.isCurrentSession && row.source !== 'session') continue
+    const rowSessionId = typeof row.sessionId === 'string' && row.sessionId.trim()
+      ? row.sessionId.trim()
+      : null
+    if (!rowSessionId) {
+      unknownSessionCount += 1
+      continue
+    }
+    if (rowSessionId !== activeId) continue
 
     turnCount += 1
     if (row.tokens !== null) {
@@ -353,13 +380,27 @@ export function summarizeSessionTotals(turns = [], { activeSessionId = null } = 
     }
   }
 
+  const partialTokens = turnCount > 0 && tokenKnownCount < turnCount
+  const partialCredits = turnCount > 0 && creditKnownCount > 0 && creditKnownCount < turnCount
+  const partialUsd = turnCount > 0 && usdKnownCount < turnCount
+
+  const tokens = turnCount > 0 && tokenKnownCount === turnCount ? tokenSum : null
+  const credits = turnCount > 0 && creditKnownCount === turnCount ? creditSum : null
+  const usd = turnCount > 0 && usdKnownCount === turnCount ? usdSum : null
+
+  const available = turnCount > 0
+    ? (tokens !== null || credits !== null || usd !== null)
+    : unknownSessionCount === 0
+
   return {
+    available,
     turnCount,
-    tokens: tokenKnownCount > 0 ? tokenSum : null,
-    credits: creditKnownCount > 0 ? creditSum : null,
-    usd: usdKnownCount > 0 ? usdSum : null,
-    partialTokens: turnCount > 0 && tokenKnownCount < turnCount,
-    partialUsd: turnCount > 0 && usdKnownCount < turnCount,
+    tokens,
+    credits,
+    usd,
+    partialTokens,
+    partialCredits,
+    partialUsd,
   }
 }
 

@@ -7,11 +7,10 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { createPortal } from 'react-dom'
 import { authHeaders, config, getCost, getUsageCost } from '../api.js'
 import { subscribeBeforeLogout } from '../auth.js'
-import { subscribeActiveScope } from '../auth/activeScope.js'
+import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import {
-  clearTurnUsageStore,
   getTurnUsageSnapshot,
   subscribeTurnUsage,
 } from '../lib/turnUsageStore.js'
@@ -67,11 +66,11 @@ const displayLabel = (labels, value, fallback) => (
 const coverageLabel = (value) => displayLabel(coverageLabels, value, 'Coverage unknown')
 const unitLabel = (value) => displayLabel(unitLabels, value, 'Units unavailable')
 
-async function getCostHistory(from, to) {
+async function getCostHistory(from, to, { signal } = {}) {
   try {
     const response = await fetch(
       `${config.apiBase}/api/cost/history?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-      { headers: { 'X-Tenant-Id': config.tenant, ...authHeaders() } },
+      { headers: { 'X-Tenant-Id': config.tenant, ...authHeaders() }, signal },
     )
     if (!response.ok) return null
     return await response.json()
@@ -194,10 +193,19 @@ function formatSummaryLine({ tokens, credits, usd }) {
 }
 
 function TotalsSummary({ sessionTotals, monthTotals, usageCostLoading, costLoading }) {
-  const sessionPrimary = sessionTotals.turnCount === 0
-    ? 'No finished turns yet'
-    : (formatSummaryLine(sessionTotals) || 'Usage unavailable')
-  const sessionTurnText = `${formatIntCount(sessionTotals.turnCount) ?? '0'} ${sessionTotals.turnCount === 1 ? 'turn' : 'turns'}`
+  const sessionAvailable = sessionTotals.available !== false
+  const sessionLine = sessionAvailable ? formatSummaryLine(sessionTotals) : ''
+  const sessionPrimary = !sessionAvailable
+    ? 'Not available'
+    : sessionTotals.turnCount === 0
+      ? 'No finished turns yet'
+      : (sessionLine || 'Not available')
+  const sessionPartial = Boolean(
+    sessionTotals.partialTokens || sessionTotals.partialCredits || sessionTotals.partialUsd,
+  )
+  const sessionMeta = !sessionAvailable
+    ? 'Tracked for finished turns in this session'
+    : `${formatIntCount(sessionTotals.turnCount) ?? '0'} ${sessionTotals.turnCount === 1 ? 'turn' : 'turns'}${sessionPartial ? ' | Some turns unmetered' : ''}`
 
   const monthLine = formatSummaryLine(monthTotals)
   const monthLoading = !monthLine && (usageCostLoading || costLoading)
@@ -219,10 +227,7 @@ function TotalsSummary({ sessionTotals, monthTotals, usageCostLoading, costLoadi
       <div className="usage-total-card" data-testid="usage-session-total">
         <div className="usage-total-label">This session</div>
         <div className="usage-total-primary">{sessionPrimary}</div>
-        <div className="usage-total-meta">
-          {sessionTurnText}
-          {(sessionTotals.partialTokens || sessionTotals.partialUsd) && ' | Some turns unmetered'}
-        </div>
+        <div className="usage-total-meta">{sessionMeta}</div>
       </div>
       <div className="usage-total-card" data-testid="usage-month-total">
         <div className="usage-total-label">This month</div>
@@ -371,73 +376,175 @@ export default function UsagePanel({
     getTurnUsageSnapshot,
   )
 
+  const [scopeState, setScopeState] = useState(() => ({ scope: readActiveScope(), rev: 0 }))
+  const scopeKey = `${scopeState.scope ?? ''}:${scopeState.rev}`
+
+  const costRequestRef = useRef({ token: 0, controller: null })
+  const historyRequestRef = useRef({ token: 0, controller: null })
+  const usageCostRequestRef = useRef({ token: 0, controller: null })
+
+  const invalidateInFlightRequests = () => {
+    for (const ref of [costRequestRef, historyRequestRef, usageCostRequestRef]) {
+      ref.current.token += 1
+      ref.current.controller?.abort()
+      ref.current.controller = null
+    }
+  }
+
   useEffect(() => {
-    const reset = () => {
-      clearTurnUsageStore()
+    const clearPanelState = () => {
+      invalidateInFlightRequests()
       setData(null)
+      setLoading(false)
       setHistory(null)
+      setHistoryLoading(false)
       setUsageCost(null)
+      setUsageCostLoading(false)
       setUsageCostDisabled(false)
       setApiTurnLimit(DEFAULT_PAGE_SIZE)
       setVisibleCount(DEFAULT_PAGE_SIZE)
     }
-    const unsubLogout = subscribeBeforeLogout(reset)
-    const unsubScope = subscribeActiveScope(reset)
+    const unsubLogout = subscribeBeforeLogout(clearPanelState)
+    const unsubScope = subscribeActiveScope(() => {
+      clearPanelState()
+      setScopeState((prev) => ({ scope: readActiveScope(), rev: prev.rev + 1 }))
+    })
     return () => {
       unsubLogout()
       unsubScope()
+      invalidateInFlightRequests()
     }
   }, [])
 
   // A known guest keeps the panel and its button but makes no cost reads.
   useEffect(() => {
+    const req = costRequestRef.current
+    const token = ++req.token
+    req.controller?.abort()
+    req.controller = null
+    if (mock || readsPaused) {
+      setData(null)
+      setLoading(false)
+      return undefined
+    }
+    const controller = new AbortController()
+    req.controller = controller
+    const requestScope = readActiveScope()
     let active = true
-    if (mock || readsPaused) { setData(null); setLoading(false); return undefined }
+    const isCurrent = () => (
+      active
+      && !controller.signal.aborted
+      && req.token === token
+      && readActiveScope() === requestScope
+    )
     setLoading(true)
     setData(null)
-    getCost(period).then((result) => { if (active) setData(result) }).catch(() => {
-      if (active) setData(null)
-    }).finally(() => { if (active) setLoading(false) })
-    return () => { active = false }
-  }, [mock, readsPaused, period, retry])
+    getCost(period, { signal: controller.signal })
+      .then((result) => {
+        if (isCurrent()) setData(result)
+      })
+      .catch(() => {
+        if (isCurrent()) setData(null)
+      })
+      .finally(() => {
+        if (req.controller === controller) req.controller = null
+        if (isCurrent()) setLoading(false)
+      })
+    return () => {
+      active = false
+      if (req.token === token) req.token += 1
+      controller.abort()
+      if (req.controller === controller) req.controller = null
+    }
+  }, [mock, readsPaused, period, retry, scopeKey])
 
   useEffect(() => {
-    let active = true
-    if (mock || readsPaused) { setHistory(null); setHistoryLoading(false); return undefined }
+    const req = historyRequestRef.current
+    const token = ++req.token
+    req.controller?.abort()
+    req.controller = null
+    if (mock || readsPaused) {
+      setHistory(null)
+      setHistoryLoading(false)
+      return undefined
+    }
     if (view !== 'history') return undefined
+    const controller = new AbortController()
+    req.controller = controller
+    const requestScope = readActiveScope()
+    let active = true
+    const isCurrent = () => (
+      active
+      && !controller.signal.aborted
+      && req.token === token
+      && readActiveScope() === requestScope
+    )
     setHistoryLoading(true)
     setHistory(null)
-    getCostHistory(historyFrom, historyTo).then((result) => { if (active) setHistory(result) }).finally(() => {
-      if (active) setHistoryLoading(false)
-    })
-    return () => { active = false }
-  }, [mock, readsPaused, view, historyFrom, historyTo, historyRetry])
+    getCostHistory(historyFrom, historyTo, { signal: controller.signal })
+      .then((result) => {
+        if (isCurrent()) setHistory(result)
+      })
+      .finally(() => {
+        if (req.controller === controller) req.controller = null
+        if (isCurrent()) setHistoryLoading(false)
+      })
+    return () => {
+      active = false
+      if (req.token === token) req.token += 1
+      controller.abort()
+      if (req.controller === controller) req.controller = null
+    }
+  }, [mock, readsPaused, view, historyFrom, historyTo, historyRetry, scopeKey])
 
   // Read-only per-turn and monthly summary from existing GET /api/usage/cost.
   // Only fetched while the panel is open (or inline) so closed chrome makes no extra reads.
   useEffect(() => {
-    if (!open || mock || readsPaused || usageCostDisabled) return undefined
+    const req = usageCostRequestRef.current
+    const token = ++req.token
+    req.controller?.abort()
+    req.controller = null
+    if (mock || readsPaused) {
+      setUsageCost(null)
+      setUsageCostLoading(false)
+      return undefined
+    }
+    if (!open || usageCostDisabled) {
+      setUsageCostLoading(false)
+      return undefined
+    }
     const controller = new AbortController()
+    req.controller = controller
+    const requestScope = readActiveScope()
     let active = true
+    const isCurrent = () => (
+      active
+      && !controller.signal.aborted
+      && req.token === token
+      && readActiveScope() === requestScope
+    )
     setUsageCostLoading(true)
     getUsageCost({ limit: apiTurnLimit, period: 'month', signal: controller.signal })
       .then((result) => {
-        if (!active) return
+        if (!isCurrent()) return
         setUsageCost(result && typeof result === 'object' ? result : null)
       })
       .catch((error) => {
-        if (!active || controller.signal.aborted) return
+        if (!isCurrent()) return
         if (error?.status === 404) setUsageCostDisabled(true)
         setUsageCost(null)
       })
       .finally(() => {
-        if (active) setUsageCostLoading(false)
+        if (req.controller === controller) req.controller = null
+        if (isCurrent()) setUsageCostLoading(false)
       })
     return () => {
       active = false
+      if (req.token === token) req.token += 1
       controller.abort()
+      if (req.controller === controller) req.controller = null
     }
-  }, [open, mock, readsPaused, usageCostDisabled, apiTurnLimit, retry])
+  }, [open, mock, readsPaused, usageCostDisabled, apiTurnLimit, retry, scopeKey])
 
   useEffect(() => {
     if (open && !inline) closeButton.current?.focus()

@@ -2,12 +2,17 @@
 // envelopes delivered by web/src/converse.js openStream.
 // Pure read-only observation: no network requests, no storage writes.
 
+import { subscribeBeforeLogout } from '../auth.js'
+import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
+
 const MAX_STORED_TURNS = 200
+const UNSET_SCOPE = Symbol('unset')
 
 const entries = new Map() // `${sessionId}:${turnId}` -> record
 const listeners = new Set()
 let activeSessionId = null
 let seqCounter = 0
+let recordedScope = UNSET_SCOPE
 let snapshot = Object.freeze({ activeSessionId: null, turns: Object.freeze([]) })
 
 function rebuildSnapshot() {
@@ -73,6 +78,12 @@ export function recordTurnUsageEnvelope(envelope, sessionId) {
     ? sessionId
     : (typeof envelope.session_id === 'string' && envelope.session_id ? envelope.session_id : null)
   if (!sid) return
+
+  const currentScope = readActiveScope()
+  if (recordedScope !== UNSET_SCOPE && recordedScope !== currentScope) {
+    clearTurnUsageStore()
+  }
+  recordedScope = currentScope
 
   let changed = false
   if (activeSessionId !== sid) {
@@ -146,9 +157,19 @@ export function subscribeTurnUsage(listener) {
 }
 
 export function clearTurnUsageStore() {
+  recordedScope = UNSET_SCOPE
   if (entries.size === 0 && activeSessionId === null) return
   entries.clear()
   activeSessionId = null
   seqCounter = 0
   notify()
 }
+
+// Clear automatically on sign-out or active scope change, independent of any
+// mounted React component.
+subscribeBeforeLogout(() => {
+  clearTurnUsageStore()
+})
+subscribeActiveScope(() => {
+  clearTurnUsageStore()
+})
