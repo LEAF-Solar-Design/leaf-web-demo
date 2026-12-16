@@ -1,4 +1,5 @@
 import { serviceState, authorityKey, authorityStorage } from '../../lib/serviceAuthSession.js'
+import { clearRecentProjects } from '../../lib/recentProjects.js'
 import { isInvestorSession } from '../../investorDemo.js'
 
 const initialState = Object.freeze({
@@ -149,7 +150,9 @@ export function createSessionController({
   const signOut = async () => {
     const serviceMode = serviceState(storage).mode
     const investor = !serviceMode && isInvestorSession(storage)
-    try { (serviceMode ? authorityStorage() : storage)?.removeItem('leaf.inflightAuthor.v1') } catch { /* storage unavailable */ }
+    const targetStorage = serviceMode ? authorityStorage() : storage
+    try { targetStorage?.removeItem('leaf.inflightAuthor.v1') } catch { /* storage unavailable */ }
+    clearRecentProjects(targetStorage)
     // An explicit sign-out is the second channel that may delete the token.
     requireAuth('signout', { tokenInvalidated: true })
     if (investor) await endSession?.({ investor: true })

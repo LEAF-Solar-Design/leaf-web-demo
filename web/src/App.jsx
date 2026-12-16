@@ -212,6 +212,8 @@ import useExit from './useExit.js'
 import WorkspaceUsage from './components/WorkspaceUsage.jsx'
 import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
+import WorkspaceSearchDialog from './components/WorkspaceSearchDialog.jsx'
+import { modChord } from './lib/keys.js'
 import TicketInbox, { openTicketInbox, openReportProblem } from './components/TicketInbox.jsx'
 import StudioHelpHost from './components/StudioHelpHost.jsx'
 import {
@@ -1436,6 +1438,19 @@ export default function App() {
 
   // --- slice 10b: the shortcut sheet (Shift+? / bar:shortcuts) ---
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [workspaceSearchOpen, setWorkspaceSearchOpen] = useState(false)
+
+  useEffect(() => {
+    const onSearchShortcut = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === 'k' || event.key === 'K')) {
+        event.preventDefault()
+        setWorkspaceSearchOpen((open) => !open)
+      }
+    }
+    window.addEventListener('keydown', onSearchShortcut)
+    return () => window.removeEventListener('keydown', onSearchShortcut)
+  }, [])
+
   // CAD-12: read-only viewer Measure tool mode (never mutates drawing or history).
   const [measureActive, setMeasureActive] = useState(false)
   const measureActiveRef = useRef(false)
@@ -6445,6 +6460,15 @@ export default function App() {
         id: shortcuts.id, label: shortcuts.label, icon: shortcuts.icon, kbd: shortcuts.kbd,
         disabled: false, reason: '', onSelect: () => setShortcutsOpen(true),
       },
+      {
+        id: 'bar:workspace-search',
+        label: 'Search projects, drawings, threads, and builds',
+        icon: '',
+        kbd: modChord('Shift+K'),
+        disabled: false,
+        reason: '',
+        onSelect: () => setWorkspaceSearchOpen(true),
+      },
     ]
   }, [ribbon])
   // W4e round 2: the pane's Drawing section, the document's own facts from
@@ -6595,6 +6619,51 @@ export default function App() {
     track('gate.choice', { choice: 'sign_in' })
     onLogin()
   }
+  const onResumeConversation = useCallback((sessionId, { scope } = {}) => {
+    const href = resumeHref(scope, REQUESTED_DRAWING_ID, window.location.href)
+    if (href) { window.location.assign(href); return }
+    openAgentMode()
+  }, [openAgentMode])
+  const onOpenSearchDrawing = useCallback((drawing) => {
+    if (drawing?.version_id) { selectCanonicalVersion(drawing.version_id); return }
+    returnToDrawing()
+  }, [selectCanonicalVersion, returnToDrawing])
+  const onOpenSearchBuild = useCallback((record) => {
+    if (!record) return
+    const id = record.id || record.job_id
+    const matchedJob = (buildsFeed.jobs || []).find((job) => job.job_id === id)
+    const candidate = matchedJob || (record.lane === 'broker' || record.job_id
+      ? {
+          job_id: id,
+          tool: record.tool || record.tool_name || record.title,
+          status: record.state === 'done' ? 'complete' : (record.state || record.status),
+        }
+      : null)
+    if (candidate && (candidate.status === 'complete' || candidate.status === 'failed')) {
+      onSelectJob(candidate)
+      return
+    }
+    setJobRailExpanded(true)
+  }, [buildsFeed.jobs, onSelectJob, setJobRailExpanded])
+  const searchDrawings = useMemo(() => {
+    const items = []
+    if (shown && activeDrawingName) {
+      items.push({ drawing_id: REQUESTED_DRAWING_ID, name: activeDrawingName })
+    }
+    for (const version of workspace?.drawing_versions || []) {
+      items.push({
+        version_id: version.version_id,
+        drawing_id: version.drawing_id,
+        seq: version.seq,
+        name: version.filename || version.name || version.drawing_id,
+      })
+    }
+    return items
+  }, [shown, activeDrawingName, workspace?.drawing_versions])
+  const searchBuilds = useMemo(() => [
+    ...(buildsFeed.builds || []),
+    ...(buildsFeed.jobs || []),
+  ], [buildsFeed.builds, buildsFeed.jobs])
 
   const projectCrumb = (
     <>
@@ -6894,17 +6963,7 @@ export default function App() {
       // already on screen just opens the panel on the attached session.
       conversations={{
         activeSessionId: agentSessionId,
-        onResume: (sessionId, { scope } = {}) => {
-          const href = resumeHref(scope, REQUESTED_DRAWING_ID, window.location.href)
-          if (href) { window.location.assign(href); return }
-          // The catalog controller owns agent mode; `openAgentMode` is the
-          // action that publishes agentMode 'primary' (the agent-mode button
-          // below calls the same one). There is no setAgentMode binding in
-          // this module: the three that grep finds are inside a commented-out
-          // legacy block, so calling one would have thrown on the first
-          // same-drawing resume.
-          openAgentMode()
-        },
+        onResume: onResumeConversation,
       }}
       commandBar={() => (
         <PromptBox
@@ -7332,6 +7391,7 @@ export default function App() {
                 projectsLoaded={workspaceController.projectsLoaded}
                 projectsLoading={projectsLoading}
                 openProjectId={openProjectId}
+                orgId={orgId}
                 projectsError={projectsErr}
                 projectsErrorStatus={workspaceController.projectsErrorStatus}
                 orgBusy={orgBusy}
@@ -7344,6 +7404,7 @@ export default function App() {
                 onCreateProject={createWorkspaceProject}
                 onOpenProject={onOpenProject}
                 onLoadProjects={workspaceController.loadProjects}
+                onOpenSearch={() => setWorkspaceSearchOpen(true)}
               />}
               <ProjectWorkspacePanels
                 project={workspace?.project}
@@ -8746,6 +8807,19 @@ export default function App() {
         onClose={() => setShortcutsOpen(false)}
         onOpenTickets={ticketsEnabled ? () => openTickets(null) : null}
         ticketReadyCount={ticketsEnabled ? ticketReadyCount : 0}
+      />
+      <WorkspaceSearchDialog
+        open={workspaceSearchOpen}
+        onClose={() => setWorkspaceSearchOpen(false)}
+        mock={mock}
+        signedIn={signedIn && !knownGuest && !signedOut}
+        projects={projects}
+        drawings={searchDrawings}
+        builds={searchBuilds}
+        onOpenProject={onOpenProject}
+        onOpenDrawing={onOpenSearchDrawing}
+        onResumeConversation={onResumeConversation}
+        onOpenBuild={onOpenSearchBuild}
       />
       <DirtyLeavePrompt prompt={pendingLeave} onChoice={onLeaveChoice} />
       <TicketInbox
