@@ -2587,6 +2587,7 @@ export default function ToolCast({
               colorForLayer={() => '#96a0ac'}
               visibleLayers={drawing.visibleLayers}
               onToggle={toggleLayer}
+              onSetVisibleLayers={drawing.actions.setVisibleLayers}
             />
             <SelectionReadout selection={selection} onDeselect={() => onSelectedHandleChange?.(null)} />
             {sculpture && (

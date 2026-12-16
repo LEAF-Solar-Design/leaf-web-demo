@@ -4415,8 +4415,36 @@ export default function App() {
   }, [])
 
   const toggleLayer = useCallback((layer) => {
-    setVisibleLayers((v) => ({ ...v, [layer]: projectMode ? withHiddenLayerDefaults(v, projectHiddenLayers)?.[layer] === false : !v[layer] }))
+    setVisibleLayers((v) => ({
+      ...v,
+      [layer]: (projectMode ? withHiddenLayerDefaults(v, projectHiddenLayers)?.[layer] : v?.[layer]) === false,
+    }))
   }, [projectMode, setVisibleLayers, projectHiddenLayers])
+
+  const canEditLayers = ENV_CAD_EDIT && !writeLocked && canRunWrite
+  const [lockedLayers, setLockedLayers] = useState({})
+  const layerDrawingScope = projectMode ? projectDrawingScopeKey : (activeIntake?.documentId || consoleDrawingKey)
+  useEffect(() => { setLockedLayers({}) }, [layerDrawingScope])
+  const shownLockedLayers = useMemo(() => {
+    const defaults = Array.isArray(drawingIntake?.locked_layers) ? drawingIntake.locked_layers : []
+    if (defaults.length === 0) return lockedLayers
+    const out = { ...lockedLayers }
+    for (const name of defaults) {
+      if (typeof name === 'string' && !Object.prototype.hasOwnProperty.call(out, name)) out[name] = true
+    }
+    return out
+  }, [lockedLayers, drawingIntake?.locked_layers])
+  const toggleLayerLock = useCallback((layer) => {
+    if (!canEditLayers) return
+    setLockedLayers((prev) => {
+      const defaultLocked = Array.isArray(drawingIntake?.locked_layers) && drawingIntake.locked_layers.includes(layer)
+      const wasLocked = Object.prototype.hasOwnProperty.call(prev, layer) ? !!prev[layer] : defaultLocked
+      return { ...prev, [layer]: !wasLocked }
+    })
+  }, [canEditLayers, drawingIntake?.locked_layers])
+  const handleOnlyLayer = useCallback((layer, undo) => {
+    showToast({ text: `Showing only ${layer}`, action: { label: 'Undo', undo: true, onClick: undo } })
+  }, [showToast])
 
   const applyVersion = useCallback(() => {
     seatDrawingVersion({ intake: editFixtureV2 }, { source: 'fixture' })
@@ -7024,6 +7052,12 @@ export default function App() {
                   colorForLayer={surfaceColorForLayer}
                   visibleLayers={shownLayers}
                   onToggle={toggleLayer}
+                  onSetVisibleLayers={setVisibleLayers}
+                  lockedLayers={shownLockedLayers}
+                  onToggleLock={toggleLayerLock}
+                  canEdit={canEditLayers}
+                  onOnlyLayer={handleOnlyLayer}
+                  drawingKey={layerDrawingScope}
                 />
               ) : null
               // W4g-7b-03c-d: an empty SLOT only (ENV_CAD_EDIT first, the
@@ -7075,7 +7109,24 @@ export default function App() {
               return <>{legendEl}{readoutEl}</>
             })()}
             {/* W4b cockpit: view snaps on the drawing (studio only). */}
-            <DrawingNavigationTools viewerRef={viewerRef} navigationSourceRef={navigationSourceRef} navigation={viewNavigation} />
+            <DrawingNavigationTools
+              viewerRef={viewerRef}
+              navigationSourceRef={navigationSourceRef}
+              navigation={viewNavigation}
+              layerPanelProps={drawingIntake ? {
+                layers: drawingIntake.layers,
+                counts: layerCounts,
+                colorForLayer: surfaceColorForLayer,
+                visibleLayers: shownLayers,
+                onToggle: toggleLayer,
+                onSetVisibleLayers: setVisibleLayers,
+                lockedLayers: shownLockedLayers,
+                onToggleLock: toggleLayerLock,
+                canEdit: canEditLayers,
+                onOnlyLayer: handleOnlyLayer,
+                drawingKey: layerDrawingScope,
+              } : null}
+            />
             {studioGround && groundShowsDrawing(activeSurface) && <CadOverview viewerRef={viewerRef} />}
             {studioGround && (projectMode ? projectDrawing.mode === 'ready' : intake) && groundShowsDrawing(activeSurface) && (
               <ViewCluster
