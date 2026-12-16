@@ -5816,6 +5816,7 @@ export default function App() {
       !addonsLocked && !mock && !knownGuest && !signedOut && signedIn && {
         id: 'addons', label: 'Add-ons', onOpen: () => setAddonsOpen(true),
       },
+      ticketsEnabled && { id: 'my-tickets', label: 'My tickets', onOpen: openMyTickets },
     ].filter(Boolean)
 
     const projectAction = !mock && !profileHidesChrome('header.projects', demoEnv) && {
@@ -5855,7 +5856,10 @@ export default function App() {
           tone={partial || !Number.isFinite(usd) ? 'low' : 'ok'} expanded={meterOpen}
           onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
         profile={<ProfileMenu initials={initials} accountName={account} compact={drawerViewport}
-          sections={sections} help={[{ id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) }]}
+          sections={sections} help={[
+            { id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) },
+            ticketsEnabled && { id: 'report-problem', label: 'Report a problem', onOpen: () => openTicketDraft({ report: '' }) },
+          ].filter(Boolean)}
           footer={<>{mockSwitch}<AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} /></>} />}
       />
     )
