@@ -88,10 +88,7 @@ export default function VersionHistory({
   const latest = effective?.latest
   const drawingId = effective?.drawing_id
   const rows = effective?.versions || []
-  const publishedVersion = effective?.published_version
-    ?? effective?.published
-    ?? effective?.last_published_version
-    ?? null
+  const publishedVersion = effective?.published_version ?? null
   const apiHasMore = Boolean(
     effective?.has_more
     || effective?.next_cursor != null
@@ -209,7 +206,7 @@ export default function VersionHistory({
             pageSize={VERSION_LIST_LIMIT}
             hasMore={apiHasMore}
             loadingOlder={loadingOlder}
-            onLoadOlder={onLoadOlder ? () => onLoadOlder({
+            onLoadOlder={typeof onLoadOlder === 'function' ? () => onLoadOlder({
               cursor: effective?.next_cursor ?? null,
               before: effective?.next_before ?? null,
               page: effective?.next_page ?? null,

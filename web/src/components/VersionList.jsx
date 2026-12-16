@@ -106,7 +106,6 @@ export const VERSION_LIST_LIMIT = 100
 const CHECKPOINT_NAME_MAX = 200
 const ASSISTANT_ACTOR_RE = /^(assistant|agent|ai|llm|claude)\b/i
 const USER_ACTOR_RE = /^(user|human|person|operator)\b/i
-const HOST_PUBLISH_TOOLS = new Set(['autocad-palette', 'archicad-companion', 'revit-addin'])
 
 export function isAgentTurnVersion(row) {
   const id = row?.turn_id
@@ -177,19 +176,15 @@ export function versionCreator(row) {
     if (ASSISTANT_ACTOR_RE.test(trimmed)) return 'Assistant'
     if (USER_ACTOR_RE.test(trimmed)) return 'User'
   }
-  if (isAgentTurnVersion(row)) return 'Assistant'
-  return 'User'
+  if (isAgentTurnVersion(row) && row.turn_id.trim()) return 'Assistant'
+  return null
 }
 
-// Read-only "Published" or "Draft" marker derived from explicit version or
-// response publish fields when present, falling back to host-published tools
-// or the active head version on the current versions API payload.
-export function versionPublishState(row, { isHead = false, publishedVersion = null } = {}) {
+// A published version identifies only the matching row.
+export function versionPublishState(row, { publishedVersion = null } = {}) {
   if (typeof row?.published === 'boolean') return row.published ? 'Published' : 'Draft'
-  if (typeof row?.is_published === 'boolean') return row.is_published ? 'Published' : 'Draft'
-  if (typeof row?.draft === 'boolean') return row.draft ? 'Draft' : 'Published'
 
-  const rawStatus = row?.publish_status ?? row?.status ?? row?.state
+  const rawStatus = row?.publish_state
   if (typeof rawStatus === 'string') {
     const normalized = rawStatus.trim().toLowerCase()
     if (normalized === 'published') return 'Published'
@@ -199,15 +194,11 @@ export function versionPublishState(row, { isHead = false, publishedVersion = nu
   if (typeof row?.published_at === 'string' && row.published_at.trim().length > 0) return 'Published'
   if (typeof row?.published_at === 'number' && Number.isFinite(row.published_at)) return 'Published'
 
-  if (publishedVersion != null && Number.isFinite(Number(publishedVersion))) {
-    return Number(row?.v) === Number(publishedVersion) ? 'Published' : 'Draft'
-  }
-
-  if (typeof row?.tool === 'string' && HOST_PUBLISH_TOOLS.has(row.tool.trim())) {
-    return 'Published'
-  }
-
-  return isHead ? 'Published' : 'Draft'
+  const published = typeof publishedVersion === 'string' && publishedVersion.trim()
+    ? Number(publishedVersion) : publishedVersion
+  const version = typeof row?.v === 'string' && row.v.trim() ? Number(row.v) : row?.v
+  if (Number.isInteger(published) && version === published) return 'Published'
+  return null
 }
 
 export function PublishStateChip({ state }) {
@@ -564,7 +555,7 @@ export default function VersionList({
           const showRestore = Boolean(restore && restore.eligible(row, isHead))
           const showRewind = Boolean(rewind && isHead && isAgentTurnVersion(row))
           const creator = versionCreator(row)
-          const publishState = versionPublishState(row, { isHead, publishedVersion })
+          const publishState = versionPublishState(row, { publishedVersion })
           const checkpoint = versionCheckpointLabel(row)
           const agentTurn = versionAgentTurn(row)
           const meta = { isHead, creator, publishState, checkpoint, agentTurn }
