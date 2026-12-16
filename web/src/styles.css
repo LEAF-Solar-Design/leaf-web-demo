@@ -657,6 +657,10 @@ h1.home-q em {
   border: 1px solid var(--cv-border); border-radius: var(--leaf-radius-control); padding: 11px 12px;
   color: var(--cv-text); box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
 }
+html[data-studio-concept="c"] :is(.legend, .selection-readout) {
+  background: var(--card);
+  backdrop-filter: none;
+}
 .selection-readout.empty { color: var(--cv-dim); }
 .sel-hint { font-size: var(--leaf-size-caption); color: var(--leaf-cad-ink-dim); opacity: 1; transition: opacity 180ms ease; }
 .selection-readout:focus-within .sel-hint { opacity: 1; }
@@ -1862,6 +1866,15 @@ footer .warn-txt { color: var(--status-warning); }
   padding: 3px 7px;
 }
 .key.hot { color: var(--foreground); background: var(--border); } /* tokenized: dark subtrees re-pin --border */
+html[data-studio-concept="c"] .key.hot.esc-cap {
+  padding: 2px 6px;
+  font: 500 var(--label-size)/1.25 var(--font-mono);
+  color: var(--keycap-fg);
+  background: var(--keycap-bg);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  cursor: pointer;
+}
 
 /* ---------------- action chips (the ONLY clickable chip forms) ---------------- */
 .chip-act {
