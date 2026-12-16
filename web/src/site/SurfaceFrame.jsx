@@ -37,6 +37,7 @@ import { createPortal } from 'react-dom'
 
 import ConnectionBanner from '../components/ConnectionBanner.jsx'
 import ConversationListComponent from '../components/ConversationList.jsx'
+import { useDockController } from '../components/DockController.jsx'
 import EntitlementGate from '../components/EntitlementGate.jsx'
 import JobInboxComponent from '../components/JobInbox.jsx'
 import JobRailComponent from '../components/JobRail.jsx'
@@ -444,6 +445,7 @@ function JobRail() {
  */
 function Builds() {
   const frame = useSlot()
+  const dockController = useDockController()
   if (!frame || !frame.jobRail || !frame.contract.builds || !frame.contract.builds.card) return null
   const rail = frame.jobRail
   const jobs = Array.isArray(rail.jobs) ? rail.jobs : []
@@ -453,9 +455,10 @@ function Builds() {
   if (count === 0) return null
   const label = count === 1 ? '1 running' : `${count} running`
   const posture = frame.posture
+  const minimizedInDock = dockController?.getPanelState('builds') === 'minimized'
   const spined = !!posture && !!posture.studio && frame.contract.rails.right === 'job-spine'
     && !!posture.wideViewport && !posture.jobRailExpanded && typeof posture.onJobRailExpand === 'function'
-  if (spined) {
+  if (spined || minimizedInDock) {
     return (
       <button
         type="button"
@@ -463,7 +466,10 @@ function Builds() {
         data-testid="builds-badge"
         aria-label={`${label}: open the job monitor`}
         title="Open the job monitor"
-        onClick={posture.onJobRailExpand}
+        onClick={() => {
+          if (minimizedInDock) dockController.restorePanel('builds')
+          if (spined) posture.onJobRailExpand()
+        }}
       >
         {label}
       </button>

@@ -151,7 +151,13 @@ function PendingRunNote({ pendingRun, onResumePendingRun, onDiscardPendingRun })
 export default function JobRail({ mock, jobs, currentJob, inflight, reattaching, onSelectJob, onRetryJob, loading, builds, buildFeed, spine = false, onExpand, onCollapse, staleResults, onDismissStale, pendingRun, onResumePendingRun, onDiscardPendingRun, hideWhenEmpty = false }) {
   const toggleRef = useRef(null)
   const restoreToggleFocus = useRef(false)
+  const ledgerRef = useRef(null)
+  const savedLedgerScrollRef = useRef(0)
   useLayoutEffect(() => {
+    const ledger = ledgerRef.current
+    if (!spine && ledger && savedLedgerScrollRef.current > 0) {
+      ledger.scrollTop = savedLedgerScrollRef.current
+    }
     if (restoreToggleFocus.current) {
       toggleRef.current?.focus()
       restoreToggleFocus.current = false
@@ -231,9 +237,14 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
     }
   }
 
-  if (spine) {
-    return (
-      <aside className="rail" data-spine="true">
+  return (
+    <aside
+      className="rail"
+      data-spine={spine ? 'true' : undefined}
+      data-live-count={liveCount}
+      style={spine ? undefined : { minWidth: 240 }}
+    >
+      {spine && (
         <div className="rail-spine" role="toolbar" aria-label="Job monitor" aria-orientation="vertical">
           <button
             type="button"
@@ -247,76 +258,85 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
           </button>
           <span className="rail-spine-count" title={`${liveCount} live jobs`} aria-hidden="true">{liveCount}</span>
         </div>
-      </aside>
-    )
-  }
-  return (
-    <aside className="rail" style={{ minWidth: 240 }}>
-      <h2>
-        Job monitor
-        <span className="n">{mock ? 'session' : `${liveCount} live`}</span>
-        {onCollapse && (
-          <button
-            type="button"
-            className="spine-btn spine-collapse"
-            ref={toggleRef}
-            aria-label="Collapse the job monitor"
-            title="Collapse the job monitor"
-            onClick={(event) => { restoreToggleFocus.current = document.activeElement === event.currentTarget; onCollapse() }}
-          >
-            »
-          </button>
-        )}
-      </h2>
-
-      {mock && (
-        <div className="rail-note">
-          This demo shows jobs from your current session. Sign in to see your recent cloud jobs.
-        </div>
       )}
+      <div className="rail-body" hidden={spine} aria-hidden={spine ? 'true' : undefined}>
+        <h2>
+          Job monitor
+          <span className="n">{mock ? 'session' : `${liveCount} live`}</span>
+          {onCollapse && (
+            <button
+              type="button"
+              className="spine-btn spine-collapse"
+              ref={spine ? undefined : toggleRef}
+              aria-label="Collapse the job monitor"
+              title="Collapse the job monitor"
+              onClick={(event) => {
+                if (ledgerRef.current) savedLedgerScrollRef.current = ledgerRef.current.scrollTop
+                restoreToggleFocus.current = document.activeElement === event.currentTarget
+                onCollapse()
+              }}
+            >
+              »
+            </button>
+          )}
+        </h2>
 
-      {reattaching && inflight && (
-        <div className="reattach">
-          <span>Re-attaching to in-flight job: {inflight.tool}</span>
-        </div>
-      )}
-
-      <BuildFeedNotes buildFeed={buildFeed} />
-
-      <PendingRunNote
-        pendingRun={pendingRun}
-        onResumePendingRun={onResumePendingRun}
-        onDiscardPendingRun={onDiscardPendingRun}
-      />
-
-      <StaleResultNotes staleResults={staleResults} onDismissStale={onDismissStale} />
-
-      <div className="rail-ledger" style={!loaded && hasRows ? { opacity: 0.6 } : undefined}>
-        {showCurrent && (
-          <JobRow
-            job={currentJob}
-            buildRecord={currentJob.job_id ? brokerBuilds.get(currentJob.job_id) : undefined}
-            current
-            onSelect={onSelectJob}
-            onRetry={onRetryJob}
-          />
+        {mock && (
+          <div className="rail-note">
+            This demo shows jobs from your current session. Sign in to see your recent cloud jobs.
+          </div>
         )}
-        {rows}
+
+        {reattaching && inflight && (
+          <div className="reattach">
+            <span>Re-attaching to in-flight job: {inflight.tool}</span>
+          </div>
+        )}
+
+        <BuildFeedNotes buildFeed={buildFeed} />
+
+        <PendingRunNote
+          pendingRun={pendingRun}
+          onResumePendingRun={onResumePendingRun}
+          onDiscardPendingRun={onDiscardPendingRun}
+        />
+
+        <StaleResultNotes staleResults={staleResults} onDismissStale={onDismissStale} />
+
+        <div
+          className="rail-ledger"
+          ref={ledgerRef}
+          onScroll={(event) => {
+            if (!spine) savedLedgerScrollRef.current = event.currentTarget.scrollTop
+          }}
+          style={!loaded && hasRows ? { opacity: 0.6 } : undefined}
+        >
+          {showCurrent && (
+            <JobRow
+              job={currentJob}
+              buildRecord={currentJob.job_id ? brokerBuilds.get(currentJob.job_id) : undefined}
+              current
+              onSelect={onSelectJob}
+              onRetry={onRetryJob}
+            />
+          )}
+          {rows}
+        </div>
+
+        {showSkeleton && (
+          <div className="rail-ske">
+            <div className="skeleton-row" />
+            <div className="skeleton-row" />
+          </div>
+        )}
+
+        {loaded && !showSkeleton && !hasRows && (
+          <div className="rail-empty">
+            <div className="rail-note">Jobs you dispatch will appear here.</div>
+            <button className="chip-act" onClick={focusComposer}>Dispatch a prompt</button>
+          </div>
+        )}
       </div>
-
-      {showSkeleton && (
-        <div className="rail-ske">
-          <div className="skeleton-row" />
-          <div className="skeleton-row" />
-        </div>
-      )}
-
-      {loaded && !showSkeleton && !hasRows && (
-        <div className="rail-empty">
-          <div className="rail-note">Jobs you dispatch will appear here.</div>
-          <button className="chip-act" onClick={focusComposer}>Dispatch a prompt</button>
-        </div>
-      )}
     </aside>
   )
 }

@@ -212,6 +212,7 @@ import { editFixture, pendingEditDemo, editFixtureV2 } from './mock/editFixture.
 import { resumeHref } from './components/ConversationList.jsx'
 import LiveRegion, { HIDE_WITH_STYLE } from './components/LiveRegion.jsx'
 import ConversePanel from './components/ConversePanel.jsx'
+import DockController, { DockPanel } from './components/DockController.jsx'
 import { conversationDestination as resolveConversationDestination } from './site/conversationDestination.js'
 import AuthorPanel from './components/AuthorPanel.jsx'
 import useProjectSourceController from './site/useProjectSourceController.js'
@@ -5905,6 +5906,7 @@ export default function App() {
         if (event.target instanceof Element && event.target.closest('.drafting-ribbon, .cockpit-quick, #cockpit-import-pane input[type="file"]')) returnToDrawing()
       }}
     >
+      <DockController>
       <InviteAccept signedIn={signedIn} onAccepted={async ({ org_id }) => { adoptOrgId(org_id); await workspaceController.loadProjects() }} />
       <header className="top">
         <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
@@ -7191,7 +7193,13 @@ export default function App() {
         <PersistentSeat destination={studioShell ? studioActivityHost : activityFallback}>
         <div ref={setConversationSource} />
         {paneSeats.conversationMounted && (
-          <PersistentSeat destination={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}>
+          <DockPanel
+            panelId="chat"
+            title="Assistant"
+            detectStop
+            dockTarget={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}
+            hostHidden={studioShell && transcriptDestination !== 'dock' && !boardConversation && browserPanel !== 'studio'}
+          >
           <ConversePanel
             costMeterEnabled={meter.enabled}
             onTurnSettled={meter.onTurnSettled}
@@ -7211,7 +7219,7 @@ export default function App() {
             canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
             engineDirty={engineDirty}
           />
-          </PersistentSeat>
+          </DockPanel>
         )}
 
         <div ref={setAuthorFallback} />
@@ -7419,7 +7427,14 @@ export default function App() {
           <SurfaceFrame.Frame />
         </>}
         {!mock && !knownGuest && <SurfaceFrame.Conversations />}
-        <SurfaceFrame.JobRail />
+        <DockPanel
+          panelId="builds"
+          title="Builds"
+          detectEmpty
+          hostHidden={studioShell && browserPanel !== 'studio'}
+        >
+          <SurfaceFrame.JobRail />
+        </DockPanel>
         <SurfaceFrame.Inbox />
         {/* Standardization slice 8c: the Link-a-service drawer sits in the
             rail column beside the job monitor, never inside <main>'s
@@ -7540,6 +7555,7 @@ export default function App() {
           Tenant deployments never see it and never re-probe.
           The demo has no operator grant, so the probe would only produce the 404 the campaign counted. */}
       {!mock && !knownGuest && signedIn && <OperatorEntry />}
+      </DockController>
     </div>
     </SurfaceFrame>
     </DrawingObjectsProvider>
