@@ -35,6 +35,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { listSessions, normalizeScope } from "../converse.js";
+import { readActiveScope } from "../auth/activeScope.js";
 import { rememberLoadedSessions, resumeConversationRow } from "../lib/conversationResume.js";
 
 import { fmtWhen } from "./JobRail.jsx";
@@ -125,7 +126,8 @@ export default function ConversationList({
   const scopeDeclared = scope != null;
 
   const load = useCallback(
-    async (nextCursor, generation) => {
+    async (nextCursor, generation, previousRows = []) => {
+      const activeScope = readActiveScope();
       setLoading(true);
       try {
         const page = await listSessions({
@@ -133,12 +135,10 @@ export default function ConversationList({
           limit: PAGE_LIMIT,
           cursor: nextCursor,
         });
-        if (generation !== generationRef.current) return;
-        setRows((current) => {
-          const next = nextCursor ? [...current, ...page.sessions] : page.sessions;
-          if (!scopeDeclared) rememberLoadedSessions(next);
-          return next;
-        });
+        if (generation !== generationRef.current || activeScope !== readActiveScope()) return;
+        const next = nextCursor ? [...previousRows, ...page.sessions] : page.sessions;
+        if (!scopeDeclared) rememberLoadedSessions(next, activeScope);
+        setRows(next);
         setCursor(page.nextCursor);
         setPages((current) => current + 1);
         setError(null);
@@ -166,6 +166,7 @@ export default function ConversationList({
     // A declared-but-unnormalizable scope lists nothing (fails closed).
     if (scopeDeclared && !scopeKey) return;
     void load(null, generation);
+    return () => { ++generationRef.current; };
   }, [load, scopeDeclared, scopeKey]);
 
   const resume = useCallback(
@@ -238,7 +239,7 @@ export default function ConversationList({
           className="chip-act conversation-list-older"
           disabled={loading}
           onClick={() => {
-            void load(cursor, generationRef.current);
+            void load(cursor, generationRef.current, rows);
           }}
         >
           Older

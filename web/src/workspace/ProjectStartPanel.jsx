@@ -18,7 +18,7 @@ import {
 export function ProjectStartPanel({
   bootstrapState = 'unknown', projects = [], projectsLoaded = false,
   projectsLoading = false, openProjectId, projectsError, projectsErrorStatus = null,
-  orgId = null, storage, principalId,
+  storage, principalId: resolvedPrincipal = readProjectPrincipal(storage),
   orgBusy = false, projectBusy = false, orgDraftError, projectDraftError,
   orgConflict = false, drawingMounted = false,
   onCreateOrg, onCreateProject, onOpenProject, onLoadProjects, onAttachDrawing, onOpenSearch = null,
@@ -44,10 +44,6 @@ export function ProjectStartPanel({
     return () => { offRecent(); offLogout() }
   }, [])
 
-  const resolvedPrincipal = useMemo(
-    () => (principalId !== undefined ? principalId : readProjectPrincipal(storage, orgId)),
-    [principalId, storage, orgId, syncTick],
-  )
   const storedHistory = useMemo(
     () => readRecentProjects(resolvedPrincipal, storage),
     [resolvedPrincipal, storage, syncTick],

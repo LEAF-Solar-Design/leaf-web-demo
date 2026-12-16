@@ -1,4 +1,5 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
 import EscCap from './EscCap.jsx'
 import { listSessions } from '../converse.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
@@ -32,11 +33,13 @@ export default function WorkspaceSearchDialog({
   const drawingObjects = useDrawingObjects()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
-  const [loadedThreads, setLoadedThreads] = useState(() => (Array.isArray(threads) ? threads : (getLoadedSessions() || [])))
+  const activeScope = useSyncExternalStore(subscribeActiveScope, readActiveScope, () => null)
+  const [loadedThreads, setLoadedThreads] = useState([])
   const [threadsLoading, setThreadsLoading] = useState(false)
   const [openError, setOpenError] = useState(null)
 
   const close = useCallback(() => {
+    ++fetchGenRef.current
     const dialog = rootRef.current
     if (dialog?.open) {
       if (typeof dialog.close === 'function') dialog.close()
@@ -68,45 +71,33 @@ export default function WorkspaceSearchDialog({
     }
   }, [open])
 
-  // Load conversation threads once when opened if not already loaded in memory.
-  // No new endpoint and no polling: uses the existing GET /api/sessions route.
-  useEffect(() => {
-    if (!open) return undefined
-    if (Array.isArray(threads)) {
-      setLoadedThreads(threads)
-      setThreadsLoading(false)
-      return undefined
-    }
-    const cached = getLoadedSessions()
-    if (Array.isArray(cached)) {
-      setLoadedThreads(cached)
-      setThreadsLoading(false)
-      return undefined
-    }
-    if (!signedIn || mock) {
+  // Replace the previous scope's rows before paint. The cache may be a partial page.
+  useLayoutEffect(() => {
+    if (!open || !signedIn || mock || Array.isArray(threads)) {
       setLoadedThreads([])
       setThreadsLoading(false)
       return undefined
     }
     const generation = ++fetchGenRef.current
-    let alive = true
-    setThreadsLoading(true)
+    const isCurrent = () => generation === fetchGenRef.current && activeScope === readActiveScope()
+    const cached = getLoadedSessions(activeScope)
+    setLoadedThreads(cached || [])
+    setThreadsLoading(!cached)
     listSessionsFn({ limit: 50 })
       .then((page) => {
-        if (!alive || generation !== fetchGenRef.current) return
+        if (!isCurrent()) return
         const sessions = Array.isArray(page?.sessions) ? page.sessions : []
-        rememberLoadedSessions(sessions)
+        rememberLoadedSessions(sessions, activeScope)
         setLoadedThreads(sessions)
       })
       .catch(() => {
-        if (!alive || generation !== fetchGenRef.current) return
-        setLoadedThreads([])
+        // Keep any cached rows available if the refresh fails.
       })
       .finally(() => {
-        if (alive && generation === fetchGenRef.current) setThreadsLoading(false)
+        if (isCurrent()) setThreadsLoading(false)
       })
-    return () => { alive = false }
-  }, [open, threads, signedIn, mock, listSessionsFn])
+    return () => { ++fetchGenRef.current }
+  }, [open, threads, signedIn, mock, listSessionsFn, activeScope])
 
   useEscapeOwner('workspace-search', open, close, { layer: 'sheet', scope: rootRef })
 
