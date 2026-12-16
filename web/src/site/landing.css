@@ -1109,8 +1109,8 @@
   --leaf-font-mono: var(--font-mono);
 }
 
-/* .leaf-light: Browser board's opt-in light scope; it reads the v1 Paper roles, which [data-leaf-theme="paper"] sets on the same element. */
-.leaf-light {
+/* Only the legacy board couples light mode to Paper. */
+:where(html:not([data-studio-concept="c"])) .leaf-light {
   --background: var(--leaf-ground);
   --foreground: var(--leaf-ink);
   --card: var(--leaf-surface);
@@ -1128,6 +1128,11 @@
   --leaf-primary-hover: var(--primary-hover);
   --leaf-muted: var(--muted);
   --leaf-muted-2: var(--muted-2);
+}
+
+html[data-studio-concept="c"] .stage-root {
+  --font-sans: var(--leaf-font-text);
+  font-family: var(--leaf-font-text);
 }
 
 /* usage ledger (showcase #2): the cap bar rides inside the trust row */

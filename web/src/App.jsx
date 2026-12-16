@@ -217,7 +217,7 @@ import AuthorPanel from './components/AuthorPanel.jsx'
 import useProjectSourceController from './site/useProjectSourceController.js'
 import ProjectSourceCandidateReview from './site/ProjectSourceCandidateReview.jsx'
 import ProjectLifecyclePanel from './projects/ProjectLifecyclePanel.jsx'
-import { ENV_LIFECYCLE_UI } from './projects/flag.js'
+import { ENV_LIFECYCLE_UI, ENV_STUDIO_CONCEPT_C } from './projects/flag.js'
 import {
   PLAN_MODE_CONTEXT_KEY, THRESHOLDS, classifyAgentError, fetchSkills, listPendingApprovals,
 } from './converse.js'
@@ -5907,7 +5907,14 @@ export default function App() {
     >
       <InviteAccept signedIn={signedIn} onAccepted={async ({ org_id }) => { adoptOrgId(org_id); await workspaceController.loadProjects() }} />
       <header className="top">
-        <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
+        {ENV_STUDIO_CONCEPT_C ? (
+          <a className="mark dp-focus" href="/" aria-label="Leaf Automation Home">
+            <img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" height="20" />
+            <img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" height="20" />
+          </a>
+        ) : (
+          <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
+        )}
         {/* W4e: on the studio's drafting surfaces the header IS the
             reference's top band: quick access, then the ribbon tabs. The
             engine's Open/Save portal into the band's slot. Every other

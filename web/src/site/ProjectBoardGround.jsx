@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { BOARD_THEME_KEY, readBoardTheme, writeBoardTheme } from '../lib/themePreference.js'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 import WorldSpaceBoard from './WorldSpaceBoard.jsx'
 import { BoardTiles } from './BoardTiles.jsx'
 import { START_BOARD_COPY } from './startBoardCopy.js'
@@ -34,7 +35,7 @@ export function ProjectBoardGround({
       type="button"
       className="ground-theme-toggle"
       aria-pressed={theme === 'light'}
-      title={theme === 'light' ? 'Switch the board back to the dark theme' : 'Switch the board to the light paper theme'}
+      title={theme === 'light' ? 'Switch the board back to the dark theme' : ENV_STUDIO_CONCEPT_C ? 'Switch the board to the light theme' : 'Switch the board to the light paper theme'}
       onClick={() => {
         const next = theme === 'light' ? 'dark' : 'light'
         setTheme(next)
@@ -59,7 +60,7 @@ export function ProjectBoardGround({
     <div
       className={`studio-ground-board${lightBoard ? ' leaf-light' : ''}`}
       data-board-theme={lightBoard ? 'light' : undefined}
-      data-leaf-theme={lightBoard ? 'paper' : undefined}
+      data-leaf-theme={lightBoard && !ENV_STUDIO_CONCEPT_C ? 'paper' : undefined}
       ref={boardRef}
       data-ground="browser"
       data-studio-shell={studioShell ? 'cockpit' : undefined}
