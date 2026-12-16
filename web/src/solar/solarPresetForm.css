@@ -35,3 +35,9 @@
   background: var(--accent-tint);
   min-width: 0;
 }
+
+@media (pointer: coarse) {
+  .solar-preset-form :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+    font-size: var(--leaf-size-touch, 16px);
+  }
+}

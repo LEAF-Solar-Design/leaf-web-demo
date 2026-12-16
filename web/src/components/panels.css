@@ -69,3 +69,6 @@ button.chip-act, button.chip-neutral { border: 0; font-family: inherit; }
 .tool-explain dd { margin-inline-start: var(--leaf-space-3); }
 .tool-explain-effect.write { color: var(--status-warning); }
 .tool-explain-effect.read { color: var(--primary); }
+@media (pointer: coarse) {
+  .author-request-recovery input { font-size: var(--leaf-size-touch, 16px); }
+}

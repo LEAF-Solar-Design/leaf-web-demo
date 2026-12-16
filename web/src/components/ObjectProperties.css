@@ -119,3 +119,10 @@
   font-weight: 600;
   color: var(--leaf-ink-muted, var(--cv-dim, inherit));
 }
+
+@media (pointer: coarse) {
+  .object-properties-select,
+  .object-properties-input {
+    font-size: var(--leaf-size-touch, 16px);
+  }
+}

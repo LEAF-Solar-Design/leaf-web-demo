@@ -1,19 +1,22 @@
 /* F-phone-details-sheet: geometry snaps; only opacity condenses. Extra
    specificity keeps the phone fork independent of stylesheet import order. */
-@media (max-width: 599px) {
+@media (max-width: 639px) {
   .drawer-layer.drawer-sheet-layer,
   .app[data-project-workspace="results"] > .drawer-layer.drawer-sheet-layer {
     position: fixed;
     inset: 0;
     width: 100%;
+    z-index: calc(var(--leaf-layer-toast, 70) + 25);
     pointer-events: none;
   }
 
   .drawer-layer.drawer-sheet-layer > .drawer.drawer-sheet {
     position: absolute;
     inset: auto 0 0;
+    margin: 0;
     box-sizing: border-box;
     width: 100%;
+    max-width: none;
     height: 50vh;
     height: 50dvh;
     max-height: 100%;
@@ -21,6 +24,8 @@
     border-top: 1px solid var(--border);
     border-radius: var(--leaf-radius-sheet) var(--leaf-radius-sheet) 0 0;
     box-shadow: 0 -18px 44px rgba(25, 29, 26, .14);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     transform: none;
     transition: opacity 120ms ease-out;
@@ -40,10 +45,20 @@
 
   .drawer-sheet .drawer-head {
     position: relative;
-    padding-top: 30px;
+    padding-top: 36px;
     flex-shrink: 0;
     touch-action: none;
     user-select: none;
+  }
+
+  .drawer-sheet .drawer-sheet-close {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
   }
 
   .drawer-sheet .drawer-body { min-height: 0; flex: 1; overflow-y: auto; }
@@ -53,13 +68,14 @@
   .drawer-sheet .drawer-sheet-handle {
     position: absolute;
     top: 0;
-    left: calc(50% - 24px);
-    width: 48px;
-    height: 28px;
+    left: calc(50% - 28px);
+    width: 56px;
+    height: 36px;
     padding: 0;
     border: 0;
     background: transparent;
     cursor: ns-resize;
+    touch-action: none;
   }
   .drawer-sheet-handle > span {
     display: block;

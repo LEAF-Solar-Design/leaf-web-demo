@@ -153,3 +153,9 @@ button.key:disabled { opacity: .6; cursor: default; }
 }
 .ops-profile-pick:hover { color: var(--primary); }
 .ops-table tbody tr.ops-row-selected { background: var(--accent-tint); box-shadow: inset 2px 0 var(--primary); }
+@media (pointer: coarse) {
+  .ca-field :is(input, select, textarea),
+  .cst-edit :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+    font-size: var(--leaf-size-touch, 16px);
+  }
+}

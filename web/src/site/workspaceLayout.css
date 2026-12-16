@@ -23,8 +23,10 @@
 }
 .workspace-layout-panel {
   position: fixed; top: calc(var(--environment-strip-bottom, 96px) + 8px); right: 12px;
-  width: min(420px, calc(100vw - 24px)); max-height: calc(100dvh - var(--environment-strip-bottom, 96px) - 24px);
-  box-sizing: border-box; overflow: auto; padding: 12px; border: 1px solid var(--leaf-line);
+  width: min(420px, calc(100vw - 24px));
+  max-height: calc(100vh - var(--environment-strip-bottom, 96px) - 24px);
+  max-height: calc(100dvh - var(--environment-strip-bottom, 96px) - 24px);
+  box-sizing: border-box; overflow: auto; padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px)); border: 1px solid var(--leaf-line);
   border-radius: 8px; background: var(--leaf-surface); color: var(--leaf-ink); pointer-events: auto;
   font: 13px var(--leaf-font-text);
 }
@@ -38,4 +40,7 @@
 @media (max-width: 599px) {
   .workspace-environment:is([data-profile="cad"], [data-profile="solar"]) .environment-strip label { font-size: 0; gap: 0; }
   .workspace-environment:is([data-profile="cad"], [data-profile="solar"]) .environment-strip label select { width: 84px; }
+}
+@media (pointer: coarse) {
+  .workspace-layout-panel input { font-size: var(--leaf-size-touch, 16px); }
 }

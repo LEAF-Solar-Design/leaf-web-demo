@@ -83,3 +83,6 @@
   .drawing-navigation .drawing-find-field input { height: 44px; min-height: 44px; }
   .drawing-navigation .drawing-find-field .drawing-find-submit { height: 44px; min-height: 44px; min-width: 44px; }
 }
+@media (pointer: coarse) {
+  .drawing-navigation .drawing-find-field input { font-size: var(--leaf-size-touch, 16px); }
+}

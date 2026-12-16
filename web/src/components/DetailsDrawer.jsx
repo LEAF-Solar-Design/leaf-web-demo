@@ -12,7 +12,7 @@ import useEscapeOwner from '../lib/useEscapeOwner.js'
 import './detailsDrawerSheet.css'
 import './detailsTopLayer.css'
 
-const PHONE_QUERY = '(max-width: 599px)'
+const PHONE_QUERY = '(max-width: 639px)'
 
 export function ServiceStatus({ mock, health, healthError, authRequired }) {
   const [label, tone] = mock ? ['Demo (sample data)', 'dim']
@@ -35,6 +35,7 @@ export default function DetailsDrawer({ data, onClose }) {
   const [phone, setPhone] = useState(() => window.matchMedia?.(PHONE_QUERY).matches ?? false)
   const [detent, setDetent] = useState('medium')
   const dragRef = useRef(null)
+  const suppressHandleClickRef = useRef(false)
   const modal = phone && detent === 'large'
   const [copyLabel, setCopyLabel] = useState('Copy diagnostics')
   const copyTimer = useRef(null)
@@ -76,17 +77,31 @@ export default function DetailsDrawer({ data, onClose }) {
     if (next === 'large') closeRef.current?.focus()
   }
   const startDrag = (event) => {
-    if (!phone || event.isPrimary === false || event.button !== 0 || event.target.closest('button')) return
-    dragRef.current = { id: event.pointerId, y: event.clientY }
-    event.currentTarget.setPointerCapture?.(event.pointerId)
+    if (!phone || event.isPrimary === false || event.button !== 0 || event.target.closest('button:not(.drawer-sheet-handle)')) return
+    dragRef.current = { id: event.pointerId, y: event.clientY, captured: false }
+  }
+  const moveDrag = (event) => {
+    const drag = dragRef.current
+    if (!drag || drag.id !== event.pointerId || drag.captured) return
+    if (Math.abs(event.clientY - drag.y) >= 8) {
+      drag.captured = true
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+    }
   }
   const endDrag = (event) => {
     const drag = dragRef.current
     if (!drag || drag.id !== event.pointerId) return
     dragRef.current = null
-    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+    if (drag.captured && event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
     const distance = event.clientY - drag.y
-    if (Math.abs(distance) >= 40) changeDetent(distance < 0 ? 'large' : 'medium')
+    if (Math.abs(distance) >= 40) {
+      suppressHandleClickRef.current = true
+      if (distance < 0) changeDetent('large')
+      else if (detent === 'large') changeDetent('medium')
+      else if (distance >= 72) onClose?.()
+    }
   }
 
   useEffect(() => {
@@ -114,7 +129,7 @@ export default function DetailsDrawer({ data, onClose }) {
   useEffect(() => {
     if (!open) return undefined
     restoreRef.current = document.activeElement
-    regionRef.current = restoreRef.current?.closest?.('[role="region"], section, main')
+    regionRef.current = restoreRef.current?.closest?.('[role="region"], section, main, header, nav')
     const dialog = drawerRef.current
     return () => {
       if (dialog?.open) {
@@ -124,8 +139,11 @@ export default function DetailsDrawer({ data, onClose }) {
       const target = restoreRef.current
       if (target?.isConnected && typeof target.focus === 'function') target.focus()
       else if (regionRef.current?.isConnected) {
-        const heading = regionRef.current.querySelector('h1, h2, h3')
-        if (heading) { heading.tabIndex = -1; heading.focus() }
+        const fallback = regionRef.current.querySelector('button:not(:disabled), [href], h1, h2, h3')
+        if (fallback) {
+          if (!fallback.matches('button, [href]')) fallback.tabIndex = -1
+          fallback.focus()
+        }
       }
     }
   }, [open])
@@ -176,11 +194,31 @@ export default function DetailsDrawer({ data, onClose }) {
   </>
   return (
     <div className={`drawer-layer${phone ? ' drawer-sheet-layer' : ''}`}>
-      <dialog ref={drawerRef} className={`drawer ${exiting ? 'exit' : 'enter'}${phone ? ' drawer-sheet' : ''} details-dialog`} data-detent={phone ? detent : undefined} aria-modal={modal ? 'true' : undefined} aria-label={title} onKeyDown={ownKeyboard} onCancel={event => event.preventDefault()}>
-        <div className="drawer-head" onPointerDown={startDrag} onPointerUp={endDrag} onPointerCancel={() => { dragRef.current = null }}>
-          {phone && <button type="button" className="drawer-sheet-handle" aria-label={detent === 'medium' ? 'Expand details' : 'Condense details'} aria-expanded={detent === 'large'} onClick={() => changeDetent(detent === 'medium' ? 'large' : 'medium')}><span aria-hidden="true" /></button>}
+      <dialog ref={drawerRef} className={`drawer ${exiting ? 'exit' : 'enter'}${phone ? ' drawer-sheet' : ''} details-dialog`} data-detent={phone ? detent : undefined} aria-modal={modal ? 'true' : undefined} aria-label={title} onKeyDown={ownKeyboard} onCancel={event => { event.preventDefault(); onClose?.() }}>
+        <div className="drawer-head" onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={() => { dragRef.current = null }}>
+          {phone && (
+            <button
+              type="button"
+              className="drawer-sheet-handle"
+              aria-label={detent === 'medium' ? 'Expand details' : 'Condense details'}
+              aria-expanded={detent === 'large'}
+              onClick={() => {
+                if (suppressHandleClickRef.current) {
+                  suppressHandleClickRef.current = false
+                  return
+                }
+                changeDetent(detent === 'medium' ? 'large' : 'medium')
+              }}
+            >
+              <span aria-hidden="true" />
+            </button>
+          )}
           <span className="drawer-title">{title}</span>
-          <EscCap ref={closeRef} type="button" onClick={onClose} label="Close details" />
+          {phone ? (
+            <button ref={closeRef} type="button" className="key hot esc-cap dp-focus drawer-sheet-close" onClick={onClose} aria-label="Close details">Close</button>
+          ) : (
+            <EscCap ref={closeRef} type="button" onClick={onClose} label="Close details" />
+          )}
         </div>
         <div className="drawer-body">
           {rows.map((r, i) => (

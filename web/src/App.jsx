@@ -9,6 +9,7 @@ import { solarOverlayCanvasIntake } from './solar/solarGraphOverlay.js'
 import { withHiddenLayerDefaults } from './lib/hiddenLayers.js'
 import './site/studioShell.css'
 import './site/cadReview.css'
+import './site/mobileSheet.css'
 import './site/cadStatusBar.css'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, Suspense } from 'react'
 import { createPortal, flushSync } from 'react-dom'
@@ -78,6 +79,7 @@ import { loadDemoSolve } from './site/intakeCache.js'
 import usePickerRegistry from './lib/usePickerRegistry.js'
 import { useCatalogPublicationRefresh } from './lib/catalogPublications.js'
 const DRAWER_FRAME_QUERY = '(max-width: 599px), (max-width: 1023px) and (min-height: 500px)'
+const COARSE_PHONE_QUERY = '(max-width: 639px) and (pointer: coarse)'
 // The 3D viewer drags in `three`; loading it lazily (mirroring the auth.js
 // dynamic-import pattern) keeps first paint off the critical path.
 const Viewer = React.lazy(() => import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1'
@@ -2278,11 +2280,21 @@ export default function App() {
     REQUESTED_DRAWING_ID, drawingState?.drawing_id, projectSelectedDrawingVersion?.drawing_id,
     activeIntake?.documentId, session.generation])
   const [editingDocument, setEditingDocument] = useState(null)
+  const [coarsePhone, setCoarsePhone] = useState(() => {
+    try { return window.matchMedia(COARSE_PHONE_QUERY).matches } catch { return false }
+  })
+  useEffect(() => {
+    let mq
+    try { mq = window.matchMedia(COARSE_PHONE_QUERY) } catch { return undefined }
+    const sync = () => setCoarsePhone(mq.matches)
+    mq.addEventListener?.('change', sync)
+    return () => mq.removeEventListener?.('change', sync)
+  }, [])
   const ownsDrawing = mock ? !demoLocked : projectMode
     ? projectSolar.ready && projectSolar.checkout.ownsCheckout : heldByUs
-  const cadReview = reviewFirst && (editingDocument !== cadDocument || !ownsDrawing
+  const cadReview = reviewFirst && (coarsePhone || editingDocument !== cadDocument || !ownsDrawing
     || !!previewing || localCadActive || knownGuest)
-  const drawingMutationsBlocked = versionMutationsBlocked || cadReview
+  const drawingMutationsBlocked = versionMutationsBlocked || cadReview || coarsePhone
   const writeLocked = lock.writeLocked || drawingMutationsBlocked
 
   // Current open project's display name (from the hydration payload, else the list).
@@ -4994,7 +5006,7 @@ export default function App() {
     return () => { currentCadDocument.current = null }
   }, [reviewFirst, cadDocument])
   const changeCadMode = async () => {
-    if (cadBusy || (projectMode && (!projectSolar.ready || !projectSolar.isCurrent()))) return
+    if (coarsePhone || cadBusy || (projectMode && (!projectSolar.ready || !projectSolar.isCurrent()))) return
     const current = () => currentCadDocument.current === cadDocument
     try {
       if (cadReview && !ownsDrawing) {
@@ -7454,7 +7466,7 @@ export default function App() {
               before the ground attaches); tools are the ACTIVE SURFACE's fold, wired through
               the same run-decision path as the rail (source 'ribbon'). */}
           {/* Keep the band observer measuring the document row in review, without mounting edit tools. */}
-          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(cadReview ?
+          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(cadReview || coarsePhone ?
             <DraftingRibbon clusters={[]} tab={activeRibbonTab} /> :
             <DraftingRibbon
               clusters={ribbonClusters}
@@ -7616,8 +7628,8 @@ export default function App() {
               <>
                 <button type="button" className="doc-tab-close" onClick={closeCadView}>Close</button>
                 <EscCap className="doc-tab-esc" label="Close the drawing view and return to Start" onClick={closeCadView} />
-                <button type="button" className="doc-tab-edit dp-focus" onClick={changeCadMode}
-                  disabled={cadBusy || signedOut || knownGuest || localCadActive || !!previewing || demoLocked
+                <button type="button" className="doc-tab-edit dp-focus" hidden={coarsePhone} onClick={changeCadMode}
+                  disabled={coarsePhone || cadBusy || signedOut || knownGuest || localCadActive || !!previewing || demoLocked
                     || (!mock && !projectMode && lock.unknown)
                     || (projectMode && (!projectSolar.ready || (!ownsDrawing && !projectSolar.checkout.canTake)))}>
                   {cadReview ? 'Edit drawing' : 'Done editing'}
@@ -7635,7 +7647,7 @@ export default function App() {
                 ×
               </button>
             )}
-            {ENV_CAD_EDIT && studioGround && drafting && (
+            {ENV_CAD_EDIT && studioGround && drafting && !coarsePhone && (
               <button
                 type="button"
                 className="doc-tab-add"
@@ -7805,7 +7817,7 @@ export default function App() {
               module's own documented call-site contract). The engine fence
               stands: the only /cad/ contact stays engineWorker, inside
               cadedit/, never from here. */}
-          {ENV_CAD_EDIT && (
+          {ENV_CAD_EDIT && !coarsePhone && (
             <CadEditSurface
               // F-4: the engine attribution NOTICE arrives from the tenant
               // capability contract at runtime (web source may not name the
@@ -7820,7 +7832,7 @@ export default function App() {
               rows render in both shells), the same way CadEditSurface above
               is. Portals into the cockpit-dock-properties-slot div rendered
               further down, wherever propertyRowsEl sits. */}
-          {ENV_CAD_EDIT && !projectMode && !cadReview && <EngineDockProperties />}
+          {ENV_CAD_EDIT && !projectMode && !cadReview && !coarsePhone && <EngineDockProperties />}
           <div
             className="viewer-wrap"
             id={!viewerPortaled ? 'drawing-canvas' : undefined}

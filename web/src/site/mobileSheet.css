@@ -1,0 +1,68 @@
+/* RES-02 and RES-03 mobile touch rules for Full Studio.
+   Loaded after non-shell studio stylesheets without modifying shell CSS files. */
+
+/* RES-03: prevent iOS Safari focus zoom on touch by keeping form controls >= 16px. */
+@media (pointer: coarse) {
+  .app :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]):not([type="file"]),
+    select,
+    textarea
+  ),
+  dialog :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]):not([type="file"]),
+    select,
+    textarea
+  ),
+  .workspace-environment :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]):not([type="file"]),
+    select,
+    textarea
+  ),
+  .browser-asset-ground :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]):not([type="file"]),
+    select,
+    textarea
+  ),
+  .leaf-platform :is(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="hidden"]):not([type="file"]),
+    select,
+    textarea
+  ) {
+    font-size: 16px;
+    font-size: max(16px, 1em);
+  }
+}
+
+/* RES-03: keep fixed bottom bars and sheets clear of the home indicator under 640px. */
+@media (max-width: 639px) {
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] {
+    --ck-status: calc(46px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .studio-drawer-tabs {
+    padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  }
+}
+
+/* RES-02 / D6: phones on coarse small screens stay read-only (account tasks only).
+   Hide CAD and workspace editing controls while keeping read-only inspection and
+   account flows (Details bottom sheet, usage, tickets, sign-in, projects, viewing) usable. */
+@media (max-width: 639px) and (pointer: coarse) {
+  .studio-shell .app[data-studio-shell="cockpit"][data-surface] {
+    --ck-ribbon: 0px;
+  }
+
+  .app #drafting-ribbon,
+  .app .drafting-ribbon,
+  .app .cad-edit-workbench,
+  .app .viewer-toolbar .doc-tab-edit,
+  .app .viewer-toolbar .doc-tab-add,
+  .app .viewer-actions button[data-cockpit="ribbon"],
+  .app .object-properties :is(.object-properties-select, .object-properties-custom-layer, .object-properties-input, .object-properties-apply),
+  .studio-shell .canvas-toolbar,
+  .studio-shell .canvas-settings,
+  .studio-shell .canvas-properties,
+  .studio-shell .project-page-editor {
+    display: none !important;
+  }
+}
