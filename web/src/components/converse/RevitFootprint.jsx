@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { humanizeError } from '../../errorHumanize.js'
 import { footprintFile, parseFootprint, readOutline } from './revitFootprint.js'
 
 function Diagram({ ring, area }) {
@@ -24,7 +25,7 @@ export default function RevitFootprint({ footprint, setFootprint, fields, values
     fields.some(field => field.name === name && field.type === 'number'))
   let shape, error
   if (footprint.enabled) {
-    try { shape = readOutline(footprint) } catch (e) { error = e.message }
+    try { shape = readOutline(footprint) } catch (e) { error = humanizeError(e) }
   }
   function change(patch) {
     setMessage('')
@@ -39,7 +40,7 @@ export default function RevitFootprint({ footprint, setFootprint, fields, values
       link.click()
       setTimeout(() => URL.revokeObjectURL(link.href), 0)
       setMessage('')
-    } catch (e) { setMessage(e.message) }
+    } catch (e) { setMessage(humanizeError(e)) }
   }
   function load(event) {
     const file = event.target.files?.[0]
@@ -55,7 +56,7 @@ export default function RevitFootprint({ footprint, setFootprint, fields, values
         if (withHeights && heights) setValues(previous => ({ ...previous, ...heights }))
         change({ enabled: true, custom: true, text })
         setMessage(withHeights && heights ? 'Loaded outline and both heights.' : 'Loaded outline only.')
-      } catch (e) { setMessage(e.message) }
+      } catch (e) { setMessage(humanizeError(e)) }
     }
     next.onerror = () => setMessage('Could not read the footprint file.')
     next.onloadend = () => setReading(false)

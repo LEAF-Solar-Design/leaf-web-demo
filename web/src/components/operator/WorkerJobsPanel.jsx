@@ -11,6 +11,7 @@
 import { useState } from 'react'
 
 import * as operatorClient from '../../operatorClient.js'
+import { humanizeError } from '../../errorHumanize.js'
 import { deepRedact, isRedactedField, renderFieldValue } from '../../projects/ReceiptPanel.jsx'
 
 const CANCEL_DISABLED_REASON =
@@ -142,7 +143,7 @@ export default function WorkerJobsPanel({ onSignedOut }) {
     try {
       setReceipt(await operatorClient.dispatchWorker(commands))
     } catch (e) {
-      setError(e?.body?.detail || e?.message || 'The job did not dispatch; nothing ran.')
+      setError(humanizeError(e?.body?.detail || e))
       if (operatorClient.isOperatorDenied(e)) onSignedOut?.()
     } finally {
       setDispatching(false)
@@ -157,7 +158,7 @@ export default function WorkerJobsPanel({ onSignedOut }) {
     try {
       setReceipt(await operatorClient.cancelWorker(target.workerId, target.runId))
     } catch (e) {
-      setError(e?.body?.detail || e?.message || 'The worker did not cancel.')
+      setError(humanizeError(e?.body?.detail || e))
       if (operatorClient.isOperatorDenied(e)) onSignedOut?.()
     } finally {
       setCancelling(false)

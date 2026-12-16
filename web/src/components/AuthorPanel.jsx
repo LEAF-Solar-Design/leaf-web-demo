@@ -1,8 +1,10 @@
 import { notYetAvailable } from '../site/studioAvailability.js'
 import { useEffect, useRef, useState } from 'react'
 import { errorActorLabel, errorPresentation } from '../errorPresentation.js'
+import { humanizeError } from '../errorHumanize.js'
 import { authorTool } from '../api'
 import StagedSourceDownload from './StagedSourceDownload.jsx'
+import ProgressStrip from './ProgressStrip.jsx'
 import ProviderLimit, { limitMessage, providerFailure } from './ProviderLimit.jsx'
 import { authorStartFailureOf } from '../controllers/useAuthorStageController.js'
 import { isSecretRefused } from '../lib/secretGuardTransport.js'
@@ -241,7 +243,6 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
   const planRequestSeq = useRef(0)
   const [recoveryId, setRecoveryId] = useState('')
   const [busy, setBusy] = useState(false)
-  const [elapsedMs, setElapsedMs] = useState(0)
   const [err, setErr] = useState(null)
   const [grantGate, setGrantGate] = useState(false) // a grant-required rejection (calm gate, not red)
   const [buildGate, setBuildGate] = useState(false) // a build-entitlement rejection (calm plan gate, not red)
@@ -350,13 +351,9 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
     }
   }, [seed, seedSignal])
 
-  // Calm ticking wall-clock while authoring — real elapsed, no spinner.
   useEffect(() => {
-    if (!busy) return
-    startRef.current = Date.now()
-    setElapsedMs(0)
-    const id = setInterval(() => setElapsedMs(Date.now() - startRef.current), 250)
-    return () => clearInterval(id)
+    if (busy) startRef.current = Date.now()
+    else startRef.current = null
   }, [busy])
 
   // `override` lets a caller submit a description that hasn't round-tripped
@@ -412,7 +409,7 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
           if (e2 && e2.entitlementRequired) setBuildGate(true)
           else if (e2 && e2.grantRequired) setGrantGate(true)
           else if (isServiceDown(e2)) setSvcGate(true)
-          else setErr(String(e2.message || e2))
+          else setErr(e2)
           return
         }
       }
@@ -490,8 +487,18 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
   // current error and lasts only as long as the gate it stands in for.
   const hiddenGrantFailure = !err && grantGate && !linkGateShown ? authorStartFailureOf(stageActivity?.error) : null
   const gatedGrantFailure = hiddenGrantFailure?.kind === 'grant' ? hiddenGrantFailure : null
-  const authorError = err ? errorPresentation(err, 'Tool authoring failed.', err?.body?.reason_code) : null
-  const publicationError = publishErr ? errorPresentation(publishErr, lifecycleMessage(publishErr)) : null
+  const rawAuthorError = err ? errorPresentation(err, 'Tool authoring failed.', err?.body?.reason_code) : null
+  const authorError = rawAuthorError ? {
+    ...rawAuthorError,
+    message: humanizeError(rawAuthorError.message),
+    nextAction: rawAuthorError.nextAction ? humanizeError(rawAuthorError.nextAction) : '',
+  } : null
+  const rawPublicationError = publishErr ? errorPresentation(publishErr, lifecycleMessage(publishErr)) : null
+  const publicationError = rawPublicationError ? {
+    ...rawPublicationError,
+    message: humanizeError(rawPublicationError.message),
+    nextAction: rawPublicationError.nextAction ? humanizeError(rawPublicationError.nextAction) : '',
+  } : null
   const provLine = authored ? authoredProvLine(authored) : null
   const publicationStatus = authored?.publication_status || null
   const publicationPending = publicationStatus === 'awaiting_approval'
@@ -505,8 +512,6 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
     && typeof stageActivity?.reviseDraft === 'function' && typeof stageActivity?.discardDraft === 'function'
   const busyNow = busy || !!stageActivity?.active
   const authorLocked = busyNow || publishing || (!!stageActivity?.pointer && !stageActivity?.failedRequest && !stageActivity?.draftOnly)
-  const shownElapsedMs = stageActivity?.active ? stageActivity.elapsedMs : elapsedMs
-  const shownSecs = Math.floor(shownElapsedMs / 1000)
 
   // Let the tour advance only once this submission's card or failure is on screen.
   useEffect(() => {
@@ -629,8 +634,19 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
       )}
       {busyNow && (
         <div className="authoring">
-          {stageActivity?.phase === 'reconnecting' ? 'Reconnecting to authoring' : 'Authoring with the agent'} · {shownSecs}s
-          <span className="dim"> · {stageActivity?.progress || 'safe to wait or reload'}</span>
+          <ProgressStrip
+            active={busyNow}
+            phase={stageActivity?.phase === 'reconnecting'
+              ? 'Reconnecting to authoring'
+              : stageActivity?.phase === 'submitting'
+                ? 'Submitting authoring request'
+                : 'Authoring with the agent'}
+            detail={stageActivity?.progress || 'safe to wait or reload'}
+            startedAt={stageActivity?.active ? stageActivity.pointer?.created_at : startRef.current}
+            onCancel={stageActivity?.cancel}
+            cancelling={!!stageActivity?.cancelling}
+            testId="author-progress"
+          />
         </div>
       )}
       {gatedGrantFailure && (
@@ -735,11 +751,16 @@ export default function AuthorPanel({ onAuthor, planHandoff, onPublish, onUseAut
             </button>
           )}
           {publishErr && (
-            <div className="customization-state error" role="status">
+            <div className="customization-state error" role="alert">
               <span>{publicationError.message}</span>
               {publicationError.code && <code className="dim">{publicationError.code}</code>}
               {publicationError.nextAction && <span className="dim">Next: {publicationError.nextAction}</span>}
               {publicationError.actor && <span className="key">{errorActorLabel(publicationError.actor)}</span>}
+              {!recoveryOutcome && (
+                <button type="button" className="chip-act" disabled={publishing || busyNow} onClick={publish}>
+                  Retry
+                </button>
+              )}
             </div>
           )}
         </div>

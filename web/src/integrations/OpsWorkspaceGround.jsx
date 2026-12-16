@@ -99,7 +99,7 @@ function ProjectMaterialImport({ projectId, client, signal, guard, onImported, o
     } catch (failure) {
       if (!alive(controller) || failure?.name === 'AbortError') return
       if (failure?.status === 403) onForbidden()
-      else setError(failure.message || 'Original unavailable; no import.')
+      else setError(humanizeError(failure))
     } finally { if (alive(controller)) setPending(false) }
   }
   function loadReferences(after) {
