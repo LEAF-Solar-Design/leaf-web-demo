@@ -15,6 +15,8 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import { createPortal, flushSync } from 'react-dom'
 
 import CockpitIcon from './CockpitIcon.jsx'
+import { notYetAvailable } from './studioAvailability.js'
+import { CadStatusBar } from '../vendor/studio-shell/CadStatusBar.jsx'
 import ObjectSnapMenu, { SNAP_LIMITED_SENTENCE } from '../cadedit/ObjectSnapMenu.jsx'
 import { buildSnapIndex, snapPoint } from '../cadedit/pointPicking.js'
 import { ALL_SNAP_MODES, DEFAULT_SNAP_MODES, isSnapModeMask } from '../cadedit/snapModes.js'
@@ -1005,6 +1007,48 @@ export function ViewerMeasure({
       <LiveRegion role="status" visuallyHidden={HIDE_WITH_STYLE} data-testid="viewer-measure-live">{announcement}</LiveRegion>
     </div>,
     ground,
+  )
+}
+
+export function DraftingStatus({ ground, viewerRef, review, commandLine, modes, localCad, eligible, onConnect, onDisconnect }) {
+  const { status, drawing } = localCad
+  const stopped = status === 'stopped'
+  const lock = stopped && (notYetAvailable('profile.cad.connect-autocad') || notYetAvailable('cad.connect-autocad'))
+  const activate = eligible && !lock ? (stopped ? onConnect : onDisconnect) : undefined
+  const action = stopped ? 'AutoCAD live view' : 'Disconnect'
+  const word = status === 'connected' ? 'connected'
+    : status === 'connecting' ? 'connecting'
+      : status === 'waiting' ? 'waiting for a drawing'
+        : stopped ? 'not connected' : 'not found on this computer'
+
+  return (
+    <CadStatusBar
+      unitsLabel={null}
+      spaceLabel={viewerRef.current?.getViewMode?.() === '3d' ? '3D orbit' : 'Model'}
+      target={{
+        label: 'AutoCAD',
+        ariaLabel: 'Target AutoCAD',
+        onActivate: onConnect,
+        disabled: !stopped || !activate,
+      }}
+      connection={{
+        word,
+        narrowWord: `CAD: ${word}`,
+        tone: status === 'connected' ? 'ok' : status === 'unreachable' ? 'bad' : stopped ? 'idle' : 'info',
+        title: lock || (status === 'connected' ? `Connected to AutoCAD · ${drawing ?? ''}` : `AutoCAD: ${word}`),
+        ariaLabel: `CADbridge ${word}${activate ? ', ' + action : ''}`,
+        onActivate: activate,
+      }}
+      statusModes={<><ViewerGrid ground={ground} viewerRef={viewerRef} />{modes}</>}
+      statusModesHidden={false}
+      commandLine={commandLine}
+      commandLineHidden={review}
+      classNames={{
+        root: 'cad-status', coords: 'cad-coords', shrink: 'cad-extra', spacer: 'cad-spacer',
+        target: 'cad-host', connection: 'cad-connection', dot: 'cad-dot', slot: 'cad-slot',
+        wide: 'cad-wide', narrow: 'cad-narrow',
+      }}
+    />
   )
 }
 
