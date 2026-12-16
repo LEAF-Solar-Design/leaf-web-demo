@@ -2025,6 +2025,16 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
       expect(chat.rate.reservePrice.prompt).toBeGreaterThanOrEqual(0.3);
       expect(chat.rate.reservePrice.completion).toBeGreaterThanOrEqual(1);
       expect(drifted.rate.maxOutput).toBeLessThanOrEqual(8192);
+      // A headline drift (another provider listed first) must not disable builds: the build stays pinned and
+      // capped at the reviewed price, so OpenRouter refuses rather than overcharges.
+      request.mockResolvedValueOnce(Response.json({ data: [{ ...modelsRow, pricing: { prompt: "0.000002", completion: "0.000004" } }] }));
+      invalidate("acme");
+      const build = await resolveGateway("acme", { preset: "openrouter", model },
+        { ...env, LEAF_STUDIO_GATEWAY_AUTHOR: "1" }, true, request);
+      expect(build.provider).toMatchObject({ order: ["deepinfra/turbo"], allow_fallbacks: false,
+        max_price: { prompt: 0.3, completion: 1 } });
+      expect(build.rate.reservePrice).toMatchObject({ prompt: 0.3, completion: 1 });
+      expect(build.authorInputLimit).toBe(262144);
     });
     expect(new Headers(request.mock.calls[0][1]?.headers).get("authorization")).toBe("Bearer " + turnKey);
     expect(hasRequestGatewayKey()).toBe(false);
