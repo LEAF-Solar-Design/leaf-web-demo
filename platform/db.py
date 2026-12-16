@@ -516,8 +516,10 @@ _REQUIRED_COLUMNS = {
         "event_id", "principal_kind", "principal_id", "turn_ref", "usd", "source",
         "payer", "created_at", "invoiced_window_id",
     },
-    # New Studio Stripe billing (0127, platform/studio_stripe.py).
+    # New Studio Stripe billing (0127; checkout reservation 0144, platform/studio_stripe.py).
     "studio_accounts": {
+        "checkout_attempt", "checkout_digest", "checkout_expires", "checkout_session",
+        "checkout_subscription", "checkout_unresolved",
         "org_id", "plan", "status", "stripe_customer", "stripe_subscription_id",
         "period_end", "subscription_paid_count", "next_invoice_window_seq", "created_at",
         "updated_at",
