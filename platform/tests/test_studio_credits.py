@@ -1282,3 +1282,46 @@ def test_credit_model_fallback_is_a_new_hosted_turn_never_the_zero_cost_path(led
         _local(conn, org, ledger.ref("fallback"))
     assert conn.execute(LOCAL_COLUMNS, (ledger.ref("fallback"),)).fetchall() == []
     conn.commit()
+
+
+def test_local_route_refusal_settles_the_grant_hold_at_zero_and_frees_the_principal(
+        ledger, grant_key, monkeypatch):
+    """S5e: a hosted-marked grant turn the harness refused before any model call
+    (route_mismatch, local_turn_busy, ...) with no reported tokens or spend is
+    settled ``no_model`` by the server (server/studio_paid_turns.grant_outcome):
+    $0, every daily cap charge released, the principal free for its next hold.
+    The same code WITH reported tokens settles ``unknown``: the full hold, cap kept."""
+    from leaf_platform import studio_free_grants as grants
+
+    monkeypatch.setattr(grants, "DAILY_CAP_KEY", ledger.cap("free_grant_day"))
+    conn, org = ledger.conn, uuid.uuid4()
+    grants.ensure_free_grant(conn, org, f"auth0|{ledger.tag}")
+    cap, daily = D("0.40"), D("999999")
+
+    def reserve(name):
+        hold = grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref(name), cap_usd=cap,
+                                         daily_cap_usd=daily)
+        assert isinstance(hold, credits.Hold), hold
+        return hold
+
+    refused = reserve("route-mismatch")
+    assert ledger.counters() == {"free_grant_day": 400000}
+    # A second hold is refused while the first is open (one hold per principal).
+    assert grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref("blocked"), cap_usd=cap,
+                                     daily_cap_usd=daily).reason == "turn_in_progress"
+    done = grants.settle_grant_turn(conn, refused.hold_id, outcome="no_model", cost_usd=0)
+    assert done == credits.Settlement(refused.hold_id, refused.turn_ref, D("0.40"), D("0"),
+                                      D("0.40"), "turn_usage", "leaf_usage", False)
+    assert ledger.counters() == {"free_grant_day": 0}
+    assert _settled(conn, grants.principal(org)) == D("0")
+    assert grants.budget_summary(conn, org)["remaining_usd"] == D("1")
+    assert one(conn, "SELECT usd, source FROM studio_usage_events WHERE turn_ref = %s",
+               (refused.turn_ref,)) == {"usd": D("0"), "source": "turn_usage"}
+
+    # The principal is free: the next turn holds the full cap again.
+    tokens = reserve("route-mismatch-with-tokens")
+    assert tokens.amount_usd == D("0.40")
+    done = grants.settle_grant_turn(conn, tokens.hold_id, outcome="unknown", cost_usd=None)
+    assert (done.charged_usd, done.released_usd, done.source) == (D("0.40"), D("0"), "full_hold")
+    assert ledger.counters() == {"free_grant_day": 400000}
+    assert grants.budget_summary(conn, org)["remaining_usd"] == D("0.60")

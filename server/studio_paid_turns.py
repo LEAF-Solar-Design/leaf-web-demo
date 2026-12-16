@@ -319,6 +319,24 @@ def _no_tokens(usage: Dict[str, Any]) -> bool:
     return all(type(usage.get(k)) is int and usage.get(k) == 0 for k in ("input_tokens", "output_tokens"))
 
 
+# The harness refuses these before any model call (spineTurnAdapter route checks,
+# converseLoop's hosted-build refusal). Such a refusal streams only an error event,
+# so its usage is usually empty; with no reported tokens and no reported spend it
+# settles at $0 exactly like ``cap_hit``. Any reported token or spend keeps the
+# conservative full-hold path.
+NO_MODEL_REFUSAL_CODES = frozenset({
+    "route_mismatch", "local_turn_busy", "local_device_forbidden",
+    "local_turn_no_hosted_build",
+})
+
+
+def _no_reported_tokens(usage: Dict[str, Any]) -> bool:
+    """True when every reported ``*_tokens`` count is exactly int 0 (absent counts
+    report nothing). Any other value, including a non-int, counts as tokens."""
+    return all(type(value) is int and value == 0
+               for key, value in usage.items() if isinstance(key, str) and key.endswith("_tokens"))
+
+
 def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
                   no_model: bool = False) -> Tuple[str, Any]:
     """``(outcome, cost_usd)`` for one grant turn.
@@ -342,6 +360,10 @@ def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
         return "no_model", 0
     if error_code == "cap_hit" and _no_tokens(usage) and reports_no_spend(usage):
         # The harness refused the turn's first reservation: no provider request was sent.
+        return "no_model", 0
+    if (error_code in NO_MODEL_REFUSAL_CODES and _no_reported_tokens(usage)
+            and reports_no_spend(usage) and usage.get("usage_incomplete") is not True):
+        # A route or local-device refusal before any provider request was sent.
         return "no_model", 0
     if (_finite_cost(cost) and usage.get("usage_incomplete") is not True
             and usage.get("cost_source") in ("provider", "estimated")):

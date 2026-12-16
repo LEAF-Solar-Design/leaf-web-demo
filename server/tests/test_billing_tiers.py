@@ -1262,3 +1262,77 @@ def test_s5d_author_refuses_an_unbudgeted_turn_build_for_a_usage_org(ledger, mon
     stripe.account_summary.side_effect = RuntimeError("db down")
     result, staged = _author_call(monkeypatch, org)
     assert result.status_code == 402 and staged == []
+
+
+# --------------------------------------------------------------------------- #
+# S5e (money path): harness no-model refusals settle a grant hold at $0
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("code", sorted(paid.NO_MODEL_REFUSAL_CODES))
+def test_s5e_no_model_refusal_settles_the_grant_hold_at_zero_only_without_usage(
+        grant_ledger, start_grant, caplog, code):
+    """A turn the harness refused before any model call (it streams only an error
+    event, so its usage is empty) settles at $0; any reported token or spend keeps
+    the conservative full-hold path."""
+    assert {"route_mismatch", "local_turn_busy", "local_device_forbidden",
+            "local_turn_no_hosted_build"} == set(paid.NO_MODEL_REFUSAL_CODES)
+    # The harness's refusal event reaches the settler as this error code.
+    assert turn_runner._terminal_error_code(
+        {"error": {"error_code": code, "message": "x"}, "stop_reason": "error"}) == code
+    settle = grant_ledger.grants.settle_grant_turn
+    for usage, outcome, cost in [
+        ({}, "no_model", 0),
+        ({"input_tokens": 0, "output_tokens": 0, "cost_tokens": 0, "total_cost_usd": 0}, "no_model", 0),
+        ({"input_tokens": 40, "output_tokens": 0}, "unknown", None),
+        ({"cost_tokens": 3}, "unknown", None),
+        ({"input_tokens": 0, "output_tokens": 0, "author_cost_usd": 0.02}, "unknown", None),
+        ({"total_cost_usd": 0, "reported_cost_usd": 0.01}, "unknown", None),
+        ({"author_spend_unknown": True}, "unknown", None),
+        ({"usage_incomplete": True}, "unknown", None),
+    ]:
+        settle.reset_mock()
+        caplog.clear()
+        with caplog.at_level("ERROR", logger=paid.log.name):
+            start_grant().finish(usage, code)
+        assert settle.call_count == 1
+        assert (settle.call_args.kwargs["outcome"], settle.call_args.kwargs["cost_usd"]) == (
+            outcome, cost), usage
+        assert ("free_grant_usage_unknown" in caplog.text) == (outcome == "unknown")
+    # Any other terminal code with empty usage is still unknown (the full hold).
+    settle.reset_mock()
+    start_grant().finish({}, "turn_rejected")
+    assert settle.call_args.kwargs["outcome"] == "unknown"
+
+
+def test_s5e_author_stage_refuses_a_build_bound_to_a_local_turn(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    monkeypatch.setattr(turn_runner, "_active_local_turns", set())
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()  # the real dispatch marks this turn local
+    staged = []
+    for target, name, value in [
+        (author_router.deps, "auth_live", lambda: True),
+        (author_router.agent_gate, "author_plan_mode", lambda *_a: False),
+        (author_router.turn_runner, "turn_plan_choice", lambda *_a: None),
+        (author_router.turn_runner, "turn_budget", lambda *_a: Decimal("0.5")),
+        (author_router.deps, "stage_author_identity", lambda t, *_a: t),
+        (author_router, "_customization_gate", lambda *_a: None),
+        (author_router, "_free_grant_author_gate", lambda _t, _s, _tt, b: b),
+        (author_router.CustomizationService, "configured", classmethod(lambda cls: SimpleNamespace(
+            enqueue_stage=lambda **kw: staged.append(kw) or {"status": "staged"},
+            stage=lambda **kw: staged.append(kw) or {"status": "staged"}))),
+    ]:
+        monkeypatch.setattr(target, name, value)
+
+    def stage_call():
+        req = author_router.StageRequest.model_validate(
+            {"description": "draw a box", "mode": "build", "idempotency_key": "stage:k",
+             "budget_usd": 0.2})
+        return author_router.stage(req, tenant=org, authority_session_id="s-local",
+                                   authority_turn_id="turn-1")
+
+    result = stage_call()
+    assert result.status_code == 409 and staged == []
+    body = json.loads(result.body)
+    assert body["error_code"] == "local_turn_no_hosted_build" and body["harness_not_called"] is True
+    turn_runner._drop_turn_grant(org, "s-local", "turn-1")  # the terminal clears the marker
+    assert stage_call() == {"status": "staged"} and len(staged) == 1

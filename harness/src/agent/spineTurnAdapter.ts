@@ -287,7 +287,9 @@ export class SpineTurnAdapter implements ConverseRunner {
     const direct = local ? null : await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
       JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
     // A per-turn gateway key covers chat. Keep an available Claude lease for the services mount.
-    const skipClaude = (!!direct || !!local) && !this.ports.standardServicesResolver;
+    // A local_device turn never takes a Claude pool lease (money path, S5e): it spends nothing,
+    // so it must not burn pool quota or be refused by a full pool.
+    const skipClaude = !!local || (!!direct && !this.ports.standardServicesResolver);
     const keyedGateway = !!this.ports.standardServicesResolver
       && direct?.spend.identity.provider === "gateway" && hasRequestGatewayKey();
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
@@ -326,7 +328,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       }
       throw err;
     }
-    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway) {
+    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway && !local) {
       throw new Error("standard_services_subscription_mount_missing");
     }
     const tenantRunner = local ?? direct ?? (this.ports.tenantRunnerFor

@@ -2601,4 +2601,49 @@ describe("local_device route per (tenant, subject)", () => {
       }
     }
   });
+
+  it("S5e: a local turn over POST /turn refuses customize_platform and takes no Claude pool lease", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const real = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership,
+      gate: new LocalTurnGate(), broker: { enqueue: () => { throw new LocalRelayError("local_model_unavailable"); } } } });
+    const model = new FakeConverseRunner();
+    const runners = Object.assign((...args: Parameters<typeof real>) => real(...args), {
+      localTurn: async (tenantId: string, subject: string, signal?: AbortSignal) => {
+        const route = await real.localTurn!(tenantId, subject, signal);
+        return route && { ...route, runner: model };
+      },
+    });
+    const appRun = new FakeAppRunClient();
+    // A full Claude pool: any lease attempt fails.
+    const acquireGrant = vi.fn(async (): Promise<GrantLease> => { throw new Error("claude pool full"); });
+    const settleGrant = vi.fn(async () => {});
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); }, acquireGrant, settleGrant },
+      appRun, gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor: runners,
+      standardServicesResolver: {} as never,
+    });
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), converseRunner: adapter }).listen(0);
+    const post = (subject: string, turnId: string, extra: Record<string, unknown>) => fetch(
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}/turn`, { method: "POST",
+        headers: { "content-type": "application/json", "x-leaf-subject": subject },
+        body: JSON.stringify({ tenant_id: "acme", session_id: "s1", turn_id: turnId, drawing_id: "rooftop_demo",
+          text: "CUSTOMIZE_LIST:5", messages: [], ...extra }) });
+    try {
+      const r = await post("user-a", "t1", { route_kind: "local_device" });
+      expect(r.status).toBe(200);
+      const events = (await r.text()).trim().split("\n").map(l => JSON.parse(l) as HarnessTurnEvent);
+      const text = events.filter(e => e.type === "text_delta").map(e => String(e.data.text)).join("");
+      expect(text).toContain("local_turn_no_hosted_build");
+      expect(model.runs).toHaveLength(1);
+      expect(appRun.methodLog.filter(m => m.startsWith("customize"))).toEqual([]);
+      // No lease taken or settled: a full pool never refuses a free local turn.
+      expect(acquireGrant).not.toHaveBeenCalled();
+      expect(settleGrant).not.toHaveBeenCalled();
+      // Control: a hosted user's turn on the same adapter does ask the pool.
+      await (await post("user-b", "t2", {})).text();
+      expect(acquireGrant).toHaveBeenCalledTimes(1);
+    } finally { await close(server); }
+  });
 });

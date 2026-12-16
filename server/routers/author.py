@@ -1274,6 +1274,11 @@ def stage(
         return _customization_error(
             CustomizationServiceError("invalid_stage_authority", 422), route="author_stage",
         )
+    # Same local-marker refusal as /api/author, before any gate, harness call or enqueue.
+    local_refusal = _local_turn_author_refusal(
+        str(tenant).strip(), authority_session_id, authority_turn_id)
+    if local_refusal is not None:
+        return local_refusal
     try:
         tool_record_fields.validate_optional_fields({"icon": req.icon, "placement": req.placement})
     except ToolRecordFieldError as exc:

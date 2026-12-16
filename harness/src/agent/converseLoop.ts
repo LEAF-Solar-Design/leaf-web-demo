@@ -1805,8 +1805,9 @@ export class ConverseLoop {
       // The complete author_tool call reached the executor; the gate checks below still run.
       if (tool === "author_tool") logTurnTiming(turnId, "author_tool_execute", state.startedAtMs);
       // Money path (S5d): a local_device turn holds no reservation, so it never reaches the
-      // hosted, Leaf-paid author. Refused before any gate, confirmation or app request.
-      if (tool === "author_tool" && this.ports.localTurn) {
+      // hosted, Leaf-paid author (author_tool) or platform build (customize_platform).
+      // Refused before any gate, confirmation or app request.
+      if ((tool === "author_tool" || tool === "customize_platform") && this.ports.localTurn) {
         state.authorToolFailure = LOCAL_TURN_NO_HOSTED_BUILD_TOOL_ERROR;
         state.authorFailureExplained = false;
         return err(LOCAL_TURN_NO_HOSTED_BUILD_TOOL_ERROR);
