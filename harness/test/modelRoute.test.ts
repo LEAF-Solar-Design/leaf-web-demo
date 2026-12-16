@@ -1242,8 +1242,7 @@ describe("Archicad recipe selection", () => {
     expect(preserveSelectionRequest(args, { ...turn, selectionRequest: description + " Add walls." })).toBe(args);
   });
 
-  it("builds an editable Archicad wall package only for the standalone request", async () => {
-    const description = "Build an editable Archicad wall run using Studio R04 v1. All dimensions are in metres. Open path. Leave the ends separate. Ordered XY points [[0,0],[3,0],[3,4],[0,4]]. Height 3, thickness 0.2. Preview 3 straight walls. Require explicit approval before calling CreateWalls on a review copy.";
+  async function buildArchicadRequest(description: string) {
     const submit = vi.fn();
     const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
     const turn = { studioDirect: true, planMode: false, selectionRequest: description };
@@ -1252,6 +1251,12 @@ describe("Archicad recipe selection", () => {
     const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
     expect(result.telemetry).toMatchObject({ output_tokens: 0 });
     expect(sdkImport).not.toHaveBeenCalled();
+    return { submit, args, turn };
+  }
+
+  it("builds an editable Archicad wall package only for the standalone request", async () => {
+    const description = "Build an editable Archicad wall run using Studio R04 v1. All dimensions are in metres. Open path. Leave the ends separate. Ordered XY points [[0,0],[3,0],[3,4],[0,4]]. Height 3, thickness 0.2. Preview 3 straight walls. Require explicit approval before calling CreateWalls on a review copy.";
+    const { submit, args, turn } = await buildArchicadRequest(description);
     const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "wall-test", new Date(), input.toolName, "archicad");
     expect(pkg.manifest.capabilities).toEqual(["drawing.read", "drawing.write"]);
     expect(pkg.files["main.csx"]).toContain("Ctx.Ac.CreateWalls");
@@ -1263,14 +1268,7 @@ describe("Archicad recipe selection", () => {
 
   it("builds an editable Archicad slab package only for the standalone request", async () => {
     const description = "Build an editable Archicad slab array tool using Studio R02 v1. All dimensions are in metres. Boundary from (0,0) to (12,8). Start each slab at its lower left, beginning at (1,1). Size 2 by 1, pitch X 3, pitch Y 2, thickness 0.2, level 0. Keep full footprints inside the boundary. Enumerate rows then columns in increasing Y then X. Skip positive-area overlap with opening [left,bottom,right,top] [4.5,3.25,5.5,3.75]. Edge contact is allowed. Check the defaults against 15 slabs, 1 skipped and 30 square metres before writing. Use Leaf.Archicad.Pt and CreateSlabs(outlines, level, thickness) with closed outlines. Preview first. Require approval before changes.";
-    const submit = vi.fn();
-    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
-    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
-    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
-    expect(preserveSelectionRequest(args, turn).description).toBe(description);
-    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
-    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
-    expect(sdkImport).not.toHaveBeenCalled();
+    const { submit, args, turn } = await buildArchicadRequest(description);
     const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "slab-test", new Date(), input.toolName, "archicad");
     expect(pkg.manifest.capabilities).toEqual(["drawing.read", "drawing.write"]);
     expect(pkg.files["main.csx"]).toContain("Ctx.Ac.CreateSlabs");
@@ -1282,14 +1280,7 @@ describe("Archicad recipe selection", () => {
 
   it("builds a read-only Archicad clash package only for the standalone request", async () => {
     const description = "Check selected elements for possible clashes using 3D bounding boxes.";
-    const submit = vi.fn();
-    const sdkImport = vi.fn(async (): Promise<BranchAuthorSdk> => { throw Error("unexpected model call"); });
-    const turn = { studioDirect: true, planMode: false, selectionRequest: description };
-    const args = { mode: "build", target: "archicad", description: "Summarize selection" };
-    expect(preserveSelectionRequest(args, turn).description).toBe(description);
-    const result = await runBranchTargetSession({ ...input, description, submitBranchToolProposal: submit }, { sdkImport });
-    expect(result.telemetry).toMatchObject({ output_tokens: 0 });
-    expect(sdkImport).not.toHaveBeenCalled();
+    const { submit, args, turn } = await buildArchicadRequest(description);
     const pkg = prepareBoundBranchPackage(submit.mock.calls[0][0], "clash-test", new Date(), input.toolName, "archicad");
     expect(pkg.manifest.capabilities).toEqual(["drawing.read"]);
     const source = pkg.files["main.csx"];
@@ -2180,44 +2171,22 @@ describe("gateway turns with a per-turn key", () => {
     expect(seen).toHaveLength(1);
   });
 
-  it("skips an available Claude lease even with a standard services resolver", async () => {
+  it.each([
+    ["an available lease", key, "lease"], ["no Claude grant", key, "none"],
+    ["a cooled pool", key, "pool"], ["no request key", undefined, "none"],
+    ["an unavailable key", UNAVAILABLE_GATEWAY_KEY, "none"],
+  ] as const)("never leases Claude for a gateway turn with %s", async (_name, token, lease) => {
     const { acquireGrant, settleGrant, seen, run } = setup();
-    acquireGrant.mockResolvedValueOnce({
-      grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1",
-    });
-    await run(key);
+    if (lease === "lease") acquireGrant.mockResolvedValueOnce({
+      grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1" });
+    if (lease === "pool") acquireGrant.mockRejectedValueOnce(new GrantPoolUnavailableError(60));
+    const events = await run(token);
     expect(acquireGrant).not.toHaveBeenCalled();
     expect(settleGrant).not.toHaveBeenCalled();
+    expect(events.some(e => e.type === "error")).toBe(false);
     expect(seen).toHaveLength(1);
     expect(seen[0]).not.toHaveProperty("standardServicesContext");
-  });
-
-  it("runs without a services mount when the tenant has no Claude grant", async () => {
-    const { acquireGrant, settleGrant, seen, run } = setup();
-    const events = await run(key);
-    expect(acquireGrant).not.toHaveBeenCalled();
-    expect(events.some(event => event.type === "error")).toBe(false);
-    expect(seen).toHaveLength(1);
     expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({ provider: "gateway", model: "vendor/chat" });
-    expect((seen[0] as { standardServicesContext?: unknown }).standardServicesContext).toBeUndefined();
-    expect(seen[0]).not.toHaveProperty("standardServicesContext");
-    expect(settleGrant).not.toHaveBeenCalled();
-  });
-
-  it("runs when the Claude grant pool is unavailable", async () => {
-    const { acquireGrant, seen, run } = setup();
-    acquireGrant.mockRejectedValueOnce(new GrantPoolUnavailableError(60));
-    const events = await run(key);
-    expect(acquireGrant).not.toHaveBeenCalled();
-    expect(events.some(event => event.type === "error")).toBe(false);
-    expect(seen).toHaveLength(1);
-  });
-
-  it.each([undefined, UNAVAILABLE_GATEWAY_KEY])("skips leasing for a resolved gateway with request key %s", async token => {
-    const { run, acquireGrant, seen } = setup();
-    await run(token);
-    expect(acquireGrant).not.toHaveBeenCalled();
-    expect(seen).toHaveLength(1);
   });
 
   it.each([
