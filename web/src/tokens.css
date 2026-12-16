@@ -58,8 +58,8 @@
   --hit: var(--hit-fine);
 
   /* Motion: micro transitions, enter and exit, one curve. */
-  --motion-micro-in: 520ms;
-  --motion-micro-out: 180ms;
+  --motion-micro-enter: 520ms;
+  --motion-micro-exit: 180ms;
   --motion-curve: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -171,8 +171,8 @@
    which would drop fill-mode end states and animationend handlers. */
 @media (prefers-reduced-motion: reduce) {
   :root {
-    --motion-micro-in: 0ms;
-    --motion-micro-out: 0ms;
+    --motion-micro-enter: 0ms;
+    --motion-micro-exit: 0ms;
   }
 
   *,
