@@ -1260,6 +1260,38 @@ export async function saveByokSettings(changes) {
   })
 }
 
+// LocalLink devices (owner-bound; the server lists only the caller's own).
+//   GET  /api/link/devices -> {devices:[{device_id,label,platform,link_version,modules,online,
+//        last_seen,revoked,endpoints,tool_call_probe}]}
+//   POST /api/link/devices/{id}/detect -> {detect_requested:true}; the result arrives on the
+//        device's next heartbeat, so callers poll listLinkDevices.
+//   PUT  /api/tenant/model-route {provider:"local_device",device_id,model,label,offline_policy}
+//        Errors carry the server `code` in error.body.code.
+export async function listLinkDevices() {
+  return http('/api/link/devices', { headers: { 'X-Tenant-Id': TENANT }, cache: 'no-store' })
+}
+
+export async function requestLinkDetect(deviceId) {
+  return http(`/api/link/devices/${encodeURIComponent(deviceId)}/detect`, {
+    method: 'POST',
+    headers: { 'X-Tenant-Id': TENANT },
+  })
+}
+
+export async function setLocalDeviceRoute({ deviceId, model, label, offlinePolicy }) {
+  return http('/api/tenant/model-route', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
+    body: JSON.stringify({
+      provider: 'local_device',
+      device_id: deviceId,
+      model,
+      label,
+      offline_policy: offlinePolicy,
+    }),
+  })
+}
+
 // POST the token ONCE. Callers must clear their field immediately after; this
 // layer keeps no reference to it beyond the request body and logs nothing.
 // `kind` ("api_key" = an Anthropic API key billed at API rates) is sent explicitly
