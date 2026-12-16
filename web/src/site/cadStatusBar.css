@@ -21,7 +21,9 @@ html[data-studio-concept="c"] .studio-shell .app[data-cad-mode] footer.foot-bar 
   align-items: center;
   height: var(--ck-status, 31px);
   gap: 10px;
-  padding-inline: 8px;
+  padding-inline: max(8px, env(safe-area-inset-left, 0px)) max(8px, env(safe-area-inset-right, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
   white-space: nowrap;
   background: var(--leaf-ground);
   color: var(--leaf-ink);

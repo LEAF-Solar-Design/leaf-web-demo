@@ -18,3 +18,4 @@
 .retention-panel th, .retention-panel td { text-align: start; vertical-align: top; border-bottom: 1px solid var(--border-color, #8886); padding: .45rem; }
 .retention-panel td span { display: block; max-width: 32rem; overflow-wrap: anywhere; white-space: pre-wrap; }
 @media (max-width: 480px) { .retention-panel fieldset { padding: .6rem; } .retention-panel .retention-actions button { flex: 1 1 11rem; } }
+@media (pointer: coarse) { .retention-panel :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) { font-size: var(--leaf-size-touch, 16px); } }

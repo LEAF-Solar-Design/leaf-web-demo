@@ -99,3 +99,8 @@
   .campaign-panel .campaign-selection button { width: 100%; }
   .campaign-panel .campaign-release-controls { flex-direction: column; align-items: stretch; }
 }
+@media (pointer: coarse) {
+  .campaign-panel :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) {
+    font-size: var(--leaf-size-touch, 16px);
+  }
+}

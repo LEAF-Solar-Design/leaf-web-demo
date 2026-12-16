@@ -118,4 +118,7 @@
 .project-page__content { width: min(100%, var(--design-width, 48rem)); gap: var(--design-gap, var(--design-spacing, 0)); }
 .project-page__label, .project-page__status { font-size: calc(.875rem * var(--design-scale, 1)); }
 .project-page__description { font-size: calc(clamp(1rem, 2.5vw, 1.25rem) * var(--design-scale, 1)); }
+@media (pointer: coarse) {
+  .project-page-editor :is(input:not([type="checkbox"]):not([type="radio"]), textarea, select) { font-size: var(--leaf-size-touch, 16px); }
+}
 .project-page__status { color: var(--design-accent, var(--page-muted)); }

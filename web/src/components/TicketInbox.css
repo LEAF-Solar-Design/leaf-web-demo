@@ -36,8 +36,9 @@
 .ticket-inbox-dialog {
   width: min(92vw, 520px);
   max-height: 82vh;
+  max-height: 82dvh;
   margin: auto;
-  padding: var(--leaf-space-4, 16px);
+  padding: var(--leaf-space-4, 16px) var(--leaf-space-4, 16px) calc(var(--leaf-space-4, 16px) + env(safe-area-inset-bottom, 0px));
   color: var(--leaf-ink, #f4f4f5);
   background: var(--leaf-surface, #0e110f);
   border: 1px solid var(--leaf-line, #262a27);
@@ -118,4 +119,12 @@
 
 .ticket-inbox-notice:empty {
   display: none;
+}
+
+@media (pointer: coarse) {
+  .ticket-inbox-dialog textarea,
+  .ticket-inbox-dialog input,
+  .ticket-inbox-dialog select {
+    font-size: var(--leaf-size-touch, 16px);
+  }
 }

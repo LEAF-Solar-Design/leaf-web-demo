@@ -15,10 +15,11 @@
 .cost-panel {
   position: fixed;
   inset: 5vh max(1rem, calc((100vw - 1100px) / 2));
+  inset: 5dvh max(1rem, calc((100vw - 1100px) / 2));
   z-index: calc(var(--leaf-layer-toast) + 30);
   box-sizing: border-box;
   overflow-y: auto;
-  padding: 1.25rem;
+  padding: 1.25rem 1.25rem calc(1.25rem + env(safe-area-inset-bottom, 0px));
   background: var(--card, var(--leaf-surface));
   color: var(--foreground, var(--leaf-ink));
   border: 1px solid var(--border, var(--leaf-line));
@@ -114,8 +115,11 @@
   color: var(--muted-2, var(--leaf-ink-muted));
 }
 
-@media (max-width: 599px) {
-  .cost-panel { inset: 1rem; padding: 1rem; }
+@media (max-width: 639px) {
+  .cost-panel {
+    inset: max(1rem, env(safe-area-inset-top, 0px)) max(1rem, env(safe-area-inset-right, 0px)) max(1rem, env(safe-area-inset-bottom, 0px)) max(1rem, env(safe-area-inset-left, 0px));
+    padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
+  }
   .cost-close { float: none; margin: 0 0 1rem; }
   .cost-use { grid-template-columns: 1fr; }
   .cost-use dd { margin-bottom: .5rem; }
