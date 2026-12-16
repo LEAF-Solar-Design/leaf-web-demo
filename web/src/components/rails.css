@@ -20,7 +20,7 @@
   border: 0; border-top: 1px solid var(--border);
   background: none; text-align: left; color: inherit; font: inherit;
 }
-button.rail-row { cursor: pointer; }
+button.rail-row { cursor: pointer; border-top-color: var(--leaf-line-control, var(--border)); }
 .rail-row:hover { background: var(--hover-tint, rgba(25, 29, 26, .04)); }
 /* SL1 selected/current row: 2px accent left bar + accent tint */
 .rail-row.current {
@@ -127,7 +127,7 @@ aside.job-inbox {
 .bq-stages { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
 .bq-mark {
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); line-height: 1;
-  color: var(--muted-2); opacity: .45; font-variant-numeric: tabular-nums;
+  color: var(--muted-2); font-variant-numeric: tabular-nums;
 }
 .bq-mark.on { opacity: 1; }
 .bq-mark.verified.on { color: var(--primary); }
