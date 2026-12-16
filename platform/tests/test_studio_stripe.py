@@ -763,17 +763,17 @@ def test_webhook_lifecycle_replay_and_payload_mismatch(org):
     org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
           (org.id, org.customer))
     session = {"object": "checkout.session", "mode": "subscription", "customer": org.customer,
-               "subscription": {"id": org.subscription, "status": "active"},
-               "payment_status": "paid",
+               "subscription": org.subscription, "payment_status": "paid",
                "metadata": {"org_id": str(org.id), "plan": "studio_usage"}}
     body = event("checkout.session.completed", session)
     raw, header = signed(body)
-    status, reply = billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET)
+    live = {"webhook_secret": WEBHOOK_SECRET, "http": org.stripe, "api_key": KEY}
+    status, reply = billing.handle_webhook_event(org.conn, raw, header, **live)
     assert (status, reply["status"]) == (200, "active")
     before = org.account()
     assert (before["plan"], before["stripe_subscription_id"]) == ("studio_usage", org.subscription)
 
-    assert billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET) == (
+    assert billing.handle_webhook_event(org.conn, raw, header, **live) == (
         200, {"duplicate": True})
     assert org.account() == before  # exact replay: zero side effects
     tampered = json.dumps(dict(body, livemode=False), separators=(",", ":")).encode()
@@ -816,11 +816,19 @@ def test_new_subscription_deleted_before_completion_never_activates(org):
                                                       "plan": "studio_usage"}}
     paid = {"customer": org.customer, "subscription": org.subscription,
             "billing_reason": "subscription_create"}
-    for kind, obj in (("checkout.session.completed", session), ("invoice.paid", paid)):
+    for kind, obj in (("checkout.session.completed", session), ("invoice.paid", paid),
+                      ("customer.subscription.updated", dict(deleted, status="active"))):
         assert org.webhook(kind, obj)[1]["status"] == "canceled"
+    # Backstop: even if Stripe answered active, an update never revives the
+    # recorded subscription once canceled (main's deleted(X), stale updated(X)).
+    org.stripe.subscriptions[org.subscription] = "active"
+    assert org.webhook("customer.subscription.updated", dict(deleted, status="active"))[1][
+        "status"] == "canceled"
+    org.stripe.subscriptions[org.subscription] = "canceled"
     # Stripe liveness alone also refuses: inactive on a canceled subscription stays inactive.
     org.q("UPDATE studio_accounts SET status = 'inactive' WHERE org_id = %s", (org.id,))
-    for kind, obj in (("checkout.session.completed", session), ("invoice.paid", paid)):
+    for kind, obj in (("checkout.session.completed", session), ("invoice.paid", paid),
+                      ("customer.subscription.updated", dict(deleted, status="active"))):
         assert org.webhook(kind, obj)[1]["status"] == "inactive"
     assert org.account()["status"] == "inactive"
     assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.SUBSCRIPTION_INACTIVE

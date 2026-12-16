@@ -1035,7 +1035,9 @@ def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
     return _Outcome({"received": True, "status": status})
 
 
-def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool) -> _Outcome:
+def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool,
+                             live: frozenset = frozenset()) -> _Outcome:
+    """``live``: as in _on_checkout_completed; an update to active needs it."""
     account = _find_account(cur, obj)
     if account is None:
         return _ignored("unknown account")
@@ -1062,6 +1064,13 @@ def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool)
     else:
         mapped = _SUBSCRIPTION_STATUS.get(obj.get("status"))
         status = mapped or account["status"]
+        if account["status"] == "canceled" and current is not None:
+            # canceled and incomplete_expired are terminal in Stripe: a stale
+            # or replayed update for the recorded subscription never revives it.
+            status = "canceled"
+        elif status == "active" and subscription not in live:
+            # Not confirmed active or trialing by Stripe: never promote.
+            status = account["status"]
         if status == "active" and _has_failed_usage_invoice(cur, org):
             status = "past_due"
         plan = _subscription_plan(obj) or account["plan"]
@@ -1201,14 +1210,16 @@ _HANDLERS: Dict[str, Callable[[Any, Mapping[str, Any]], _Outcome]] = {
     "invoice.paid": _on_invoice_paid,
     "invoice.payment_failed": _on_invoice_payment_failed,
     "customer.subscription.updated":
-        lambda cur, obj: _on_subscription_changed(cur, obj, deleted=False),
+        lambda cur, obj, live=frozenset(): _on_subscription_changed(cur, obj, deleted=False,
+                                                                    live=live),
     "customer.subscription.deleted":
         lambda cur, obj: _on_subscription_changed(cur, obj, deleted=True),
     "invoice.upcoming": _on_invoice_upcoming,
 }
 
 
-_ACTIVATING_EVENTS = frozenset({"checkout.session.completed", "invoice.paid"})
+_ACTIVATING_EVENTS = frozenset({"checkout.session.completed", "invoice.paid",
+                                "customer.subscription.updated"})
 
 
 def _activation_subscription(event_type: str, obj: Mapping[str, Any]) -> Optional[str]:
@@ -1221,32 +1232,29 @@ def _activation_subscription(event_type: str, obj: Mapping[str, Any]) -> Optiona
         if (_own_meta(obj, "invoice_window_id") is not None
                 or obj.get("billing_reason") not in _SUBSCRIPTION_BILLING_REASONS):
             return None
+    elif event_type == "customer.subscription.updated":
+        if _SUBSCRIPTION_STATUS.get(obj.get("status")) != "active":
+            return None
+        return _stripe_id(obj.get("id"))
     else:
         return None
     return _subscription_ref(obj)
 
 
-def _subscription_is_live(obj: Mapping[str, Any], subscription: str, *,
+def _subscription_is_live(subscription: str, *,
                           http: Optional[Callable[..., Any]],
                           api_key: Optional[str]) -> bool:
     """True only when Stripe reports ``subscription`` active or trialing.
 
-    Uses the subscription object the payload carries when it is expanded,
-    otherwise one bounded GET. Never called while a database transaction is
-    open. Raises StripeUnavailable or StripeRequestError (not 404) so the
-    webhook answers 503 and Stripe redelivers.
+    Always one bounded GET of the current state (webhook payloads never expand
+    the subscription, and an event's own status may be stale). Never called
+    while a database transaction is open. Any failure, including a 404 (Stripe
+    keeps canceled subscriptions retrievable, so a 404 means a key or mode
+    mismatch), raises StripeUnavailable or StripeRequestError: the webhook
+    answers 503 and Stripe redelivers.
     """
-    embedded = obj.get("subscription")
-    if (isinstance(embedded, dict) and _stripe_id(embedded) == subscription
-            and isinstance(embedded.get("status"), str)):
-        return embedded["status"] in _LIVE_SUBSCRIPTION_STATUSES
-    try:
-        body = _stripe_get(f"/v1/subscriptions/{subscription}",
-                           api_key=resolve_api_key(api_key), http=http)
-    except StripeRequestError as exc:
-        if exc.status == 404:
-            return False  # no such subscription: nothing to activate
-        raise
+    body = _stripe_get(f"/v1/subscriptions/{subscription}",
+                       api_key=resolve_api_key(api_key), http=http)
     if _stripe_id(body.get("id")) != subscription:
         raise StripeUnavailable("stripe subscription response is incomplete")
     return body.get("status") in _LIVE_SUBSCRIPTION_STATUSES
@@ -1289,7 +1297,7 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
     candidate = _activation_subscription(event_type, obj)
     if candidate is not None:
         try:
-            if _subscription_is_live(obj, candidate, http=http, api_key=api_key):
+            if _subscription_is_live(candidate, http=http, api_key=api_key):
                 live = frozenset({candidate})
         except (StripeUnavailable, StripeRequestError):
             return 503, {"detail": "stripe unavailable; retry"}
