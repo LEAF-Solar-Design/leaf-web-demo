@@ -130,10 +130,13 @@ function normalize(raw: unknown) {
   const entry = authors.find(a => a.id === m.id);
   const window = m.context_length ?? entry?.context;
   if (!window) return;
-  // Chat keeps the full catalog. Author requests must stay below the first
-  // long-context threshold, including catalogs that mark it at exactly 200k.
-  const author = entry && [base, ...tiers.filter(t => t.minPrompt < entry.context)]
-    .every(t => t.input <= entry.prompt && t.output <= entry.completion) ? entry : undefined;
+  // A reviewed row stays author-eligible when the catalog headline price drifts. That headline is whichever
+  // provider OpenRouter lists first (2026-12-16: Wafer at $0.05/$0.48 for DeepSeek V4.1 Flash), not the pinned
+  // provider, and it silently disabled every build. Builds stay bounded without it: resolveGateway pins the reviewed
+  // provider order with allow_fallbacks false and max_price at the reviewed price, so OpenRouter refuses the call
+  // (fails closed) if the pinned provider ever charges more, and authorInputLimit keeps prompts below entry.context.
+  // The chat ceiling and tier-shape checks above still drop malformed or over-ceiling rows entirely.
+  const author = entry;
   return { id: m.id, label: m.id, supports_tools: true, author_supported: !!author, author,
     efforts: gatewayPolicy.reasoning.some(name => name === m.id) &&
       m.supported_parameters?.includes("reasoning") ? ["low","medium","high"] : [],
