@@ -18,6 +18,7 @@ from datetime import timedelta
 from pathlib import PurePosixPath
 from typing import Any, Dict, Optional
 
+from psycopg.errors import SerializationFailure, UniqueViolation
 from psycopg.types.json import Jsonb
 
 from .db import run_transaction, use_store_connection
@@ -512,13 +513,71 @@ def _member_dict(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _copy_template(conn, org_id, project_id, actor_binding_id, template, digest):
+    import dxf_intake
+    import write_loop
+
+    from . import project_graph_store as graph, store
+
+    build = template["build"]
+    if build is not None:
+        for file in build["files"]:
+            put_project_file(
+                org_id, project_id, actor_binding_id, path=file["path"],
+                media_type="text/plain", content=file["text"], expected_revision=0,
+                idempotency_key=str(uuid.uuid5(project_id, file["path"])), conn=conn,
+            )
+        store.record_project_built_tool(
+            org_id, project_id, build["name"],
+            {**build["manifest"], "from_template": True, "test_evidence": build["test_evidence"]},
+            version="v1", source_ref=f"template:{template['template_id']}:v{template['version']}",
+            provenance={"template_id": template["template_id"], "version": template["version"]},
+            conn=conn,
+        )
+
+    drawing = template["drawing"]
+    source = drawing["dxf"].encode("utf-8")
+    intake = json.dumps(
+        dxf_intake.parse_dxf_bytes(source, source_name=drawing["filename"]),
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    source_sha = hashlib.sha256(source).hexdigest()
+    intake_sha = hashlib.sha256(intake).hexdigest()
+    drawing_id = new_uuid()
+
+    def publish_blobs():
+        backend = write_loop.upload_backend_for_tenant(str(org_id))
+        backend.put_if_absent_or_verify(
+            graph.publication_source_key(org_id, project_id, drawing_id, source_sha), source,
+        )
+        backend.put_if_absent_or_verify(
+            graph.publication_intake_key(org_id, project_id, drawing_id, intake_sha), intake,
+        )
+
+    graph.publish_initial_version(
+        org_id, project_id, drawing_id, actor_binding_id=actor_binding_id,
+        request_id=new_uuid(), source_sha256=source_sha, intake_sha256=intake_sha,
+        parameters_sha256=digest, conn=conn, before_new=publish_blobs,
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE drawing_artifacts SET name=%s WHERE org_id=%s AND project_id=%s AND drawing_id=%s",
+            (drawing["filename"], org_id, project_id, drawing_id),
+        )
+
+
 def create_canonical_project(
     org_id: uuid.UUID, actor_binding_id: uuid.UUID, *, name: str, idempotency_key: str,
+    template: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     from . import store
 
     key = _validate_idempotency_key(idempotency_key)
-    digest = _canonical_digest({"name": name, "profile": "postgres_canonical"})
+    inputs = {"name": name, "profile": "postgres_canonical"}
+    if template is not None:
+        inputs.update(template_id=template["template_id"], version=template["version"],
+                      actor_binding_id=str(actor_binding_id))
+    digest = _canonical_digest(inputs)
 
     def operation(conn: Any) -> Dict[str, Any]:
         with conn.cursor() as cur:
@@ -528,21 +587,43 @@ def create_canonical_project(
             replay = _receipt_replay(cur, org_id, None, "project_created", key, digest)
             if replay is not None:
                 return replay
+            granted_name = name
+            if template is not None:
+                suffix = 2
+                while _active_project_name_taken(cur, org_id, granted_name):
+                    granted_name = _validate_project_name(f"{name} ({suffix})")
+                    suffix += 1
             # Commit the project and creator membership with the receipt.
             with use_store_connection(conn):
                 try:
                     project, created = store.get_or_create_project(
-                        org_id, name, authority_mode="postgres_canonical",
+                        org_id, granted_name, authority_mode="postgres_canonical",
                         creator_binding_id=actor_binding_id,
                     )
                 except ValueError as exc:
                     raise LifecycleConflict(str(exc)) from exc
                 except PermissionError as exc:
                     raise LifecycleForbidden(str(exc)) from exc
+            if template is not None:
+                if not created:
+                    raise SerializationFailure("template project name raced another create")
+                _copy_template(conn, org_id, project.project_id, actor_binding_id, template, digest)
             return _write_receipt(
                 cur, org_id, project.project_id, actor_binding_id, "project_created",
                 key, digest, {"project": project.to_dict(), "created": created},
             )
+
+    if template is not None:
+        def copy_transaction(conn):
+            try:
+                return operation(conn)
+            except UniqueViolation as exc:
+                # A serializable waiter can have a snapshot from before the key lock.
+                if exc.diag.constraint_name == "project_lifecycle_receipts_create_idempotency":
+                    raise SerializationFailure("retry with the committed create receipt") from exc
+                raise
+
+        return run_transaction(copy_transaction, isolation="serializable")
 
     # A waiter must see the winning transaction's receipt after acquiring the lock.
     return run_transaction(operation, isolation="read committed")
@@ -926,6 +1007,7 @@ def put_project_file(
     path: str, media_type: str, content: str, idempotency_key: str,
     expected_revision: Optional[int] = None,
     expected_file_id: Optional[uuid.UUID] = None,
+    conn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     if expected_file_id is not None and not expected_revision:
         raise ValueError("Specify a positive revision with a file identity")
@@ -1007,7 +1089,7 @@ def put_project_file(
                 idempotency_key, input_digest, result,
             )
 
-    return run_transaction(operation, isolation="serializable")
+    return operation(conn) if conn is not None else run_transaction(operation, isolation="serializable")
 
 
 def delete_project_file(
