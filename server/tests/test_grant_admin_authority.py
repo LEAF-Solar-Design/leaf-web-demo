@@ -307,3 +307,52 @@ def test_api_cost_all_requires_verified_admin(monkeypatch, identity, allowed, st
     assert response.status_code == status
     assert reads == ([None] if status == 200 else [])
     assert "recent_turns" not in response.json()
+
+
+def test_staging_free_grant_load_needs_staging_and_platform_admin_and_audits_in_txn(monkeypatch):
+    """Money and authority path: 404 off staging, 403 for a non-admin, and the
+    audit row is written through set_granted's own transaction."""
+    from decimal import Decimal
+    platform_link._load_platform()
+    from leaf_platform import studio_credits
+
+    org = "ec1d1d85-b9bf-4dc4-a870-50fd0517ccb9"
+    req = tenant_router.FreeGrantLoadRequest(granted_usd="10.00", reason="operator 12-16: load test credit")
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_PLATFORM_ADMIN_SUBJECTS", "auth0|owner")
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "production")
+    with pytest.raises(HTTPException) as off:
+        tenant_router.load_studio_free_grant(org, req, _admin_tenant())
+    assert off.value.status_code == 404
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    with pytest.raises(HTTPException) as owner_only:
+        tenant_router.load_studio_free_grant(org, req, _tenant())
+    assert owner_only.value.status_code == 403
+
+    executed = []
+    conn = SimpleNamespace(execute=lambda sql, params: executed.append((sql, params)))
+
+    class _Db:
+        def connection(self):
+            class _Ctx:
+                def __enter__(self_inner):
+                    return conn
+
+                def __exit__(self_inner, *exc):
+                    return False
+            return _Ctx()
+
+    def fake_set_granted(c, principal, *, granted_usd, audit):
+        assert c is conn and granted_usd == Decimal("10.000000")
+        account = studio_credits.Account(principal, granted_usd, Decimal("1.000000"))
+        audit(c, Decimal("1.000000"), account)
+        return account
+
+    monkeypatch.setattr(platform_link, "platform_db", lambda: _Db())
+    monkeypatch.setattr(studio_credits, "set_granted", fake_set_granted)
+    out = tenant_router.load_studio_free_grant(org, req, _admin_tenant())
+    assert out["granted_usd"] == "10.000000" and out["remaining_usd"] == "9.000000"
+    assert len(executed) == 1 and "agent_gate_audit_events" in executed[0][0]
+    event = executed[0][1][2].obj
+    assert event["old_granted_usd"] == "1.000000" and event["new_granted_usd"] == "10.000000"
+    assert event["actor_subject"] == "auth0|owner" and event["audit_id"] == out["audit_id"]
