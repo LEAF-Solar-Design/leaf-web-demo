@@ -43,6 +43,7 @@ import Markdown from './Markdown.jsx'
 import QuestionsCard from './converse/QuestionsCard.jsx'
 import PlanCard, { MAX_CONFIRM_SENDS, WAITING_FOR_TURN } from './converse/PlanCard.jsx'
 import AuthoringCard from './converse/AuthoringCard.jsx'
+import AttachmentTray from './AttachmentTray.jsx'
 import useChatPanelSize from './converse/useChatPanelSize.js'
 import LiveRegion from './LiveRegion.jsx'
 import { fmtDetail, modelBadge, orDash, usageCostLabel } from '../usage.js'
@@ -2257,17 +2258,6 @@ export default function ConversePanel({
 
       <div className="converse-input">
         <div className="converse-composer-frame">
-          {(attachmentError || attachments.length > 0) && (
-            <div className="converse-composer-attachments" role={attachmentError ? 'alert' : undefined}>
-              {attachmentError && <span className="converse-composer-att-err">{attachmentError}</span>}
-              {attachments.map((image) => (
-                <span key={image.id} className="converse-att-chip">
-                  <img src={image.thumbnailUrl} alt="Pending image attachment" width="24" height="24" />
-                  <button type="button" className="converse-att-remove" onClick={() => removeAttachment(image.id)} aria-label="Remove image attachment">Remove</button>
-                </span>
-              ))}
-            </div>
-          )}
           <div className="converse-composer-row">
             <textarea
               ref={composerRef}
@@ -2315,6 +2305,7 @@ export default function ConversePanel({
             )}
           </div>
         </div>
+        <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError} text={input} onChangeText={(next) => { setInput(next); setSecretNotice(null) }} composerRef={composerRef} disabled={busy} />
       </div>
     </>
   )
