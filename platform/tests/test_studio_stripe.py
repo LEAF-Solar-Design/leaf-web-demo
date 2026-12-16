@@ -47,7 +47,8 @@ class _Response:
 
 
 class FakeStripe:
-    """Records every POST; replays the first response for a repeated key."""
+    """Records every POST; replays the first response for a repeated key, and
+    answers a reused key with other parameters with Stripe's idempotency_error."""
 
     def __init__(self):
         self.calls = []
@@ -70,7 +71,9 @@ class FakeStripe:
                 if path.endswith(suffix):
                     return _Response(status, {"error": {"type": "card_error"}})
             if key is not None and key in self._replay:
-                return _Response(200, self._replay[key])
+                if self._replay[key][0] != params:
+                    return _Response(400, {"error": {"type": "idempotency_error"}})
+                return _Response(200, self._replay[key][1])
             self._next += 1
             n = f"{self._next}{uuid.uuid4().hex[:8]}"
             if path == "/v1/customers":
@@ -90,7 +93,7 @@ class FakeStripe:
             else:
                 raise AssertionError(f"unexpected stripe path {path}")
             if key is not None:
-                self._replay[key] = body
+                self._replay[key] = (params, body)
             return _Response(200, body)
 
     def paths(self):
@@ -629,6 +632,79 @@ def test_checkout_lost_response_and_expiry_recovery(org, monkeypatch):
     assert len(set(keys)) == 3 and keys[-1] == keys[-2]
 
 
+def test_completed_checkout_releases_only_once_its_subscription_ended(org, monkeypatch):
+    stripe, sub = FakeStripe(), {"object": "subscription", "status": "active"}
+    clock = [int(time.time())]
+    monkeypatch.setattr(billing, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def provider(method, url, **kwargs):
+        if method == "POST":
+            return stripe(method, url, **kwargs)
+        fields = stripe.calls[1][1]
+        if "/v1/subscriptions/" in url:
+            return _Response(200, dict(sub, id=org.subscription, customer=fields["customer"]))
+        return _Response(200, {
+            "object": "checkout.session", "id": first["session_id"], "mode": "subscription",
+            "status": "complete", "payment_status": "paid", "subscription": org.subscription,
+            "customer": fields["customer"], "metadata": {
+                "org_id": str(org.id), "checkout_attempt": fields["metadata[checkout_attempt]"]}})
+
+    first = org.checkout(provider)
+    # Paid, but the completion reached code that never clears reservations.
+    org.q("UPDATE studio_accounts SET status = 'canceled' WHERE org_id = %s", (org.id,))
+    clock[0] += billing.CHECKOUT_TTL_S
+    with pytest.raises(billing.SubscriptionConflict):  # paid alone never releases
+        org.checkout(provider, "studio_byok")
+    sub["status"] = "canceled"
+    assert org.checkout(provider, "studio_byok")["session_id"] != first["session_id"]
+
+
+def test_checkout_webhooks_settle_the_reservation(org):
+    stripe = FakeStripe()
+
+    def reserve():
+        session_id = org.checkout(stripe)["session_id"]
+        fields = stripe.calls[-1][1]
+        return {"id": session_id, "mode": "subscription", "customer": fields["customer"],
+                "subscription": f"sub_{uuid.uuid4().hex}", "payment_status": "paid",
+                "metadata": {"org_id": str(org.id),
+                             "checkout_attempt": fields["metadata[checkout_attempt]"]}}
+
+    def settle(kind, done, **changes):
+        reply = org.webhook(kind, dict(done, **changes))[1]
+        pending = org.q("SELECT checkout_attempt FROM studio_accounts WHERE org_id = %s",
+                        (org.id,))[0]["checkout_attempt"]
+        return reply.get("reason", reply.get("status")), pending is None
+
+    def cancel(done):
+        return settle("customer.subscription.deleted",
+                      {"id": done["subscription"], "customer": done["customer"]})
+
+    # Cancellation handled before a delayed paid completion: release, never reactivate.
+    done = reserve()
+    assert cancel(done) == ("canceled", False)
+    assert settle("checkout.session.completed", done) == (
+        "checkout subscription already canceled", True)
+    assert org.account()["status"] == "canceled"
+    # An async payment before its completion activates once; the late completion is ignored.
+    done = reserve()
+    wrong = dict(done["metadata"], checkout_attempt="other")
+    assert settle("checkout.session.completed", done, metadata=wrong)[1] is False
+    assert settle("checkout.session.async_payment_succeeded", done) == ("active", True)
+    assert settle("checkout.session.completed", done, payment_status="unpaid") == (
+        "checkout does not match pending attempt", True)
+    assert org.account()["status"] == "active"
+    # A plain paid completion clears; an unpaid one binds until its subscription ends.
+    assert cancel(done) == ("canceled", True)
+    done = reserve()
+    assert settle("checkout.session.completed", done) == ("active", True)
+    assert cancel(done) == ("canceled", True)
+    done = reserve()
+    assert settle("checkout.session.completed", done, payment_status="unpaid") == (
+        "inactive", False)
+    assert cancel(done) == ("canceled", True)
+
+
 def test_checkout_validation_release_requires_all_requests_rejected(org):
     stripe, keys = FakeStripe(), []
 
@@ -709,15 +785,6 @@ def test_checkout_creates_customer_once_and_subscription_sessions(org, client, s
     response = client.post(url, json=body, headers=headers)
     assert response.status_code == 200 and response.json()["session_id"].startswith("cs_test_")
     assert stripe.paths().count("/v1/customers") == 1  # the stored customer is reused
-    # Completion binds only to the reserved attempt; an async payment activates it.
-    done = {"id": response.json()["session_id"], "mode": "subscription", "customer": customer,
-            "subscription": org.subscription, "payment_status": "unpaid",
-            "metadata": {"org_id": str(org.id), "checkout_attempt": "other"}}
-    assert org.webhook("checkout.session.completed", done)[1]["ignored"] is True
-    done["metadata"]["checkout_attempt"] = stripe.calls[-1][1]["metadata[checkout_attempt]"]
-    assert org.webhook("checkout.session.completed", done)[1]["status"] == "inactive"
-    paid = dict(done, payment_status="paid")
-    assert org.webhook("checkout.session.async_payment_succeeded", paid)[1]["status"] == "active"
 
 
 def test_checkout_needs_terms_or_a_current_signup_acceptance_and_always_auto_renew(
@@ -855,8 +922,6 @@ def test_webhook_lifecycle_replay_and_payload_mismatch(org):
     after = org.account()
     assert (after["status"], after["plan"]) == ("past_due", "studio_byok")
     assert int(after["period_end"].timestamp()) == period_end
-    assert org.webhook("customer.subscription.deleted", dict(updated, status="canceled"))[1][
-        "status"] == "canceled"
     assert org.webhook("charge.refunded", {"customer": org.customer}) == (
         200, {"received": True, "ignored": True, "reason": "unhandled type"})
 

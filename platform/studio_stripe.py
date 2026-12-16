@@ -592,43 +592,62 @@ def _recover_session_id(row: Mapping[str, Any], org: uuid.UUID, key: str,
     return _stripe_id(matches[0].get("id"))
 
 
+_ENDED_SUBSCRIPTION_STATUSES = frozenset({"canceled", "incomplete_expired"})
+
+_Reservation = Tuple[str, Optional[str], Optional[str]]
+
+
 def _confirmed_expiry(row: Mapping[str, Any], org: uuid.UUID, key: str,
-                      http: Optional[Callable[..., Any]]) -> Optional[Tuple[str, Optional[str]]]:
-    """-> (attempt, stored session) once Stripe confirms the reserved checkout
-    can never be paid, else None. Runs outside every transaction and lock."""
-    attempt, session = row["checkout_attempt"], row["checkout_session"]
-    now = int(time.time())
-    if (not attempt or not row["stripe_customer"] or row["checkout_subscription"]
-            or now < row["checkout_expires"]):
+                      http: Optional[Callable[..., Any]]) -> Optional[_Reservation]:
+    """-> (attempt, stored session, stored subscription) once Stripe confirms the
+    reserved checkout can never fund a live subscription, else None. An expired
+    unpaid session qualifies; a complete one only when Stripe reports its
+    subscription ended, never on payment alone. Runs outside every transaction."""
+    attempt, session, bound = (row["checkout_attempt"], row["checkout_session"],
+                               row["checkout_subscription"])
+    customer, now = row["stripe_customer"], int(time.time())
+    if not attempt or not customer or now < row["checkout_expires"]:
         return None
+    confirmed = (attempt, session, bound)
     if session is None:
         found = _recover_session_id(row, org, key, http)
         if found == _ABSENT:
             # No session was ever created, and none can be: expires_at is past.
-            return (attempt, None) if now >= row["checkout_expires"] + CHECKOUT_SKEW_S else None
+            return confirmed if bound is None and now >= row["checkout_expires"] + CHECKOUT_SKEW_S                 else None
         if not found:
             return None
         session = found
     if not re.fullmatch(r"cs_[A-Za-z0-9_]+", session):
         raise StripeUnavailable("invalid stored checkout reference")
     obj = _stripe_get("/v1/checkout/sessions/" + session, api_key=key, http=http)
-    if (obj.get("id") == session and obj.get("object") == "checkout.session"
-            and obj.get("mode") == "subscription" and obj.get("status") == "expired"
-            and obj.get("payment_status") == "unpaid" and obj.get("subscription", False) is None
-            and obj.get("customer") == row["stripe_customer"]
-            and _own_meta(obj, "org_id") == str(org) and _own_meta(obj, "checkout_attempt") == attempt):
-        return attempt, row["checkout_session"]
+    if (obj.get("id") != session or obj.get("object") != "checkout.session"
+            or obj.get("mode") != "subscription" or obj.get("customer") != customer
+            or _own_meta(obj, "org_id") != str(org) or _own_meta(obj, "checkout_attempt") != attempt):
+        return None
+    if (obj.get("status") == "expired" and obj.get("payment_status") == "unpaid"
+            and obj.get("subscription", False) is None and bound is None):
+        return confirmed
+    subscription = _stripe_id(obj.get("subscription"))
+    if (obj.get("status") != "complete" or subscription is None
+            or not subscription.startswith("sub_") or bound not in (None, subscription)):
+        return None
+    sub = _stripe_get("/v1/subscriptions/" + subscription, api_key=key, http=http)
+    if (sub.get("id") == subscription and sub.get("object") == "subscription"
+            and _stripe_id(sub.get("customer")) == customer
+            and sub.get("status") in _ENDED_SUBSCRIPTION_STATUSES):
+        return confirmed
     return None
 
 
 def _reserve_checkout(cur: Any, org: uuid.UUID, current: Mapping[str, Any], digest: str,
-                      expired: Optional[Tuple[str, Optional[str]]]) -> Tuple[str, int]:
+                      expired: Optional[_Reservation]) -> Tuple[str, int]:
     """Commit one durable attempt per workspace before any session request.
     A retry with the same digest reuses its Idempotency-Key and expires_at."""
     now = int(time.time())
     attempt, expires = current["checkout_attempt"], current["checkout_expires"]
-    if (attempt and current["checkout_subscription"] is None
-            and expired == (attempt, current["checkout_session"])):
+    # Replace only the exact state Stripe confirmed; any webhook since then wins.
+    if attempt and expired == (attempt, current["checkout_session"],
+                               current["checkout_subscription"]):
         attempt = None
     if attempt:
         if current["checkout_digest"] != digest or now >= expires:
@@ -1101,6 +1120,12 @@ def _checkout_mismatch(cur: Any, account: Mapping[str, Any],
     ref = _subscription_ref(obj)
     org = account["org_id"]
     if account["status"] == "canceled" and ref and account["stripe_subscription_id"] == ref:
+        # The subscription this attempt created already ended: release its
+        # reservation, but never reactivate the account.
+        cur.execute(f"UPDATE studio_accounts SET {_CLEAR_CHECKOUT} WHERE org_id = %s "
+                    "AND checkout_attempt = %s AND (checkout_session IS NULL OR checkout_session = %s) "
+                    "AND (checkout_subscription IS NULL OR checkout_subscription = %s)",
+                    (org, attempt, _stripe_id(obj.get("id")), ref))
         return "checkout subscription already canceled"
     pending = cur.execute("SELECT checkout_attempt, checkout_session, checkout_subscription "
                           "FROM studio_accounts WHERE org_id = %s", (org,)).fetchone()
