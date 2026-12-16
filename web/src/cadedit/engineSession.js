@@ -46,6 +46,7 @@ import { clipboardRecord, describeRecord, pasteOp } from './clipboard.js'
 import { diffPlan } from './mutationDiff.js'
 import { savedStatusSuffix } from './projectCadSync.js'
 import { NO_IDS, withSelection, surviveSelectionIds, addId, toggleId, replaceIds, multiSelectionRefusal, SELECTION_EDIT_OPS, MAX_SELECTION_EDIT_ENTITIES } from './selection.js'
+import { parseDxfHeaderUnits } from '../lib/drawingUnits.js'
 
 // Mirrors the worker's own bound. Checked against File.size BEFORE any read.
 export const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
@@ -77,10 +78,7 @@ export { SESSION_ERROR } from './engineSessionErrors.js'
 const NO_ENTITIES = Object.freeze([])
 
 export function drawingUnitFromBytes(bytes) {
-  const header = new TextDecoder().decode(bytes.subarray(0, 65536))
-  const section = header.match(/(?:^|\r?\n)\s*0\r?\nSECTION\r?\n\s*2\r?\nHEADER\r?\n([\s\S]*?)(?:\r?\n\s*0\r?\nENDSEC|$)/)
-  const code = section?.[1].match(/(?:^|\r?\n)\s*9\r?\n\$INSUNITS\r?\n\s*70\r?\n\s*(\d+)\s*(?:\r?\n|$)/)?.[1]
-  return ({ 1: 'in', 2: 'ft', 4: 'mm', 5: 'cm', 6: 'm' })[Number(code)] ?? null
+  return parseDxfHeaderUnits(bytes).drawingUnit
 }
 
 const CHANGE_NAMES = Object.freeze({
@@ -339,6 +337,8 @@ const INITIAL_SESSION = Object.freeze({
   status: '',
   savedBytes: null,
   drawingUnit: null,
+  insunits: null,
+  measurement: null,
   // W4g-1b: the bytes the last successful save committed (the same reference
   // `savedBytes` held then). `dirty` below is savedBytes !== committedBytes:
   // an undo back to the committed snapshot reads clean by reference.
@@ -1499,6 +1499,8 @@ export default function useEngineSession({
           documentOrigin: pendingLoad.origin,
           documentSourceIdentity: pendingLoad.sourceIdentity,
           drawingUnit: pendingLoad.drawingUnit,
+          insunits: pendingLoad.insunits,
+          measurement: pendingLoad.measurement,
           entities,
           entityCount: message.entityCount ?? 0,
           blockBasePatched: message.blockBasePatched ?? false,
@@ -1700,7 +1702,8 @@ export default function useEngineSession({
     clearHistory()
     historyRef.current.original = bytes
     snapshotCopiesRef.current.set(bytes, loadBytes)
-    pendingLoadRef.current = { sourceIdentity: committedLoadRef.current ? opts?.sourceIdentity ?? null : null, documentId: name, drawingUnit: drawingUnitFromBytes(loadBytes), origin: committedLoadRef.current ? 'head' : opts?.starter === true ? 'starter' : 'import' }
+    const headerUnits = parseDxfHeaderUnits(loadBytes)
+    pendingLoadRef.current = { sourceIdentity: committedLoadRef.current ? opts?.sourceIdentity ?? null : null, documentId: name, drawingUnit: headerUnits.drawingUnit, insunits: headerUnits.insunits, measurement: headerUnits.measurement, origin: committedLoadRef.current ? 'head' : opts?.starter === true ? 'starter' : 'import' }
     // Native postMessage clones synchronously. Keep the boundary-facing identity;
     // the private history copy above is independent of later caller mutation.
     let posted

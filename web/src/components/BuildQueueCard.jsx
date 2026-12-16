@@ -126,6 +126,7 @@ export default function BuildQueueCard({ record, current = false, onSelect, acti
     <div
       className="bq-card"
       data-testid="build-queue-card"
+      data-job-id={record.id}
       data-lane={record.lane}
       data-state={record.state}
       data-verified={record.terminal.verified ? '1' : '0'}

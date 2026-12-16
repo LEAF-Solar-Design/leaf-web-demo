@@ -8,6 +8,7 @@ import { useLabSurfaceStatus } from '../useLabSurfaceStatus.js'
 import { labValueStore, useBlockValue, useRun, useRuns } from './valueStore.js'
 import { cancelRun, discoverRuns, openRunStream, readCorpusJobs } from './runStream.js'
 import { labArtifactsClient } from '../history/labArtifactsClient.js'
+import ProgressStrip from '../../components/ProgressStrip.jsx'
 import './corpusEvidence.css'
 import { corpusReportDiagnostics } from './corpusReportDiagnostics.js'
 
@@ -547,7 +548,16 @@ const RunResult = memo(function RunResult({ store, runId, fetchImpl, now, showCo
     <p>Stream: {run.transport.status} · lag: {run.transport.lagMs == null ? 'unknown' : `${Math.round(run.transport.lagMs)} ms`}</p>
     {run.transport.status === 'auth_expired' && <p>Sign in again, then resume <button type="button" onClick={() => store.resume(runId)}>Resume</button></p>}
     {run.gaps.map((gap, index) => <p key={index}>{gap.recovered ? 'Recovered from a snapshot after a gap' : 'Gap detected; recovering snapshot'}</p>)}
-    {['queued', 'running'].includes(run.state) && <button type="button" disabled={cancelling} onClick={cancel}>Cancel</button>}
+    {['queued', 'running'].includes(run.state) && (
+      <ProgressStrip
+        active
+        phase={run.state === 'queued' ? 'Run queued' : 'Running revision'}
+        startedAt={run.startedAt}
+        onCancel={cancel}
+        cancelling={cancelling}
+        testId="run-progress"
+      />
+    )}
     {message && <p role="status">{message}</p>}
     {showCorpusJobs && Number.isInteger(run.graph_revision) && run.state !== 'missing' &&
       <CorpusJobs key={run.graph_revision} run={run} store={store} fetchImpl={fetchImpl} />}
@@ -594,7 +604,7 @@ const discoveryProject = graph => (Array.isArray(graph?.blocks) ? graph.blocks :
   .map(block => block?.settings?.project_id || block?.settings?.drawing?.project_id).find(Boolean) || ''
 // After a reload the graph view never opens, so read past runs for the
 // current document here, once per discovery key. Read-only: no submission.
-function useRunDiscovery({ enabled, store, client, fetchImpl }) {
+function useRunDiscovery({ enabled, store, client, fetchImpl, retryCount = 0 }) {
   const [, rescope] = useState(0)
   const [status, setStatus] = useState({ key: null, state: 'idle' })
   const task = useRef(null)
@@ -646,7 +656,7 @@ function useRunDiscovery({ enabled, store, client, fetchImpl }) {
         finish('done')
       } catch { if (live()) finish('failed') }
     })()
-  }, [enabled, key, store, client, fetchImpl])
+  }, [enabled, key, store, client, fetchImpl, retryCount])
   useEffect(() => () => {
     const current = task.current
     task.current = null
@@ -659,9 +669,10 @@ function useRunDiscovery({ enabled, store, client, fetchImpl }) {
 export default function RunsView({ hidden = false, store = labValueStore, mock = false, fetchImpl = globalThis.fetch,
   client = labArtifactsClient }) {
   const [now, setNow] = useState(Date.now)
+  const [retryCount, setRetryCount] = useState(0)
   const allRuns = useRuns(store)
   const runs = allRuns.filter(run => run.id !== 'local')
-  const discovery = useRunDiscovery({ store, client, fetchImpl,
+  const discovery = useRunDiscovery({ store, client, fetchImpl, retryCount,
     enabled: !hidden && !mock && allRuns.every(run => run.id === 'local') && !!readActiveScope() })
   useEffect(() => {
     if (hidden) return undefined
@@ -671,9 +682,16 @@ export default function RunsView({ hidden = false, store = labValueStore, mock =
   return <div hidden={hidden}>
     <h2>Runs</h2>
     {!hidden && <WorkerStatus mock={mock} fetchImpl={fetchImpl} />}
-    {!runs.length && (discovery === 'loading' ? <p>Loading previous runs</p>
-      : <p>No runs yet. Run a saved revision from the graph.</p>)}
-    {!runs.length && discovery === 'failed' && <p role="status">Previous runs could not be loaded.</p>}
+    {!runs.length && discovery === 'loading' && <p role="status">Loading previous runs</p>}
+    {!runs.length && discovery === 'failed' && (
+      <p role="alert">
+        Previous runs could not be loaded.{' '}
+        <button type="button" onClick={() => setRetryCount(c => c + 1)}>Retry</button>
+      </p>
+    )}
+    {!runs.length && discovery !== 'loading' && discovery !== 'failed' && (
+      <p>No runs yet. Run a saved revision from the graph.</p>
+    )}
     {!!runs.length && <CorpusComparison runs={allRuns} />}
     {runs.map(run => <RunResult key={run.id} store={store} runId={run.id} fetchImpl={fetchImpl} now={now} showCorpusJobs={!hidden && !mock} />)}
   </div>

@@ -11,6 +11,204 @@ export const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp
 export const MAX_IMAGES_PER_MESSAGE = 3
 export const MAX_IMAGE_BYTES = 1024 * 1024
 export const MAX_IMAGES_BYTES = 1024 * 1024
+export const DRAWING_EXTENSIONS = Object.freeze(['.dwg', '.dxf'])
+const IMAGE_FORMAT_LABELS = Object.freeze(['PNG', 'JPEG', 'WebP', 'GIF'])
+
+function normalizedDrawingExtensions(accepted) {
+  const list = Array.isArray(accepted) && accepted.length ? accepted : DRAWING_EXTENSIONS
+  const out = list
+    .map((item) => String(item || '').trim().toLowerCase())
+    .filter((item) => item.startsWith('.') && item.length > 1)
+  return out.length ? out : DRAWING_EXTENSIONS
+}
+
+function formatListOr(items) {
+  const list = (items || []).filter(Boolean)
+  if (list.length <= 1) return list[0] || ''
+  if (list.length === 2) return `${list[0]} or ${list[1]}`
+  return `${list.slice(0, -1).join(', ')}, or ${list[list.length - 1]}`
+}
+
+export function fileExtension(file) {
+  const name = typeof file?.name === 'string' ? file.name.trim() : ''
+  const dot = name.lastIndexOf('.')
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot).toLowerCase() : ''
+}
+
+// DWG and DXF files often arrive from the OS with an empty or
+// application/octet-stream MIME type, so drawing checks match by extension.
+export function isDrawingFile(file, accepted = DRAWING_EXTENSIONS) {
+  if (!file) return false
+  const ext = fileExtension(file)
+  return Boolean(ext) && normalizedDrawingExtensions(accepted).includes(ext)
+}
+
+export function clipboardFiles(clipboardData) {
+  const out = []
+  const seen = new Set()
+  const add = (file) => {
+    if (!file || seen.has(file)) return
+    seen.add(file)
+    out.push(file)
+  }
+  for (const item of clipboardData?.items || []) {
+    if (!item || item.kind !== 'file' || typeof item.getAsFile !== 'function') continue
+    add(item.getAsFile())
+  }
+  for (const file of clipboardData?.files || []) add(file)
+  return out
+}
+
+export function unsupportedComposerDropMessage({
+  allowDrawings = false,
+  allowImages = false,
+  drawingAccepted = DRAWING_EXTENSIONS,
+} = {}) {
+  const drawingLabels = normalizedDrawingExtensions(drawingAccepted).map((ext) => ext.slice(1).toUpperCase())
+  if (allowDrawings && allowImages) {
+    return `Only ${formatListOr([...drawingLabels, ...IMAGE_FORMAT_LABELS])} files can be dropped here.`
+  }
+  if (allowDrawings) {
+    return `Only ${formatListOr(drawingLabels)} files can be dropped here.`
+  }
+  if (allowImages) {
+    return `Only ${formatListOr(IMAGE_FORMAT_LABELS)} images can be dropped here.`
+  }
+  return 'Files cannot be uploaded here. Use the drawing upload control.'
+}
+
+export function composerDropHint({
+  allowDrawings = false,
+  allowImages = false,
+  drawingAccepted = DRAWING_EXTENSIONS,
+  targetLabel = null,
+} = {}) {
+  const drawingLabels = normalizedDrawingExtensions(drawingAccepted).map((ext) => ext.slice(1).toUpperCase())
+  const dest = targetLabel ? `upload to ${targetLabel}` : 'upload and open it'
+  if (allowDrawings && allowImages) {
+    return `Drop a ${formatListOr(drawingLabels)} drawing to ${dest}, or drop an image to attach.`
+  }
+  if (allowDrawings) {
+    return `Drop a ${formatListOr(drawingLabels)} drawing to ${dest}.`
+  }
+  if (allowImages) {
+    return 'Drop an image to attach. Upload drawing files with the drawing upload control.'
+  }
+  return 'Use the drawing upload control to upload a file.'
+}
+
+export function classifyComposerFiles(files, {
+  allowDrawings = false,
+  allowImages = false,
+  drawingAccepted = DRAWING_EXTENSIONS,
+} = {}) {
+  const drawings = []
+  const images = []
+  const unsupported = []
+  for (const file of files || []) {
+    if (!file) continue
+    if (allowDrawings && isDrawingFile(file, drawingAccepted)) {
+      drawings.push(file)
+    } else if (allowImages && IMAGE_MEDIA_TYPES.has(file.type)) {
+      images.push(file)
+    } else {
+      unsupported.push(file)
+    }
+  }
+  return {
+    drawings,
+    images,
+    unsupported,
+    error: unsupported.length
+      ? unsupportedComposerDropMessage({ allowDrawings, allowImages, drawingAccepted })
+      : null,
+  }
+}
+
+export function composerDrawingStatus({
+  busy = false,
+  phase = 'idle',
+  error = null,
+  fileName = null,
+  targetName = null,
+  attachPhase = 'idle',
+  attachError = null,
+} = {}) {
+  const name = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'drawing'
+  const failed = attachPhase === 'attach-failed' || phase === 'failed' || Boolean(attachError || error)
+  if (failed) {
+    return {
+      kind: 'error',
+      text: String(attachError || error || 'Drawing upload failed.'),
+      canRetry: attachPhase === 'attach-failed',
+    }
+  }
+  if (attachPhase === 'attaching') {
+    return {
+      kind: 'busy',
+      text: targetName
+        ? `Attaching ${name} to ${targetName}. It will open when ready.`
+        : `Attaching ${name}. It will open when ready.`,
+      canRetry: false,
+    }
+  }
+  if (attachPhase === 'attached') {
+    return {
+      kind: 'ready',
+      text: targetName ? `Attached ${name} to ${targetName}.` : `Attached ${name}.`,
+      canRetry: false,
+    }
+  }
+  if (phase === 'preparing') {
+    return {
+      kind: 'busy',
+      text: 'Checking upload settings...',
+      canRetry: false,
+    }
+  }
+  if (phase === 'uploading') {
+    return {
+      kind: 'busy',
+      text: targetName
+        ? `Uploading ${name} to ${targetName}. It will attach when extraction finishes.`
+        : `Uploading ${name}. It will open here when extraction finishes.`,
+      canRetry: false,
+    }
+  }
+  if (phase === 'extracting') {
+    return {
+      kind: 'busy',
+      text: targetName
+        ? `Extracting ${name} for ${targetName}. It will attach when ready.`
+        : `Extracting ${name}. It will open here when ready.`,
+      canRetry: false,
+    }
+  }
+  if (phase === 'loading') {
+    return {
+      kind: 'busy',
+      text: targetName ? `Loading ${name} for ${targetName}.` : `Opening ${name}.`,
+      canRetry: false,
+    }
+  }
+  if (busy) {
+    return {
+      kind: 'busy',
+      text: targetName
+        ? `Uploading ${name} to ${targetName}.`
+        : `Uploading ${name}. It will open here when ready.`,
+      canRetry: false,
+    }
+  }
+  if (phase === 'ready') {
+    return {
+      kind: 'ready',
+      text: `${name} is ready.`,
+      canRetry: false,
+    }
+  }
+  return null
+}
 
 export function base64SizeForBytes(bytes) {
   const size = Number(bytes)

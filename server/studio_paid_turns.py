@@ -302,6 +302,11 @@ def reports_no_spend(body: Any) -> bool:
     return True
 
 
+def _no_tokens(usage: Dict[str, Any]) -> bool:
+    """True only when the usage reports exactly zero input and output tokens."""
+    return all(type(usage.get(k)) is int and usage.get(k) == 0 for k in ("input_tokens", "output_tokens"))
+
+
 def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
                   no_model: bool = False) -> Tuple[str, Any]:
     """``(outcome, cost_usd)`` for one grant turn.
@@ -322,6 +327,9 @@ def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
     if zero_total and not reports_no_spend(usage):
         return "unknown", None  # author or reported spend the total omits
     if error_code == PROVIDER_UNAVAILABLE and zero_total:
+        return "no_model", 0
+    if error_code == "cap_hit" and _no_tokens(usage) and reports_no_spend(usage):
+        # The harness refused the turn's first reservation: no provider request was sent.
         return "no_model", 0
     if (_finite_cost(cost) and usage.get("usage_incomplete") is not True
             and usage.get("cost_source") in ("provider", "estimated")):

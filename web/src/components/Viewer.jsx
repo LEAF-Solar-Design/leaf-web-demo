@@ -1,4 +1,6 @@
 import { observationDrawingKey } from '../lib/projectDrawingObservation.js'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
+import { CAD_STATUS_CURSOR_EVENT } from '../vendor/studio-shell/CadStatusBar.jsx'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from 'react'
 import { applyCameraCarry, applyViewPose, cameraCarry, cameraCarryKey, cameraPose, captureCameraCarry, insertGlyphScale, nextFitState, pickLineThreshold, contentBounds, changedHandles, versionFocusBounds, resizeCameraAction, rollDrawingCamera, safeFitFrustum, safeCenterShift, safeRectCameraAction, unprojectClientToPlane } from './viewerMath.js'
 import { blockDefinitions } from './viewerIntake.js'
@@ -18,6 +20,7 @@ import SolarRouteInspector from '../solar/SolarRouteInspector.jsx'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { attachDoubleMiddleFit, configureCadControls, readCadMousePreset } from '../lib/cadControls.js'
+import { createMaterialCache } from '../lib/materialCache.js'
 
 // Edit-capable top-down CADViewport (CONTRACT §1/§3). Plain three.js with an
 // orthographic camera + OrbitControls locked to pan+zoom (no rotate). Renders:
@@ -74,8 +77,8 @@ function hitHandle(hit) {
   for (let object = hit.object; object; object = object.parent) {
     if (object.visible === false) return null
   }
-  const handle = ud.kind === 'polyfill' ? ud.triHandles[hit.faceIndex]
-    : ud.kind === 'blocklines' ? ud.lineHandles[Math.floor(hit.index / 2)] : ud.handle
+  const handle = Array.isArray(ud.triHandles) ? ud.triHandles[hit.faceIndex]
+    : Array.isArray(ud.lineHandles) ? ud.lineHandles[Math.floor(hit.index / 2)] : ud.handle
   return handle ?? null
 }
 
@@ -159,7 +162,7 @@ function readTokens() {
     bg: v('--cv-bg', '#0f0f11'),
     insert: v('--cv-insert', '#4f83c2'),
     face: v('--cv-face', '#4b8f68'),
-    select: v('--cv-select', '#e7b643'),
+    select: ENV_STUDIO_CONCEPT_C ? v('--cad-selection', '#00b4ff') : v('--cv-select', '#e7b643'),
     ghost: v('--cv-ghost', '#6b7280'),
     ghostRemove: v('--cv-ghost-remove', '#a05555'),
     danger: v('--cv-danger', '#e24947'),
@@ -212,7 +215,7 @@ const Viewer = forwardRef(function Viewer(
     highlightHandles, markers, overlayPolylines,
     selectedHandle, onSelectEntity, pendingEdit,
     marqueeGate, onMarqueeSelect,
-    background, controlsEnabled = true, rotateEnabled = false,
+    background, controlsEnabled = true, rotateEnabled = false, reportCadCursor = false,
     panelSculpture = false, stringRoutes, onGlError, safeRect = null, drawingKey = null, engineObservationBinding = null, onSceneReady, solarOverlay = null,
     onIntakeOverride,
   },
@@ -220,6 +223,34 @@ const Viewer = forwardRef(function Viewer(
 ) {
   const mountRef = useRef(null)
   const stateRef = useRef(null)
+  const unproject = (clientX, clientY) => {
+    const s = stateRef.current
+    if (!s) return null
+    return unprojectClientToPlane(
+      s.camera, s.getCanvasRect(), clientX, clientY)
+  }
+
+  useEffect(() => {
+    if (!ENV_STUDIO_CONCEPT_C || !reportCadCursor) return
+    const mount = mountRef.current
+    let frame = null
+    let clientX, clientY
+    const publish = () => {
+      frame = null
+      const detail = unproject(clientX, clientY)
+      if (detail) window.dispatchEvent(new CustomEvent(CAD_STATUS_CURSOR_EVENT, { detail }))
+    }
+    const track = (event) => {
+      clientX = event.clientX
+      clientY = event.clientY
+      if (frame === null) frame = requestAnimationFrame(publish)
+    }
+    mount.addEventListener('pointermove', track, true)
+    return () => {
+      mount.removeEventListener('pointermove', track, true)
+      if (frame !== null) cancelAnimationFrame(frame)
+    }
+  }, [reportCadCursor])
   const channelRef = useRef(null)
   const focusMarkerRef = useRef(null)
   const desiredSceneRef = useRef(null)
@@ -234,14 +265,15 @@ const Viewer = forwardRef(function Viewer(
   }))
   const sceneReady = () => {
     const s = stateRef.current
-    return !!s && s.intake === desiredSceneRef.current?.intake && s.drawingKey === desiredSceneRef.current?.drawingKey
-      && !s.pending && s.renderer.domElement.clientWidth > 0 && s.renderer.domElement.clientHeight > 0
+    if (!s || s.intake !== desiredSceneRef.current?.intake || s.drawingKey !== desiredSceneRef.current?.drawingKey || s.pending) return false
+    const rect = s.getCanvasRect()
+    return rect.width > 0 && rect.height > 0
   }
   const publishCamera = () => {
     const s = stateRef.current
     if (!sceneReady()) { channel().publish({ pose: null, viewport: null }); return }
     s.camera.updateMatrixWorld(true)
-    const rect = s.renderer.domElement.getBoundingClientRect()
+    const rect = s.getCanvasRect()
     channel().publish({ pose: cameraPose(s.camera, s.controls.target, rect),
       canRoll: !s.sculpture && controlsEnabledRef.current && !rotateEnabledRef.current,
       viewport: viewportFromCamera(s.camera, { ...(safeRectRef.current || { left: 0, top: 0, width: rect.width, height: rect.height }),
@@ -397,9 +429,31 @@ const Viewer = forwardRef(function Viewer(
     // The size the renderer was last set to, and the size the camera's frustum was last computed for.
     let rendererWidth = width, rendererHeight = height
     let frustumWidth = 0, frustumHeight = 0
-    mount.appendChild(renderer.domElement)
+    const dom = renderer.domElement
+    mount.appendChild(dom)
 
-    const controls = new OrbitControls(camera, renderer.domElement)
+    // Cache canvas and mount rects so getPose/unproject/project/publishCamera
+    // never force synchronous layout during pan/zoom frames. Updated on mount,
+    // ResizeObserver, ancestor/window scroll, and window resize.
+    let cachedCanvasRect = null
+    let cachedMountRect = null
+    function refreshCanvasRect() {
+      const r = dom.getBoundingClientRect()
+      cachedCanvasRect = { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
+      const mr = mount.getBoundingClientRect()
+      cachedMountRect = { left: mr.left, top: mr.top, right: mr.right, bottom: mr.bottom, width: mr.width, height: mr.height }
+      return cachedCanvasRect
+    }
+    function getCanvasRect() {
+      return cachedCanvasRect || refreshCanvasRect()
+    }
+    function getMountRect() {
+      if (!cachedMountRect) refreshCanvasRect()
+      return cachedMountRect
+    }
+    refreshCanvasRect()
+
+    const controls = new OrbitControls(camera, dom)
     configureControls(
       controls,
       controlsEnabledRef.current,
@@ -583,6 +637,7 @@ const Viewer = forwardRef(function Viewer(
     // pickables: flat meshes the raycaster tests (carry handle attribution)
     const pickables = []
     const wideStrokes = new Map()
+    const materialCache = createMaterialCache()
 
     // --- polylines: per-layer merged fill + border --------------------------
     const byLayer = new Map()
@@ -671,17 +726,24 @@ const Viewer = forwardRef(function Viewer(
           }
         }
         if (!fillPos.length && !linePos.length) return
+        const matScope = isFixedColor ? '' : `layer:${colorLayer}`
         const fillGeom = new THREE.BufferGeometry()
         fillGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(fillPos, origin), 3))
         const fillMat = sculpture
-          ? new THREE.MeshStandardMaterial({
-            color, roughness: 0.72, metalness: 0.14,
-            emissive: color, emissiveIntensity: 0.18, flatShading: true,
-            transparent: true, opacity: 0.82, side: THREE.DoubleSide,
-          })
-          : new THREE.MeshBasicMaterial({
-            color, transparent: true, opacity: 0.14, depthWrite: false,
-          })
+          ? materialCache.getOrCreate(
+            { kind: 'meshStandard', color, opacity: 0.82, side: THREE.DoubleSide, scope: matScope },
+            () => new THREE.MeshStandardMaterial({
+              color, roughness: 0.72, metalness: 0.14,
+              emissive: color, emissiveIntensity: 0.18, flatShading: true,
+              transparent: true, opacity: 0.82, side: THREE.DoubleSide,
+            }),
+          )
+          : materialCache.getOrCreate(
+            { kind: 'meshBasic', color, opacity: 0.14, depthWrite: false, scope: matScope },
+            () => new THREE.MeshBasicMaterial({
+              color, transparent: true, opacity: 0.14, depthWrite: false,
+            }),
+          )
         const fillMesh = new THREE.Mesh(fillGeom, fillMat)
         fillMesh.userData = { kind: 'polyfill', triHandles, fixedColor: isFixedColor, colorLayer }
         group.add(fillMesh)
@@ -689,12 +751,16 @@ const Viewer = forwardRef(function Viewer(
 
         const lineGeom = new THREE.BufferGeometry()
         lineGeom.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(linePos, origin), 3))
-        const lineMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 })
+        const hasWide = weight > 1 && linePos.length > 0
+        const lineMat = materialCache.getOrCreate(
+          { kind: 'lineBasic', color, lineweight: weight, opacity: 0.9, depthWrite: !bridge, visible: !hasWide, scope: matScope },
+          () => new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: !bridge, visible: !hasWide }),
+        )
         const lines = new THREE.LineSegments(lineGeom, lineMat)
         lines.userData = { fixedColor: isFixedColor, colorLayer }
-        if (bridge) { lineMat.depthWrite = false; lines.renderOrder = 1 }
+        if (bridge) lines.renderOrder = 1
         group.add(lines)
-        if (weight > 1 && linePos.length) {
+        if (hasWide) {
           const wide = drawingRenderer.wideStroke(lines, weight, color, isFixedColor)
           wide.userData.colorLayer = colorLayer
           wideStrokes.set(lines, wide)
@@ -728,7 +794,11 @@ const Viewer = forwardRef(function Viewer(
         // Hide only the material so hitHandle still checks the owning layer's visibility.
         const geometry = new THREE.BufferGeometry()
         geometry.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(pickPos, origin), 3))
-        const target = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ visible: false }))
+        const hiddenPickMat = materialCache.getOrCreate(
+          { kind: 'lineBasic', visible: false },
+          () => new THREE.LineBasicMaterial({ visible: false }),
+        )
+        const target = new THREE.LineSegments(geometry, hiddenPickMat)
         target.userData = { kind: 'blocklines', lineHandles: pickHandles, fixedColor: true }
         group.add(target)
         pickables.push(target)
@@ -751,6 +821,7 @@ const Viewer = forwardRef(function Viewer(
     if (drawing) drawingRenderer.drawHatches(drawing, origin, layer => entityLayerGroup(layerGroups, layer), colorForLayerRef.current)
     // A small marker (0.5% of the span): 88 roof circuit-tag dots at 2% covered a whole array as translucent tiles.
     const hs = dataSpan * 0.005 // base half-size of the glyph
+    const insertsByLayer = new Map()
     let nInserts = 0
     const definitions = blockDefinitions(activeIntake)
     for (const ins of inserts) {
@@ -758,69 +829,166 @@ const Viewer = forwardRef(function Viewer(
       const definition = definitions.get(String(ins.name).toUpperCase())
       if (ins.incomplete === false || ((activeIntake.source === 'engine' || activeIntake.source === 'bridge')
         && definition?.complete === true && definition.baseUnknown !== true && ins.incomplete !== true)) continue
-      const geom = new THREE.PlaneGeometry(hs * 2, hs * 2)
-      const mat = new THREE.MeshBasicMaterial({
-        color: insertColor, transparent: true, opacity: 0.18, depthWrite: false,
-        side: THREE.DoubleSide,
-      })
-      const mesh = new THREE.Mesh(geom, mat)
-      mesh.position.set(ins.pt[0] - origin.x, ins.pt[1] - origin.y, 2)
-      mesh.rotation.z = THREE.MathUtils.degToRad(ins.rot || 0)
-      const [sx, sy] = insertGlyphScale(ins.scale)
-      mesh.scale.set(sx, sy, 1)
-      mesh.userData = { kind: 'insert', handle: ins.handle }
-      // outline square + a tick toward local +X so rotation reads visually
-      const o = hs
-      const outline = [
-        -o, -o, 0.1, o, -o, 0.1, o, -o, 0.1, o, o, 0.1,
-        o, o, 0.1, -o, o, 0.1, -o, o, 0.1, -o, -o, 0.1,
-        0, 0, 0.1, o, 0, 0.1,
-      ]
+      if (!insertsByLayer.has(ins.layer)) insertsByLayer.set(ins.layer, [])
+      insertsByLayer.get(ins.layer).push(ins)
+    }
+    const insertFillMat = insertsByLayer.size
+      ? materialCache.getOrCreate(
+        { kind: 'meshBasic', color: insertColor, opacity: 0.18, depthWrite: false, side: THREE.DoubleSide },
+        () => new THREE.MeshBasicMaterial({
+          color: insertColor, transparent: true, opacity: 0.18, depthWrite: false, side: THREE.DoubleSide,
+        }),
+      )
+      : null
+    const insertLineMat = insertsByLayer.size
+      ? materialCache.getOrCreate(
+        { kind: 'lineBasic', color: insertColor, lineweight: 1, opacity: 0.95 },
+        () => new THREE.LineBasicMaterial({ color: insertColor, transparent: true, opacity: 0.95 }),
+      )
+      : null
+    for (const [layer, layerInserts] of insertsByLayer) {
+      const count = layerInserts.length
+      const fillPos = new Float32Array(count * 18) // 2 triangles * 3 verts * 3 floats
+      const linePos = new Float32Array(count * 30) // 5 segments * 2 verts * 3 floats
+      const triHandles = new Array(count * 2)
+      const lineHandles = new Array(count * 5)
+      const markerHandles = new Array(count)
+      let fp = 0, lp = 0, ti = 0, li = 0, mi = 0
+      for (const ins of layerInserts) {
+        const px = ins.pt[0] - origin.x
+        const py = ins.pt[1] - origin.y
+        const rad = THREE.MathUtils.degToRad(ins.rot || 0)
+        const cos = Math.cos(rad)
+        const sin = Math.sin(rad)
+        const [sx, sy] = insertGlyphScale(ins.scale)
+        const dx = hs * sx
+        const dy = hs * sy
+        const ux = dx * cos, uy = dx * sin
+        const vx = -dy * sin, vy = dy * cos
+        const x0 = px - ux - vx, y0 = py - uy - vy
+        const x1 = px + ux - vx, y1 = py + uy - vy
+        const x2 = px + ux + vx, y2 = py + uy + vy
+        const x3 = px - ux + vx, y3 = py - uy + vy
+        fillPos[fp++] = x0; fillPos[fp++] = y0; fillPos[fp++] = 2
+        fillPos[fp++] = x1; fillPos[fp++] = y1; fillPos[fp++] = 2
+        fillPos[fp++] = x2; fillPos[fp++] = y2; fillPos[fp++] = 2
+        fillPos[fp++] = x0; fillPos[fp++] = y0; fillPos[fp++] = 2
+        fillPos[fp++] = x2; fillPos[fp++] = y2; fillPos[fp++] = 2
+        fillPos[fp++] = x3; fillPos[fp++] = y3; fillPos[fp++] = 2
+        triHandles[ti++] = ins.handle
+        triHandles[ti++] = ins.handle
+        // outline square + a tick toward local +X so rotation reads visually
+        const tx = px + ux, ty = py + uy
+        linePos[lp++] = x0; linePos[lp++] = y0; linePos[lp++] = 2.1
+        linePos[lp++] = x1; linePos[lp++] = y1; linePos[lp++] = 2.1
+        linePos[lp++] = x1; linePos[lp++] = y1; linePos[lp++] = 2.1
+        linePos[lp++] = x2; linePos[lp++] = y2; linePos[lp++] = 2.1
+        linePos[lp++] = x2; linePos[lp++] = y2; linePos[lp++] = 2.1
+        linePos[lp++] = x3; linePos[lp++] = y3; linePos[lp++] = 2.1
+        linePos[lp++] = x3; linePos[lp++] = y3; linePos[lp++] = 2.1
+        linePos[lp++] = x0; linePos[lp++] = y0; linePos[lp++] = 2.1
+        linePos[lp++] = px; linePos[lp++] = py; linePos[lp++] = 2.1
+        linePos[lp++] = tx; linePos[lp++] = ty; linePos[lp++] = 2.1
+        lineHandles[li++] = ins.handle
+        lineHandles[li++] = ins.handle
+        lineHandles[li++] = ins.handle
+        lineHandles[li++] = ins.handle
+        lineHandles[li++] = ins.handle
+        markerHandles[mi++] = ins.handle
+        nInserts++
+        addPickDescriptor(pickIndex, ins.handle, { kind: 'insert', layer: ins.layer, pt: ins.pt, rot: ins.rot || 0, scale: [sx, sy], hs })
+      }
+      const geom = new THREE.BufferGeometry()
+      geom.setAttribute('position', new THREE.BufferAttribute(fillPos, 3))
       const olg = new THREE.BufferGeometry()
-      olg.setAttribute('position', new THREE.Float32BufferAttribute(outline, 3))
-      const olm = new THREE.LineBasicMaterial({ color: insertColor, transparent: true, opacity: 0.95 })
-      mesh.add(new THREE.LineSegments(olg, olm))
-      entityLayerGroup(insertLayerGroups, ins.layer).add(mesh)
+      olg.setAttribute('position', new THREE.BufferAttribute(linePos, 3))
+      const outlineLines = new THREE.LineSegments(olg, insertLineMat)
+      outlineLines.userData = { kind: 'insertlines', lineHandles, fixedColor: true }
+      const mesh = new THREE.Mesh(geom, insertFillMat)
+      mesh.userData = { kind: 'insert', triHandles, markerHandles, outline: outlineLines, fixedColor: true }
+      const insertGroup = entityLayerGroup(insertLayerGroups, layer)
+      insertGroup.add(mesh)
+      insertGroup.add(outlineLines)
       pickables.push(mesh)
-      nInserts++
-      addPickDescriptor(pickIndex, ins.handle, { kind: 'insert', layer: ins.layer, pt: ins.pt, rot: ins.rot || 0, scale: [sx, sy], hs })
     }
 
-    // --- 3DFACEs: filled triangle-pair surfaces -----------------------------
+    // --- 3DFACEs: per-layer merged filled triangle-pair surfaces ------------
     const faceColor = new THREE.Color(tokens.face)
     const faceLayerGroups = new Map()
     const faceBorders = []
+    const facesByLayer = new Map()
     let nFaces = 0
     for (const f of faces3d) {
       const ring = [f.p1, f.p2, f.p3, f.p4].filter(Boolean)
       if (ring.length < 3) continue
-      const pos = []
-      pos.push(ring[0][0], ring[0][1], 0.5, ring[1][0], ring[1][1], 0.5, ring[2][0], ring[2][1], 0.5)
-      if (ring[3]) pos.push(ring[0][0], ring[0][1], 0.5, ring[2][0], ring[2][1], 0.5, ring[3][0], ring[3][1], 0.5)
-      const g = new THREE.BufferGeometry()
-      g.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(pos, origin), 3))
-      const m = new THREE.MeshBasicMaterial({
-        color: faceColor, transparent: true, opacity: 0.24, depthWrite: false, side: THREE.DoubleSide,
-      })
-      const mesh = new THREE.Mesh(g, m)
-      mesh.userData = { kind: 'face', handle: f.handle }
-      const faceGroup = entityLayerGroup(faceLayerGroups, f.layer)
-      faceGroup.add(mesh)
-      if (!f.readOnly) pickables.push(mesh)
-      nFaces++
-      // border
-      const bpos = []
-      for (let i = 0; i < ring.length; i++) {
-        const a = ring[i], b = ring[(i + 1) % ring.length]
-        bpos.push(a[0], a[1], 0.6, b[0], b[1], 0.6)
+      if (!facesByLayer.has(f.layer)) facesByLayer.set(f.layer, [])
+      facesByLayer.get(f.layer).push({ f, ring })
+    }
+    const faceFillMat = facesByLayer.size
+      ? materialCache.getOrCreate(
+        { kind: 'meshBasic', color: faceColor, opacity: 0.24, depthWrite: false, side: THREE.DoubleSide },
+        () => new THREE.MeshBasicMaterial({
+          color: faceColor, transparent: true, opacity: 0.24, depthWrite: false, side: THREE.DoubleSide,
+        }),
+      )
+      : null
+    const faceBorderMat = facesByLayer.size
+      ? materialCache.getOrCreate(
+        { kind: 'lineBasic', color: faceColor, lineweight: 1, opacity: 0.9 },
+        () => new THREE.LineBasicMaterial({ color: faceColor, transparent: true, opacity: 0.9 }),
+      )
+      : null
+    for (const [layer, layerFaces] of facesByLayer) {
+      let triCount = 0
+      let segCount = 0
+      for (const { ring } of layerFaces) {
+        triCount += ring.length === 4 ? 2 : 1
+        segCount += ring.length
       }
+      const fillPos = new Float32Array(triCount * 9)
+      const borderPos = new Float32Array(segCount * 6)
+      const triHandles = new Array(triCount)
+      const borderHandles = new Array(segCount)
+      let fp = 0, bp = 0, ti = 0, bi = 0, hasPickable = false
+      for (const { f, ring } of layerFaces) {
+        const pickH = f.readOnly ? null : f.handle
+        if (pickH != null) hasPickable = true
+        const r0x = ring[0][0] - origin.x, r0y = ring[0][1] - origin.y
+        const r1x = ring[1][0] - origin.x, r1y = ring[1][1] - origin.y
+        const r2x = ring[2][0] - origin.x, r2y = ring[2][1] - origin.y
+        fillPos[fp++] = r0x; fillPos[fp++] = r0y; fillPos[fp++] = 0.5
+        fillPos[fp++] = r1x; fillPos[fp++] = r1y; fillPos[fp++] = 0.5
+        fillPos[fp++] = r2x; fillPos[fp++] = r2y; fillPos[fp++] = 0.5
+        triHandles[ti++] = pickH
+        if (ring[3]) {
+          const r3x = ring[3][0] - origin.x, r3y = ring[3][1] - origin.y
+          fillPos[fp++] = r0x; fillPos[fp++] = r0y; fillPos[fp++] = 0.5
+          fillPos[fp++] = r2x; fillPos[fp++] = r2y; fillPos[fp++] = 0.5
+          fillPos[fp++] = r3x; fillPos[fp++] = r3y; fillPos[fp++] = 0.5
+          triHandles[ti++] = pickH
+        }
+        for (let i = 0; i < ring.length; i++) {
+          const a = ring[i], b = ring[(i + 1) % ring.length]
+          borderPos[bp++] = a[0] - origin.x; borderPos[bp++] = a[1] - origin.y; borderPos[bp++] = 0.6
+          borderPos[bp++] = b[0] - origin.x; borderPos[bp++] = b[1] - origin.y; borderPos[bp++] = 0.6
+          borderHandles[bi++] = f.handle
+        }
+        nFaces++
+        if (!f.readOnly) addPickDescriptor(pickIndex, f.handle, { kind: 'face', layer: f.layer, pts: ring })
+      }
+      const g = new THREE.BufferGeometry()
+      g.setAttribute('position', new THREE.BufferAttribute(fillPos, 3))
+      const mesh = new THREE.Mesh(g, faceFillMat)
+      mesh.userData = { kind: 'face', triHandles, fixedColor: true }
+      const faceGroup = entityLayerGroup(faceLayerGroups, layer)
+      faceGroup.add(mesh)
+      if (hasPickable) pickables.push(mesh)
       const bg = new THREE.BufferGeometry()
-      bg.setAttribute('position', new THREE.Float32BufferAttribute(localPositions(bpos, origin), 3))
-      const bm = new THREE.LineBasicMaterial({ color: faceColor, transparent: true, opacity: 0.9 })
-      const border = new THREE.LineSegments(bg, bm)
+      bg.setAttribute('position', new THREE.BufferAttribute(borderPos, 3))
+      const border = new THREE.LineSegments(bg, faceBorderMat)
+      border.userData = { kind: 'facelines', lineHandles: borderHandles, fixedColor: true }
       faceGroup.add(border)
-      faceBorders.push({ object: border, handle: f.handle })
-      if (!f.readOnly) addPickDescriptor(pickIndex, f.handle, { kind: 'face', layer: f.layer, pts: ring })
+      faceBorders.push({ object: border, lineHandles: borderHandles })
     }
 
     // dynamic overlay containers (rebuilt on prop change)
@@ -844,21 +1012,40 @@ const Viewer = forwardRef(function Viewer(
     const observationEntries = []
     for (const object of pickables) {
       const counts = new Map()
-      const { kind, triHandles, lineHandles, handle } = object.userData
-      const count = observationPrimitiveCount(object)
-      for (let i = 0; i < (kind === 'insert' ? Math.min(count, 1) : count); i++) {
-        const h = kind === 'polyfill' ? triHandles[i] : kind === 'blocklines' ? lineHandles[i] : handle
-        if (h != null) counts.set(h, (counts.get(h) || 0) + 1)
+      const { kind, triHandles, lineHandles, markerHandles, handle, outline } = object.userData
+      if (kind === 'insert' && Array.isArray(markerHandles)) {
+        for (const h of markerHandles) {
+          if (h != null) counts.set(h, (counts.get(h) || 0) + 1)
+        }
+      } else {
+        const count = observationPrimitiveCount(object)
+        for (let i = 0; i < (kind === 'insert' ? Math.min(count, 1) : count); i++) {
+          const h = Array.isArray(triHandles) ? triHandles[i] : Array.isArray(lineHandles) ? lineHandles[i] : handle
+          if (h != null) counts.set(h, (counts.get(h) || 0) + 1)
+        }
       }
       const visibleObjects = [wideStrokes.get(object) || object]
-      if (kind === 'insert') object.traverse(child => {
-        if (child !== object && observationPrimitiveCount(child)) visibleObjects.push(child)
-      })
+      if (kind === 'insert') {
+        if (outline && observationPrimitiveCount(outline)) visibleObjects.push(outline)
+        object.traverse(child => {
+          if (child !== object && observationPrimitiveCount(child)) visibleObjects.push(child)
+        })
+      }
       observationEntries.push({ object, visibleObjects, counts, field: kind === 'insert' ? 'markerCount'
         : object.isLineSegments ? 'geometrySegments' : 'geometryTriangles' })
     }
-    for (const { object, handle } of faceBorders) if (handle != null) {
-      observationEntries.push({ object, counts: new Map([[handle, observationPrimitiveCount(object)]]), field: 'geometrySegments' })
+    for (const { object, lineHandles, handle } of faceBorders) {
+      if (Array.isArray(lineHandles)) {
+        const counts = new Map()
+        const count = observationPrimitiveCount(object)
+        for (let i = 0; i < count; i++) {
+          const h = lineHandles[i]
+          if (h != null) counts.set(h, (counts.get(h) || 0) + 1)
+        }
+        if (counts.size) observationEntries.push({ object, counts, field: 'geometrySegments' })
+      } else if (handle != null) {
+        observationEntries.push({ object, counts: new Map([[handle, observationPrimitiveCount(object)]]), field: 'geometrySegments' })
+      }
     }
     const observation = { alive: true, rendered: false, serial: 0, generation: 0,
       pending: null, timer: null, history: [], committed: { version: 0, handles: [], entries: [], ms: null } }
@@ -939,8 +1126,32 @@ const Viewer = forwardRef(function Viewer(
       `${nFaces} faces3d (intake ${faces3d.length})`,
     )
 
+    let lastCamPos = ''
+    let lastCamTarget = ''
+    let poseDatasetDirty = false
+    function recordCameraPose() {
+      poseDatasetDirty = false
+      const pos = camera.position
+        .toArray()
+        .map((value) => Number(value.toFixed(4)))
+        .join(',')
+      const tgt = controls.target
+        .toArray()
+        .map((value) => Number(value.toFixed(4)))
+        .join(',')
+      if (pos !== lastCamPos) {
+        lastCamPos = pos
+        mount.dataset.cameraPosition = pos
+      }
+      if (tgt !== lastCamTarget) {
+        lastCamTarget = tgt
+        mount.dataset.cameraTarget = tgt
+      }
+    }
+    const markPoseDatasetDirty = () => { poseDatasetDirty = true }
+
     function applyFrustum() {
-      const w = mount.clientWidth, h = mount.clientHeight
+      const w = rendererWidth || mount.clientWidth, h = rendererHeight || mount.clientHeight
       if (!sculpture && safeRectRef.current) {
         const fit = safeFitFrustum({ width: w, height: h, safe: safeRectRef.current, bounds: fitFrame })
         if (!fit) return null
@@ -992,6 +1203,7 @@ const Viewer = forwardRef(function Viewer(
       controls.target.set(centerX, centerY, targetZ)
       controls.update()
       updateFitState('fit')
+      recordCameraPose()
       publishCamera()
     }
     // An edit to the same engine document rebuilds the scene; a view the
@@ -1013,23 +1225,12 @@ const Viewer = forwardRef(function Viewer(
       interactingRef.current = next.interacting
     }
     const onControlsStart = () => updateFitState('start')
-    const onControlsChange = () => { updateFitState('change'); publishCamera() }
+    const onControlsChange = () => { updateFitState('change'); markPoseDatasetDirty(); publishCamera() }
     const onControlsEnd = () => updateFitState('end')
     controls.addEventListener('start', onControlsStart)
     controls.addEventListener('change', onControlsChange)
     controls.addEventListener('end', onControlsEnd)
-    const recordCameraPose = () => {
-      mount.dataset.cameraPosition = camera.position
-        .toArray()
-        .map((value) => Number(value.toFixed(4)))
-        .join(',')
-      mount.dataset.cameraTarget = controls.target
-        .toArray()
-        .map((value) => Number(value.toFixed(4)))
-        .join(',')
-    }
     recordCameraPose()
-    controls.addEventListener('change', recordCameraPose)
 
     // --- picking: click (not drag) -> raycast -> handle ---------------------
     const raycaster = new THREE.Raycaster()
@@ -1054,7 +1255,8 @@ const Viewer = forwardRef(function Viewer(
       const wasClick = moved < CLICK_MOVE_PX && dt < CLICK_MAX_MS
       down = null
       if (!wasClick) return
-      const rect = renderer.domElement.getBoundingClientRect()
+      if (mount.closest('[data-cockpit-measuring="1"]')) return
+      const rect = getCanvasRect()
       ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1
       ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1
       raycaster.setFromCamera(ndc, camera)
@@ -1099,7 +1301,6 @@ const Viewer = forwardRef(function Viewer(
       stackedPick.move(e.clientX, e.clientY)
       stackedRoutePick.move(e.clientX, e.clientY)
     }
-    const dom = renderer.domElement
     let candidate = null
     let marquee = null
     function foreignPointer(e) { return !!marquee && e.pointerId !== marquee.pointerId }
@@ -1122,7 +1323,7 @@ const Viewer = forwardRef(function Viewer(
       } catch {}
     }
     function drawMarquee(e) {
-      const rect = mount.getBoundingClientRect()
+      const rect = getMountRect()
       const end = { x: e.clientX, y: e.clientY }
       marquee.overlay.dataset.mode = marqueeMode(marquee.start, end)
       Object.assign(marquee.overlay.style, {
@@ -1196,7 +1397,7 @@ const Viewer = forwardRef(function Viewer(
         return
       }
       const mode = marqueeMode(start, end)
-      const bounds = dom.getBoundingClientRect()
+      const bounds = getCanvasRect()
       const mapping = marqueeMapping(camera, bounds, start, end,
         pl => bridge ? null : displayZ(pl) + 0.05)
       clearMarquee()
@@ -1251,9 +1452,10 @@ const Viewer = forwardRef(function Viewer(
       labels?.paint(camera, marqueeRef.current.visibleLayers, rendererWidth, rendererHeight, renderer.getPixelRatio())
     }
     function renderWithSolarObservation() {
+      const rect = getCanvasRect()
       if (!solarDrawListeners.size || !observationCurrent() ||
           document.visibilityState !== 'visible' || !mount.isConnected ||
-          dom.clientWidth <= 0 || dom.clientHeight <= 0) return renderScene()
+          rect.width <= 0 || rect.height <= 0) return renderScene()
       const overlay = committedSolarOverlay.current
       const { solarLayer, solarOverlay: attachedOverlay } = stateRef.current
       const graphRev = overlay?.graphRev ?? activeIntake.solar_design_graph?.rev
@@ -1286,16 +1488,21 @@ const Viewer = forwardRef(function Viewer(
       if (sa) sa.tick()
       renderWithSolarObservation()
       observeRender()
+      if (poseDatasetDirty) recordCameraPose()
     }
     animate()
 
     function onResize() {
       const w = mount.clientWidth, h = mount.clientHeight
-      if (!(w > 0) || !(h > 0)) return
+      if (!(w > 0) || !(h > 0)) {
+        refreshCanvasRect()
+        return
+      }
       if (w !== rendererWidth || h !== rendererHeight) {
         rendererWidth = w; rendererHeight = h
         renderer.setSize(w, h)
       }
+      refreshCanvasRect()
       const action = resizeCameraAction({
         frustumWidth, frustumHeight, width: w, height: h,
         fitted: fittedRef.current, sculpture, safe: safeRectRef.current,
@@ -1307,6 +1514,13 @@ const Viewer = forwardRef(function Viewer(
     }
     const ro = new ResizeObserver(() => { onResize(); publishCamera() })
     ro.observe(mount)
+    const onScroll = (e) => {
+      if (e.target === document || e.target === window || (e.target instanceof Node && e.target.contains(dom))) {
+        refreshCanvasRect()
+      }
+    }
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true })
+    window.addEventListener('resize', refreshCanvasRect, { passive: true })
 
     const sceneState = {
       drawing,
@@ -1323,6 +1537,7 @@ const Viewer = forwardRef(function Viewer(
       highlightGroup, markerGroup, overlayGroup, selectionGroup, pendingGroup,
       stringGroup, rubberGroup, snapGroup, stringAnim: null,
       fitToBounds, dataSpan, tokens, sculpture, bridge,
+      getCanvasRect, refreshCanvasRect, recordCameraPose,
       canRoll: () => !candidate && !marquee,
       solarGroup, solarLayer: null, solarOverlay: null,
       observation,
@@ -1356,7 +1571,7 @@ const Viewer = forwardRef(function Viewer(
       project(wx, wy) {
         if (!observationCurrent() || !observation.rendered || !Number.isFinite(wx) || !Number.isFinite(wy)) return null
         const v = new THREE.Vector3(wx, wy, 0).project(camera)
-        const rect = renderer.domElement.getBoundingClientRect()
+        const rect = getCanvasRect()
         return { x: rect.left + (v.x * 0.5 + 0.5) * rect.width, y: rect.top + (-v.y * 0.5 + 0.5) * rect.height }
       },
     })
@@ -1379,7 +1594,7 @@ const Viewer = forwardRef(function Viewer(
       mount.__cadviewer = {
         project(wx, wy) {
           const v = new THREE.Vector3(wx, wy, 0).project(camera)
-          const rect = renderer.domElement.getBoundingClientRect()
+          const rect = getCanvasRect()
           return {
             x: rect.left + (v.x * 0.5 + 0.5) * rect.width,
             y: rect.top + (-v.y * 0.5 + 0.5) * rect.height,
@@ -1396,19 +1611,17 @@ const Viewer = forwardRef(function Viewer(
         // W3 surface twins (same helpers the ref API uses), so automated
         // checks can drive them without holding the React ref.
         unproject(clientX, clientY) {
-          return unprojectClientToPlane(
-            camera, renderer.domElement.getBoundingClientRect(), clientX, clientY)
+          return unprojectClientToPlane(camera, getCanvasRect(), clientX, clientY)
         },
         setView(pose) {
           if (pose === 'home') { fitToBounds(true); return true }
           if (pose && typeof pose === 'object') fittedRef.current = false
           const changed = applyViewPose(camera, controls.target, pose)
-          if (changed) controls.update()
+          if (changed) { controls.update(); recordCameraPose() }
           return changed
         },
         getPose() {
-          return cameraPose(
-            camera, controls.target, renderer.domElement.getBoundingClientRect())
+          return cameraPose(camera, controls.target, getCanvasRect())
         },
       }
     }
@@ -1432,6 +1645,8 @@ const Viewer = forwardRef(function Viewer(
       })
       cancelAnimationFrame(raf)
       ro.disconnect()
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', refreshCanvasRect)
       dom.removeEventListener('pointerdown', onPointerDown)
       clearMarquee()
       if (clearMarqueeRef.current === clearMarquee) clearMarqueeRef.current = null
@@ -1445,7 +1660,6 @@ const Viewer = forwardRef(function Viewer(
       dom.removeEventListener('pointerup', onPointerUp)
       dom.removeEventListener('pointercancel', onPointerCancel)
       dom.removeEventListener('pointermove', onPickMove)
-      controls.removeEventListener('change', recordCameraPose)
       controls.removeEventListener('start', onControlsStart)
       controls.removeEventListener('change', onControlsChange)
       controls.removeEventListener('end', onControlsEnd)
@@ -1457,7 +1671,18 @@ const Viewer = forwardRef(function Viewer(
       if (renderer.domElement.parentNode) renderer.domElement.parentNode.removeChild(renderer.domElement)
       sceneState.solarLayer?.dispose()
       sceneState.solarLayer = null
-      scene.traverse((o) => { o.geometry?.dispose?.(); o.material?.dispose?.() })
+      const disposedMaterials = new Set()
+      scene.traverse((o) => {
+        o.geometry?.dispose?.()
+        const mats = Array.isArray(o.material) ? o.material : [o.material]
+        for (const m of mats) {
+          if (m && !disposedMaterials.has(m)) {
+            disposedMaterials.add(m)
+            m.dispose?.()
+          }
+        }
+      })
+      materialCache.clear()
       delete mount.dataset.viewMode
       delete mount.dataset.depthSpan
       delete mount.dataset.cameraPosition
@@ -1511,7 +1736,7 @@ const Viewer = forwardRef(function Viewer(
     const action = safeRectCameraAction({ fitted: fittedRef.current, from, to: safeRect })
     if (action === 'refit') { s.fitToBounds(); return }
     if (action !== 'shift') return
-    const width = s.renderer.domElement.clientWidth
+    const width = s.refreshCanvasRect().width
     const { dx, dy } = safeCenterShift({
       unitsPerPixel: (s.camera.right - s.camera.left) / (s.camera.zoom * width),
       from, to: safeRect,
@@ -1533,7 +1758,7 @@ const Viewer = forwardRef(function Viewer(
     frame: (bounds, share = 0.4) => {
       const s = stateRef.current
       if (!s || s.sculpture || !bounds || !Number.isFinite(share) || share <= 0) return false
-      const width = s.renderer.domElement.clientWidth, height = s.renderer.domElement.clientHeight
+      const { width, height } = s.getCanvasRect()
       const fit = safeFitFrustum({ width, height, safe: safeRectRef.current, margin: 1 / share,
         bounds: { cx: (bounds.minX + bounds.maxX) / 2, cy: (bounds.minY + bounds.maxY) / 2,
           w: bounds.maxX - bounds.minX, h: bounds.maxY - bounds.minY } })
@@ -1560,7 +1785,7 @@ const Viewer = forwardRef(function Viewer(
       const s = stateRef.current
       if (!s) return null
       const v = new THREE.Vector3(wx, wy, 0).project(s.camera)
-      const rect = s.renderer.domElement.getBoundingClientRect()
+      const rect = s.getCanvasRect()
       return {
         x: rect.left + (v.x * 0.5 + 0.5) * rect.width,
         y: rect.top + (-v.y * 0.5 + 0.5) * rect.height,
@@ -1570,14 +1795,10 @@ const Viewer = forwardRef(function Viewer(
     // Client pixel -> drawing-plane world point ({x,y} or null). The status
     // bar's cursor readout calls this from a rAF DOM-write path: no React
     // state, no allocation beyond the helper's own vectors.
-    unproject: (clientX, clientY) => {
-      const s = stateRef.current
-      if (!s) return null
-      return unprojectClientToPlane(
-        s.camera, s.renderer.domElement.getBoundingClientRect(), clientX, clientY)
-    },
+    unproject,
+    getViewMode: () => rotateEnabledRef.current || stateRef.current?.sculpture ? '3d' : '2d',
     // Snap the view: 'home' refits; {center?, zoom?} recenters preserving the
-    // camera tilt. Snaps are instant by design — reduced-motion parity needs
+    // camera tilt. Snaps are instant by design - reduced-motion parity needs
     // no branch because there is no animation to suppress.
     setView: (pose) => {
       const s = stateRef.current
@@ -1585,7 +1806,7 @@ const Viewer = forwardRef(function Viewer(
       if (pose === 'home') { s.fitToBounds(true); return true }
       if (pose && typeof pose === 'object') fittedRef.current = false
       const changed = applyViewPose(s.camera, s.controls.target, pose)
-      if (changed) s.controls.update()
+      if (changed) { s.controls.update(); s.recordCameraPose() }
       publishCamera()
       return changed
     },
@@ -1595,16 +1816,16 @@ const Viewer = forwardRef(function Viewer(
       if (!rollDrawingCamera(s.camera, s.controls.target, direction)) return false
       fittedRef.current = false
       s.controls.update()
+      s.recordCameraPose()
       publishCamera()
       return true
     },
     // Camera pose as plain data (position/target/zoom/near/far/worldPerPixel)
-    // or null before layout — the scale readout's input.
+    // or null before layout - the scale readout's input.
     getPose: () => {
       const s = stateRef.current
       if (!s) return null
-      return cameraPose(
-        s.camera, s.controls.target, s.renderer.domElement.getBoundingClientRect())
+      return cameraPose(s.camera, s.controls.target, s.getCanvasRect())
     },
     // W4f slice A1: the rubber band. `pts` is [[x,y],...] in world units
     // (closed joins the last point back to the first); null clears it. One
@@ -2029,7 +2250,7 @@ const Viewer = forwardRef(function Viewer(
   return (
     <div
       ref={mountRef}
-      className="viewer-canvas"
+      className={ENV_STUDIO_CONCEPT_C ? 'viewer-canvas leaf-cad' : 'viewer-canvas'}
       data-tour="viewer"
       data-safe-rect={!panelSculpture && safeRect ? [safeRect.left, safeRect.top, safeRect.width, safeRect.height].join(',') : undefined}
       data-group-highlight={groupHighlight.length ? groupHighlight.join(' ') : undefined}

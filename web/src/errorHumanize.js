@@ -21,13 +21,36 @@ const STATUS_ARROW = /->\s*\d{3}\b/
 const JOBBY = /\block job\b|\blost job\b|\bjob [0-9a-z-]{6,}\b/i
 
 const NETWORKY = /failed to fetch|networkerror|network error|err_(connection|network)|\bload failed|fetch failed|connection refused|econnrefused|timed? ?out|did not respond|aborted/i
-const INTERNAL = /\bbridge\b|\bHTTP\s*\d{3}\b|\b[\w.-]+\.(?:json|jsx?|mjs|tsx?)\b|\bstack\b|\bat\s+\S+\s*\(|\b(?:error_id|request_id)\b/i
+const STACK_FRAME = /(?:^|[\r\n])\s*at\s+\S+|\bat\s+\S+\s*\(|\bTraceback\s*\(most recent call last\)|\bFile\s+"[^"]+",\s+line\s+\d+/i
+const EXCEPTION_TYPE = /\b(?:SyntaxError|ReferenceError|TypeError|RangeError|EvalError|URIError|DOMException|AggregateError|RuntimeError|ValueError|KeyError|AttributeError|OSError|AssertionError|ZeroDivisionError|ImportError)\b|Cannot read propert|is not a function|is not defined|Unexpected token|JSON\.parse/i
+const STATUS_CODE = /\bHTTP\s*\d{3}\b|\bstatus(?:\s+code)?\s*:?\s*[45]\d{2}\b|\b[45]\d{2}\s+(?:Bad\s+Gateway|Service\s+Unavailable|Internal\s+Server\s+Error|Gateway\s+Timeout|Not\s+Found|Forbidden|Unauthorized|Conflict|Too\s+Many\s+Requests|Unprocessable\s+Entity)\b/i
+const INTERNAL = /\bbridge\b|\b[\w.-]+\.(?:json|jsx?|mjs|tsx?|py)\b|\bstack\b|\b(?:error_id|request_id)\b/i
+
+const STATUS_MESSAGES = Object.freeze({
+  401: 'Your session expired. Sign in again and retry.',
+  403: 'You do not have permission for this action. Ask a workspace administrator for access.',
+  404: 'That item could not be found. Refresh and try again.',
+  408: 'The request timed out. Try again.',
+  409: 'That item changed before your request completed. Refresh and try again.',
+  413: 'That upload is too large. Choose a smaller file and try again.',
+  429: 'Too many requests right now. Wait a moment and try again.',
+})
+
+function statusFallback(errOrString) {
+  const status = Number(errOrString && typeof errOrString === 'object' ? errOrString.status : NaN)
+  if (Number.isInteger(status)) {
+    if (STATUS_MESSAGES[status]) return STATUS_MESSAGES[status]
+    if (status >= 500 && status < 600) return MSG_SERVICE
+  }
+  return null
+}
 
 // A message we are willing to show verbatim: already a plain sentence, with no
 // plumbing in it. Kept deliberately conservative.
 function isPlainEnglish(s) {
   if (!s) return false
-  if (VERB.test(s) || PATHY.test(s) || STATUS_ARROW.test(s) || JOBBY.test(s) || INTERNAL.test(s)) return false
+  if (/[\r\n]/.test(s)) return false
+  if (VERB.test(s) || PATHY.test(s) || STATUS_ARROW.test(s) || JOBBY.test(s) || STACK_FRAME.test(s) || EXCEPTION_TYPE.test(s) || STATUS_CODE.test(s) || INTERNAL.test(s)) return false
   if (/[{}<>]|\bundefined\b|\bnull\b|\bNaN\b/.test(s)) return false
   if (/^[A-Za-z]*Error\b/.test(s)) return false
   if (s.length > 160) return false
@@ -37,7 +60,7 @@ function isPlainEnglish(s) {
 
 /**
  * humanizeError(errOrString) -> a calm, leak-free sentence.
- * Never returns an HTTP verb, an /api/ path, or a "-> NNN" status.
+ * Never returns an HTTP verb, an /api/ path, a "-> NNN" status, or raw stack text.
  */
 export function humanizeError(errOrString) {
   if (errOrString == null) return MSG_GENERIC
@@ -53,17 +76,22 @@ export function humanizeError(errOrString) {
       '',
     ).trim()
 
-    if (!raw) return MSG_GENERIC
+    if (!raw) return statusFallback(errOrString) || MSG_GENERIC
 
-    // Network / unreachable service first — a TypeError from fetch() lands here.
+    // Network / unreachable service first; a TypeError from fetch() lands here.
     if (NETWORKY.test(raw) || (name === 'TypeError' && /fetch/i.test(raw))) return MSG_NETWORK
     if (name === 'TypeError' && !isPlainEnglish(raw)) return MSG_NETWORK
 
-    // Transport plumbing of any shape -> the calm service sentence.
-    if (VERB.test(raw) || PATHY.test(raw) || STATUS_ARROW.test(raw) || JOBBY.test(raw) || INTERNAL.test(raw)) return MSG_SERVICE
+    // Stack traces and runtime exception internals never reach the UI.
+    if (STACK_FRAME.test(raw) || EXCEPTION_TYPE.test(raw)) return statusFallback(errOrString) || MSG_GENERIC
+
+    // Transport plumbing of any shape -> a calm status or service sentence.
+    if (VERB.test(raw) || PATHY.test(raw) || STATUS_ARROW.test(raw) || JOBBY.test(raw) || STATUS_CODE.test(raw) || INTERNAL.test(raw)) {
+      return statusFallback(errOrString) || MSG_SERVICE
+    }
 
     if (isPlainEnglish(raw)) return raw
-    return MSG_GENERIC
+    return statusFallback(errOrString) || MSG_GENERIC
   } catch {
     return MSG_GENERIC
   }

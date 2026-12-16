@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { classifyAgentError, resolveApproval } from '../../converse.js'
+import { humanizeError } from '../../errorHumanize.js'
+import { modChord } from '../../lib/keys.js'
+import useEscapeOwner from '../../lib/useEscapeOwner.js'
 import { track } from '../../telemetry.js'
+import { useCardShortcut } from './cardShortcuts.js'
 import './inlineAuthoring.css'
 
 // Shown in place of the decision buttons while a recorded decision's confirm
@@ -20,17 +24,10 @@ function Items({ title, items, ordered, note }) {
     ? <List>{items.map((item, i) => <li key={i}>{item}</li>)}</List> : <p>None</p>}</div>
 }
 
-// The server's refusal reason (bounded to 200 chars, whitespace collapsed) and
-// HTTP status, rendered as plain text; a failure with no status stays generic.
-const REASON_MAX = 200
 function decisionErrorText(e) {
-  if (typeof e?.status !== 'number') return 'Could not complete the plan decision. Try again.'
-  const raw = e.body?.error?.message
-  let reason = typeof raw === 'string' ? raw.trim().replace(/\s+/g, ' ') : ''
-  if (reason.length > REASON_MAX) reason = reason.slice(0, REASON_MAX) + '...'
-  return reason
-    ? `Could not complete the plan decision: ${reason} (HTTP ${e.status}).`
-    : `Could not complete the plan decision (HTTP ${e.status}). Try again.`
+  const detail = humanizeError(e?.body?.error?.message || e)
+  if (!detail) return 'Could not complete the plan decision. Try again.'
+  return detail
 }
 
 // confirmGate (ConversePanel's, shared with its decision rows): claim/release
@@ -54,6 +51,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const [expired, setExpired] = useState(false)
   const [staleResume, setStaleResume] = useState(false)
   const [error, setError] = useState('')
+  const [lastDecision, setLastDecision] = useState(null)
   const lastDeadline = useRef(NaN)
   const suppliedDeadline = typeof expiresAt === 'number'
     ? (expiresAt < 1e12 ? expiresAt * 1000 : expiresAt) : Date.parse(expiresAt)
@@ -151,6 +149,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
         if (decisionRecorded && (classifyAgentError(e) === 'approval_stale' || e.body?.approval_recovered === false)) {
           setStaleResume(true)
         }
+        setLastDecision(e.secretRefused ? null : { approved, feedback: note })
         setError(e.secretRefused ? e.message : decisionErrorText(e))
       }
     } finally {
@@ -161,7 +160,35 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       setWaiting(false)
     }
   }
-  return <section className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
+  const cardRef = useRef(null)
+  const approvePendingRef = useRef(false)
+  const wasBusyRef = useRef(false)
+  useEffect(() => {
+    if ((wasBusyRef.current || error) && !busy && !busyRef.current && !state && !resume) {
+      approvePendingRef.current = false
+    }
+    wasBusyRef.current = busy
+  }, [busy, error, state, resume])
+  const isPendingPlan = !state && !resume
+  const decideRef = useRef(decide)
+  decideRef.current = decide
+  const isShortcutTarget = useCardShortcut('plan', isPendingPlan, cardRef, () => {
+    if (editing) return false
+    if (busyRef.current || approvePendingRef.current || disabled || state || resume || continuing) {
+      return true
+    }
+    if (Date.now() >= deadline) return false
+    approvePendingRef.current = true
+    void decideRef.current(true)
+    if (!busyRef.current) approvePendingRef.current = false
+    return true
+  })
+  const showShortcutHint = isShortcutTarget && !editing && !busy && !disabled && !continuing
+  useEscapeOwner(`plan-feedback-${id}`, !state && !resume && editing, () => setEditing(false), {
+    layer: 'edit',
+    scope: cardRef,
+  })
+  return <section ref={cardRef} className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
     <header className="inline-card-header"><small>Plan · Revision {revision}</small><h4>{plan.title}</h4>
       <div className="inline-meta">
         <span>{plan.target === 'archicad' ? 'Runs inside Archicad'
@@ -198,7 +225,14 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
         <button type="button" className="chip-neutral" disabled={busy || disabled} onClick={() => decide(false)}>Cancel</button>
         <button type="button" className="chip-neutral" disabled={busy || disabled} aria-expanded={editing}
           onClick={() => setEditing(!editing)}>Keep planning</button>
-        <button type="button" className="chip-act" disabled={busy || disabled} onClick={() => decide(true)}>Approve and build</button>
+        <button type="button" className="chip-act" disabled={busy || disabled}
+          aria-keyshortcuts={showShortcutHint ? 'Control+Enter Meta+Enter' : undefined}
+          onClick={() => decide(true)}>
+          Approve and build{showShortcutHint && <> <kbd className="inline-kbd inline-kbd-on-act" aria-hidden="true">{modChord('Enter')}</kbd></>}
+        </button>
+        {showShortcutHint && <p className="inline-shortcut-hint" data-testid="plan-shortcut-hint">
+          <kbd className="inline-kbd">{modChord('Enter')}</kbd> approves. <kbd className="inline-kbd">Esc</kbd> leaves pending.
+        </p>}
         {editing && <div className="inline-comment"><label>What should change?
           <textarea maxLength={1000} value={feedback} disabled={busy || disabled} onChange={(e) => setFeedback(e.target.value)} /></label>
           <div className="inline-actions">
@@ -210,6 +244,18 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
     {state && decision === true && buildFailure && <p className="inline-alert" role="alert">{buildFailure}</p>}
     {!state && (!continuing || waiting) && !error && (busy || disabled) && <p className="inline-status" role="status">
       {waiting ? WAITING_FOR_TURN : busy ? inFlightText : busyReason}</p>}
-    {error && !state && <p className="inline-alert" role="alert">{error}</p>}
+    {error && !state && (
+      <p className="inline-alert" role="alert">
+        {error}
+        {lastDecision && !busy && !disabled && !expired && !staleResume && (
+          <>
+            {' '}
+            <button type="button" className="chip-act" onClick={() => decide(lastDecision.approved, lastDecision.feedback)}>
+              Retry
+            </button>
+          </>
+        )}
+      </p>
+    )}
   </section>
 }

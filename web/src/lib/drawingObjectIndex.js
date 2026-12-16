@@ -9,7 +9,7 @@ const union = (a, b) => !b ? a : !a ? { ...b } : ({ minX: Math.min(a.minX, b.min
 
 /** Pure, drawing-scoped navigation data. Definitions never become placed objects. */
 export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGraph } = {}) {
-  const records = [], byId = new Map(), byHandle = new Map(), graphIds = new Map(), counts = new Map(), layers = new Map()
+  const records = [], byId = new Map(), byHandle = new Map(), graphIds = new Map(), counts = new Map(), layers = new Map(), rawKinds = new Map()
   const blocks = projectServerBlocks(intake)
   const normalizedInserts = new Map(blocks.inserts.map((row) => [handleOf(row.handle), row]))
   const serverBlocks = intake?.source !== 'engine' && intake?.source !== 'bridge'
@@ -17,10 +17,16 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
   const blockLayers = new Map()
   const issue = (code) => counts.set(code, (counts.get(code) || 0) + 1)
   const add = (id, kind, name) => {
-    const record = { id, kind, name: String(name), aliases: [], path: '', bounds: null, physicalParentId: null,
+    const record = { id, kind, name: String(name), layer: '', aliases: [], path: '', bounds: null, physicalParentId: null,
       parentKind: null, electrical: [], handles: [], engineIds: [] }
     records.push(record); byId.set(id, record)
     return record
+  }
+  const noteKind = (record, kind) => {
+    if (!record || !kind) return
+    let kinds = rawKinds.get(record)
+    if (!kinds) { kinds = new Set(); rawKinds.set(record, kinds) }
+    kinds.add(String(kind))
   }
   // scaledPoint names the one point field stored in graph metres; pathScale divides
   // the object's path (pts, points, route) when that path is stored in graph metres.
@@ -51,7 +57,11 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
   const layerFor = (name = '0') => {
     name = String(name ?? '0')
     const id = `layer:${name}`
-    return byId.get(id) || add(id, 'layer', name)
+    const existing = byId.get(id)
+    if (existing) return existing
+    const created = add(id, 'layer', name)
+    created.layer = name
+    return created
   }
   const entityRecord = (handle, kind, layer) => {
     if (!handle) return null
@@ -59,11 +69,13 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     if (!record) {
       const group = layerFor(layer)
       record = add(`h:${handle}`, kind, `${kind} · handle ${handle}`)
+      record.layer = group.name
       record.handles.push(handle); byHandle.set(handle, record)
       record.physicalParentId = group.id
       layers.set(record, record.physicalParentId)
       record.parentKind = 'layer-fallback'
     }
+    noteKind(record, kind)
     return record
   }
   for (const entity of list(entities)) {
@@ -71,6 +83,16 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     const record = entityRecord(handleOf(hexHandle(entity.id)), entity.type || entity.kind || 'entity', entity.layer)
     if (!record) continue
     record.engineIds.push(String(entity.id))
+    const extraHandle = entity.handle != null ? handleOf(entity.handle) : ''
+    if (extraHandle && !record.handles.includes(extraHandle)) {
+      record.handles.push(extraHandle)
+      if (!byHandle.has(extraHandle)) byHandle.set(extraHandle, record)
+    }
+    const label = String(entity.label ?? entity.name ?? '').trim()
+    if (label && label !== record.name) {
+      record.aliases.push(record.name, label)
+      record.name = label
+    }
     const rawBounds = boundsOf(entity)
     const invalid = list(entity.vertices).some((p) => !Array.isArray(p) || !Number.isFinite(p[0]) || !Number.isFinite(p[1]))
     const geometry = invalid ? null : entityToPolyline(entity)
@@ -252,7 +274,11 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
       group.bounds = union(group.bounds, record.bounds)
     }
   }
+  const searchable = []
   for (const record of records) {
+    if (!record.layer) {
+      record.layer = record.kind === 'layer' ? record.name : (byId.get(layers.get(record))?.name || '')
+    }
     if (record.bounds) {
       for (const axis of ['X', 'Y']) if (record.bounds[`min${axis}`] === record.bounds[`max${axis}`]) {
         record.bounds[`min${axis}`] -= 0.5; record.bounds[`max${axis}`] += 0.5
@@ -261,6 +287,32 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     }
     for (const key of ['aliases', 'electrical', 'handles', 'engineIds']) Object.freeze(record[key])
     Object.freeze(record)
+    const typeTerms = [...new Set([record.kind, ...(rawKinds.get(record) || [])].filter(Boolean))]
+    searchable.push(Object.freeze({
+      record,
+      type: typeTerms.join('\0').toLowerCase(),
+      layer: String(record.layer || '').toLowerCase(),
+      handle: [...record.handles, ...record.engineIds].filter(Boolean).join('\0').toLowerCase(),
+      label: [record.name, ...record.aliases, record.path].filter(Boolean).join('\0').toLowerCase(),
+    }))
+  }
+  const filter = (input, { includeLayers = false } = {}) => {
+    const raw = String(input ?? '').trim().toLowerCase()
+    const strippedHandle = raw.startsWith('0x') ? raw.slice(2) : ''
+    const out = []
+    for (let i = 0; i < searchable.length; i += 1) {
+      const entry = searchable[i]
+      if (!includeLayers && entry.record.kind === 'layer') continue
+      if (!raw
+        || entry.type.includes(raw)
+        || entry.layer.includes(raw)
+        || entry.handle.includes(raw)
+        || (strippedHandle.length > 0 && entry.handle.includes(strippedHandle))
+        || entry.label.includes(raw)) {
+        out.push(entry.record)
+      }
+    }
+    return out
   }
   const resolve = (input) => {
     const query = String(input ?? '').trim().replace(/^(zoom to |go to )/i, '').trim(), lower = query.toLowerCase()
@@ -274,6 +326,29 @@ export function buildDrawingObjectIndex({ drawingKey, entities, intake, solarGra
     return { status: matches.length > 1 ? 'ambiguous' : matches.length ? 'unique' : 'missing', query,
       matches: matches.slice(0, 50), ...(matches.length > 50 ? { truncated: true } : {}) }
   }
-  return Object.freeze({ drawingKey, intake, records: Object.freeze(records), byId, byHandle, resolve,
+  return Object.freeze({ drawingKey, intake, records: Object.freeze(records), byId, byHandle, resolve, filter,
     issues: Object.freeze(Array.from(counts, ([code, count]) => Object.freeze({ code, count }))) })
+}
+
+/** Filter an already-built drawing object index by type, layer, handle, or label substring. */
+export function filterDrawingObjectIndex(index, query, options = {}) {
+  if (!index) return []
+  if (typeof index.filter === 'function') return index.filter(query, options)
+  const includeLayers = !!options.includeLayers
+  const raw = String(query ?? '').trim().toLowerCase()
+  const strippedHandle = raw.startsWith('0x') ? raw.slice(2) : ''
+  const out = []
+  for (const record of list(index.records)) {
+    if (!record || (!includeLayers && record.kind === 'layer')) continue
+    if (!raw) { out.push(record); continue }
+    const type = String(record.kind || '').toLowerCase()
+    const layer = String(record.layer || (record.physicalParentId?.startsWith('layer:') ? record.physicalParentId.slice(6) : '')).toLowerCase()
+    const handle = [...list(record.handles), ...list(record.engineIds)].join('\0').toLowerCase()
+    const label = [record.name, ...list(record.aliases), record.path].filter(Boolean).join('\0').toLowerCase()
+    if (type.includes(raw) || layer.includes(raw) || handle.includes(raw)
+      || (strippedHandle.length > 0 && handle.includes(strippedHandle)) || label.includes(raw)) {
+      out.push(record)
+    }
+  }
+  return out
 }

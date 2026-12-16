@@ -19,6 +19,7 @@
  * secret/token/password/key value even by accident (acceptance #1).
  */
 import { useEffect, useRef, useState } from 'react'
+import { humanizeError } from '../../errorHumanize.js'
 
 export default function ApprovalCard({
   action,          // e.g. "operator.tenant_agent_pause"
@@ -77,7 +78,7 @@ export default function ApprovalCard({
       // same rule, applied to a higher-blast-radius surface). `confirming`
       // never changes on this path, so the useEffect above leaves focus
       // exactly where it was: inside the dialog, ready to retry.
-      setError(e?.body?.detail || e?.message || 'The action did not go through; nothing changed.')
+      setError(humanizeError(e?.body?.detail || e))
     } finally {
       setExecuting(false)
     }

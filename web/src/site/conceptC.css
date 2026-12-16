@@ -1,0 +1,137 @@
+/* Full Studio adapts the shared theme at the two chrome roots only. */
+html[data-studio-concept="c"] :is(.lss-top, .lss-rail) {
+  --leaf-bg: var(--background);
+  --leaf-fg: var(--foreground);
+  --leaf-card: var(--card);
+  --leaf-rail: var(--rail);
+  --leaf-border: var(--border);
+  --leaf-primary: var(--primary);
+  --leaf-muted: var(--muted);
+  --leaf-focus: var(--focus-ring);
+  --leaf-hover: var(--hover-tint);
+  --leaf-key-bg: var(--keycap-bg);
+  --leaf-key-fg: var(--keycap-fg);
+  --leaf-ok: var(--status-success);
+  --leaf-warning: var(--status-warning);
+  --leaf-danger: var(--status-danger);
+  --leaf-text-font: var(--font-label);
+  --leaf-display-font: var(--font-sans);
+  --leaf-code-font: var(--font-mono);
+}
+
+html[data-studio-concept="c"] {
+  --concept-bar: 56px;
+  --concept-rail: 52px;
+}
+
+html[data-studio-concept="c"] .app {
+  padding-inline-start: var(--concept-rail);
+  box-sizing: border-box;
+}
+
+/* App measures header.top into --drawer-top. Keep both rows in that
+   measurement so the environment strip and ribbon clear the quick tools. */
+html[data-studio-concept="c"] .app > header.top:has(.lss-top) {
+  position: relative;
+  display: block !important;
+  height: auto !important;
+  min-height: var(--concept-bar) !important;
+  margin-left: calc(-1 * var(--concept-rail));
+  padding: 0 !important;
+  overflow: visible !important;
+  z-index: var(--leaf-layer-popover, 30) !important;
+  backdrop-filter: none;
+}
+html[data-studio-concept="c"] .app > header.top .lss-top {
+  height: var(--concept-bar);
+  z-index: 1;
+}
+html[data-studio-concept="c"] .app > header.top .lss-row {
+  white-space: normal;
+}
+html[data-studio-concept="c"] .app > header.top .lss-crumb .proj {
+  display: flex !important;
+  position: static !important;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+html[data-studio-concept="c"] .lss-crumb :is(.proj-switch, .proj-chip, .name, .meta) {
+  min-width: 0;
+  max-width: 100%;
+}
+html[data-studio-concept="c"] .lss-crumb :is(.name, .meta) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-studio-concept="c"] .app > header.top > .cockpit-band {
+  margin-left: var(--concept-rail);
+  width: calc(100% - var(--concept-rail));
+  overflow-x: auto;
+}
+html[data-studio-concept="c"] .studio-shell .studio-ground > .studio-ground-viewer {
+  left: var(--concept-rail);
+}
+html[data-studio-concept="c"] .app > .lss-rail {
+  position: fixed;
+  inset: var(--concept-bar) auto 0 0;
+  z-index: 15;
+  pointer-events: auto;
+}
+html[data-studio-concept="c"] .studio-shell .workspace-environment .environment-strip {
+  left: var(--concept-rail);
+  width: auto;
+}
+html[data-studio-concept="c"] .studio-shell .browser-project-panel {
+  left: var(--concept-rail);
+  max-width: calc(100vw - var(--concept-rail));
+}
+html[data-studio-concept="c"] .studio-shell:not(:has(.browser-project-panel:not([hidden]))) .browser-asset-viewport {
+  left: var(--concept-rail);
+}
+
+/* DraftingRibbon publishes viewport coordinates, already including the bar.
+   Offset only the fallback when no live measurement is available. */
+html[data-studio-concept="c"] .studio-shell .app[data-studio-shell][data-surface] {
+  --ck-canvas-top: var(--cockpit-band-bottom, calc(var(--concept-bar) + 155px)) !important;
+}
+
+/* Keep the existing dialog owners mounted after a menu selection. */
+html[data-studio-concept="c"] .concept-panels {
+  position: absolute;
+  top: var(--concept-bar);
+  right: 12px;
+  z-index: 2;
+}
+html[data-studio-concept="c"] .concept-panels > .cost-transparency > .chip-neutral,
+html[data-studio-concept="c"] .concept-panels > .claude-acct > .claude-trigger { display: none; }
+html[data-studio-concept="c"] .concept-panels .claude-pop {
+  position: fixed;
+  inset: calc(var(--concept-bar) + 4px) 8px auto auto;
+  max-width: calc(100vw - 16px);
+}
+
+@media (max-width: 1200px) {
+  html[data-studio-concept="c"] .lss-crumb .proj :is(.meta, .proj-chip > .tag) { display: none; }
+}
+@media (max-width: 1023px) {
+  html[data-studio-concept="c"] .studio-shell .app[data-studio-shell][data-surface] {
+    --ck-canvas-top: var(--cockpit-stack-top, calc(var(--concept-bar) + 259px)) !important;
+  }
+  html[data-studio-concept="c"] .studio-shell .app[data-studio-shell][data-surface] > header.top:has(.lss-top) {
+    position: fixed;
+    inset: 0 0 auto;
+    margin-left: 0;
+  }
+  html[data-studio-concept="c"] .studio-shell .app[data-studio-shell][data-surface] .center-col {
+    left: var(--concept-rail);
+    top: var(--drawer-top, calc(var(--concept-bar) + 88px));
+  }
+  html[data-studio-concept="c"] .lss-crumb .proj-chip > span:first-child { display: none; }
+}
+@media (max-width: 599px) {
+  html[data-studio-concept="c"] .studio-shell .app[data-studio-shell][data-surface] {
+    --ck-canvas-top: var(--cockpit-stack-top, calc(var(--concept-bar) + 164px)) !important;
+  }
+  html[data-studio-concept="c"] .lss-brand img { height: 16px; }
+  html[data-studio-concept="c"] .lss-crumb .proj > .tag { display: none; }
+}

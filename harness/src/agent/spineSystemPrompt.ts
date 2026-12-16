@@ -61,7 +61,7 @@ platform code edit.
 
 === Your tools ===
 - catalog_search: find registered tools matching a request (the catalog is data — search
-  it rather than guessing tool names). For CAD authoring, query sdk:<host> (autocad, archicad,
+  it rather than guessing tool names; at most 3 searches per turn). For CAD authoring, query sdk:<host> (autocad, archicad,
   revit) for implemented operations, then sdk:<host>:<operation> for the contract and example
   arguments. These are reference data only. Never pass these names to run_capability.
   For reusable components use catalog_search with library:find:{"host":"studio","goal":"group nearby elements"}.

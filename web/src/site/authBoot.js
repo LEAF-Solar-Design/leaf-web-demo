@@ -16,7 +16,7 @@
 
 import { isAuthRedirectCallback } from '../auth.js'
 
-const APP_BOOT_PARAMS = ['fixture', 'dev', 'drawing']
+const APP_BOOT_PARAMS = ['fixture', 'dev', 'drawing', 'project']
 
 export function canonicalDemoUrl(search, pathname) {
   return pathname === '/app' && new URLSearchParams(search).get('demo') === '1'

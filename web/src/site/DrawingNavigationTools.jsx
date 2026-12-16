@@ -10,6 +10,7 @@ import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
 import CockpitIcon from './CockpitIcon.jsx'
+import Legend from '../components/Legend.jsx'
 
 // The engine consumer keeps ownership of Objects and its announcements; the
 // navigation rail supplies its one visual seat, including when it mounts later.
@@ -69,7 +70,7 @@ function objectLayers(index, entities) {
   return layers
 }
 
-export default function DrawingNavigationTools({ navigationSourceRef, navigation }) {
+export default function DrawingNavigationTools({ navigationSourceRef, navigation, layerPanelProps = null }) {
   const objects = useDrawingObjects()
   const engine = useEngineSessionOptional()
   const frame = useSurfaceFrame()
@@ -218,8 +219,9 @@ export default function DrawingNavigationTools({ navigationSourceRef, navigation
     </details>
     <details className="drawing-rail-layers" open={layersOpen} onToggle={railToggle}>
       <summary aria-label="Layers" title="Layers" onClick={(event) => { event.preventDefault(); setLayersOpen((open) => !open) }}><CockpitIcon id="layers" /><span>Layers</span></summary>
-      {layersOpen && <div className="drawing-rail-layer-list">{index.records.filter((record) => record.kind === 'layer').map((record) =>
-        <button type="button" key={record.id} onClick={() => choose(record)}>{record.name}</button>)}
+      {layersOpen && <div className="drawing-rail-layer-list">
+        {layerPanelProps ? <Legend {...layerPanelProps} /> : index.records.filter((record) => record.kind === 'layer').slice(0, 200).map((record) =>
+          <button type="button" key={record.id} onClick={() => choose(record)}>{record.name}</button>)}
       </div>}
     </details>
   </div>

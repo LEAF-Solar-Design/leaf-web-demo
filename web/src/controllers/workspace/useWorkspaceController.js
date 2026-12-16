@@ -1,7 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 
 import { createWorkspaceController } from './createWorkspaceController.js'
-import { authConfigured } from '../../auth.js'
+import { authConfigured, subscribeBeforeLogout } from '../../auth.js'
 import { isWorkspaceBootstrapRequired } from '../../api.js'
 
 /**
@@ -40,6 +40,11 @@ export default function useWorkspaceController(options) {
     controller.start()
     return () => controller.dispose()
   }, [controller])
+
+  useEffect(() => subscribeBeforeLogout(() => {
+    controller.setReadsPaused(true)
+    controller.clearSession()
+  }), [controller])
 
   useEffect(() => {
     controller.setMock(options?.mock)

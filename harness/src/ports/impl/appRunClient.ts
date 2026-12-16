@@ -244,6 +244,10 @@ export class AppRunClientError extends Error {
   readonly authorCostUsd?: number;
   /** True only when the app stated it refused before calling the harness (no author spend). */
   readonly harnessNotCalled?: boolean;
+  /** The running attempt a 409 stage refusal names, so the caller can wait on it. */
+  pollChangeSetId?: string;
+  /** The app released an abandoned attempt: re-sending the request now is admitted. */
+  retryNow?: boolean;
 
   constructor(
     message: string,
@@ -259,6 +263,45 @@ export class AppRunClientError extends Error {
     }
     if (harnessNotCalled === true) this.harnessNotCalled = true;
   }
+}
+
+/**
+ * Live-turn author calls (2026-12-16 staging 524): the app answers 202 at once and
+ * the same request is re-sent to collect the result, so no back-edge request stays
+ * open for the author job. Each request is cut well under the edge proxy's limit.
+ */
+export const AUTHOR_POLL_INTERVAL_MS = 2_000;
+export const AUTHOR_REQUEST_TIMEOUT_MS = 45_000;
+const AUTHOR_STAGE_RUNNING_CODES = new Set([
+  "customization_stage_previous_attempt", "customization_stage_in_progress",
+]);
+
+/** The total author wait: the app's harness stage timeout (LEAF_AUTHOR_TIMEOUT_S + 15 s) plus margin. */
+export function authorPollBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
+  const seconds = Number(env.LEAF_AUTHOR_TIMEOUT_S ?? "300");
+  const budget = Number.isFinite(seconds) && seconds >= 5 && seconds <= 900 ? seconds : 300;
+  return (budget + 45) * 1_000;
+}
+
+function authorWaitAborted(): AppRunClientError {
+  return new AppRunClientError("Author build wait was cancelled.", 499, "author_wait_aborted");
+}
+
+function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(authorWaitAborted()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(authorWaitAborted()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** The change set of a still-running live-turn stage job (a 202), else undefined. */
+function runningStageJob(reply: { status: number; body: Record<string, unknown> }): string | undefined {
+  const { body } = reply;
+  return reply.status === 202 && body.contract === "leaf.customization-stage-job.v1"
+    && typeof body.change_set_id === "string" && CanonicalChangeSetId.safeParse(body.change_set_id).success
+    ? body.change_set_id : undefined;
 }
 
 /** Fixed, non-secret classification; retain the existing 502 caller contract. */
@@ -765,11 +808,13 @@ export class HttpAppRunClient implements AppRunClient {
     path: string,
     body?: Record<string, unknown>,
     extraHeaders?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<{ status: number; body: Record<string, unknown> }> {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: { ...this.headers(tenantId), ...extraHeaders },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(signal ? { signal } : {}),
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     // App error bodies are section-10 envelopes: {error: {error_code, message, ...}}.
@@ -779,13 +824,19 @@ export class HttpAppRunClient implements AppRunClient {
       const authorCostUsd = typeof json.author_cost_usd === "number" && Number.isFinite(json.author_cost_usd)
         && json.author_cost_usd >= 0 ? json.author_cost_usd : undefined;
       const harnessNotCalled = json.harness_not_called === true ? true : undefined;
-      throw new AppRunClientError(
+      const error = new AppRunClientError(
         typeof err.message === "string" ? err.message : `app back-edge ${res.status} on ${path}`,
         res.status,
         reasonCode ?? (typeof err.error_code === "string" ? err.error_code : undefined),
         authorCostUsd,
         harnessNotCalled,
       );
+      if (typeof json.change_set_id === "string" && typeof json.poll_url === "string"
+          && CanonicalChangeSetId.safeParse(json.change_set_id).success) {
+        error.pollChangeSetId = json.change_set_id;
+      }
+      if (json.retry_now === true) error.retryNow = true;
+      throw error;
     }
     return { status: res.status, body: json };
   }
@@ -896,6 +947,7 @@ export class HttpAppRunClient implements AppRunClient {
     targetToolName?: string,
     target?: "branch" | "archicad" | "revit",
     budgetUsd?: number,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     return this.postAuthor(tenantId, {
       description, mode,
@@ -903,7 +955,7 @@ export class HttpAppRunClient implements AppRunClient {
       ...(target === "branch" || target === "archicad" || target === "revit" ? { target } : {}),
       // P4-S2c: the turn's remaining budget; omitted (byte-identical body) when unbudgeted.
       ...(budgetUsd !== undefined ? { budget_usd: budgetUsd } : {}),
-    }, idempotencyKey, authority);
+    }, idempotencyKey, authority, signal);
   }
 
   async authorToolFromPlan(
@@ -912,36 +964,109 @@ export class HttpAppRunClient implements AppRunClient {
     idempotencyKey: string,
     authority: { sessionId?: string; turnId?: string },
     budgetUsd?: number,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     return this.postAuthor(tenantId, {
       plan_confirmation_id, mode,
       ...(retry_of_change_set_id ? { retry_of_change_set_id } : {}),
       ...(budgetUsd !== undefined ? { budget_usd: budgetUsd } : {}),
-    }, idempotencyKey, authority);
+    }, idempotencyKey, authority, signal);
   }
 
-  private postAuthor(
+  private async postAuthor(
     tenantId: string, body: Record<string, unknown>, idempotencyKey: string,
     authority?: { sessionId?: string; turnId?: string },
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     // The back edge authenticates as a tenant and cannot assert a user. Naming
     // the app-owned session/turn that authenticated this turn lets the app read
     // the author from its OWN record — the same authority tuple the gate takes.
-    return this.request(
-      tenantId,
-      "POST",
-      "/api/author",
-      body,
-      {
-        "idempotency-key": idempotencyKey,
-        ...(authority?.sessionId
-          ? { "x-authority-session-id": authority.sessionId }
-          : {}),
-        ...(authority?.turnId
-          ? { "x-authority-turn-id": authority.turnId }
-          : {}),
-      },
-    );
+    const headers: Record<string, string> = {
+      "idempotency-key": idempotencyKey,
+      ...(authority?.sessionId
+        ? { "x-authority-session-id": authority.sessionId }
+        : {}),
+      ...(authority?.turnId
+        ? { "x-authority-turn-id": authority.turnId }
+        : {}),
+    };
+    // Only a budgeted live-turn build used to run synchronously inside the request.
+    if (body.budget_usd === undefined || !authority?.sessionId || !authority?.turnId) {
+      return this.request(tenantId, "POST", "/api/author", body, headers);
+    }
+    return this.liveTurnAuthor(tenantId, body, { ...headers, "x-author-async": "1" }, signal);
+  }
+
+  /**
+   * Start a live-turn author job and wait for its result without holding any request
+   * open: each POST is bounded by AUTHOR_REQUEST_TIMEOUT_MS, the wait polls every
+   * AUTHOR_POLL_INTERVAL_MS up to authorPollBudgetMs(), and the caller's signal ends
+   * it. The terminal reply is exactly what the synchronous call returned (receipt and
+   * author_cost_usd, or the same error envelope).
+   */
+  private async liveTurnAuthor(
+    tenantId: string, body: Record<string, unknown>, headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + authorPollBudgetMs();
+    const send = async (extra: Record<string, string>) => {
+      if (signal?.aborted) throw authorWaitAborted();
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => controller.abort(), Math.min(AUTHOR_REQUEST_TIMEOUT_MS,
+        Math.max(1_000, deadline - Date.now())));
+      try {
+        return await this.requestWithStatus(
+          tenantId, "POST", "/api/author", body, { ...headers, ...extra }, controller.signal);
+      } catch (error) {
+        if (signal?.aborted) throw authorWaitAborted();
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      }
+    };
+    let changeSetId: string | undefined;
+    try {
+      const first = await send({});
+      changeSetId = runningStageJob(first);
+      if (changeSetId === undefined) return first.body;
+    } catch (error) {
+      if (!(error instanceof AppRunClientError) || error.status !== 409) throw error;
+      if (error.retryNow === true) {
+        // An abandoned attempt was just released: this one is admitted at once.
+        const retried = await send({});
+        changeSetId = runningStageJob(retried);
+        if (changeSetId === undefined) return retried.body;
+      } else if (error.pollChangeSetId !== undefined && AUTHOR_STAGE_RUNNING_CODES.has(error.errorCode ?? "")) {
+        // This turn's attempt is still running: wait on it instead of failing.
+        changeSetId = error.pollChangeSetId;
+      } else {
+        throw error;
+      }
+    }
+    while (true) {
+      await waitMs(AUTHOR_POLL_INTERVAL_MS, signal);
+      if (Date.now() >= deadline) {
+        throw new AppRunClientError("Author build did not finish in time.", 504, "author_stage_timeout");
+      }
+      let reply: { status: number; body: Record<string, unknown> };
+      try {
+        reply = await send({ "x-author-poll-change-set": changeSetId });
+      } catch (error) {
+        if (error instanceof AppRunClientError) {
+          // An edge or transport error (no app reason code) leaves the job running.
+          if (error.errorCode === undefined && error.status >= 500) continue;
+          if (error.status === 409 && AUTHOR_STAGE_RUNNING_CODES.has(error.errorCode ?? "")) continue;
+          throw error;
+        }
+        continue;
+      }
+      const next = runningStageJob(reply);
+      if (next === undefined) return reply.body;
+      changeSetId = next;
+    }
   }
 
   async customizePropose(
