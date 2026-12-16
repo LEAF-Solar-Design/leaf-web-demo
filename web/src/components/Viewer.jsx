@@ -1541,6 +1541,7 @@ const Viewer = forwardRef(function Viewer(
       getCanvasRect, refreshCanvasRect, recordCameraPose,
       canRoll: () => !candidate && !marquee,
       solarGroup, solarLayer: null, solarOverlay: null,
+      disposedResources: new WeakSet(),
       observation,
     }
     stateRef.current = sceneState
@@ -1670,7 +1671,7 @@ const Viewer = forwardRef(function Viewer(
       labels?.dispose()
       sceneState.solarLayer?.dispose()
       sceneState.solarLayer = null
-      disposeObjectResources(scene)
+      disposeObjectResources(scene, sceneState.disposedResources)
       scene.clear()
       materialCache.clear()
       renderer.dispose()
@@ -1944,7 +1945,7 @@ const Viewer = forwardRef(function Viewer(
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduced) {
       for (const e of entries) e.geo.setDrawRange(0, e.n)
-      return () => { if (stateRef.current) stateRef.current.stringGroup.clear(); disposables.forEach(disposeResourceOnce) }
+      return () => { if (stateRef.current) stateRef.current.stringGroup.clear(); disposables.forEach((d) => disposeResourceOnce(d, s.disposedResources)) }
     }
 
     // glowing head sprite (one, repositioned onto the active string)
@@ -2010,7 +2011,7 @@ const Viewer = forwardRef(function Viewer(
         stateRef.current.stringAnim = null
         stateRef.current.stringGroup.clear()
       }
-      disposables.forEach(disposeResourceOnce)
+      disposables.forEach((d) => disposeResourceOnce(d, s.disposedResources))
     }
   }, [stringRoutes, buildTick])
 

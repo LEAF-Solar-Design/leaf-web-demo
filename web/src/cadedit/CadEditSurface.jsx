@@ -42,7 +42,7 @@ import { ENV_CAD_EDIT } from './flag.js'
 import { DEFAULT_EDIT_INPUTS, useEngineSessionOptional } from './EngineSessionProvider.jsx'
 import LiveRegion, { HIDE_WITH_STYLE } from '../components/LiveRegion.jsx'
 import DrawingObjectList, { OBJECT_PAGE_SIZE, objectGeometryDescription } from './DrawingObjectList.jsx'
-import { engineIntake, projectionSummary, projectionWarning } from './engineIntake.js'
+import { engineIntake, isFullStudioDwgFidelityEnabled, projectionSummary, projectionWarning } from './engineIntake.js'
 import {
   buildEngineIntakeOffThread,
   getCachedEngineIntake,
@@ -100,7 +100,8 @@ export default function CadEditSurface({
   useEffect(() => {
     setWorkbenchLimit(OBJECT_PAGE_SIZE)
   }, [documentId])
-  const useWorkerForDiagnostics = isWorkerAvailable()
+  const useWorkerForDiagnostics = isFullStudioDwgFidelityEnabled()
+    && isWorkerAvailable()
     && shouldUseParseWorker(countEngineEntities(entities, entityCount))
   const [workerDiagnostics, setWorkerDiagnostics] = useState({ entities: null, documentId: '', diagnostics: null })
   const syncDiagnostics = useMemo(() => {

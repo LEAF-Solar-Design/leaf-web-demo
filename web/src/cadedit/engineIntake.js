@@ -13,7 +13,7 @@ import { evaluateLargeDrawing } from '../workers/drawingPrepareCodec.js'
 export const MAX_POINTS = 200_000
 export const CIRCLE_SEGMENTS = 48
 
-function isFullStudioDwgFidelityEnabled() {
+export function isFullStudioDwgFidelityEnabled() {
   if (typeof import.meta !== 'undefined' && import.meta.env) {
     return import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1'
   }

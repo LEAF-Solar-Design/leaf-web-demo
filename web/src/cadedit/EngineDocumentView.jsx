@@ -15,7 +15,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 
-import { engineIntake, hexHandle } from './engineIntake.js'
+import { engineIntake, hexHandle, isFullStudioDwgFidelityEnabled } from './engineIntake.js'
 import { engineFidelitySupplement, fidelitySourceKey } from './engineFidelitySupplement.js'
 import { SESSION_ERROR } from './engineSession.js'
 import { useEngineSessionContext } from './EngineSessionProvider.jsx'
@@ -209,7 +209,8 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         }
         if (addedIds.length) pendingCreationRef.current = { entities, documentId, undoDepth: session.undoDepth, addedIds }
       }
-      const useWorker = isWorkerAvailable()
+      const useWorker = isFullStudioDwgFidelityEnabled()
+        && isWorkerAvailable()
         && shouldUseParseWorker(countEngineEntities(entities, session.entityCount))
       if (!useWorker) {
         parseTokenRef.current += 1
@@ -246,6 +247,8 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         (err) => {
           if (controller.signal.aborted || parseTokenRef.current !== token || err?.code === 'PARSE_ABORTED') return
           if (parseAbortRef.current === controller) parseAbortRef.current = null
+          finishCommit(engineIntake(entities, documentId, entities?.blocks, session.entityCount), entities)
+          setPreparedRev((n) => n + 1)
         },
       )
       return () => {

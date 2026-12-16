@@ -16,6 +16,7 @@ import {
 let activeWorker = null
 let nextRequestId = 1
 const pending = new Map()
+const workerWatch = new WeakMap()
 const engineIntakeCache = new WeakMap()
 
 export function isWorkerAvailable() {
@@ -26,6 +27,15 @@ function makeError(message, code) {
   const err = new Error(message)
   err.code = code
   return err
+}
+
+function retireWorker(worker) {
+  if (!worker) return
+  workerWatch.delete(worker)
+  if (activeWorker === worker) {
+    activeWorker = null
+  }
+  try { worker.terminate() } catch {}
 }
 
 function failAllPending(error) {
@@ -40,10 +50,81 @@ function failAllPending(error) {
   }
 }
 
+function failPendingForWorker(worker, error) {
+  const entries = []
+  for (const [id, entry] of pending.entries()) {
+    if (entry.worker === worker) {
+      pending.delete(id)
+      entries.push(entry)
+    }
+  }
+  for (const entry of entries) {
+    clearTimeout(entry.timer)
+    if (entry.signal && entry.onAbort) {
+      entry.signal.removeEventListener('abort', entry.onAbort)
+    }
+    entry.reject(error)
+  }
+}
+
+function retryPendingOnNewWorker(oldWorker) {
+  const remaining = []
+  for (const entry of pending.values()) {
+    if (entry.worker === oldWorker) remaining.push(entry)
+  }
+  if (remaining.length === 0) return
+  let nextWorker
+  try {
+    nextWorker = getWorker()
+  } catch (err) {
+    failPendingForWorker(oldWorker, err)
+    return
+  }
+  for (const entry of remaining) {
+    entry.worker = nextWorker
+    try {
+      nextWorker.postMessage({ ...entry.message, id: entry.id })
+    } catch (err) {
+      pending.delete(entry.id)
+      clearTimeout(entry.timer)
+      if (entry.signal && entry.onAbort) {
+        entry.signal.removeEventListener('abort', entry.onAbort)
+      }
+      entry.reject(err)
+    }
+  }
+}
+
+function onWorkerRequestUnanswered(worker, id) {
+  let watched = workerWatch.get(worker)
+  if (watched) {
+    watched.delete(id)
+  } else {
+    watched = new Set()
+    for (const [pendingId, entry] of pending.entries()) {
+      if (entry.worker === worker) watched.add(pendingId)
+    }
+    if (watched.size > 0) workerWatch.set(worker, watched)
+  }
+  if (watched.size === 0) {
+    retireWorker(worker)
+    retryPendingOnNewWorker(worker)
+  }
+}
+
+function onWorkerRequestAborted(worker, id) {
+  const watched = workerWatch.get(worker)
+  if (!watched) return
+  watched.delete(id)
+  if (watched.size === 0) {
+    retireWorker(worker)
+    retryPendingOnNewWorker(worker)
+  }
+}
+
 export function terminateParseWorker(reason = 'Drawing preparation cancelled') {
   if (activeWorker) {
-    try { activeWorker.terminate() } catch {}
-    activeWorker = null
+    retireWorker(activeWorker)
   }
   if (pending.size > 0) {
     failAllPending(makeError(reason, 'PARSE_CANCELLED'))
@@ -57,10 +138,11 @@ function getWorker() {
     { type: 'module' },
   )
   worker.addEventListener('message', (event) => {
+    workerWatch.delete(worker)
     const data = event.data
     if (!data || typeof data !== 'object') return
     const entry = pending.get(data.id)
-    if (!entry) return
+    if (!entry || entry.worker !== worker) return
     pending.delete(data.id)
     clearTimeout(entry.timer)
     if (entry.signal && entry.onAbort) {
@@ -77,11 +159,8 @@ function getWorker() {
     }
   })
   const handleFatal = (reason) => {
-    if (activeWorker === worker) {
-      try { worker.terminate() } catch {}
-      activeWorker = null
-    }
-    failAllPending(makeError(reason, 'PARSE_WORKER_ERROR'))
+    retireWorker(worker)
+    failPendingForWorker(worker, makeError(reason, 'PARSE_WORKER_ERROR'))
   }
   worker.addEventListener('error', (event) => {
     handleFatal(event?.message || 'Drawing preparation worker crashed')
@@ -100,38 +179,34 @@ function dispatchToWorker(message, unpack, { signal = null, deadlineMs = PARSE_D
   const worker = getWorker()
   const id = nextRequestId++
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (!pending.has(id)) return
+    const entry = { id, worker, message, resolve, reject, unpack, timer: null, signal, onAbort: null }
+    entry.timer = setTimeout(() => {
+      if (pending.get(id) !== entry) return
       pending.delete(id)
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
-      // Terminate the hung worker so a stalled parse never continues burning CPU/RAM.
-      if (activeWorker === worker) {
-        try { worker.terminate() } catch {}
-        activeWorker = null
-      }
-      const timeoutError = makeError(
+      if (signal && entry.onAbort) signal.removeEventListener('abort', entry.onAbort)
+      onWorkerRequestUnanswered(entry.worker, id)
+      reject(makeError(
         `Drawing preparation timed out after ${Math.round(deadlineMs / 1000)} s`,
         'PARSE_TIMEOUT',
-      )
-      reject(timeoutError)
-      failAllPending(timeoutError)
+      ))
     }, deadlineMs)
 
-    const onAbort = () => {
-      if (!pending.has(id)) return
+    entry.onAbort = () => {
+      if (pending.get(id) !== entry) return
       pending.delete(id)
-      clearTimeout(timer)
+      clearTimeout(entry.timer)
+      onWorkerRequestAborted(entry.worker, id)
       reject(makeError('Drawing preparation aborted', 'PARSE_ABORTED'))
     }
-    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    if (signal) signal.addEventListener('abort', entry.onAbort, { once: true })
 
-    pending.set(id, { resolve, reject, unpack, timer, signal, onAbort })
+    pending.set(id, entry)
     try {
       worker.postMessage({ ...message, id })
     } catch (err) {
       pending.delete(id)
-      clearTimeout(timer)
-      if (signal) signal.removeEventListener('abort', onAbort)
+      clearTimeout(entry.timer)
+      if (signal) signal.removeEventListener('abort', entry.onAbort)
       reject(err)
     }
   })
