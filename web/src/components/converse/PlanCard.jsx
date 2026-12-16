@@ -1,7 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { classifyAgentError, resolveApproval } from '../../converse.js'
 import { humanizeError } from '../../errorHumanize.js'
+import { modChord } from '../../lib/keys.js'
+import useEscapeOwner from '../../lib/useEscapeOwner.js'
 import { track } from '../../telemetry.js'
+import { useCardShortcut } from './cardShortcuts.js'
 import './inlineAuthoring.css'
 
 // Shown in place of the decision buttons while a recorded decision's confirm
@@ -157,7 +160,35 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
       setWaiting(false)
     }
   }
-  return <section className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
+  const cardRef = useRef(null)
+  const approvePendingRef = useRef(false)
+  const wasBusyRef = useRef(false)
+  useEffect(() => {
+    if ((wasBusyRef.current || error) && !busy && !busyRef.current && !state && !resume) {
+      approvePendingRef.current = false
+    }
+    wasBusyRef.current = busy
+  }, [busy, error, state, resume])
+  const isPendingPlan = !state && !resume
+  const decideRef = useRef(decide)
+  decideRef.current = decide
+  const isShortcutTarget = useCardShortcut('plan', isPendingPlan, cardRef, () => {
+    if (editing) return false
+    if (busyRef.current || approvePendingRef.current || disabled || state || resume || continuing) {
+      return true
+    }
+    if (Date.now() >= deadline) return false
+    approvePendingRef.current = true
+    void decideRef.current(true)
+    if (!busyRef.current) approvePendingRef.current = false
+    return true
+  })
+  const showShortcutHint = isShortcutTarget && !editing && !busy && !disabled && !continuing
+  useEscapeOwner(`plan-feedback-${id}`, !state && !resume && editing, () => setEditing(false), {
+    layer: 'edit',
+    scope: cardRef,
+  })
+  return <section ref={cardRef} className="inline-authoring" aria-label="Build plan" data-converse-role="plan">
     <header className="inline-card-header"><small>Plan · Revision {revision}</small><h4>{plan.title}</h4>
       <div className="inline-meta">
         <span>{plan.target === 'archicad' ? 'Runs inside Archicad'
@@ -194,7 +225,14 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
         <button type="button" className="chip-neutral" disabled={busy || disabled} onClick={() => decide(false)}>Cancel</button>
         <button type="button" className="chip-neutral" disabled={busy || disabled} aria-expanded={editing}
           onClick={() => setEditing(!editing)}>Keep planning</button>
-        <button type="button" className="chip-act" disabled={busy || disabled} onClick={() => decide(true)}>Approve and build</button>
+        <button type="button" className="chip-act" disabled={busy || disabled}
+          aria-keyshortcuts={showShortcutHint ? 'Control+Enter Meta+Enter' : undefined}
+          onClick={() => decide(true)}>
+          Approve and build{showShortcutHint && <> <kbd className="inline-kbd inline-kbd-on-act" aria-hidden="true">{modChord('Enter')}</kbd></>}
+        </button>
+        {showShortcutHint && <p className="inline-shortcut-hint" data-testid="plan-shortcut-hint">
+          <kbd className="inline-kbd">{modChord('Enter')}</kbd> approves. <kbd className="inline-kbd">Esc</kbd> leaves pending.
+        </p>}
         {editing && <div className="inline-comment"><label>What should change?
           <textarea maxLength={1000} value={feedback} disabled={busy || disabled} onChange={(e) => setFeedback(e.target.value)} /></label>
           <div className="inline-actions">

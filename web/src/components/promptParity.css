@@ -7,3 +7,5 @@
 /* Keep the recipe above authoritative over the shared resolver styles. */
 .pb-result.resolver-row{gap:var(--leaf-space-3);padding:0 var(--leaf-space-3);border-left:2px solid transparent}
 .pb-result.resolver-row[aria-selected="true"]{border-left-color:var(--leaf-accent);background:var(--leaf-accent-tint)}
+.studio-shell .app[data-surface] .bar.bar-command-line.drag{border-style:dashed;border-color:var(--leaf-accent);background:var(--leaf-accent-tint)}
+.studio-shell .app[data-surface] .bar.bar-command-line .bar-drop-hint{border-radius:0;font-size:var(--leaf-size-caption)}

@@ -46,6 +46,7 @@ import { drawingHeaderName, drawingHeaderSource, editedDrawingFileName } from '.
 import { familiesForSurface, familyMonogram } from './lib/surfaceRails.js'
 import { byId, ladderListener, slashCommandHandlers } from './lib/actionRegistry.js'
 import useEscapeOwner, { closeTopEscapeOwner, topEscapeOwnerId } from './lib/useEscapeOwner.js'
+import { stopOwner } from './lib/stopOwner.js'
 import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
@@ -102,10 +103,10 @@ import PromptBox, { shouldSkipPromptFocus } from './components/PromptBox.jsx'
 import TermsAcceptance from './legal/TermsAcceptance.jsx'
 import { BUILD_TOOL_STARTER } from './lib/starterPrompts.js'
 import RoutePanel from './components/RoutePanel.jsx'
-import DegradedBanner from './components/DegradedBanner.jsx'
+import ConditionBanner from './components/ConditionBanner.jsx'
 import OperatorEntry from './components/operator/OperatorEntry.jsx'
 import { EntitlementNotice } from './components/EntitlementGate.jsx'
-import QuotaCard from './components/QuotaCard.jsx'
+import { CONDITION_PRIORITY, useCondition, useOnlineCondition } from './lib/conditions.js'
 import OverlayDecisionCard from './components/OverlayDecisionCard.jsx'
 import { useOverlay } from './useOverlay.js'
 import AnnotationDecisionCard from './components/AnnotationDecisionCard.jsx'
@@ -126,7 +127,6 @@ import AddonsPanel from './components/AddonsPanel.jsx'
 import CostTransparencyPanel from './components/CostTransparencyPanel.jsx'
 import useTenantMcpRegistry from './useTenantMcpRegistry.js'
 import useDeviceRegistry from './useDeviceRegistry.js'
-import DemoBanner from './components/DemoBanner.jsx'
 import DirtyLeavePrompt from './components/DirtyLeavePrompt.jsx'
 import { dirtyRegistry } from './lib/dirtyRegistry.js'
 import { AccountSignOut } from './components/ProductSurfaceTabs.jsx'
@@ -179,7 +179,7 @@ const AuthoringGuideDock = React.lazy(() => import('./demo/AuthoringGuideDock.js
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
 // `logout` is no longer imported here: the session controller owns ending a
 // session (useSessionController defaults endSession to auth.js logout).
-import { authConfigured, login as authLogin, isSignedIn, handleRedirectCallback, isAuthRedirectCallback } from './auth.js'
+import { authConfigured, login as authLogin, isSignedIn, handleRedirectCallback, isAuthRedirectCallback, subscribeBeforeLogout } from './auth.js'
 import { readActiveScope, subscribeActiveScope } from './auth/activeScope.js'
 import IntegrationsPanel from './components/IntegrationsPanel.jsx'
 import { JobIntegrationApproval } from './components/IntegrationApprovalCard.jsx'
@@ -201,6 +201,8 @@ import useExit from './useExit.js'
 import WorkspaceUsage from './components/WorkspaceUsage.jsx'
 import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
+import TicketInbox from './components/TicketInbox.jsx'
+import StudioHelpHost from './components/StudioHelpHost.jsx'
 import {
   config, authHeaders, getSessionIdentity, getSession, getTools, getCapabilities, runTool, runToolAsync, attachToJob,
   getJob, recordToEnvelope, publishStagedAuthor, getDrawingIntake, fetchInlineAuthoringFlags,
@@ -243,6 +245,7 @@ import { useWorkspaceControllers } from './controllers/WorkspaceControllerProvid
 import { entitlementAllowed } from './controllers/platform/index.js'
 import useBuildQueue from './controllers/useBuildQueue.js'
 import useJobController from './controllers/useJobController.js'
+import { useOnlineJobReattach } from './lib/streamResume.js'
 import useAuthorStageController from './controllers/useAuthorStageController.js'
 import useAuthorPlanHandoff from './lib/useAuthorPlanHandoff.js'
 import useDrawingVersionController from './controllers/useDrawingVersionController.js'
@@ -457,30 +460,12 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent, stat
   )
 }
 
-// Mount the upload controller only on the live material pane. Its policy
-// request must not run when the drawing profiles or offline demo boot.
-function LiveProjectMaterialIntake({ project, artifacts, onAttachmentStarted, onAttached, onAdopted, onRunArlo }) {
-  const projectUpload = useDrawingUploadController()
-  const attachmentRef = useRef(null)
-  const materialIntake = useMaterialIntake({ upload: projectUpload,
-    onAttached: (row) => {
-      const seated = onAttached(row, attachmentRef.current)
-      // Only a drawing the controller actually seated counts as adopted; the result is returned unchanged.
-      if (typeof onAdopted === 'function') Promise.resolve(seated).then(ok => { if (ok === true) onAdopted(row) }, () => {})
-      return seated
-    } })
-  useEffect(() => () => attachmentRef.current?.dispose(), [])
-  const startMaterialUpload = (file) => {
-    if (!project?.project_id) return
-    if (!materialIntake.begin({ projectId: project.project_id, projectName: project.name,
-      fileName: file?.name })) return
-    attachmentRef.current?.dispose()
-    attachmentRef.current = onAttachmentStarted()
-    return projectUpload.actions.upload(file)
-  }
-  return <ProjectMaterialIntake project={project} upload={projectUpload}
-    intake={materialIntake} artifacts={artifacts} onStartUpload={startMaterialUpload}
-    onRetry={materialIntake.retry} mock={false} onRunArlo={onRunArlo}
+// Reuse the shared workspace upload and material intake controllers so the
+// Material pane and composer drop well share one drawing upload path.
+function LiveProjectMaterialIntake({ project, upload, intake, artifacts, onStartUpload, onRunArlo }) {
+  return <ProjectMaterialIntake project={project} upload={upload}
+    intake={intake} artifacts={artifacts} onStartUpload={onStartUpload}
+    onRetry={intake?.retry} mock={false} onRunArlo={onRunArlo}
     photos={<PhotoMaterialIntake projectId={project?.project_id} />} />
 }
 
@@ -805,9 +790,7 @@ function promoteStandaloneUpload({ receipt }, attempt, current, setFromUpload) {
   setFromUpload(receipt)
 }
 
-export function StandaloneMaterialUpload({ token, pane, selection, getContext, onPolicy, onReady, onBack }) {
-  const lifetime = useRef(false)
-  const attempt = useRef(null)
+function StandaloneMaterialUploadView({ upload, token, pane, onPolicy, onStart, onCancel, onBack }) {
   const origin = useRef(null)
   const heading = useRef(null)
   useLayoutEffect(() => {
@@ -820,6 +803,23 @@ export function StandaloneMaterialUpload({ token, pane, selection, getContext, o
       if (target?.isConnected) target.focus()
     }
   }, [pane])
+  const policyReady = upload.policyLoading === false && upload.policy?.enabled === true
+  useLayoutEffect(() => { onPolicy(token, policyReady) }, [token, policyReady, onPolicy])
+  if (pane !== 'material') return null
+  return <section className="project-material-intake">
+    <h2 tabIndex={-1} ref={heading}>Material</h2>
+    <button type="button" className="btn ghost" onClick={() => { onCancel(); onBack() }}>Back to board</button>
+    {!policyReady && <p>{PROFILE_REASONS.uploadDrawing}</p>}
+    <DrawingUploadControl policy={upload.policy} policyLoading={upload.policyLoading}
+      busy={upload.busy} phase={upload.phase} error={upload.error} engine={upload.engine}
+      disabled={!policyReady || upload.busy} onUpload={onStart} onCancel={onCancel}
+      onEngineChange={upload.actions.setEngine} />
+  </section>
+}
+
+function StandaloneMaterialUploadOwned({ token, pane, selection, getContext, onPolicy, onReady, onBack }) {
+  const lifetime = useRef(false)
+  const attempt = useRef(null)
   // Render-time context changes invalidate callbacks before passive cleanup.
   const current = getContext()
   if (attempt.current && (current.token !== token || pane !== 'material'
@@ -835,12 +835,10 @@ export function StandaloneMaterialUpload({ token, pane, selection, getContext, o
     attempt.current = null
     onReady(result, pending)
   } })
-  const policyReady = upload.policyLoading === false && upload.policy?.enabled === true
   useLayoutEffect(() => {
     lifetime.current = true
     return () => { lifetime.current = false; attempt.current = null }
   }, [])
-  useLayoutEffect(() => { onPolicy(token, policyReady) }, [token, policyReady, onPolicy])
   useLayoutEffect(() => {
     if (attempt.current && !attempt.current.valid) {
       attempt.current = null
@@ -856,16 +854,13 @@ export function StandaloneMaterialUpload({ token, pane, selection, getContext, o
     attempt.current = { token, selection: context.selection, valid: true }
     return upload.actions.upload(file)
   }
-  if (pane !== 'material') return null
-  return <section className="project-material-intake">
-    <h2 tabIndex={-1} ref={heading}>Material</h2>
-    <button type="button" className="btn ghost" onClick={() => { cancel(); onBack() }}>Back to board</button>
-    {!policyReady && <p>{PROFILE_REASONS.uploadDrawing}</p>}
-    <DrawingUploadControl policy={upload.policy} policyLoading={upload.policyLoading}
-      busy={upload.busy} phase={upload.phase} error={upload.error} engine={upload.engine}
-      disabled={!policyReady || upload.busy} onUpload={start} onCancel={cancel}
-      onEngineChange={upload.actions.setEngine} />
-  </section>
+  return <StandaloneMaterialUploadView upload={upload} token={token} pane={pane}
+    onPolicy={onPolicy} onStart={start} onCancel={cancel} onBack={onBack} />
+}
+
+export function StandaloneMaterialUpload(props) {
+  if (props.upload) return <StandaloneMaterialUploadView {...props} />
+  return <StandaloneMaterialUploadOwned {...props} />
 }
 
 // The engine view mounts one layout pass after the standalone Viewer does. A standalone Viewer mount
@@ -1700,7 +1695,7 @@ export default function App() {
     closeStartForChange()
     return retryUnreadableHeadRaw(...args)
   }, [retryUnreadableHeadRaw, closeStartForChange])
-  const platform = usePlatformTrustController({ mock, guestReadsPaused: knownGuest })
+  const platform = usePlatformTrustController({ mock, guestReadsPaused: knownGuest || session.reason === 'signed_out' })
   const {
     usage,
     usageAt,
@@ -1737,7 +1732,7 @@ export default function App() {
   const workspaceProvisionedRef = useRef(null)
   const workspaceController = useWorkspaceController({
     mock,
-    readsPaused: knownGuest,
+    readsPaused: knownGuest || session.reason === 'signed_out',
     services: workspaceServices,
     readRouteProjectId: () => parse().projectId,
     readRouteDrawingId: () => parse().drawingId,
@@ -2324,6 +2319,13 @@ export default function App() {
   const [meterScope, setMeterScope] = useState(null)
   const [aiIdentity, setAiIdentity] = useState(null)
   const [openMeterScope, setOpenMeterScope] = useState(null)
+  const [ticketsScope, setTicketsScope] = useState(null)
+  const [ticketReadyCount, setTicketReadyCount] = useState(0)
+  const ticketInboxRef = useRef(null)
+  const ticketsEnabled = !mock && !knownGuest && ticketsScope === sessionProofScope && session.status === 'active'
+  const openTickets = useCallback((draft = null) => {
+    ticketInboxRef.current?.open(draft)
+  }, [])
   const meter = useCostMeter({
     enabled: meterScope === sessionProofScope && session.status === 'active',
     tenantId: tenant, sessionScope: sessionProofScope, mock, knownGuest,
@@ -2365,6 +2367,7 @@ export default function App() {
       .then((identity) => {
         if (!current()) return
         setMeterScope(identity.costMeterEnabled ? sessionProofScope : null)
+        setTicketsScope(identity.ticketsEnabled ? sessionProofScope : null)
         sessionProof.activate(identity)
         if (ENV_STUDIO_CONCEPT_C && identity.org && isSignedIn()) {
           setAiIdentity({ scope: sessionProofScope, org: identity.org, budget: identity.ai_budget,
@@ -2783,6 +2786,18 @@ export default function App() {
     onAuthRequired: (required) => { if (required) sessionActions.requireAuth('jobs') },
     onNotice: ({ text }) => showToast({ text, action: { label: 'View', onClick: viewResult } }),
     onCompleteVersion: (...args) => completedVersionRef.current?.(...args),
+  })
+  const onlineJobReattach = useOnlineJobReattach({
+    mock,
+    readsPaused: knownGuest,
+    running,
+    currentJobId,
+    currentJobTool: currentJob?.tool || selectedTool?.name || null,
+    inflight: inflightPtr,
+    result,
+    error: runErr,
+    resetKey: `${isEditFixture}:${intakeRetryKey}`,
+    attachJob: attachSharedJob,
   })
   drawingErrorRef.current = setRunErr
   const projectSolarRuntime = useAppProjectSolarRuntime({
@@ -4622,11 +4637,17 @@ export default function App() {
   */
 
   const onStopRun = useCallback(() => {
+    const linkedTurn = currentJob?.job_id ? stopOwner.activeTurnForJob(currentJob.job_id) : null
+    if (linkedTurn) {
+      void stopOwner.stop(linkedTurn)
+      return
+    }
     track('run.interrupted', {
       ...(interruptSnapshotRef.current.tool ? { tool: interruptSnapshotRef.current.tool } : {}),
       ...(interruptSnapshotRef.current.elapsedMs != null
         ? { elapsed_ms: interruptSnapshotRef.current.elapsedMs } : {}),
     })
+    onlineJobReattach.clear()
     interruptRun()
     const tool = selectedTool?.label || selectedTool?.name || 'the run'
     showToast(result != null
@@ -4636,7 +4657,7 @@ export default function App() {
         : currentJob?.job_id
           ? `Stopped following ${tool}. It keeps running; find it in Jobs.`
           : `Stopped waiting for ${tool} to be accepted. If the server accepts it, it will appear in Jobs.` })
-  }, [interruptRun, selectedTool?.label, selectedTool?.name, currentJob?.job_id, result, mock, showToast])
+  }, [interruptRun, onlineJobReattach.clear, selectedTool?.label, selectedTool?.name, currentJob?.job_id, result, mock, showToast])
 
   // R ladder (item D): every displayed R keycap must be live, and only the
   // HIGHEST-PRIORITY visible error responds — one keypress, one retry, never
@@ -4922,6 +4943,12 @@ export default function App() {
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
   const buildQueue = useBuildQueue({ mock: mock || knownGuest })
+  const onTurnStopped = useCallback(({ stoppedJobIds: ids } = {}) => {
+    if (!ids?.length) return
+    if (currentJobId && ids.includes(currentJobId)) interruptRun()
+    else refreshJobs()
+    buildQueue.resume()
+  }, [buildQueue.resume, currentJobId, interruptRun, refreshJobs])
   // W4e: the ribbon shows ONE tab's panels at a time (the reference's
   // Draw / Insert / Annotate / View / Manage); the top band switches it.
   // Slice 2: the opening tab is the contract's declared home tab, not a
@@ -5077,6 +5104,176 @@ export default function App() {
   // selection resolve. WorkspaceEnvironment consumes it as projectRequest and opens the Project
   // sidebar, which holds the version picker; it is the only opener for an adoption.
   const [projectAdoption, setProjectAdoption] = useState(null)
+  const standaloneUploadAttemptRef = useRef(null)
+  const projectUploadAttachmentRef = useRef(null)
+  const [composerUploadError, setComposerUploadError] = useState(null)
+  const [composerUploadSource, setComposerUploadSource] = useState(null)
+  const uploadScopeRef = useRef({ mock, openProjectId })
+  uploadScopeRef.current = { mock, openProjectId }
+  const studioUpload = useDrawingUploadController({
+    autoLoadPolicy: false,
+    onReady: (result) => {
+      const pending = standaloneUploadAttemptRef.current
+      if (!pending?.valid) return
+      if (pending.origin === 'pane') {
+        const context = standaloneContextRef.current
+        if (!standaloneAliveRef.current || context.token !== pending.token
+          || context.pane !== 'material' || context.selection !== pending.selection) {
+          pending.valid = false
+          return
+        }
+        standaloneUploadAttemptRef.current = null
+        promoteStandaloneUpload(result, pending, context, setFromUpload)
+        return
+      }
+      if (!standaloneAliveRef.current || uploadScopeRef.current.mock || uploadScopeRef.current.openProjectId
+        || standaloneContextRef.current?.selection !== pending.selection) {
+        pending.valid = false
+        return
+      }
+      standaloneUploadAttemptRef.current = null
+      if (typeof result?.receipt?.drawing_id === 'string' && result.receipt.drawing_id) {
+        setFromUpload(result.receipt)
+      }
+    },
+  })
+  const projectMaterialIntake = useMaterialIntake({
+    upload: studioUpload,
+    onAttached: (row) => {
+      const seated = seatAttachedProjectDrawing(workspaceController, row, projectUploadAttachmentRef.current)
+      Promise.resolve(seated).then((ok) => { if (ok === true) setProjectAdoption(row.version_id) }, () => {})
+      return seated
+    },
+  })
+  useEffect(() => () => projectUploadAttachmentRef.current?.dispose(), [])
+  const shouldPreloadUploadPolicy = !mock && (standaloneMounted || (signedIn && openProjectId && projectPane === 'material'))
+  useEffect(() => {
+    if (shouldPreloadUploadPolicy && !studioUpload.policy && !studioUpload.policyLoading) {
+      void studioUpload.actions.refreshPolicy()
+    }
+  }, [shouldPreloadUploadPolicy, studioUpload.policy, studioUpload.policyLoading, studioUpload.actions])
+  const prevUploadScopeRef = useRef({ orgId, openProjectId, mock })
+  useEffect(() => {
+    const prev = prevUploadScopeRef.current
+    prevUploadScopeRef.current = { orgId, openProjectId, mock }
+    if (prev.orgId === orgId && prev.openProjectId === openProjectId && prev.mock === mock) return
+    standaloneUploadAttemptRef.current = null
+    projectUploadAttachmentRef.current?.dispose()
+    projectUploadAttachmentRef.current = null
+    projectMaterialIntake.reset()
+    setComposerUploadError(null)
+    setComposerUploadSource(null)
+    studioUpload.actions.cancel()
+  }, [orgId, openProjectId, mock, projectMaterialIntake.reset, studioUpload.actions])
+  useLayoutEffect(() => {
+    const pending = standaloneUploadAttemptRef.current
+    if (!pending) return
+    if (pending.origin === 'pane' && (standaloneContextRef.current?.token !== pending.token
+      || projectPane !== 'material' || standaloneSelection !== pending.selection)) {
+      pending.valid = false
+      standaloneUploadAttemptRef.current = null
+      studioUpload.actions.cancel()
+    } else if (pending.origin === 'composer' && standaloneSelection !== pending.selection) {
+      pending.valid = false
+      standaloneUploadAttemptRef.current = null
+      studioUpload.actions.cancel()
+    }
+  }, [projectPane, standaloneSelection, standaloneToken, studioUpload.actions])
+  const cancelStandalonePaneUpload = useCallback(() => {
+    standaloneUploadAttemptRef.current = null
+    studioUpload.actions.cancel()
+  }, [studioUpload.actions])
+  const startStandalonePaneUpload = useCallback((file) => {
+    const snapshot = studioUpload.getSnapshot()
+    const context = standaloneContextRef.current
+    if (!standaloneAliveRef.current || context.token !== standaloneToken || context.pane !== 'material'
+      || snapshot.busy || snapshot.policyLoading !== false || snapshot.policy?.enabled !== true) return null
+    setComposerUploadError(null)
+    setComposerUploadSource('pane')
+    projectMaterialIntake.reset()
+    standaloneUploadAttemptRef.current = { origin: 'pane', token: standaloneToken, selection: context.selection, valid: true }
+    return studioUpload.actions.upload(file)
+  }, [standaloneToken, projectMaterialIntake.reset, studioUpload.getSnapshot, studioUpload.actions])
+  const startProjectMaterialUpload = useCallback((file, { origin = 'pane' } = {}) => {
+    if (!file) return null
+    if (!workspace?.project?.project_id) {
+      if (origin === 'composer') {
+        setComposerUploadSource('composer')
+        setComposerUploadError('Wait for the project to finish loading, then drop the drawing again.')
+      }
+      return null
+    }
+    setComposerUploadError(null)
+    standaloneUploadAttemptRef.current = null
+    if (!projectMaterialIntake.begin({
+      projectId: workspace.project.project_id,
+      projectName: workspace.project.name,
+      fileName: file.name,
+    })) return null
+    setComposerUploadSource(origin)
+    projectUploadAttachmentRef.current?.dispose()
+    projectUploadAttachmentRef.current = captureProjectMaterialSelection(workspaceController, session.controller)
+    return studioUpload.actions.upload(file)
+  }, [workspace?.project?.project_id, workspace?.project?.name, projectMaterialIntake.begin, workspaceController, session.controller, studioUpload.actions])
+  const startComposerDrawingUpload = useCallback((file) => {
+    if (!file) return null
+    if (mock) {
+      setComposerUploadSource('composer')
+      setComposerUploadError('Drawing uploads are unavailable in this demo.')
+      return null
+    }
+    setComposerUploadError(null)
+    if (openProjectId) {
+      if (!signedIn) {
+        setComposerUploadSource('composer')
+        setComposerUploadError('Sign in to upload drawings.')
+        return null
+      }
+      return startProjectMaterialUpload(file, { origin: 'composer' })
+    }
+    projectMaterialIntake.reset()
+    setComposerUploadSource('composer')
+    standaloneUploadAttemptRef.current = {
+      origin: 'composer',
+      selection: standaloneContextRef.current?.selection ?? standaloneSelection,
+      valid: true,
+    }
+    return studioUpload.actions.upload(file)
+  }, [mock, openProjectId, signedIn, startProjectMaterialUpload, projectMaterialIntake.reset, standaloneSelection, studioUpload.actions])
+  const composerDrawingUpload = useMemo(() => ({
+    active: composerUploadSource === 'composer',
+    policy: studioUpload.policy,
+    busy: studioUpload.busy,
+    phase: studioUpload.phase,
+    error: composerUploadError || studioUpload.error,
+    fileName: studioUpload.fileName || projectMaterialIntake.target?.fileName || null,
+    targetName: openProjectId ? (currentProjectName || workspace?.project?.name || 'this project') : null,
+    attachPhase: openProjectId ? projectMaterialIntake.phase : 'idle',
+    attachError: openProjectId ? projectMaterialIntake.error : null,
+    onCancel: () => {
+      standaloneUploadAttemptRef.current = null
+      projectUploadAttachmentRef.current?.dispose()
+      projectUploadAttachmentRef.current = null
+      projectMaterialIntake.reset()
+      studioUpload.actions.cancel()
+      setComposerUploadError(null)
+      setComposerUploadSource(null)
+    },
+    onRetryAttach: openProjectId ? projectMaterialIntake.retry : null,
+    onDismiss: () => {
+      setComposerUploadError(null)
+      setComposerUploadSource(null)
+      studioUpload.actions.clearError()
+      if (projectMaterialIntake.phase === 'attached' || projectMaterialIntake.phase === 'attach-failed') {
+        projectMaterialIntake.reset()
+      }
+    },
+  }), [
+    composerUploadSource, studioUpload.policy, studioUpload.busy, studioUpload.phase, studioUpload.error, studioUpload.fileName,
+    studioUpload.actions, composerUploadError, openProjectId, currentProjectName, workspace?.project?.name,
+    projectMaterialIntake.target?.fileName, projectMaterialIntake.phase, projectMaterialIntake.error,
+    projectMaterialIntake.retry, projectMaterialIntake.reset,
+  ])
   const [browserHeaderActionsOpen, setBrowserHeaderActionsOpen] = useState(false)
   const transcriptDestination = resolveConversationDestination({
     hasDockHost: Boolean(commandTranscriptHost), agentMode, sessionId: agentSessionId,
@@ -5116,6 +5313,53 @@ export default function App() {
   useLayoutEffect(() => {
     if (mock || session.status !== 'active') clearAgentSession()
   }, [mock, session.status, clearAgentSession])
+  useLayoutEffect(() => subscribeBeforeLogout(() => {
+    setSignedIn(false)
+    setTenant(null)
+    setTier(null)
+    setOrg(null)
+    setDrawer(null)
+    setCustomizeOpen(false)
+    setClaudeOpen(false)
+    setAddonsOpen(false)
+    setLinkServiceOpen(false)
+    setLinkDeviceOpen(false)
+    if (mock) return
+    setIdentityFailure(null)
+    setMeterScope(null)
+    setOpenMeterScope(null)
+    setLoadErr(null)
+    setDrawingLoad({ drawingId: null, state: 'idle' })
+    resetDrawing()
+    setActiveIntake(null)
+    setEngineDocument(null)
+    setViewerOverride(null)
+    setSelectedHandle(null)
+    setPendingEdit(null)
+    setResultCandidate(null)
+    setOffscreenResult(null)
+    setEngineHistory(null)
+    clearToast()
+    clearAgentSession()
+    resetCatalogTransient()
+    setAuthorOpen(false)
+    setStudioDrawer('none')
+    setProjectPane(null)
+    setBoardJob(null)
+    setBoardTransferStatus('')
+    setPendingApprovalCount(0)
+    setPendingApprovalsUnavailable(false)
+    setCatalogSkills([])
+    setLastAuthoredTool(null)
+    setStartOpen(false)
+    setBrowserPanel('none')
+    setProjectAdoption(null)
+    setProjectEditorTarget(null)
+    setProjectEditorEngine(null)
+    setSolarFlowEditor(null)
+    setSolarFlowPending(null)
+    setSolarFlowRuns(null)
+  }), [clearAgentSession, clearToast, mock, resetCatalogTransient, resetDrawing, setAuthorOpen])
   useEffect(() => {
     if (boardConversation && conversationEligible && agentSessionId) openAgentMode()
   }, [boardConversation, conversationEligible, agentSessionId, openAgentMode])
@@ -5557,12 +5801,81 @@ export default function App() {
     solarReady,
   }), [mock, signedOut, shown, health, iosShipController.phase, solarReady])
 
-  const advisories = [
-    quotaShown && 'spend cap',
-    runQuotaShown && 'daily limit',
-    entitlementError && 'plan',
-    degraded && 'local fallback',
-  ].filter(Boolean)
+  const online = useOnlineCondition()
+  const degradedTrackedRef = useRef(false)
+  useEffect(() => {
+    if (!degraded) { degradedTrackedRef.current = false; return }
+    if (degradedTrackedRef.current) return
+    degradedTrackedRef.current = true
+    track('degraded.shown', { source: 'workspace' })
+  }, [degraded])
+  useEffect(() => {
+    if ((agentBanner?.kind === 'grant' && grant?.linked) || (agentBanner?.kind === 'authentication' && signedIn && !signedOut)) {
+      clearAgentBanner()
+    }
+  }, [agentBanner, grant?.linked, signedIn, signedOut, clearAgentBanner])
+  useCondition('service-health', online && !mock && !signedOut && healthError ? {
+    text: 'Service unavailable. Leaf Automation could not reach the backend service.',
+    priority: CONDITION_PRIORITY.maintenance,
+    action: { label: 'Retry', onClick: loadHealth },
+  } : null)
+  const spendRemaining = usage?.cap?.remaining
+  useCondition('spend-cap', quotaShown ? {
+    text: `Spend cap reached. ${quotaShown.message || 'Nothing ran on the cloud.'}${typeof spendRemaining === 'number' && Number.isFinite(spendRemaining) ? ` $${spendRemaining.toFixed(2)} left under the cap.` : ''} Clears when spend falls under the cap.`,
+    priority: CONDITION_PRIORITY.credit,
+    action: { label: 'View usage', onClick: openSessionDetails },
+  } : null)
+  const dailyCounts = runQuotaShown && Number.isFinite(Number(runQuotaShown.used)) && Number.isFinite(Number(runQuotaShown.limit))
+  useCondition('daily-limit', runQuotaShown ? {
+    text: `Daily limit reached${dailyCounts ? ` (${runQuotaShown.used}/${runQuotaShown.limit} runs used)` : ''}${runQuotaShown.tier ? ` on the ${runQuotaShown.tier} tier` : ''}. ${runQuotaShown.error?.message || 'Nothing was charged.'} Resets at 00:00 UTC.`,
+    priority: CONDITION_PRIORITY.quota,
+    action: { label: 'View usage', onClick: openSessionDetails },
+  } : null)
+  const entNeed = entitlementError?.required === 'build' ? 'authoring tools (build)'
+    : entitlementError?.required === 'run_write' ? 'editing tools (write)'
+      : entitlementError?.required === 'run_read' ? 'read tools'
+        : (entitlementError?.required || 'this capability')
+  useCondition('entitlement', entitlementError ? {
+    text: `Plan limit: ${entitlementError.error?.message || `your ${entitlementError.tier || entTier || 'current'} plan does not include ${entNeed}`}. Clears when the plan includes it.`,
+    priority: CONDITION_PRIORITY.entitlement,
+  } : null)
+  useCondition('degraded', degraded ? {
+    text: 'Degraded mode. This result used the local solver because the cloud path was unavailable. Clears on the next cloud run.',
+    priority: CONDITION_PRIORITY.degraded,
+  } : null)
+  const agentConditionActive = !!(agentBanner && !running && !(agentBanner.kind === 'grant' && grant?.linked))
+  const agentPriority = agentBanner?.kind === 'authentication' || agentBanner?.kind === 'workspace' ? CONDITION_PRIORITY.auth
+    : agentBanner?.kind === 'quota' ? CONDITION_PRIORITY.credit
+      : agentBanner?.kind === 'grant' ? CONDITION_PRIORITY.account
+        : agentBanner?.kind === 'entitlement' ? CONDITION_PRIORITY.entitlement
+          : CONDITION_PRIORITY.degraded + 5
+  useCondition('agent-advisory', agentConditionActive ? {
+    text: agentBanner.message,
+    priority: agentPriority,
+    action: agentBanner.kind === 'grant'
+      ? { label: 'Link account', onClick: () => setClaudeOpen(true) }
+      : agentBanner.kind === 'authentication' && authConfigured
+        ? { label: 'Sign in', onClick: onLogin }
+        : null,
+    dismissible: true,
+    onDismiss: clearAgentBanner,
+  } : null)
+  useCondition('readonly-preview', !mock && previewing ? {
+    text: `Read-only preview of v${previewing.version}. Return to head to edit.`,
+    priority: CONDITION_PRIORITY.readonly,
+    action: { label: 'Back to head', onClick: onBackToHeadTracked },
+  } : null)
+  useCondition('project-solar', projectMode && (projectSolarRuntime.notice || projectDrawing.mode !== 'ready') ? {
+    text: `${projectSolarRuntime.notice || projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}${projectSolarRuntime.publishedVersionId ? ` (${projectSolarRuntime.publishedVersionId})` : ''}`,
+    priority: CONDITION_PRIORITY.project,
+    action: projectSolarRuntime.canRetryReadback && !projectSolarRuntime.busy
+      ? { label: 'Retry', onClick: projectSolarRuntime.retryReadback }
+      : null,
+  } : null)
+  useCondition('demo-mode', mock && !tourOn && !studioShell ? {
+    text: 'Guided demo: sample rooftop. Type what you want to run a real CAD tool on this sample.',
+    priority: CONDITION_PRIORITY.info,
+  } : null)
 
   // Publish the MEASURED chrome heights that structural.css's drawer offsets
   // read. The header wraps on a phone (~95px, not the hardcoded 49px fallback),
@@ -6386,6 +6699,8 @@ export default function App() {
           // Slice 8c: connected Link-a-service servers join the @ mounts
           // list by label, through the same mcpDiscoveryEnabled gate.
           connectedMcpServers={connectedMcpServers}
+          onUploadDrawing={startComposerDrawingUpload}
+          drawingUpload={composerDrawingUpload}
         />
       )}
       jobRail={{
@@ -6584,9 +6899,9 @@ export default function App() {
       />)}
 
       <div className="center-col">
+        <ConditionBanner />
         <main className="center-scroll">
-        {/* the tour carries its own persistent banner — don't stack two */}
-        {mock && !tourOn && <DemoBanner />}
+        {/* Guided demo condition routes through ConditionBanner (NOT-02). */}
         {/* There is a way back IN: leaving the tour (Skip / Exit) used to be
             one-way, with a hard reload the only re-entry — forbidden on stage. */}
         {mock && !tourOn && tourAvailable.current && !studioShell && (
@@ -6627,18 +6942,18 @@ export default function App() {
             <button type="button" className="btn ghost" onClick={() => setMock(true)}>Explore the demo</button>
           </div>
         )}
-        {signedOut && authConfigured && !identityFailure && !profileWelcome && (
+        {signedOut && (authConfigured || session.reason === 'signed_out') && !identityFailure && !profileWelcome && (
           <SignedOutGate
             onDemo={() => {
               // P2 (pre-auth allowlisted): the stranger split at the front door.
               track('gate.choice', { choice: 'demo' })
               setMock(true)
             }}
-            onSignIn={() => {
+            onSignIn={authConfigured ? () => {
               // The redirect to Auth0 follows; the pagehide beacon carries this.
               track('gate.choice', { choice: 'sign_in' })
               onLogin()
-            }}
+            } : null}
           />
         )}
         {!boardVisible && (!mock && openProjectId ? <h1 className="home-q">{currentProjectName}</h1> : <>
@@ -6783,10 +7098,10 @@ export default function App() {
                     : workspace ? <LiveProjectMaterialIntake
                       key={`${orgId}:${openProjectId}`}
                       project={workspace.project}
+                      upload={studioUpload}
+                      intake={projectMaterialIntake}
                       artifacts={workspace.drawing_artifacts || []}
-                      onAttachmentStarted={() => captureProjectMaterialSelection(workspaceController, session.controller)}
-                      onAttached={(row, capture) => seatAttachedProjectDrawing(workspaceController, row, capture)}
-                      onAdopted={(row) => setProjectAdoption(row.version_id)}
+                      onStartUpload={(file) => startProjectMaterialUpload(file, { origin: 'pane' })}
                       onRunArlo={onRunArloReference}
                     /> : <p>Material will be available after the project opens.</p>,
                   catalog: <ul>{railFamilies.map((family) => <li key={family.family_id}>{family.label}</li>)}</ul>,
@@ -6809,8 +7124,10 @@ export default function App() {
                 mock={mock}
               />
               {standaloneMounted && <StandaloneMaterialUpload
+                upload={studioUpload}
                 token={standaloneToken} pane={projectPane} selection={standaloneSelection}
                 getContext={getStandaloneContext} onPolicy={publishStandalonePolicy}
+                onStart={startStandalonePaneUpload} onCancel={cancelStandalonePaneUpload}
                 onReady={onStandaloneReady} onBack={() => setProjectPane(null)}
               />}
               {!mock && openProjectId && (
@@ -7309,11 +7626,7 @@ export default function App() {
                   if (view) checkout.actions.refresh()
                 }}
               />
-              {/* Version-completed events surface as NT2 toasts; only the genuine
-                  read-only-preview advisory keeps an amber note here. */}
-              {!mock && previewing && (
-                <span className="version-note readonly">viewing v{previewing.version} · read-only</span>
-              )}
+              {/* Version-completed events surface as NT2 toasts; read-only preview routes through ConditionBanner. */}
               {reviewFirst && mock && otherHeldCheckout && <CheckoutChip checkout={otherHeldCheckout} />}
               {!mock && !signedOut && (
                 projectMode ? (
@@ -7449,17 +7762,7 @@ export default function App() {
               further down, wherever propertyRowsEl sits. */}
           {ENV_CAD_EDIT && !projectMode && !cadReview && <EngineDockProperties />}
           <div className="viewer-wrap">
-            {projectMode ? (
-              <>
-                {(projectSolarRuntime.notice || projectDrawing.mode !== 'ready') && (
-                  <p className="project-solar-banner" role="status" aria-live="polite">
-                    {projectSolarRuntime.notice || projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}
-                    {projectSolarRuntime.publishedVersionId && <code>{projectSolarRuntime.publishedVersionId}</code>}
-                    {projectSolarRuntime.canRetryReadback && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Retry</button>}
-                  </p>
-                )}
-              </>
-            ) : <>
+            {projectMode ? null : <>
             {!mock && drawingLoad.drawingId === REQUESTED_DRAWING_ID && drawingLoad.state === 'absent' && surfaceSlots.toolbar.profile === 'solar' && solarStarter === 'failed' && (
               <div className="loading-line dim" role="status">
                 <span>The rooftop starter could not be opened. Retry or import a DXF.</span>
@@ -7712,38 +8015,6 @@ export default function App() {
               }, null, 'catalog', { complete: true })
               : undefined}
             onRetry={onRetry}
-            notices={
-              /* NR banners dock UNDER the header of the affected pane (the
-                 result) — rendered right after its <h3>; 2+ conditions collapse
-                 to one line with a count instead of stacking. */
-              advisories.length >= 2 ? (
-                <div className="banner">
-                  <span>{advisories.length} advisories: {advisories.join(' · ')}</span>
-                </div>
-              ) : (
-                <>
-                  {quotaShown && <QuotaCard message={quotaShown.message} remaining={usage?.cap?.remaining} onAction={openSessionDetails} />}
-                  {runQuotaShown && (
-                    <QuotaCard
-                      kind="daily_runs"
-                      message={runQuotaShown.error?.message}
-                      tier={runQuotaShown.tier}
-                      limit={runQuotaShown.limit}
-                      used={runQuotaShown.used}
-                      onAction={openSessionDetails}
-                    />
-                  )}
-                  {entitlementError && (
-                    <EntitlementNotice
-                      required={entitlementError.required}
-                      tier={entitlementError.tier || entTier}
-                      message={entitlementError.error?.message}
-                    />
-                  )}
-                  {degraded && <DegradedBanner />}
-                </>
-              )
-            }
           />
           {/* Quiet Details -> the run's DT2 provenance drawer (receipt area). */}
           {result && !running && (
@@ -7794,7 +8065,10 @@ export default function App() {
           <ConversePanel
             costMeterEnabled={meter.enabled}
             onTurnSettled={meter.onTurnSettled}
+            onTurnStopped={onTurnStopped}
             sessionId={agentSessionId}
+            ticketsEnabled={ticketsEnabled}
+            onReportTicket={ticketsEnabled ? openTickets : null}
             projectContext={conversationProjectContext}
             userTurns={agentTurns}
             onCatalogChanged={refreshCatalog}
@@ -7812,6 +8086,8 @@ export default function App() {
             prepareApprovedProjectRun={prepareApprovedProjectRun}
             canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
             engineDirty={engineDirty}
+            onUploadDrawing={startComposerDrawingUpload}
+            drawingUpload={composerDrawingUpload}
           />
           </PersistentSeat>
         )}
@@ -7897,23 +8173,7 @@ export default function App() {
               </>}
             </div>
           )}
-          {/* Calm agent-tier advisory (degraded fallback / quota / grant):
-              amber square dot + sentence — the deterministic result above it
-              rendered exactly as today; this only says why there's no chat. */}
-          {agentBanner && !running && (
-            <div className="strip-decision enter" role="status">
-              <span className="dot square" aria-hidden="true" />
-              <span className="strip-sentence">{agentBanner.message}</span>
-              {agentBanner.kind === 'grant' && (
-                <button type="button" className="chip-act" onClick={() => setClaudeOpen(true)}>
-                  Link account
-                </button>
-              )}
-              <button type="button" className="chip-neutral" onClick={clearAgentBanner}>
-                Dismiss
-              </button>
-            </div>
-          )}
+          {/* Agent-tier ongoing advisories route through ConditionBanner (NOT-02). */}
           <RoutePanel
             guidedSample={mock && tourOn}
             route={route}
@@ -8116,8 +8376,38 @@ export default function App() {
       {/* Details stays over the events list; the header control closes it. */}
       <DetailsDrawer data={sessionDetails} onClose={() => setDrawer(null)} />
 
-      <ShortcutSheet open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <ShortcutSheet
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        onOpenTickets={ticketsEnabled ? () => openTickets(null) : null}
+        ticketReadyCount={ticketsEnabled ? ticketReadyCount : 0}
+      />
       <DirtyLeavePrompt prompt={pendingLeave} onChoice={onLeaveChoice} />
+      <TicketInbox
+        key={tenant || 'none'}
+        ref={ticketInboxRef}
+        enabled={ticketsEnabled}
+        onReadyCountChange={setTicketReadyCount}
+      />
+      <StudioHelpHost
+        signedIn={signedIn && !signedOut}
+        mock={mock}
+        knownGuest={knownGuest}
+        tourOn={tourOn}
+        identityFailure={Boolean(identityFailure)}
+        investorDemo={investorDemo}
+        authoringProfile={demoEnv.demoProfile === 'authoring'}
+        accountScope={projectSolarAccountScope}
+        hasProject={Boolean(openProjectId)}
+        hasAskedAssistant={Boolean(agentTurns.length > 0 || route)}
+        hasDrawing={Boolean(drawingIntake)}
+        localCadStatus={localCadStatus}
+        localCadActive={localCadActive}
+        localCadEligible={localCadEligible}
+        onConnectLocalCad={connectLocalCad}
+        showToast={showToast}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
       <ProjectSourceCandidateReview controller={projectSource} />
 
       {/* M5: the ?demo=tour walkthrough. Mock-only — the tour drives real mock

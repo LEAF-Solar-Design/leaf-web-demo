@@ -23,6 +23,7 @@ export default function ProjectMaterialIntake({ project, upload = {}, intake = {
   if (failed) sentence = materialError(error)
   else if (intake.phase === 'attached') sentence = `Attached ${fileName}${intake.drawing?.seq != null ? ` as version ${intake.drawing.seq}` : ''} to ${target}`
   else if (intake.phase === 'attaching') sentence = `Attaching to ${target}`
+  else if (upload.phase === 'preparing') sentence = 'Checking upload settings...'
   else if (upload.phase === 'uploading') sentence = `Uploading ${fileName}`
   else if (upload.phase === 'extracting' || upload.phase === 'loading') sentence = `Extracting ${fileName}`
   return (

@@ -357,7 +357,7 @@ function ReviewDetails({ plan, files, source, loadingSource, compile }) {
 
 const RevitPreview = lazy(() => import('./RevitPreview.jsx'))
 
-export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, sendTurn, onRetry,
+export default function AuthoringCard({ sessionId, changeSetId, proposal, disabled, active = true, stopped = false, sendTurn, onRetry,
   onHostTestResult, drawingFidelity = false, authorDrawing = null, selectedHandle = null }) {
   const card = useRef(null)
   const inView = useCardVisibility(card)
@@ -409,6 +409,12 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
     pollAfter.current = 0
     setRefresh(n => n + 1)
   }
+  useEffect(() => {
+    if (!stopped) return
+    hostRunController.current?.abort()
+    setWithdrawClosed(true)
+    refreshStage()
+  }, [stopped])
   const denied = context?.review?.decision === 'request_changes'
   useEffect(() => {
     if (!visible) return
@@ -899,12 +905,13 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   return <section ref={card} className="inline-authoring" aria-label="Tool authoring" data-converse-role="authoring">
     <h4>{plan?.title || 'Tool build'}</h4>
     <dl className="inline-build-rows">
-      <dt>Build</dt><dd>{stage?.status === 'running' ? <><span className="dot live pulse" aria-hidden="true" /> {runningLabel}
+      <dt>Build</dt><dd>{stopped && (!stage || ['queued', 'running'].includes(stage.status)) ? 'Stopped'
+        : stage?.status === 'running' ? <><span className="dot live pulse" aria-hidden="true" /> {runningLabel}
         <p>Claude is writing the C# and Studio is compiling it.</p></>
         : stage?.status === 'queued' ? 'Waiting to start' : ['staged', 'published'].includes(stage?.status) ? 'Built'
           : stage?.status === 'failed' ? 'Failed' : string(stage?.status) || notReported}
-        {waiting && <p>{waiting}</p>}
-        {stage?.status === 'queued' && stage.withdrawable === true && !withdrawClosed
+        {!stopped && waiting && <p>{waiting}</p>}
+        {!stopped && stage?.status === 'queued' && stage.withdrawable === true && !withdrawClosed
           && <button type="button" className="chip-neutral" disabled={withdrawing} onClick={withdraw}>Withdraw</button>}
         {withdrawMessage && <p>{withdrawMessage}</p>}
         {stage?.status === 'staged' && stage.deletable === true && !published && (confirmingDelete

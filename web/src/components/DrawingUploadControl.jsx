@@ -7,6 +7,7 @@ function presentError(error) {
 }
 
 function uploadPhaseLabel(phase) {
+  if (phase === 'preparing') return 'Checking upload settings...'
   if (phase === 'uploading') return 'Uploading drawing'
   if (phase === 'loading') return 'Loading drawing'
   return 'Extracting drawing'

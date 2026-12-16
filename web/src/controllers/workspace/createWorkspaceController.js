@@ -663,6 +663,33 @@ export function createWorkspaceController({
 
   function setReadsPaused(next) { readsPaused = !!next }
 
+  function clearSession() {
+    invalidateAll()
+    resumeAttempted = false
+    publish({
+      orgId: null,
+      bootstrapState: 'unknown',
+      bootstrapMessage: null,
+      projectsLoaded: false,
+      orgDraftError: null,
+      orgConflict: false,
+      projectDraftError: null,
+      projects: [],
+      projectsError: null,
+      projectsLoading: false,
+      openProjectId: null,
+      workspace: null,
+      canonicalVersionId: null,
+      workspaceLoading: false,
+      workspaceError: null,
+      orgBusy: false,
+      projectBusy: false,
+      orgErrorStatus: null,
+      autoProvision: 'idle',
+      autoProvisionError: null,
+    })
+  }
+
   function dispose() {
     disposed = true
     invalidateAll()
@@ -688,6 +715,7 @@ export function createWorkspaceController({
     selectCanonicalVersion,
     setMock,
     setReadsPaused,
+    clearSession,
     start,
     dispose,
   }

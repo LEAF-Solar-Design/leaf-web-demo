@@ -19,6 +19,17 @@ import { composerDraftAccountScope } from './lib/composerDraft.js'
 import { readActiveScope } from './auth/activeScope.js'
 import { announceViewRequest } from './lib/viewControl.js'
 import { recordTurnUsageEnvelope } from './lib/turnUsageStore.js'
+import {
+  OFFLINE_ACTION_REFUSAL,
+  OFFLINE_SEND_REFUSAL,
+  createOfflineError,
+  createStreamCursor,
+  createStreamReconnectController,
+  isBrowserOffline,
+  isOfflineError,
+  isRetryableStreamError,
+  isRetryableStreamStatus,
+} from './lib/streamResume.js'
 
 const API_BASE = config.apiBase
 const TENANT = config.tenant
@@ -81,13 +92,14 @@ function tagged(res, body, fallback) {
   return e
 }
 
-async function post(path, payload, { rejectRedirect = false } = {}) {
+async function post(path, payload, { rejectRedirect = false, signal } = {}) {
   const headers = { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT, ...authHeaders() }
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
     ...(rejectRedirect ? { redirect: 'error' } : {}),
+    ...(signal ? { signal } : {}),
   })
   const body = await res.json().catch(() => null)
   const code = String(body?.error?.error_code || '').toLowerCase()
@@ -110,6 +122,7 @@ async function get(path) {
 // Coarse error classification for the calm degraded surfaces (wire §8 codes
 // are lowercase on the wire, like the existing quota_exceeded).
 export function classifyAgentError(err) {
+  if (isOfflineError(err)) return 'offline'
   const code = String(err?.errorCode || '').toLowerCase()
   // Body-only codes describe access failures, but must not authorize busy retries.
   const accessCode = code || String(err?.body?.error?.error_code || '').toLowerCase()
@@ -370,6 +383,10 @@ export async function postMessage(sessionId, {
     }
     payload.answers = answers
   }
+  // Refuse offline sends before touching the network; never queue or replay.
+  if (isBrowserOffline()) {
+    throw createOfflineError(confirm != null ? OFFLINE_ACTION_REFUSAL : OFFLINE_SEND_REFUSAL)
+  }
   const { res, body } = await post(
     `/api/sessions/${encodeURIComponent(sessionId)}/messages`, payload, { rejectRedirect },
   )
@@ -429,13 +446,20 @@ export async function fetchSkills() {
 // turn) — the user's intent is satisfied either way, so this resolves rather
 // than throwing: an interrupt that races completion is not an error the user
 // should see.
-export async function cancelTurn(sessionId, turnId) {
+export async function cancelTurn(sessionId, turnId, { signal } = {}) {
   const { res, body } = await post(
     `/api/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/cancel`,
     {},
+    { signal },
   )
   if (res.status === 202) return body || { turn_id: turnId, status: 'cancelled' }
-  if (res.status === 409) return { turn_id: turnId, status: 'already_ended' }
+  if (res.status === 409) {
+    const code = String(body?.error?.error_code || '').toLowerCase()
+    if (code === 'turn_in_progress') {
+      throw tagged(res, body, `POST /api/sessions/${sessionId}/turns/${turnId}/cancel -> ${res.status}`)
+    }
+    return { turn_id: turnId, status: 'already_ended' }
+  }
   throw tagged(res, body, `POST /api/sessions/${sessionId}/turns/${turnId}/cancel -> ${res.status}`)
 }
 
@@ -444,6 +468,7 @@ export async function cancelTurn(sessionId, turnId) {
 // MESSAGE (postMessage with {confirm}) to start the resume turn — the server
 // deliberately never auto-starts it.
 export async function approve(confirmationId, approved) {
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const { res, body } = await post(
     `/api/agent/approvals/${encodeURIComponent(confirmationId)}`,
     { approved: !!approved },
@@ -473,6 +498,7 @@ export async function listPendingApprovals(sessionId, limit = 100) {
 // identity, mints both short-lived credentials server-side, executes the exact
 // stored call through the private harness host, and returns only a safe receipt.
 export async function approveStandardService(approvalId, argumentDigest) {
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   const { res, body } = await post('/api/mcp/gateway/approvals/execute', {
     approval_id: approvalId,
     argument_digest: argumentDigest,
@@ -506,6 +532,7 @@ export async function resolveApproval(
     if (approved || typeof feedback !== 'string' || feedback.length > 1000) throw new Error('Invalid plan feedback.')
     guardPlanText(feedback)
   }
+  if (isBrowserOffline()) throw createOfflineError(OFFLINE_ACTION_REFUSAL)
   if (!decisionRecorded) {
     if (feedback != null) {
       if (!storage) throw new Error('Could not save the pending plan feedback.')
@@ -550,10 +577,8 @@ const POLL_LIMIT_MAX = 10000
 
 export function openStream(sessionId, afterSeq = 0, handlers = {}) {
   let closed = false
-  let lastSeq = Number(afterSeq) || 0
+  const cursor = createStreamCursor(afterSeq)
   let es = null
-  let reconnectTimer = null
-  let retryMs = 1000
   let pollTimer = null
   let pollTimeout = null
   let pollLimit = POLL_LIMIT
@@ -564,24 +589,33 @@ export function openStream(sessionId, afterSeq = 0, handlers = {}) {
   let useFetch = false
   const connection = (state) => { if (!closed) handlers.onConnectionState?.(state) }
 
+  const closeActiveTransport = () => {
+    streamController?.abort()
+    streamController = null
+    if (streamReader) {
+      void streamReader.cancel().catch(() => {})
+      streamReader = null
+    }
+    if (es) {
+      try { es.close() } catch { /* noop */ }
+      es = null
+    }
+  }
+
+  let reconnect = null
+
   const stop = () => {
+    if (closed) return
     closed = true
     pollController?.abort()
-    streamController?.abort()
-    if (streamReader) { void streamReader.cancel().catch(() => {}) }
-    if (es) { try { es.close() } catch { /* noop */ } es = null }
-    if (reconnectTimer) clearTimeout(reconnectTimer)
+    reconnect?.stop()
+    closeActiveTransport()
     if (pollTimer) clearInterval(pollTimer)
     if (pollTimeout) clearTimeout(pollTimeout)
   }
 
-  const deliver = (envelope) => {
-    if (closed || !envelope || !envelope.type) return
-    const seq = Number(envelope.seq)
-    if (Number.isFinite(seq)) {
-      if (seq <= lastSeq) return // already seen (SSE/poll overlap or replay)
-      lastSeq = seq
-    }
+  const deliver = (envelope, sseId = null) => {
+    if (closed || !cursor.accept(envelope, sseId)) return
     try {
       announceViewRequest(envelope, sessionId)
       recordTurnUsageEnvelope(envelope, sessionId)
@@ -595,112 +629,136 @@ export function openStream(sessionId, afterSeq = 0, handlers = {}) {
     try { return JSON.parse(raw) } catch { return null }
   }
 
-  const retry = () => {
-    if (closed) return
-    handlers.onStreamDown?.()
-    connection('retrying')
-    trackStreamDown(1)
-    if (closed) return
-    reconnectTimer = setTimeout(openEs, retryMs)
-    retryMs = Math.min(retryMs * 2, 10000)
-  }
-
-  const openFetch = async (headers) => {
+  const openFetch = async (headers, attempt) => {
     const controller = new AbortController()
     streamController = controller
     let reader = null
+    let dropError = null
     try {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/stream`
-      const res = await fetch(`${API_BASE}${path}?after_seq=${lastSeq}`, {
+      const res = await fetch(cursor.buildStreamUrl(API_BASE, sessionId), {
         method: 'GET', headers: { Accept: 'text/event-stream', 'X-Tenant-Id': TENANT, ...headers },
         signal: controller.signal, cache: 'no-store', redirect: 'error',
       })
-      if (closed) return
+      if (closed || !reconnect.isCurrent(attempt)) return
       noteUnauthorized(res, path, headers.Authorization)
       if (res.status === 401 || res.status === 403) {
         connection(res.status === 401 ? 'authentication' : 'workspace')
         stop()
         return
       }
-      if (!res.ok || !res.body?.getReader) throw new Error('Stream unavailable')
+      if (!res.ok || !res.body?.getReader) {
+        const err = new Error('Stream unavailable')
+        if (!res.ok) {
+          err.status = res.status
+          err.retryable = isRetryableStreamStatus(res.status)
+        }
+        throw err
+      }
       reader = res.body.getReader()
       streamReader = reader
-      connection('connected')
+      reconnect.markConnected(attempt)
       void reconcile()
       const decoder = new TextDecoder()
-      let line = '', data = [], skipLF = false
+      let line = '', data = [], sseId = null, skipLF = false
       const consumeLine = () => {
         if (!line) {
           const env = parse(data.join('\n'))
+          const frameId = sseId
           data = []
+          sseId = null
           if (env && typeof env.type === 'string' && STREAM_EVENT_TYPES.includes(env.type)
             && Number.isSafeInteger(env.seq) && env.seq > 0) {
-            retryMs = 1000
-            deliver(env)
+            reconnect.markActivity(attempt)
+            deliver(env, frameId)
           }
         } else if (!line.startsWith(':')) {
           const colon = line.indexOf(':')
-          if ((colon < 0 ? line : line.slice(0, colon)) === 'data') {
-            let value = colon < 0 ? '' : line.slice(colon + 1)
-            if (value.startsWith(' ')) value = value.slice(1)
-            data.push(value)
-          }
+          const field = colon < 0 ? line : line.slice(0, colon)
+          let value = colon < 0 ? '' : line.slice(colon + 1)
+          if (value.startsWith(' ')) value = value.slice(1)
+          if (field === 'data') data.push(value)
+          else if (field === 'id' && !value.includes('\0')) sseId = value
         }
         line = ''
       }
-      while (!closed) {
+      while (!closed && reconnect.isCurrent(attempt)) {
         const chunk = await reader.read()
-        if (closed || controller.signal.aborted || chunk.done) break
+        if (closed || !reconnect.isCurrent(attempt) || controller.signal.aborted || chunk.done) break
         for (const char of decoder.decode(chunk.value, { stream: true })) {
-          if (closed) break
+          if (closed || !reconnect.isCurrent(attempt)) break
           if (skipLF && char === '\n') { skipLF = false; continue }
           skipLF = char === '\r'
           if (char === '\r' || char === '\n') consumeLine()
           else line += char
         }
       }
-    } catch { /* polling covers disconnects and unavailable streaming bodies */ }
+    } catch (err) {
+      dropError = err
+      /* polling covers disconnects and unavailable streaming bodies */
+    }
     finally {
       controller.abort()
       if (reader) {
         try { await reader.cancel() } catch { /* disconnected */ }
         reader.releaseLock()
       }
-      streamReader = null
-      streamController = null
-      retry()
+      if (streamReader === reader) streamReader = null
+      if (streamController === controller) streamController = null
+      reconnect.onDrop(attempt, {
+        retryable: isRetryableStreamError(dropError),
+        state: 'retrying',
+        fatal: false,
+      })
     }
   }
 
-  const openEs = () => {
-    if (closed) return
+  const openEs = (attempt) => {
+    if (closed || !reconnect.isCurrent(attempt)) return
     const headers = authHeaders()
     useFetch = useFetch || !!headers.Authorization
-    if (useFetch) { void openFetch(headers); return }
+    if (useFetch) { void openFetch(headers, attempt); return }
     if (typeof EventSource === 'undefined') return
+    let source = null
     try {
-      es = new EventSource(
-        `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/stream?after_seq=${lastSeq}`,
-      )
-    } catch { es = null; return } // construction failed; the poll covers it
-    const onEvt = (ev) => {
-      const env = parse(ev.data)
-      if (env) { retryMs = 1000; connection('connected'); deliver(env) }
+      source = new EventSource(cursor.buildStreamUrl(API_BASE, sessionId))
+      es = source
+    } catch (err) {
+      es = null
+      reconnect.onDrop(attempt, { retryable: isRetryableStreamError(err) })
+      return
     }
-    for (const t of STREAM_EVENT_TYPES) es.addEventListener(t, onEvt)
-    es.onmessage = onEvt // defensive: unnamed frames still carry the envelope
-    es.onopen = () => { void reconcile() }
-    es.onerror = () => {
+    const onEvt = (ev) => {
+      if (!reconnect.isCurrent(attempt)) return
+      const env = parse(ev.data)
+      if (env) {
+        reconnect.markConnected(attempt)
+        deliver(env, ev.lastEventId || null)
+      }
+    }
+    for (const t of STREAM_EVENT_TYPES) source.addEventListener(t, onEvt)
+    source.onmessage = onEvt // defensive: unnamed frames still carry the envelope
+    source.onopen = () => {
+      if (!reconnect.isCurrent(attempt)) return
+      reconnect.markConnected(attempt)
+      void reconcile()
+    }
+    source.onerror = () => {
+      if (!reconnect.isCurrent(attempt)) return
       // Reconnect with after_seq replay; backoff caps at 10s. The transcript
       // poll keeps events flowing while the SSE leg is down.
-      try { es.close() } catch { /* noop */ }
-      es = null
-      retry()
+      try { source.close() } catch { /* noop */ }
+      if (es === source) es = null
+      reconnect.onDrop(attempt, { retryable: true })
     }
   }
 
   const pollOnce = async () => {
     if (closed) return
+    if (isBrowserOffline()) {
+      connection('retrying')
+      return
+    }
     pollController = new AbortController()
     pollTimeout = setTimeout(() => pollController?.abort(), 8000)
     try {
@@ -725,17 +783,17 @@ export function openStream(sessionId, afterSeq = 0, handlers = {}) {
         // The transcript window is the most recent N only: a first seq beyond
         // lastSeq+1 means events between fell off the front of the window.
         // Delivering the tail anyway would advance lastSeq past the gap, and
-        // the SSE reconnect (after_seq=lastSeq) could never replay it — widen
+        // the SSE reconnect (after_seq=lastSeq) could never replay it: widen
         // the window until it reaches lastSeq+1 instead. At the cap, deliver
         // the tail rather than nothing (bounded, and only past a 10k-event gap).
         const firstSeq = events.length ? Number(events[0].seq) : NaN
-        if (Number.isFinite(firstSeq) && firstSeq > lastSeq + 1 && pollLimit < POLL_LIMIT_MAX) {
+        if (Number.isFinite(firstSeq) && firstSeq > cursor.seq + 1 && pollLimit < POLL_LIMIT_MAX) {
           pollLimit = Math.min(pollLimit * 4, POLL_LIMIT_MAX)
           continue
         }
         for (const env of events) deliver(env)
         connection('connected')
-        pollLimit = POLL_LIMIT // caught up — back to the cheap window
+        pollLimit = POLL_LIMIT // caught up; back to the cheap window
         return
       }
     } catch { connection('retrying') }
@@ -746,13 +804,24 @@ export function openStream(sessionId, afterSeq = 0, handlers = {}) {
     return polling
   }
 
-  openEs()
+  reconnect = createStreamReconnectController({
+    connect: openEs,
+    disconnect: closeActiveTransport,
+    onReconcile: () => { void reconcile() },
+    onState: connection,
+    onStreamDown: () => {
+      handlers.onStreamDown?.()
+      trackStreamDown(1)
+    },
+  })
+
+  reconnect.start()
   pollTimer = setInterval(reconcile, 2500)
   reconcile()
 
   return {
     reconcile,
     close: stop,
-    get seq() { return lastSeq },
+    get seq() { return cursor.seq },
   }
 }
