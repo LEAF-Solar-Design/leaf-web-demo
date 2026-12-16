@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { humanizeError } from '../errorHumanize.js'
+import { absoluteWithZone, relativeTime } from '../lib/railTime.js'
+import useRelativeNow from '../lib/useRelativeNow.js'
 
 // THE ONE version-list primitive (standardization slice 6a).
 //
@@ -100,9 +102,141 @@ export function SourceRefChip({ sourceRef }) {
 // shows no Rewind. Fails closed: anything but a bounded non-empty string is no
 // marker, so a malformed row never grows an action.
 export const AGENT_TURN_ID_MAX = 128
+export const VERSION_LIST_LIMIT = 100
+const CHECKPOINT_NAME_MAX = 200
+const ASSISTANT_ACTOR_RE = /^(assistant|agent|ai|llm|claude)\b/i
+const USER_ACTOR_RE = /^(user|human|person|operator)\b/i
+const HOST_PUBLISH_TOOLS = new Set(['autocad-palette', 'archicad-companion', 'revit-addin'])
+
 export function isAgentTurnVersion(row) {
   const id = row?.turn_id
   return typeof id === 'string' && id.length > 0 && id.length <= AGENT_TURN_ID_MAX
+}
+
+function boundedText(value, maxLen = CHECKPOINT_NAME_MAX) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed
+}
+
+export function versionTimestampMs(row) {
+  const raw = row?.created ?? row?.created_at ?? row?.when
+  if (raw == null) return Number.NaN
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return Number.NaN
+    return raw < 1e12 ? raw * 1000 : raw
+  }
+  if (typeof raw === 'string' && raw.trim()) return Date.parse(raw)
+  return Number.NaN
+}
+
+export function versionAgentTurn(row) {
+  if (!isAgentTurnVersion(row)) return null
+  const id = row.turn_id
+  const short = id.length > 16 ? id.slice(0, 12) : id
+  return { id, short }
+}
+
+// Read-only checkpoint name or agent turn derived strictly from fields the
+// versions API already returns.
+export function versionCheckpointLabel(row) {
+  const explicitName = boundedText(row?.name)
+    ?? boundedText(row?.checkpoint_name)
+    ?? boundedText(row?.label)
+  if (explicitName) {
+    return { text: explicitName, fullTitle: explicitName, fromTurn: false, source: 'name' }
+  }
+  const note = boundedText(row?.note)
+  if (note) {
+    return { text: note, fullTitle: note, fromTurn: false, source: 'note' }
+  }
+  const turn = versionAgentTurn(row)
+  if (turn) {
+    return {
+      text: `Agent turn ${turn.short}`,
+      fullTitle: `Agent turn ${turn.id}`,
+      fromTurn: true,
+      source: 'turn',
+    }
+  }
+  const tool = boundedText(row?.tool)
+  if (tool) {
+    return { text: tool, fullTitle: tool, fromTurn: false, source: 'tool' }
+  }
+  const fallback = `Version ${Number(row?.v)}`
+  return { text: fallback, fullTitle: fallback, fromTurn: false, source: 'fallback' }
+}
+
+// Who created the version ("Assistant" or "User") derived strictly from fields
+// already present on the version row.
+export function versionCreator(row) {
+  const raw = row?.created_by ?? row?.actor ?? row?.author ?? row?.creator
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (ASSISTANT_ACTOR_RE.test(trimmed)) return 'Assistant'
+    if (USER_ACTOR_RE.test(trimmed)) return 'User'
+  }
+  if (isAgentTurnVersion(row)) return 'Assistant'
+  return 'User'
+}
+
+// Read-only "Published" or "Draft" marker derived from explicit version or
+// response publish fields when present, falling back to host-published tools
+// or the active head version on the current versions API payload.
+export function versionPublishState(row, { isHead = false, publishedVersion = null } = {}) {
+  if (typeof row?.published === 'boolean') return row.published ? 'Published' : 'Draft'
+  if (typeof row?.is_published === 'boolean') return row.is_published ? 'Published' : 'Draft'
+  if (typeof row?.draft === 'boolean') return row.draft ? 'Draft' : 'Published'
+
+  const rawStatus = row?.publish_status ?? row?.status ?? row?.state
+  if (typeof rawStatus === 'string') {
+    const normalized = rawStatus.trim().toLowerCase()
+    if (normalized === 'published') return 'Published'
+    if (normalized === 'draft' || normalized === 'unpublished') return 'Draft'
+  }
+
+  if (typeof row?.published_at === 'string' && row.published_at.trim().length > 0) return 'Published'
+  if (typeof row?.published_at === 'number' && Number.isFinite(row.published_at)) return 'Published'
+
+  if (publishedVersion != null && Number.isFinite(Number(publishedVersion))) {
+    return Number(row?.v) === Number(publishedVersion) ? 'Published' : 'Draft'
+  }
+
+  if (typeof row?.tool === 'string' && HOST_PUBLISH_TOOLS.has(row.tool.trim())) {
+    return 'Published'
+  }
+
+  return isHead ? 'Published' : 'Draft'
+}
+
+export function PublishStateChip({ state }) {
+  if (state !== 'Published' && state !== 'Draft') return null
+  const cls = state === 'Published' ? 'vh-publish vh-publish-published' : 'vh-publish vh-publish-draft'
+  return (
+    <span className={cls} data-testid="vh-publish-state">
+      {state}
+    </span>
+  )
+}
+
+export function CreatorChip({ creator }) {
+  if (creator !== 'User' && creator !== 'Assistant') return null
+  const cls = creator === 'Assistant' ? 'vh-creator vh-creator-assistant' : 'vh-creator vh-creator-user'
+  return (
+    <span className={cls} data-testid="vh-creator">
+      {creator}
+    </span>
+  )
+}
+
+export function AgentTurnChip({ turn }) {
+  if (!turn?.id) return null
+  return (
+    <span className="vh-turn" data-testid="vh-turn" title={`Agent turn ${turn.id}`}>
+      turn {turn.short}
+    </span>
+  )
 }
 
 // What Rewind does NOT cover, said on the control itself. Rewind is the
@@ -172,19 +306,33 @@ export default function VersionList({
   variant = 'drawer',
   versions,
   head = null,
+  publishedVersion = null,
   previewingVersion = null,
   onPreview,
   rowTitle,
   rowSub,
   restore = null,
   rewind = null,
+  pageSize = VERSION_LIST_LIMIT,
+  hasMore = false,
+  loadingOlder = false,
+  onLoadOlder = null,
 }) {
+  const now = useRelativeNow()
+  const safePageSize = Number.isFinite(Number(pageSize)) && Number(pageSize) > 0
+    ? Math.min(Math.floor(Number(pageSize)), VERSION_LIST_LIMIT)
+    : VERSION_LIST_LIMIT
   // The two-step confirm state machine, owned HERE so both shells answer the
   // same way and a fix lands once. `pending` doubles as the single-flight
   // guard: one restore may be in flight across the whole list.
   const [confirming, setConfirming] = useState(null)
   const [pending, setPending] = useState(null)
   const [failure, setFailure] = useState(null) // {version, message} | null
+  const [visibleLimit, setVisibleLimit] = useState(safePageSize)
+  const [loadingPage, setLoadingPage] = useState(false)
+  const [loadOlderError, setLoadOlderError] = useState(null)
+
+  const rows = usableRows(versions)
 
   // A fresh chain (a real reload, or a drawing switch) retires any stale
   // confirm/error state rather than leaving a confirm prompt pointing at a
@@ -192,9 +340,37 @@ export default function VersionList({
   useEffect(() => {
     setConfirming(null)
     setFailure(null)
+    setLoadOlderError(null)
   }, [versions])
 
-  const rows = usableRows(versions)
+  useEffect(() => {
+    if (rows.length <= safePageSize) setVisibleLimit(safePageSize)
+  }, [rows.length, safePageSize])
+
+  const visibleRows = rows.length > visibleLimit ? rows.slice(0, visibleLimit) : rows
+  const hasLocalMore = rows.length > visibleLimit
+  const hasApiMore = Boolean(hasMore && typeof onLoadOlder === 'function')
+  const showLoadOlder = hasLocalMore || hasApiMore
+  const loadOlderBusy = Boolean(loadingOlder || loadingPage)
+
+  async function handleLoadOlder() {
+    if (loadOlderBusy) return
+    setLoadOlderError(null)
+    if (hasLocalMore) {
+      setVisibleLimit((current) => current + safePageSize)
+      return
+    }
+    if (!hasApiMore) return
+    setLoadingPage(true)
+    try {
+      setVisibleLimit((current) => Math.max(current, rows.length) + safePageSize)
+      await onLoadOlder()
+    } catch (cause) {
+      setLoadOlderError(humanizeError(cause))
+    } finally {
+      setLoadingPage(false)
+    }
+  }
   // The drawer's controls ship without a `type` attribute and the tab's ship
   // with type="button". Both DOMs are pinned by e2e selectors, so the skin
   // carries the difference rather than the primitive normalizing it.
@@ -290,7 +466,7 @@ export default function VersionList({
       <>
         {failure && <div className="tc-panel-error" role="alert">{failure.message}</div>}
         <div className="tc-version-list">
-        {rows.map((row) => {
+        {visibleRows.map((row) => {
           const v = Number(row.v)
           const isHead = v === Number(head)
           const showRestore = Boolean(restore && restore.eligible(row, isHead))
@@ -318,61 +494,131 @@ export default function VersionList({
           )
         })}
         </div>
+        {showLoadOlder && (
+          <div className="vh-load-older">
+            <button
+              type="button"
+              className="chip-neutral"
+              data-testid="vh-load-older"
+              disabled={loadOlderBusy}
+              onClick={handleLoadOlder}
+            >
+              {loadOlderBusy ? 'Loading older...' : 'Load older'}
+            </button>
+          </div>
+        )}
+        {loadOlderError && <div className="tc-panel-error" role="alert">{loadOlderError}</div>}
       </>
     )
   }
 
-  return (
-    <ul className="vh-list">
-      {rows.map((row) => {
-        const v = Number(row.v)
-        const isHead = v === Number(head)
-        const isPreview = previewingVersion === v
-        const showRestore = Boolean(restore && restore.eligible(row, isHead))
-        const showRewind = Boolean(rewind && isHead && isAgentTurnVersion(row))
-        return (
-          <li key={v} data-testid={`vh-row-v${v}`}>
-            <div className="vh-row-line">
-              <button
-                className={`vh-row${isPreview ? ' active' : ''}`}
-                onClick={() => onPreview(v)}
-                title={rowTitle?.(row)}
-              >
-                <span className="lbar" />
-                <span className="vh-main">
-                  <span className="vh-row-top">
-                    <span className="vh-v">v{v}</span>
-                    {row.tool && <span className="vh-tool">{row.tool}</span>}
-                    {isHead && <span className="vh-mark">head</span>}
-                    <DeltaChip delta={row.delta} />
-                    <SourceRefChip sourceRef={row.source_ref} />
-                  </span>
-                  {rowSub?.(row)}
-                </span>
-                {isPreview && <span className="key hot">Enter</span>}
-              </button>
+  function renderDefaultDrawerSub(row, meta) {
+    const ts = versionTimestampMs(row)
+    const absTime = absoluteWithZone(ts)
+    const relTime = relativeTime(ts, now)
+    const showCheckpoint = meta.checkpoint.source !== 'tool' || !row.tool
+    return (
+      <span className="vh-row-sub">
+        {showCheckpoint && (
+          <span
+            className="vh-note-txt vh-name"
+            data-testid="vh-name"
+            title={meta.checkpoint.fullTitle !== meta.checkpoint.text ? meta.checkpoint.fullTitle : undefined}
+          >
+            {meta.checkpoint.text}
+          </span>
+        )}
+        {meta.agentTurn && !meta.checkpoint.fromTurn && <AgentTurnChip turn={meta.agentTurn} />}
+        {row.sha256 && <span className="drawer-mono">{String(row.sha256).slice(0, 12)}</span>}
+        <time
+          className="vh-when"
+          data-testid="vh-when"
+          dateTime={Number.isFinite(ts) ? new Date(ts).toISOString() : undefined}
+          title={absTime}
+        >
+          {relTime}
+        </time>
+      </span>
+    )
+  }
 
-              {/* Restoring the current head onto itself is a no-op-shaped
-                  action the server would still accept; the UI skips it. */}
-              {showRestore && (
-                <span className="vh-restore" aria-label={`Restore version ${v}`}>
-                  {restoreControls(v)}
-                </span>
+  return (
+    <>
+      <ul className="vh-list">
+        {visibleRows.map((row) => {
+          const v = Number(row.v)
+          const isHead = v === Number(head)
+          const isPreview = previewingVersion === v
+          const showRestore = Boolean(restore && restore.eligible(row, isHead))
+          const showRewind = Boolean(rewind && isHead && isAgentTurnVersion(row))
+          const creator = versionCreator(row)
+          const publishState = versionPublishState(row, { isHead, publishedVersion })
+          const checkpoint = versionCheckpointLabel(row)
+          const agentTurn = versionAgentTurn(row)
+          const meta = { isHead, creator, publishState, checkpoint, agentTurn }
+          const hoverTitle = rowTitle ? rowTitle(row) : absoluteWithZone(versionTimestampMs(row))
+          return (
+            <li key={v} data-testid={`vh-row-v${v}`}>
+              <div className="vh-row-line">
+                <button
+                  className={`vh-row${isPreview ? ' active' : ''}`}
+                  onClick={() => onPreview(v)}
+                  title={hoverTitle}
+                >
+                  <span className="lbar" />
+                  <span className="vh-main">
+                    <span className="vh-row-top">
+                      <span className="vh-v">v{v}</span>
+                      {row.tool && <span className="vh-tool">{row.tool}</span>}
+                      {isHead && <span className="vh-mark">head</span>}
+                      <PublishStateChip state={publishState} />
+                      <CreatorChip creator={creator} />
+                      <DeltaChip delta={row.delta} />
+                      <SourceRefChip sourceRef={row.source_ref} />
+                    </span>
+                    {rowSub ? rowSub(row, meta) : renderDefaultDrawerSub(row, meta)}
+                  </span>
+                  {isPreview && <span className="key hot">Enter</span>}
+                </button>
+
+                {/* Restoring the current head onto itself is a no-op-shaped
+                    action the server would still accept; the UI skips it. */}
+                {showRestore && (
+                  <span className="vh-restore" aria-label={`Restore version ${v}`}>
+                    {restoreControls(v)}
+                  </span>
+                )}
+                {/* S23: a SIBLING of the .vh-row button, never inside it (no
+                    button inside a button), beside where .vh-restore sits. */}
+                {showRewind && (
+                  <span className="vh-rewind" aria-label={`Rewind version ${v}`}>
+                    {rewindControl(v)}
+                  </span>
+                )}
+              </div>
+              {failure?.version === v && (
+                <div className="field-err vh-restore-err" role="alert">{failure.message}</div>
               )}
-              {/* S23: a SIBLING of the .vh-row button, never inside it (no
-                  button inside a button), beside where .vh-restore sits. */}
-              {showRewind && (
-                <span className="vh-rewind" aria-label={`Rewind version ${v}`}>
-                  {rewindControl(v)}
-                </span>
-              )}
-            </div>
-            {failure?.version === v && (
-              <div className="field-err vh-restore-err" role="alert">{failure.message}</div>
-            )}
-          </li>
-        )
-      })}
-    </ul>
+            </li>
+          )
+        })}
+      </ul>
+      {showLoadOlder && (
+        <div className="vh-load-older">
+          <button
+            type="button"
+            className="chip-neutral"
+            data-testid="vh-load-older"
+            disabled={loadOlderBusy}
+            onClick={handleLoadOlder}
+          >
+            {loadOlderBusy ? 'Loading older...' : 'Load older'}
+          </button>
+        </div>
+      )}
+      {loadOlderError && (
+        <div className="field-err vh-restore-err" role="alert">{loadOlderError}</div>
+      )}
+    </>
   )
 }

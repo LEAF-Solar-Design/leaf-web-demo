@@ -2,8 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import EscCap from './EscCap.jsx'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { config, getDrawingVersions, restoreDrawingVersion } from '../api.js'
-import VersionList, { VersionPreviewStrip } from './VersionList.jsx'
-import { relativeTime } from '../lib/railTime.js'
+import VersionList, {
+  AgentTurnChip,
+  VERSION_LIST_LIMIT,
+  VersionPreviewStrip,
+  versionTimestampMs,
+} from './VersionList.jsx'
+import { absoluteWithZone, relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
 import './popovers.css'
 
@@ -55,13 +60,6 @@ function focusComposer() {
   if (el) el.focus()
 }
 
-function fmtAbs(iso) {
-  if (!iso) return undefined
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return String(iso)
-  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-}
-
 // `retryKey`: App's R ladder marks this panel's error Retry as its active rung
 // (the keycap only renders while R genuinely fires it). `exiting`: the parent
 // holds the mount through the 180 ms M1 exit fade (useExit).
@@ -69,6 +67,7 @@ export default function VersionHistory({
   data, error, loading, previewingVersion, onPreview, onBackToHead, onClose, onRetry,
   retryKey, exiting, mock, capability, onRestored, headWarning, mutationBlocked = false,
   onBeforeRestore = null, onUndo = null, undoDisabled = false,
+  onLoadOlder = null, loadingOlder = false,
 }) {
   const now = useRelativeNow()
   // Self-contained restore state (see the integration note above for why).
@@ -88,6 +87,16 @@ export default function VersionHistory({
   const latest = effective?.latest
   const drawingId = effective?.drawing_id
   const rows = effective?.versions || []
+  const publishedVersion = effective?.published_version
+    ?? effective?.published
+    ?? effective?.last_published_version
+    ?? null
+  const apiHasMore = Boolean(
+    effective?.has_more
+    || effective?.next_cursor != null
+    || effective?.next_before != null
+    || effective?.next_page != null,
+  )
   const useMock = mock ?? config.mockDefault
   const recoveryRestoreAllowed = Boolean(headWarning && !headWarning.pending)
   const restoreBlocked = mutationBlocked && !recoveryRestoreAllowed
@@ -189,19 +198,51 @@ export default function VersionHistory({
 
         {!loading && !error && rows.length > 0 && (
           <VersionList
+            key={drawingId ?? 'none'}
             variant="drawer"
             versions={rows}
             head={head}
+            publishedVersion={publishedVersion}
             previewingVersion={previewingVersion}
             onPreview={onPreview}
-            rowTitle={(r) => fmtAbs(r.created)}
-            rowSub={(r) => (
-              <span className="vh-row-sub">
-                {r.note && <span className="vh-note-txt">{r.note}</span>}
-                {r.sha256 && <span className="drawer-mono">{String(r.sha256).slice(0, 12)}</span>}
-                <span className="vh-when">{relativeTime(Date.parse(r.created), now)}</span>
-              </span>
-            )}
+            pageSize={VERSION_LIST_LIMIT}
+            hasMore={apiHasMore}
+            loadingOlder={loadingOlder}
+            onLoadOlder={onLoadOlder ? () => onLoadOlder({
+              cursor: effective?.next_cursor ?? null,
+              before: effective?.next_before ?? null,
+              page: effective?.next_page ?? null,
+            }) : null}
+            rowTitle={(r) => absoluteWithZone(versionTimestampMs(r))}
+            rowSub={(r, { checkpoint, agentTurn }) => {
+              const ts = versionTimestampMs(r)
+              const absTime = absoluteWithZone(ts)
+              const relTime = relativeTime(ts, now)
+              const showCheckpoint = checkpoint.source !== 'tool' || !r.tool
+              return (
+                <span className="vh-row-sub">
+                  {showCheckpoint && (
+                    <span
+                      className="vh-note-txt vh-name"
+                      data-testid="vh-name"
+                      title={checkpoint.fullTitle !== checkpoint.text ? checkpoint.fullTitle : undefined}
+                    >
+                      {checkpoint.text}
+                    </span>
+                  )}
+                  {agentTurn && !checkpoint.fromTurn && <AgentTurnChip turn={agentTurn} />}
+                  {r.sha256 && <span className="drawer-mono">{String(r.sha256).slice(0, 12)}</span>}
+                  <time
+                    className="vh-when"
+                    data-testid="vh-when"
+                    dateTime={Number.isFinite(ts) ? new Date(ts).toISOString() : undefined}
+                    title={absTime}
+                  >
+                    {relTime}
+                  </time>
+                </span>
+              )
+            }}
             restore={{
               run: doRestore,
               mode: recoveryRestoreAllowed ? 'recover' : 'restore',

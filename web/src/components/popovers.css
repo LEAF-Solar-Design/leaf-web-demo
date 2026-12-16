@@ -102,6 +102,17 @@ button.key:disabled { opacity: .6; cursor: default; }
    evidence a reader can check, not a headline. Shared by both shells, because
    the chip ships from the one VersionList primitive. */
 .vh-source { display: inline-flex; align-items: center; font-size: var(--leaf-size-caption); color: var(--muted); font-family: var(--mono, ui-monospace, monospace); white-space: nowrap; }
+.vh-list .vh-row-top { flex-wrap: wrap; gap: 4px 8px; }
+.vh-list .vh-row-sub { flex-wrap: wrap; gap: 4px 8px; }
+.vh-name { min-width: 0; overflow-wrap: anywhere; }
+.vh-turn { font-family: var(--font-mono); font-size: var(--leaf-size-caption); color: var(--muted-2); white-space: nowrap; }
+.vh-creator { font-size: var(--leaf-size-caption); color: var(--muted); white-space: nowrap; }
+.vh-creator-assistant { color: var(--foreground); }
+.vh-publish { display: inline-flex; align-items: center; gap: 4px; font-size: var(--leaf-size-caption); white-space: nowrap; }
+.vh-publish-published { color: var(--primary); }
+.vh-publish-draft { color: var(--muted-2); }
+.vh-load-older { display: flex; align-items: center; justify-content: center; padding: 8px 0 4px; border-top: 1px solid var(--border); }
+.vh-load-older .chip-neutral { font-size: var(--leaf-size-caption); padding: 4px 10px; }
 
 /* customize drawer (R7 admin self-edit): edit rows + mono fragments. Field
    visuals come from the shared .param rules in styles.css. */
