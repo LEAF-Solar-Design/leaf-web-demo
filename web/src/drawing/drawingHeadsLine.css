@@ -1,0 +1,35 @@
+.drawing-heads-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--leaf-size-caption, 12px);
+  font-weight: 500;
+  color: var(--leaf-ink-muted, var(--muted, #8b949e));
+  white-space: nowrap;
+  min-width: 0;
+  margin-right: 2px;
+}
+
+.drawing-heads-line--unsaved-edits {
+  color: var(--leaf-ink, var(--foreground, inherit));
+}
+
+.drawing-heads-line--server-newer,
+.drawing-heads-line--host-ahead {
+  color: var(--status-warning, #d4a72c);
+}
+
+.drawing-heads-line--server-newer::before,
+.drawing-heads-line--host-ahead::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: var(--status-warning, #d4a72c);
+  flex: 0 0 auto;
+}
+
+.drawing-heads-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

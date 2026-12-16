@@ -262,6 +262,7 @@ import { labPreviewEnabled } from './lab/labPreview.js'
 import { checkoutScopeDrawingId, deriveCheckout } from './controllers/checkout/createCheckoutController.js'
 import { useDrawingIdentity, useDrawingScopeReset } from './drawing/DrawingIdentityProvider.jsx'
 import SentCopyLine, { useLandOnQueryDrawing } from './drawing/SentCopyHeader.jsx'
+import DrawingHeadsLine from './drawing/DrawingHeadsLine.jsx'
 import { hasDrawingSelection } from './drawing/drawingIdentity.js'
 
 // Calm layer palette, re-derived at higher lightness for the DARK CADViewport
@@ -6759,6 +6760,36 @@ export default function App() {
                   and where the contract declares no build card, so the idle
                   band is byte-identical; one click expands the job spine. */}
               <SurfaceFrame.Builds />
+              <DrawingHeadsLine
+                mock={mock}
+                signedOut={signedOut}
+                knownGuest={knownGuest}
+                localCadActive={localCadActive}
+                projectMode={projectMode}
+                drawingState={drawingState}
+                previewing={previewing}
+                checkoutServerHead={checkout.serverHead}
+                checkoutRefreshSeq={checkout.serverHeadSeq}
+                workspace={workspace}
+                canonicalVersionId={canonicalVersionId}
+                engineDirty={engineDirty}
+                engineHistory={engineHistory}
+                engineDocument={engineDocument}
+                onReload={async ({ projectMode: inProject, latestVersionId, serverHead }) => {
+                  if (inProject) {
+                    if (latestVersionId) selectCanonicalVersion(latestVersionId)
+                    else await rehydrate()
+                    return
+                  }
+                  if (previewing && drawingState?.head != null && serverHead === drawingState.head) {
+                    await onBackToHeadTracked()
+                    return
+                  }
+                  closeStartForChange()
+                  const view = await drawingActions.refreshHead()
+                  if (view) checkout.actions.refresh()
+                }}
+              />
               {/* Version-completed events surface as NT2 toasts; only the genuine
                   read-only-preview advisory keeps an amber note here. */}
               {!mock && previewing && (
