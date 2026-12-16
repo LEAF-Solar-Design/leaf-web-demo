@@ -23,6 +23,21 @@ import type {
   ModelRouteHealth,
   ModelRouteState,
 } from "../index.js";
+import { isLocalDeviceSelection, LocalDeviceRouteError, LocalDeviceRouteStore, LocalDeviceSelection,
+  pgDeviceOwnership, type DeviceOwnershipCheck, type LocalDeviceRouteRecord } from "./localDeviceRoute.js";
+
+/** `local_device` is a per-user choice layered over the vendored tenant route types. */
+const LOCAL_DEVICE = "local_device" as string as ModelRouteChoice;
+
+export interface ModelRouteStateWithDevice extends ModelRouteState {
+  local_device?: Pick<LocalDeviceRouteRecord, "device_id" | "model" | "label" | "offline_policy">;
+}
+
+/** ModelRouteAdmin whose get/set also take the request's verified subject (per-user local_device route). */
+export interface SubjectModelRouteAdmin extends ModelRouteAdmin {
+  get(tenantId: string, subject?: string): Promise<ModelRouteStateWithDevice>;
+  set(tenantId: string, choice: unknown, subject?: string): Promise<ModelRouteStateWithDevice>;
+}
 
 /** Same tenant-id rule as the grant store (server/tenant_id_validator.py). */
 const TENANT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -352,12 +367,35 @@ export function createModelRouteAdmin(options: {
   grantsDir: string;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
-}): ModelRouteAdmin {
+  /** Device ownership check for the local_device route; defaults to the Postgres link_devices registry. */
+  ownership?: DeviceOwnershipCheck;
+}): SubjectModelRouteAdmin {
   const store = new FileTenantProviderStore(options.grantsDir);
+  const deviceStore = new LocalDeviceRouteStore(options.grantsDir);
   const env = options.env ?? process.env;
   const { fetchImpl } = options;
+  const ownership = options.ownership ?? pgDeviceOwnership(env);
 
-  const get = async (tenantId: string): Promise<ModelRouteState> => {
+  const get = async (tenantId: string, subject?: string): Promise<ModelRouteStateWithDevice> => {
+    const state: ModelRouteStateWithDevice = await getTenant(tenantId);
+    if (!subject) return state;
+    state.options.push({ id: LOCAL_DEVICE, label: "My computer (LocalLink)", available: true });
+    const record = await deviceStore.get(tenantId, subject);
+    if (record) {
+      state.choice = LOCAL_DEVICE;
+      const { device_id, model, label, offline_policy } = record;
+      state.local_device = { device_id, model, label, offline_policy };
+    }
+    return state;
+  };
+
+  /** Choosing any tenant route with a subject drops that user's own local_device record. */
+  const clearDevice = async (tenantId: string, subject?: string): Promise<ModelRouteStateWithDevice> => {
+    if (subject) await deviceStore.remove(tenantId, subject);
+    return get(tenantId, subject);
+  };
+
+  const getTenant = async (tenantId: string): Promise<ModelRouteState> => {
     const raw = await store.get(tenantId);
     let choice: ModelRouteChoice = "claude";
     const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
@@ -409,8 +447,19 @@ export function createModelRouteAdmin(options: {
     return state;
   };
 
-  const set = async (tenantId: string, choice: unknown): Promise<ModelRouteState> => {
+  const set = async (tenantId: string, choice: unknown, subject?: string): Promise<ModelRouteStateWithDevice> => {
     tenantBase(tenantId);
+    if (isLocalDeviceSelection(choice)) {
+      // Per user, every plan (A1). Never touches the tenant-wide record.
+      if (!subject) throw new TenantProviderConfigError("local_device route requires a user");
+      const parsed = LocalDeviceSelection.safeParse(choice);
+      if (!parsed.success) throw new TenantProviderConfigError("invalid local_device route");
+      if (!await ownership(tenantId, subject, parsed.data.device_id)) {
+        throw new LocalDeviceRouteError("device_not_found", 404);
+      }
+      await deviceStore.put(tenantId, subject, parsed.data);
+      return get(tenantId, subject);
+    }
     invalidate(tenantId);
     if (typeof choice === "object") {
       const parsed = selection.safeParse(choice);
@@ -419,23 +468,23 @@ export function createModelRouteAdmin(options: {
       await resolveGateway(tenantId, parsed.data, env, false, fetchImpl);
       await store.selectGateway(tenantId, { provider: "gateway", preset, model,
         ...(effort ? { effort } : {}), updated_at: new Date().toISOString() });
-      return get(tenantId);
+      return clearDevice(tenantId, subject);
     }
     if (choice === "claude") {
       await store.remove(tenantId);
-      return get(tenantId);
+      return clearDevice(tenantId, subject);
     }
     if (choice === "openai") {
       if (!openAiChatKey(tenantId, env)) throw new TenantProviderConfigError("OpenAI chat unavailable");
       await store.selectOpenAi(tenantId);
-      return get(tenantId);
+      return clearDevice(tenantId, subject);
     }
     if (choice === "local_mini") {
       if (!localMiniAvailable(env)) {
         throw new LocalModelNotAvailableError("local model is not available");
       }
       await store.put(tenantId, LOCAL_MINI_PRESET, allowedProviderHosts(env));
-      return get(tenantId);
+      return clearDevice(tenantId, subject);
     }
     throw new TenantProviderConfigError("invalid model route choice");
   };

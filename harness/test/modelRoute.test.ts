@@ -57,6 +57,10 @@ import {
   resetProviderHealthCache,
 } from "../src/ports/impl/tenantProviderStore.js";
 import { GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
+import { LocalDeviceForbiddenError, LocalDeviceRouteStore, LocalTurnBusyError, LocalTurnGate,
+  resolveLocalDeviceTurn } from "../src/ports/impl/localDeviceRoute.js";
+import { readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = join(HERE, "fixtures", "tenant-repo");
@@ -2224,5 +2228,106 @@ describe("gateway turns with a per-turn key", () => {
     acquireGrant.mockRejectedValueOnce(failure);
     await expect(run(key)).rejects.toBe(failure);
     expect(seen).toHaveLength(0);
+  });
+});
+
+describe("local_device route per (tenant, subject)", () => {
+  const DEV = "0f8fd2a4-5c1e-4a43-9d1e-2b0c7d6e9a11";
+  const pick = { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" };
+  let dir: string;
+  let owned: Set<string>;
+  const ownership = async (t: string, s: string, d: string) => owned.has(JSON.stringify([t, s, d]));
+  const admin = (env: NodeJS.ProcessEnv = AVAILABLE_ENV) =>
+    createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200), ownership });
+  const close = (s: Server) => new Promise<void>(r => s.close(() => r()));
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "leaf-local-device-"));
+    owned = new Set([JSON.stringify(["acme", "user-a", DEV])]);
+    resetProviderHealthCache();
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("keeps subject A's route invisible to subject B, who keeps the tenant route", async () => {
+    const a = admin();
+    const store = new LocalDeviceRouteStore(dir);
+    await a.set("acme", "local_mini");
+    const mine = await a.set("acme", pick, "user-a");
+    expect(mine.choice).toBe("local_device");
+    expect(mine.local_device).toEqual({ device_id: DEV, model: "qwen3-coder:30b", label: "LocalLink", offline_policy: "ask" });
+    expect(existsSync(join(dir, "acme.provider.json"))).toBe(true);
+    const theirs = await a.get("acme", "user-b");
+    expect(theirs.choice).toBe("local_mini");
+    expect(theirs.local_device).toBeUndefined();
+    expect(theirs.options).toContainEqual({ id: "local_device", label: "My computer (LocalLink)", available: true });
+    expect((await a.get("acme")).options.map(o => o.id)).not.toContain("local_device");
+    expect(await resolveLocalDeviceTurn("acme", "user-b", { store, ownership })).toBeNull();
+    expect((await resolveLocalDeviceTurn("acme", "user-a", { store, ownership }))?.device_id).toBe(DEV);
+    expect((await a.set("acme", "claude", "user-a")).choice).toBe("claude");
+    expect(await store.get("acme", "user-a")).toBeNull();
+  });
+
+  it("refuses an unowned device with 404 device_not_found and writes nothing", async () => {
+    await expect(admin().set("acme", pick, "user-b")).rejects.toMatchObject({ code: "device_not_found", status: 404 });
+    // Default ownership (Postgres) with no database configured fails closed.
+    const { server, baseUrl } = listenHarness(dir, AVAILABLE_ENV, { fetchImpl: makeFetch(200) });
+    try {
+      const r = await fetch(`${baseUrl}/model-route/acme`, { method: "PUT",
+        headers: { "content-type": "application/json", "x-leaf-subject": "user-a" },
+        body: JSON.stringify({ choice: "local_device", device_id: DEV, model: "qwen3-coder:30b" }) });
+      expect(r.status).toBe(404);
+      expect(await r.json()).toEqual({ error: { code: "device_not_found" } });
+    } finally { await close(server); }
+    expect(existsSync(join(dir, "local-device"))).toBe(false);
+  });
+
+  it("stores no base_url/api_key_env and never names the file after the subject", async () => {
+    await admin().set("acme", { ...pick, label: "Work laptop", offline_policy: "credit_model" }, "user-a");
+    const files = readdirSync(join(dir, "local-device", "acme"));
+    expect(files).toEqual([createHash("sha256").update("user-a").digest("hex") + ".json"]);
+    const text = readFileSync(join(dir, "local-device", "acme", files[0]!), "utf8");
+    expect(text).not.toMatch(/base_url|api_key_env|user-a/);
+    expect(Object.keys(JSON.parse(text)).sort())
+      .toEqual(["device_id", "label", "model", "offline_policy", "provider", "updated_at"]);
+    await expect(admin().set("acme", { ...pick, base_url: "https://evil.example" }, "user-a"))
+      .rejects.toThrow(TenantProviderConfigError);
+  });
+
+  it("LocalTurnGate allows one local turn per (tenant, subject) and never queues", () => {
+    const gate = new LocalTurnGate();
+    const release = gate.acquire("acme", "user-a");
+    expect(() => gate.acquire("acme", "user-a")).toThrow(LocalTurnBusyError);
+    expect(new LocalTurnBusyError()).toMatchObject({ code: "local_turn_busy", status: 429 });
+    const other = gate.acquire("acme", "user-b");
+    release();
+    const again = gate.acquire("acme", "user-a");
+    release(); // idempotent: a stale release must not free the new turn
+    expect(() => gate.acquire("acme", "user-a")).toThrow(LocalTurnBusyError);
+    again();
+    other();
+    expect(gate.size).toBe(0);
+  });
+
+  it("throws local_device_forbidden once the device is revoked", async () => {
+    await admin().set("acme", pick, "user-a");
+    owned.clear();
+    const turn = resolveLocalDeviceTurn("acme", "user-a", { store: new LocalDeviceRouteStore(dir), ownership });
+    await expect(turn).rejects.toBeInstanceOf(LocalDeviceForbiddenError);
+    await expect(turn).rejects.toMatchObject({ code: "local_device_forbidden", status: 404 });
+  });
+
+  it("lets a Lite-plan workspace choose local_device over HTTP (no plan refusal)", async () => {
+    owned.add(JSON.stringify(["lite-ws", "user-a", DEV]));
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), modelRoute: admin({}) }).listen(0);
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/model-route/lite-ws`;
+      const headers = { "content-type": "application/json", "x-leaf-subject": "user-a" };
+      const put = await fetch(url, { method: "PUT", headers,
+        body: JSON.stringify({ choice: "local_device", device_id: DEV, model: "qwen3-coder:30b" }) });
+      expect(put.status).toBe(200);
+      expect(await put.json()).toMatchObject({ choice: "local_device", local_device: { device_id: DEV } });
+      expect(await (await fetch(url)).json()).toMatchObject({ choice: "claude" });
+      expect(await (await fetch(url, { headers })).json()).toMatchObject({ choice: "local_device" });
+    } finally { await close(server); }
   });
 });

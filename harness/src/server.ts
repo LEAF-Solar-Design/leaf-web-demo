@@ -66,7 +66,8 @@ import { GrantPoolUnavailableError, GrantRequiredError } from "./ports/impl/oaut
 import { carriedFailureCategory } from "./vendor/mushy-author/agent/captureGuards.js";
 import { ProviderError, withGatewayKey } from "./ports/impl/gatewayProvider.js";
 import { createBranchRoute, BranchRouteError } from "./ports/impl/openaiBranchRunner.js";
-import { LocalModelNotAvailableError, TenantProviderUnavailableError } from "./ports/impl/tenantProviderStore.js";
+import { LocalModelNotAvailableError, TenantProviderUnavailableError, type SubjectModelRouteAdmin } from "./ports/impl/tenantProviderStore.js";
+import { LocalDeviceRouteError } from "./ports/impl/localDeviceRoute.js";
 import { BranchTokenLimitError } from "./vendor/mushy-author/agent/branchTargetPrompt.js";
 import { GitRefConflictError, StaleCatalogBaseError } from "./ports/impl/tenantChangeRepo.js";
 import { ForgePublicationError } from "./vendor/mushy-author/ports/impl/forgeRemoteAuthority.js";
@@ -1866,6 +1867,10 @@ export function createHarness(ports: HarnessPorts, opts?: {
         if (!ports.modelRoute) {
           return send(res, 501, { error: { message: "model route store not configured" } });
         }
+        // The authenticated app forwards the request user's verified subject (trusted only behind
+        // the harness secret, like X-Tenant-Id). It scopes the per-user local_device route.
+        const routeSubject = authorityHeader(req, "x-leaf-subject");
+        const route = ports.modelRoute as SubjectModelRouteAdmin;
         try {
           return await withGatewayKey(reqGatewayKey, async () => {
             if (method === "GET") {
@@ -1873,14 +1878,18 @@ export function createHarness(ports: HarnessPorts, opts?: {
                 const id = new URL(req.url!, "http://localhost").searchParams.get("preset") ?? "openrouter";
                 return send(res, 200, await ports.modelRoute!.models(tenantId, id));
               }
-              return send(res, 200, await ports.modelRoute!.get(tenantId));
+              return send(res, 200, await route.get(tenantId, routeSubject));
             }
             if (method === "PUT") {
               const mbody = await readJsonBody(req, 16 * 1024);
               if (models || !isRecord(mbody) || typeof mbody.choice !== "string") {
                 return send(res, 400, { error: { message: "invalid JSON body" } });
               }
-              return send(res, 200, await ports.modelRoute!.set(tenantId, mbody.choice === "gateway" ? mbody : mbody.choice));
+              const choice = mbody.choice === "gateway" ? mbody
+                : mbody.choice === "local_device" ? { provider: "local_device", device_id: mbody.device_id,
+                  model: mbody.model, label: mbody.label, offline_policy: mbody.offline_policy }
+                : mbody.choice;
+              return send(res, 200, await route.set(tenantId, choice, routeSubject));
             }
             return send(res, 405, { error: { message: `method ${method} not allowed on ${path}` } });
           });
@@ -1892,6 +1901,9 @@ export function createHarness(ports: HarnessPorts, opts?: {
           }
           if (e instanceof LocalModelNotAvailableError) {
             return send(res, 409, { error: { code: "local_model_not_available" } });
+          }
+          if (e instanceof LocalDeviceRouteError) {
+            return send(res, e.status, { error: { code: e.code } });
           }
           if ((e as Error)?.name === "TenantProviderConfigError") {
             return send(res, 400, { error: { message: (e as Error).message } });
