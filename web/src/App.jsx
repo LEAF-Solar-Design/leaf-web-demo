@@ -6775,7 +6775,8 @@ export default function App() {
                 engineDirty={engineDirty}
                 engineHistory={engineHistory}
                 engineDocument={engineDocument}
-                onReload={async ({ projectMode: inProject, latestVersionId, serverHead }) => {
+                onReload={async ({ projectMode: inProject, latestVersionId, serverHead, confirmedDiscard }) => {
+                  if (engineDirtyRef.current && !confirmedDiscard) return
                   if (inProject) {
                     if (latestVersionId) selectCanonicalVersion(latestVersionId)
                     else await rehydrate()

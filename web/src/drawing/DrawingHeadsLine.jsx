@@ -7,6 +7,7 @@ import {
   resolveStandaloneDrawingHeads,
   unsavedEditCount,
 } from '../lib/drawingHeads.js'
+import useEscapeOwner from '../lib/useEscapeOwner.js'
 import './drawingHeadsLine.css'
 
 const DEFAULT_POLL_MS = 60_000
@@ -38,7 +39,13 @@ export default function DrawingHeadsLine({
 }) {
   const [syncRecord, setSyncRecord] = useState(null)
   const [reloading, setReloading] = useState(false)
+  const [confirmingReload, setConfirmingReload] = useState(false)
   const mountedRef = useRef(true)
+  const reloadingRef = useRef(false)
+  const containerRef = useRef(null)
+  const reloadBtnRef = useRef(null)
+  const keepEditingBtnRef = useRef(null)
+  const restoreReloadFocusRef = useRef(false)
   useEffect(() => {
     mountedRef.current = true
     return () => { mountedRef.current = false }
@@ -216,47 +223,151 @@ export default function DrawingHeadsLine({
     hostAhead: resolved.hostAhead,
   }), [resolved, engineDirty, unsavedEdits])
 
+  const hasReloadHandler = typeof onReload === 'function'
+  const confirmVisible = confirmingReload
+    && !localCadActive
+    && comparison.canReload
+    && comparison.requiresDiscardConfirm
+    && hasReloadHandler
+
+  const handleCancelReload = () => {
+    if (reloadingRef.current) return
+    restoreReloadFocusRef.current = true
+    setConfirmingReload(false)
+  }
+
+  useEscapeOwner(
+    'drawing-heads-reload-confirm',
+    confirmVisible && !reloading,
+    handleCancelReload,
+    { layer: 'menu', scope: containerRef },
+  )
+
+  useEffect(() => {
+    restoreReloadFocusRef.current = false
+    setConfirmingReload(false)
+  }, [scopeKey, headEpoch])
+
+  useEffect(() => {
+    if (confirmingReload && (!comparison.canReload || !comparison.requiresDiscardConfirm || localCadActive || !hasReloadHandler)) {
+      restoreReloadFocusRef.current = false
+      setConfirmingReload(false)
+    }
+  }, [confirmingReload, comparison.canReload, comparison.requiresDiscardConfirm, localCadActive, hasReloadHandler])
+
+  useEffect(() => {
+    if (confirmVisible) {
+      keepEditingBtnRef.current?.focus()
+      return
+    }
+    if (restoreReloadFocusRef.current) {
+      restoreReloadFocusRef.current = false
+      reloadBtnRef.current?.focus()
+    }
+  }, [confirmVisible])
+
   if (localCadActive || comparison.status === HEAD_STATUS.UNKNOWN) return null
 
-  const handleReload = async () => {
-    if (reloading || typeof onReload !== 'function') return
+  const performReload = async ({ confirmedDiscard = false } = {}) => {
+    if (reloadingRef.current || !hasReloadHandler) return
+    reloadingRef.current = true
     setReloading(true)
     try {
       await onReload({
         projectMode,
         latestVersionId: resolved.latestVersionId,
         serverHead: comparison.serverHead,
+        confirmedDiscard,
       })
     } catch {
       // The version controller owns reload error reporting.
     } finally {
+      reloadingRef.current = false
       if (mountedRef.current) setReloading(false)
     }
   }
 
+  const handleReloadClick = () => {
+    if (reloadingRef.current || !hasReloadHandler) return
+    if (comparison.requiresDiscardConfirm) {
+      setConfirmingReload(true)
+      return
+    }
+    void performReload({ confirmedDiscard: false })
+  }
+
+  const handleConfirmDiscardReload = async () => {
+    if (reloadingRef.current || !confirmVisible) return
+    await performReload({ confirmedDiscard: true })
+    if (mountedRef.current) setConfirmingReload(false)
+  }
+
+  const handleConfirmKeyDown = (event) => {
+    if (!confirmVisible || reloadingRef.current) return
+    if (event.key !== 'Escape' || event.defaultPrevented) return
+    event.preventDefault()
+    event.stopPropagation()
+    handleCancelReload()
+  }
+
   return (
     <span
-      className={`drawing-heads-line drawing-heads-line--${comparison.status}`}
+      ref={containerRef}
+      className={`drawing-heads-line drawing-heads-line--${comparison.status}${confirmVisible ? ' drawing-heads-line--confirming' : ''}`}
       role="status"
       aria-live="polite"
       data-testid="drawing-heads-line"
       data-head-status={comparison.status}
+      data-confirming-reload={confirmVisible ? 'true' : undefined}
       title={comparison.detail || undefined}
+      onKeyDown={confirmVisible ? handleConfirmKeyDown : undefined}
     >
-      <span className="drawing-heads-text">
-        {comparison.label}
-        {comparison.canReload && typeof onReload === 'function' ? ', ' : null}
-      </span>
-      {comparison.canReload && typeof onReload === 'function' && (
-        <button
-          type="button"
-          className="chip-act drawing-heads-reload"
-          data-testid="drawing-heads-reload"
-          disabled={reloading}
-          onClick={handleReload}
-        >
-          {reloading ? 'Reloading...' : comparison.actionLabel}
-        </button>
+      {confirmVisible ? (
+        <>
+          <span className="drawing-heads-confirm-prompt" data-testid="drawing-heads-confirm-prompt">
+            {comparison.reloadConfirmPrompt}
+          </span>
+          <span className="drawing-heads-confirm-actions">
+            <button
+              ref={keepEditingBtnRef}
+              type="button"
+              className="chip-act drawing-heads-keep-editing"
+              data-testid="drawing-heads-keep-editing"
+              disabled={reloading}
+              onClick={handleCancelReload}
+            >
+              Keep editing
+            </button>
+            <button
+              type="button"
+              className="chip-danger drawing-heads-discard"
+              data-testid="drawing-heads-discard-reload"
+              disabled={reloading}
+              onClick={handleConfirmDiscardReload}
+            >
+              {reloading ? 'Reloading...' : 'Discard and reload'}
+            </button>
+          </span>
+        </>
+      ) : (
+        <>
+          <span className="drawing-heads-text">
+            {comparison.label}
+            {comparison.canReload && hasReloadHandler && !comparison.requiresDiscardConfirm ? ', ' : null}
+          </span>
+          {comparison.canReload && hasReloadHandler && (
+            <button
+              ref={reloadBtnRef}
+              type="button"
+              className="chip-act drawing-heads-reload"
+              data-testid="drawing-heads-reload"
+              disabled={reloading}
+              onClick={handleReloadClick}
+            >
+              {reloading ? 'Reloading...' : comparison.actionLabel}
+            </button>
+          )}
+        </>
       )}
     </span>
   )

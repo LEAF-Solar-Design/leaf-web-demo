@@ -245,11 +245,15 @@ export function resolveProjectDrawingHeads({
   })
 }
 
+function formatUnsavedEdits(count) {
+  return count === 1 ? '1 unsaved edit' : `${count} unsaved edits`
+}
+
 function buildDetail({ viewedVersion, serverHead, unsavedEdits, hostBinding, hostName, hostHead }) {
   const parts = []
   if (viewedVersion != null) parts.push(`Viewing v${viewedVersion}`)
   if (serverHead != null) parts.push(`Server v${serverHead}`)
-  if (unsavedEdits > 0) parts.push(`${unsavedEdits} unsaved ${unsavedEdits === 1 ? 'edit' : 'edits'}`)
+  if (unsavedEdits > 0) parts.push(formatUnsavedEdits(unsavedEdits))
   if (hostBinding && hostHead != null) parts.push(`${hostName} v${hostHead}`)
   return parts.join(', ')
 }
@@ -280,13 +284,23 @@ export function compareDrawingHeads(input = {}) {
   const detail = buildDetail({ viewedVersion, serverHead, unsavedEdits, hostBinding, hostName, hostHead })
 
   if (serverNewer) {
-    const label = `Newer version on the server (v${serverHead})`
+    const serverLabel = `Newer version on the server (v${serverHead})`
+    const requiresDiscardConfirm = unsavedEdits > 0
+    const editsLabel = requiresDiscardConfirm ? formatUnsavedEdits(unsavedEdits) : ''
+    const label = requiresDiscardConfirm
+      ? `${editsLabel}. ${serverLabel}.`
+      : serverLabel
+    const reloadConfirmPrompt = requiresDiscardConfirm
+      ? `Reload v${serverHead} and discard ${editsLabel}?`
+      : null
     return Object.freeze({
       status: HEAD_STATUS.SERVER_NEWER,
       label,
       actionLabel: 'Reload',
-      text: `${label}, Reload`,
+      text: requiresDiscardConfirm ? `${label} Reload` : `${label}, Reload`,
       canReload: true,
+      requiresDiscardConfirm,
+      reloadConfirmPrompt,
       unsavedEdits,
       viewedVersion,
       serverHead,
@@ -305,6 +319,8 @@ export function compareDrawingHeads(input = {}) {
       actionLabel: null,
       text: label,
       canReload: false,
+      requiresDiscardConfirm: false,
+      reloadConfirmPrompt: null,
       unsavedEdits,
       viewedVersion,
       serverHead,
@@ -316,13 +332,15 @@ export function compareDrawingHeads(input = {}) {
   }
 
   if (unsavedEdits > 0) {
-    const label = unsavedEdits === 1 ? '1 unsaved edit' : `${unsavedEdits} unsaved edits`
+    const label = formatUnsavedEdits(unsavedEdits)
     return Object.freeze({
       status: HEAD_STATUS.UNSAVED_EDITS,
       label,
       actionLabel: null,
       text: label,
       canReload: false,
+      requiresDiscardConfirm: false,
+      reloadConfirmPrompt: null,
       unsavedEdits,
       viewedVersion,
       serverHead,
@@ -340,6 +358,8 @@ export function compareDrawingHeads(input = {}) {
       actionLabel: null,
       text: 'Up to date',
       canReload: false,
+      requiresDiscardConfirm: false,
+      reloadConfirmPrompt: null,
       unsavedEdits: 0,
       viewedVersion,
       serverHead,
@@ -356,6 +376,8 @@ export function compareDrawingHeads(input = {}) {
     actionLabel: null,
     text: '',
     canReload: false,
+    requiresDiscardConfirm: false,
+    reloadConfirmPrompt: null,
     unsavedEdits: 0,
     viewedVersion: null,
     serverHead: null,

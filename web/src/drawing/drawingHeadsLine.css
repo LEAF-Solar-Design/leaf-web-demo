@@ -33,3 +33,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.drawing-heads-line--confirming {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+.drawing-heads-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.drawing-heads-discard:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--status-danger);
+  border-radius: var(--leaf-radius-key);
+}
