@@ -1,6 +1,6 @@
 import RevitFootprint from './RevitFootprint.jsx'
 import { drawingSeed } from './revitFootprint.js'
-import { buildEmulatorDrawingSeed, objectPrompt, selectedObject } from './autoCadSeed.js'
+import { buildEmulatorDrawingSeed, objectPrompt, resolveInitialPick, resolvePromptPick } from './autoCadSeed.js'
 import ProviderLimit, { providerFailure } from '../ProviderLimit.jsx'
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { authHeaders, config, deleteAuthorStage, getAuthorStage, getAuthorStageSource, postReview, reviewContext, testRunAuthorStage, withdrawAuthorStage } from '../../api.js'
@@ -393,8 +393,10 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const [hostRunBusy, setHostRunBusy] = useState(false)
   const [hostRun, setHostRun] = useState(null)
   const [hostRunError, setHostRunError] = useState('')
+  const [pickNote, setPickNote] = useState('')
   const hostRunController = useRef(null)
   const pendingPick = useRef(null)
+  const selectionVersion = useRef(0)
   const pollAfter = useRef(0)
   const pollUntil = useRef(Infinity)
   const publishedPollUntil = useRef(null)
@@ -486,15 +488,22 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const pick = autoCad ? selectedHandle : null
   const runStage = autoCad ? stage?.status : null
   useLayoutEffect(() => {
+    hostRunController.current?.abort()
+    hostRunController.current = null
     pendingPick.current = null
+    setHostRunBusy(false)
     setHostRun(null)
     setHostRunError('')
+    setPickNote('')
   }, [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage])
-  // A new pick can answer a pending prompt, but cannot change an in-flight run.
-  useLayoutEffect(() => () => hostRunController.current?.abort(),
-    [changeSetId, receipt?.staged_commit, paramValues, footprint, model, runStage])
+  // Abort any in-flight test run on unmount without cancelling runs on canvas pick changes.
+  useLayoutEffect(() => () => {
+    hostRunController.current?.abort()
+    hostRunController.current = null
+  }, [])
+  // Count canvas selection changes so each prompt requires a pick made after that prompt arrived.
   useLayoutEffect(() => {
-    if (pendingPick.current) pendingPick.current.fresh = true
+    selectionVersion.current += 1
   }, [pick])
   useEffect(() => {
     if (!visible || !receipt?.staged_commit || decision || packageBuild) return
@@ -733,29 +742,42 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
   const toolFields = Array.isArray(currentToolSpec?.fields) ? currentToolSpec.fields : null
   const testInStudio = async event => {
     event.preventDefault()
-    if (hostRunBusy || readingFootprint || !toolFields || !hostTestable) return
+    if (hostRunBusy || hostRunController.current || readingFootprint || !toolFields || !hostTestable) return
     const pending = pendingPick.current
     const pickFields = toolFields.filter(isCanvasPick)
     const pickField = pickFields[0]
     let seed
-    let original
-    let handle
+    let original = null
+    let omittedNote = ''
+    let answerHandle = null
     if (autoCad) {
       if (pickFields.length > 1) {
+        setPickNote('')
         setHostRunError('Studio can fill only one canvas pick input. This tool has multiple pick inputs. Test it in AutoCAD.')
         return
       }
       try {
         seed = buildEmulatorDrawingSeed(model?.intake, model?.visibleLayers)
-        // Only the original selection supplies the field. Later prompts have their own answers.
-        original = selectedObject(seed, pending ? pending.original : pick, pickField, { impliedOnly: !pending && !pickField })
-        handle = pending ? selectedObject(seed, pick) : original
+        if (pending) {
+          // Revalidate the original initial binding without applying its type filter to later prompts.
+          original = resolveInitialPick(seed, pending.original, pickField).handle
+          omittedNote = pending.omittedNote
+          if (selectionVersion.current === pending.promptSelectionVersion) {
+            setHostRunError('Select a visible model object on the canvas, then choose Test in Studio again.')
+            return
+          }
+          answerHandle = resolvePromptPick(seed, pick)
+        } else {
+          const resolved = resolveInitialPick(seed, pick, pickField)
+          original = resolved.handle
+          omittedNote = resolved.note
+        }
       } catch (e) {
+        if (!pending) setPickNote('')
         setHostRunError(e.message)
         return
       }
-      if (pending && (!handle || !pending.fresh || handle === original
-        || Object.values(pending.answers).flat().includes(handle))) {
+      if (pending && !answerHandle) {
         setHostRunError('Select a visible model object on the canvas, then choose Test in Studio again.')
         return
       }
@@ -767,33 +789,41 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
       }
     }
     const values = { ...paramValues }
-    if (pickField) values[pickField.name] = original
+    if (pickField) values[pickField.name] = original ?? ''
     const built = paramArgs(toolFields, values)
     if (built.error) {
+      setPickNote('')
       setHostRunError(built.error)
       return
     }
-    hostRunController.current?.abort()
     const controller = new AbortController()
     hostRunController.current = controller
     setHostRunBusy(true)
     setHostRunError('')
+    setPickNote(omittedNote)
     setHostRun(null)
     try {
       const answers = { ...pending?.answers }
       const implied = original && (!pickField || pickField.canvasPick.implied) ? [original] : []
       if (pending) {
         const { index, kind } = pending.prompt
-        answers[index] = kind === 'selection' ? [handle] : handle
+        answers[index] = kind === 'selection' ? [answerHandle] : answerHandle
       }
-      const args = autoCad && (implied.length || pending)
-        ? { ...built.args, __prompts: { implied, ...answers } } : built.args
+      const prompts = { ...(implied.length ? { implied } : {}), ...answers }
+      const args = autoCad && Object.keys(prompts).length
+        ? { ...built.args, __prompts: prompts } : built.args
       const env = autoCad ? await testRunAuthorStage(changeSetId, args, controller.signal, seed, true)
         : await testRunAuthorStage(changeSetId, built.args, controller.signal, seed)
       if (controller.signal.aborted) return
       const prompt = autoCad && objectPrompt(env, answers)
       if (prompt) {
-        pendingPick.current = { answers, original, prompt, fresh: false }
+        pendingPick.current = {
+          answers,
+          original,
+          omittedNote,
+          prompt,
+          promptSelectionVersion: selectionVersion.current,
+        }
         setHostRunError([string(prompt.message).slice(0, 300),
           'Select a model object on the canvas, then choose Test in Studio again.'].filter(Boolean).join(' '))
         return
@@ -980,6 +1010,7 @@ export default function AuthoringCard({ sessionId, changeSetId, proposal, disabl
           </form> : currentToolSpec?.error ?<p>Could not read the tool's inputs.{' '}
             <button type="button" className="chip-neutral" onClick={() => setToolSpec(null)}>Read again</button></p>
             : <p>Reading the tool's inputs…</p>}
+          {pickNote && <p className="inline-note">{pickNote}</p>}
           {hostRun?.result?.emulated === true && <p className="inline-note">Ran in Studio's {packageLabel} emulator</p>}
           {hostRun && <p role="status">{hostRunNote(hostRun)}</p>}
           {packageHost === 'revit' && hostRun?.ok && hostRun.result?.host === 'revit' &&

@@ -123,28 +123,71 @@ function validatePick(field) {
   }
 }
 
-export function selectedObject(seed, selectedHandle, field, { impliedOnly = false } = {}) {
+function seedObject(seed, selectedHandle) {
+  const key = handleKey(selectedHandle)
+  if (!key) return null
+  const matches = row => handleKey(row.handle) === key
+  const polyline = seed.polylines.find(matches)
+  if (polyline) return { handle: key, type: polyline.dxfType, closed: Boolean(polyline.closed) }
+  if (seed.inserts.some(matches)) return { handle: key, type: 'INSERT', closed: false }
+  return null
+}
+
+// Resolves the initial canvas selection for a tool run.
+// Required x-leaf-pick fields refuse missing or incompatible selections; optional
+// x-leaf-pick fields omit incompatible selections with a quiet note instead of blocking.
+export function resolveInitialPick(seed, selectedHandle, field) {
   if (field) validatePick(field)
   if (selectedHandle == null || selectedHandle === '') {
     if (field?.required) throw new Error(field.canvasPick.prompt + '. Select a visible model object and test again.')
-    return null
+    return { handle: null, note: '' }
   }
-  const key = handleKey(selectedHandle)
-  const matches = row => handleKey(row.handle) === key
-  const polyline = key && seed.polylines.find(matches)
-  if (!key || (!polyline && !seed.inserts.some(matches))) {
-    if (impliedOnly && !field) return null
+  const found = seedObject(seed, selectedHandle)
+  if (!field) return { handle: found ? found.handle : null, note: '' }
+  if (!found) {
+    if (field.required) {
+      throw new Error('Select a visible model polyline or block insert and test again, or test in AutoCAD.')
+    }
+    return {
+      handle: null,
+      note: 'Omitted optional ' + field.name + ': selected object is not a visible model polyline or block insert.',
+    }
+  }
+  const spec = field.canvasPick
+  if (!spec.dxf.includes(found.type)) {
+    if (field.required) {
+      throw new Error('Selected ' + found.type + '. Select ' + spec.dxf.join(' or ') + ' for ' + field.name + ' or test in AutoCAD.')
+    }
+    return {
+      handle: null,
+      note: 'Omitted optional ' + field.name + ': selected ' + found.type + ', expected ' + spec.dxf.join(' or ') + '.',
+    }
+  }
+  if (spec.closed && !found.closed) {
+    if (field.required) {
+      throw new Error('Select a closed polyline for ' + field.name + ' or test in AutoCAD.')
+    }
+    return {
+      handle: null,
+      note: 'Omitted optional ' + field.name + ': selected polyline is open, expected a closed polyline.',
+    }
+  }
+  return { handle: found.handle, note: '' }
+}
+
+// Resolves a canvas pick answering an interactive entity or selection prompt.
+export function resolvePromptPick(seed, selectedHandle) {
+  if (selectedHandle == null || selectedHandle === '') return null
+  const found = seedObject(seed, selectedHandle)
+  if (!found) {
     throw new Error('Select a visible model polyline or block insert and test again, or test in AutoCAD.')
   }
-  const spec = field?.canvasPick
-  const type = polyline ? polyline.dxfType : 'INSERT'
-  if (spec && !spec.dxf.includes(type)) {
-    throw new Error('Selected ' + type + '. Select ' + spec.dxf.join(' or ') + ' for ' + field.name + ' or test in AutoCAD.')
-  }
-  if (spec?.closed && !polyline?.closed) {
-    throw new Error('Select a closed polyline for ' + field.name + ' or test in AutoCAD.')
-  }
-  return key
+  return found.handle
+}
+
+export function selectedObject(seed, selectedHandle, field, { impliedOnly = false } = {}) {
+  if (field) return resolveInitialPick(seed, selectedHandle, field).handle
+  return impliedOnly ? resolveInitialPick(seed, selectedHandle, null).handle : resolvePromptPick(seed, selectedHandle)
 }
 
 // Named indices also work when the command consumed optional prompts first.
