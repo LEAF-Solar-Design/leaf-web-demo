@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { captureScrollState, restoreScrollState } from '../components/DockController.jsx'
 import JobRail from '../components/JobRail.jsx'
 import ReportComparison from './ReportComparison.jsx'
 import ResultJsonDownload from '../components/ResultJsonDownload.jsx'
@@ -87,6 +88,7 @@ export function BoardPaneState({ pane, context, onOpenConversation, children }) 
 // The portal target and React position never change. Only its DOM placement does.
 export function PersistentSeat({ destination, id, role, ariaLabel, tabIndex, children }) {
   const [container] = useState(() => document.createElement('div'))
+  const scrollStoreRef = useRef(new Map())
   useLayoutEffect(() => {
     if (id) container.id = id
     else container.removeAttribute('id')
@@ -98,8 +100,10 @@ export function PersistentSeat({ destination, id, role, ariaLabel, tabIndex, chi
     else container.removeAttribute('tabindex')
   }, [container, id, role, ariaLabel, tabIndex])
   useLayoutEffect(() => {
+    if (container.isConnected) captureScrollState(container, scrollStoreRef.current)
     if (destination && container.parentNode !== destination) destination.appendChild(container)
     if (!destination) container.remove()
+    if (destination) restoreScrollState(scrollStoreRef.current)
   }, [container, destination])
   useLayoutEffect(() => () => container.remove(), [container])
   return createPortal(children, container)
