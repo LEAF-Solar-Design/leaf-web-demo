@@ -42,7 +42,7 @@ export function useAsyncScope(keys = []) {
   }, [])
 }
 
-export const VIEW_PARAM_KEYS = Object.freeze(['tool', 'drawer', 'sel', 'cam'])
+export const VIEW_PARAM_KEYS = Object.freeze(['tool', 'drawer', 'sel', 'cam', 'object'])
 // The drawers a URL may name: App's studio drawers plus the session/account
 // Details drawer. A run's provenance drawer is per-result, so never addressable.
 export const VIEW_DRAWERS = Object.freeze(['nav', 'jobs', 'result', 'plan', 'details'])
@@ -66,6 +66,7 @@ export function isViewParamValue(key, value) {
   switch (key) {
     case 'tool':
     case 'sel':
+    case 'object':
       return TOKEN.test(value)
     case 'drawer':
       return VIEW_DRAWERS.includes(value)

@@ -51,7 +51,8 @@ import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileE
 import { isWriteTool } from './lib/toolRecord.js'
 import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
-import { pushOnOpen, useAsyncScope, useCameraViewParam, useViewParamSeat } from './lib/urlState.js'
+import { formatCamParam, pushOnOpen, readViewParam, useAsyncScope, useCameraViewParam, useViewParam, useViewParamSeat, writeViewParams } from './lib/urlState.js'
+import { MISSING_OBJECT_MESSAGE, copyTextToClipboard, formatObjectLink, parseObjectLink, resolveObjectInDrawing } from './lib/objectLink.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
 import { useLoadingPhase } from './lib/loadingTiming.js'
 import SolarToolForm from './solar/SolarToolForm.jsx'
@@ -262,6 +263,7 @@ import { labPreviewEnabled } from './lab/labPreview.js'
 import { checkoutScopeDrawingId, deriveCheckout } from './controllers/checkout/createCheckoutController.js'
 import { useDrawingIdentity, useDrawingScopeReset } from './drawing/DrawingIdentityProvider.jsx'
 import SentCopyLine, { useLandOnQueryDrawing } from './drawing/SentCopyHeader.jsx'
+import { queryDrawingVersionId } from './drawing/sentCopyHeader.js'
 import { hasDrawingSelection } from './drawing/drawingIdentity.js'
 
 // Calm layer palette, re-derived at higher lightness for the DARK CADViewport
@@ -1557,7 +1559,12 @@ export default function App() {
   // state in place so no reload is needed.
   const autoProvisionEnabled = !mock && !knownGuest && authConfigured && signedIn
   const workspaceProvisionedRef = useRef(null)
+  const bootLinkRef = useRef(null)
+  if (bootLinkRef.current === null) {
+    bootLinkRef.current = parseObjectLink(typeof window === 'undefined' ? '' : window.location.search)
+  }
   const workspaceController = useWorkspaceController({
+    initialProjectId: bootLinkRef.current.projectId,
     mock,
     readsPaused: knownGuest,
     services: workspaceServices,
@@ -1720,6 +1727,22 @@ export default function App() {
   const projectEditorKey = projectDrawingEditorScopeKey(projectEditorBinding)
   const projectSelectedDrawingVersion = workspace?.drawing_versions?.find((row) => row.version_id === canonicalVersionId)
   useLandOnQueryDrawing({ mock, openProjectId, workspace, canonicalVersionId, selectCanonicalVersion })
+  const landedLinkDrawingRef = useRef(new Set())
+  useEffect(() => {
+    const targetDrawingId = bootLinkRef.current?.drawingId
+    if (!targetDrawingId || mock || !openProjectId || !workspace) return
+    const key = JSON.stringify([openProjectId, targetDrawingId.toLowerCase()])
+    if (landedLinkDrawingRef.current.has(key)) return
+    const currentDrawingId = projectSelectedDrawingVersion?.drawing_id
+    if (typeof currentDrawingId === 'string' && currentDrawingId.toLowerCase() === targetDrawingId.toLowerCase()) {
+      landedLinkDrawingRef.current.add(key)
+      return
+    }
+    const versionId = queryDrawingVersionId({ workspace, openProjectId, drawingId: targetDrawingId })
+    if (versionId == null) return
+    landedLinkDrawingRef.current.add(key)
+    if (versionId !== canonicalVersionId) selectCanonicalVersion(versionId)
+  }, [mock, openProjectId, workspace, projectSelectedDrawingVersion, canonicalVersionId, selectCanonicalVersion])
   const canUndo = projectMode ? !!projectSelectedDrawingVersion && !!projectEditorTarget?.restoreVersion
     && workspace.drawing_versions.some((row) => row.drawing_id === projectSelectedDrawingVersion.drawing_id
       && row.seq < projectSelectedDrawingVersion.seq) : standaloneCanUndo
@@ -4620,6 +4643,131 @@ export default function App() {
     mode: 'replace',
   })
   useCameraViewParam(viewerRef, { ready: drawingIntake != null })
+  const selectDrawingEntity = useCallback((handle, gesture) => {
+    if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
+    if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
+    if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
+    setSelectedHandle(handle)
+  }, [projectMode])
+  const selectedHandleRef = useRef(selectedHandle)
+  selectedHandleRef.current = selectedHandle
+  const urlObjectHandle = useViewParam('object')
+  const missingObjectAnnouncedRef = useRef(new Set())
+  const framedObjectLinksRef = useRef(new Set())
+  const landedObjectRef = useRef(null)
+  const objectLinkScopeKey = projectMode
+    ? projectDrawing.drawingKey || projectDrawingScopeKey || null
+    : drawingLoad.drawingId ? consoleDrawingKey : null
+  const objectLinkReady = useMemo(() => {
+    if (!urlObjectHandle || !drawingIntake || !objectLinkScopeKey) return false
+    const link = parseObjectLink(typeof window === 'undefined' ? '' : window.location.search)
+    if (!mock && link.projectId) {
+      if (openProjectId !== link.projectId || projectDrawing.mode !== 'ready') return false
+      if (link.drawingId) {
+        const currentDrawingId = projectSelectedDrawingVersion?.drawing_id || projectSolar.scope.binding?.drawing_id || ''
+        const targetVersion = queryDrawingVersionId({ workspace, openProjectId, drawingId: link.drawingId })
+        if (targetVersion != null && currentDrawingId.toLowerCase() !== link.drawingId.toLowerCase()) return false
+      }
+      return true
+    }
+    if (projectMode) return projectDrawing.mode === 'ready'
+    if (!mock && link.drawingId) {
+      const loadedId = drawingState?.drawing_id || drawingLoad.drawingId || ''
+      if (drawingLoad.state === 'pending') return false
+      if (loadedId && loadedId.toLowerCase() !== link.drawingId.toLowerCase()
+        && loadedId.toLowerCase() !== (REQUESTED_DRAWING_ID || '').toLowerCase()) {
+        return false
+      }
+    }
+    return true
+  }, [
+    urlObjectHandle, drawingIntake, objectLinkScopeKey, mock, openProjectId, projectMode,
+    projectDrawing.mode, projectSelectedDrawingVersion, projectSolar.scope.binding,
+    workspace, drawingState, drawingLoad.drawingId, drawingLoad.state, REQUESTED_DRAWING_ID,
+  ])
+  useEffect(() => {
+    if (!objectLinkReady || !urlObjectHandle || !drawingIntake || !objectLinkScopeKey) return undefined
+    const attemptKey = `${objectLinkScopeKey}|${urlObjectHandle}`
+    const resolved = resolveObjectInDrawing(drawingIntake, consoleObjectIndex, urlObjectHandle)
+    if (!resolved) {
+      landedObjectRef.current = null
+      if (!missingObjectAnnouncedRef.current.has(attemptKey)) {
+        missingObjectAnnouncedRef.current.add(attemptKey)
+        showToast({ text: MISSING_OBJECT_MESSAGE })
+        writeViewParams({ object: null }, { mode: 'replace' })
+      }
+      return undefined
+    }
+    if (framedObjectLinksRef.current.has(attemptKey)) return undefined
+    landedObjectRef.current = { scopeKey: objectLinkScopeKey, handle: resolved.handle, confirmed: selectedHandleRef.current === resolved.handle }
+    if (selectedHandleRef.current !== resolved.handle) {
+      selectDrawingEntity(resolved.handle)
+    }
+    if (!resolved.bounds || readViewParam('cam') != null) {
+      framedObjectLinksRef.current.add(attemptKey)
+      return undefined
+    }
+    let cancelled = false
+    let frameId = 0
+    let tries = 0
+    const tryFrame = () => {
+      if (cancelled) return
+      const viewer = viewerRef.current
+      if (viewer && typeof viewer.frame === 'function') {
+        const scene = typeof viewer.getDrawingScene === 'function' ? viewer.getDrawingScene() : { ready: true }
+        if (scene?.ready && (!scene.intake || scene.intake === drawingIntake)) {
+          if (viewer.frame(resolved.bounds)) {
+            framedObjectLinksRef.current.add(attemptKey)
+            return
+          }
+        }
+      }
+      tries += 1
+      if (tries < 600 && typeof requestAnimationFrame === 'function') {
+        frameId = requestAnimationFrame(tryFrame)
+      }
+    }
+    tryFrame()
+    return () => {
+      cancelled = true
+      if (frameId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameId)
+    }
+  }, [objectLinkReady, urlObjectHandle, drawingIntake, objectLinkScopeKey, consoleObjectIndex, selectDrawingEntity, showToast])
+  useEffect(() => {
+    const landed = landedObjectRef.current
+    if (!landed || !urlObjectHandle || landed.scopeKey !== objectLinkScopeKey) return
+    if (selectedHandle === landed.handle) {
+      landed.confirmed = true
+      return
+    }
+    if (landed.confirmed) {
+      landedObjectRef.current = null
+      writeViewParams({ object: null }, { mode: 'replace' })
+    }
+  }, [selectedHandle, urlObjectHandle, objectLinkScopeKey])
+  const currentLinkDrawingId = projectMode
+    ? (projectSelectedDrawingVersion?.drawing_id || projectSolar.scope.binding?.drawing_id || null)
+    : (drawingState?.drawing_id || REQUESTED_DRAWING_ID || null)
+  const buildCurrentShareUrl = useCallback(({ includeLivePose = true, objectHandle = selectedHandle } = {}) => {
+    const cam = includeLivePose
+      ? (formatCamParam(viewerRef.current?.getPose?.()) || readViewParam('cam'))
+      : readViewParam('cam')
+    return formatObjectLink({
+      href: typeof window !== 'undefined' ? window.location.href : 'http://localhost/app',
+      projectId: openProjectId || null,
+      drawingId: currentLinkDrawingId,
+      objectHandle: objectHandle || null,
+      cam,
+      surface: activeSurface,
+    })
+  }, [openProjectId, currentLinkDrawingId, selectedHandle, activeSurface])
+  const copyObjectLink = useCallback(async (handleOverride) => {
+    const targetHandle = handleOverride !== undefined ? handleOverride : selectedHandle
+    const url = buildCurrentShareUrl({ includeLivePose: false, objectHandle: targetHandle })
+    const copied = await copyTextToClipboard(url)
+    showToast({ text: copied ? 'Object link copied.' : 'Could not copy link.' })
+    return copied
+  }, [buildCurrentShareUrl, selectedHandle, showToast])
   // Slice 11a: the builds poll (GET /api/builds, validated records from
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
@@ -5743,6 +5891,7 @@ export default function App() {
         running: !!running,
         previewing: !!previewing,
         mutationsBlocked: !!drawingMutationsBlocked,
+        onCopyObjectLink: (handle) => { void copyObjectLink(handle) },
       }}
       posture={{
         studio: !!studioGround,
@@ -6971,12 +7120,7 @@ export default function App() {
                   // W4f slice A1: a click that answers an armed point prompt
                   // is not a selection (the picker stamps the card while a
                   // point command is live).
-                  onSelectEntity={(handle, gesture) => {
-                    if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
-                    if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
-                    if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
-                    setSelectedHandle(handle)
-                  }}
+                  onSelectEntity={selectDrawingEntity}
                   marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function') && workspaceCardRef.current?.dataset.cockpitPicking !== '1'}
                   onMarqueeSelect={(handles, gesture) => {
                     if (workspaceCardRef.current?.dataset.cockpitPicking === '1') return
@@ -7041,7 +7185,11 @@ export default function App() {
                 : null
               const readoutEl = (projectMode ? projectDrawing.mode === 'ready' : intake) ? (
                 <>
-                  <SelectionReadout selection={selection} onDeselect={() => setSelectedHandle(null)} />
+                  <SelectionReadout
+                    selection={selection}
+                    onDeselect={() => setSelectedHandle(null)}
+                    onCopyLink={() => { void copyObjectLink(selection?.handle) }}
+                  />
                   {propertyRowsEl}
                 </>
               ) : null
@@ -7250,6 +7398,7 @@ export default function App() {
               projectId={openProjectId}
               projectName={currentProjectName}
               onProjectDeleted={onLifecycleProjectDeleted}
+              getShareUrl={() => buildCurrentShareUrl({ includeLivePose: true })}
             />
           </PersistentSeat>
         )}

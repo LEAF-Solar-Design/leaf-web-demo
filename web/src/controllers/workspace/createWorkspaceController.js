@@ -166,6 +166,7 @@ export function createWorkspaceController({
   tabStorage,
   formatError = defaultFormatError,
   isBootstrapRequired = defaultIsBootstrapRequired,
+  initialProjectId = null,
   callbacks = {},
 } = {}) {
   if (!services) throw new TypeError('createWorkspaceController requires services')
@@ -262,10 +263,14 @@ export function createWorkspaceController({
       if (isCurrent('projects', request) && state.orgId === orgId
         && generations.workspace === workspaceRequest && !state.mock
         && !state.openProjectId && !state.projectBusy && !resumeAttempted) {
-        const projectId = readStoredProjectId(orgId, storage, tabStorage)
+        const requestedProjectId = typeof initialProjectId === 'string' && initialProjectId.trim()
+          ? initialProjectId.trim() : null
+        const projectId = requestedProjectId || readStoredProjectId(orgId, storage, tabStorage)
         if (projectId && projects.some((project) => projectIdOf(project) === projectId)) {
           resumeAttempted = true
           await openProject(projectId)
+        } else if (requestedProjectId) {
+          resumeAttempted = true
         }
       }
       return projects || []

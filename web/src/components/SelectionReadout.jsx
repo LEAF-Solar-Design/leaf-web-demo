@@ -11,7 +11,7 @@ const KIND_LABEL = {
   entity: 'Entity',
 }
 
-export default function SelectionReadout({ selection, onDeselect }) {
+export default function SelectionReadout({ selection, onDeselect, onCopyLink = null }) {
   if (!selection) {
     return (
       <div className="selection-readout empty">
@@ -26,9 +26,16 @@ export default function SelectionReadout({ selection, onDeselect }) {
     <div className="selection-readout">
       <div className="sel-head">
         <span className="sel-kind" title={kind}>{kind}</span>
-        <button type="button" className="sel-clear" onClick={onDeselect}>
-          Deselect
-        </button>
+        <span className="sel-actions" style={{ display: 'inline-flex', gap: 6 }}>
+          {typeof onCopyLink === 'function' && (
+            <button type="button" className="sel-clear" data-testid="selection-copy-link" onClick={onCopyLink}>
+              Copy link
+            </button>
+          )}
+          <button type="button" className="sel-clear" onClick={onDeselect}>
+            Deselect
+          </button>
+        </span>
       </div>
       <dl className="sel-fields">
         <div className="sel-field">
