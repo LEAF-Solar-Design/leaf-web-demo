@@ -45,6 +45,13 @@
 // caller can COUNT the drop instead of rendering a guess.
 // ---------------------------------------------------------------------------
 
+import {
+  isOpenBuildStatus,
+  mergeBuildRecords,
+  normalizeBuildStatus,
+  toBuildRecord,
+} from './buildRecord.js'
+
 export const BUILD_LANES = Object.freeze(['fold', 'broker', 'fleet'])
 export const BUILD_STATES = Object.freeze(['queued', 'running', 'verifying', 'done', 'failed'])
 export const BUILD_ACTIONS = Object.freeze(['cancel', 'retry', 'promote'])
@@ -68,7 +75,6 @@ const STATE_SET = new Set(BUILD_STATES)
 const ACTION_SET = new Set(BUILD_ACTIONS)
 const RECEIPT_KIND_SET = new Set(RECEIPT_KINDS)
 const TINT_SET = new Set(STATUS_TINTS)
-const OPEN_STATES = new Set(['queued', 'running', 'verifying'])
 
 // --- small guards ----------------------------------------------------------
 
@@ -613,17 +619,37 @@ export function fromFleetTask(row) {
 
 // --- host helpers ----------------------------------------------------------
 
-/** Open work: queued, running or verifying. The toolbar badge's number. */
+/** Open work: queued, running or verifying. Routed through AI-15 BuildRecord. */
 export function runningBuildCount(records) {
   if (!Array.isArray(records)) return 0
-  let n = 0
-  for (const r of records) if (r && OPEN_STATES.has(r.state)) n += 1
+  const identified = []
+  let anonOpen = 0
+  for (const r of records) {
+    if (!r || typeof r !== 'object') continue
+    const normalized = toBuildRecord(r)
+    if (normalized) {
+      identified.push(normalized)
+      continue
+    }
+    if (r.id == null && r.job_id == null && r.change_set_id == null && r.task_id == null && r.run_id == null) {
+      const status = normalizeBuildStatus(typeof r.state === 'string' ? r.state : r.status)
+      if (status && isOpenBuildStatus(status)) anonOpen += 1
+    }
+  }
+  let n = anonOpen
+  for (const rec of mergeBuildRecords(identified)) {
+    if (isOpenBuildStatus(rec.status)) n += 1
+  }
   return n
 }
 
 /** Whether a record is terminal (the row becomes a button in the rail). */
 export function isTerminalBuild(record) {
-  return !!record && (record.state === 'done' || record.state === 'failed')
+  if (!record || typeof record !== 'object') return false
+  const normalized = toBuildRecord(record)
+  if (normalized) return !isOpenBuildStatus(normalized.status)
+  const status = normalizeBuildStatus(typeof record.state === 'string' ? record.state : record.status)
+  return status !== null && !isOpenBuildStatus(status)
 }
 
 /**
@@ -634,8 +660,16 @@ export function isTerminalBuild(record) {
  * numbers for the same open work.
  */
 export function currentJobCountsAsRunning(currentJob, jobs) {
-  if (!currentJob || (currentJob.status !== 'running' && currentJob.status !== 'submitted')) return false
-  if (!currentJob.job_id) return true
+  if (!currentJob || typeof currentJob !== 'object') return false
+  const current = toBuildRecord(currentJob, { fallbackId: 'this-session' })
+  if (!current || !isOpenBuildStatus(current.status)) return false
+  const hasId = currentJob.job_id != null || currentJob.id != null || currentJob.change_set_id != null
+  if (!hasId) return true
   const list = Array.isArray(jobs) ? jobs : []
-  return !list.some((j) => j.job_id === currentJob.job_id)
+  return !list.some((j) => {
+    if (!j || typeof j !== 'object') return false
+    if (currentJob.job_id != null && j.job_id === currentJob.job_id) return true
+    const rec = toBuildRecord(j)
+    return !!rec && rec.id === current.id
+  })
 }
