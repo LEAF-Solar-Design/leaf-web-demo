@@ -612,6 +612,10 @@ export function DockPanel({
   hostHidden = false,
   detectStop = false,
   detectEmpty = false,
+  id,
+  role,
+  ariaLabel,
+  tabIndex,
   children,
 }) {
   const controller = useDockController()
@@ -622,6 +626,17 @@ export function DockPanel({
     node.dataset.dockPortal = panelId
     return node
   })
+
+  useLayoutEffect(() => {
+    if (id) portalContainer.id = id
+    else portalContainer.removeAttribute('id')
+    if (role) portalContainer.setAttribute('role', role)
+    else portalContainer.removeAttribute('role')
+    if (ariaLabel) portalContainer.setAttribute('aria-label', ariaLabel)
+    else portalContainer.removeAttribute('aria-label')
+    if (tabIndex !== undefined) portalContainer.setAttribute('tabindex', String(tabIndex))
+    else portalContainer.removeAttribute('tabindex')
+  }, [portalContainer, id, role, ariaLabel, tabIndex])
 
   const bodyRef = useRef(null)
   const scrollMapRef = useRef(new Map())

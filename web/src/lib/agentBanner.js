@@ -6,6 +6,7 @@
 // unmatched kinds normalize to the unavailable-assistant message.
 import { classifyAgentError } from '../converse.js'
 import { humanizeError } from '../errorHumanize.js'
+import { OFFLINE_SEND_REFUSAL } from './streamResume.js'
 
 export const CONSOLE_AGENT_BANNER_COPY = {
   quota: 'AI paused. Your built tools keep working.',
@@ -15,6 +16,7 @@ export const CONSOLE_AGENT_BANNER_COPY = {
   workspace: 'Your account cannot access this workspace. Ask your workspace administrator for access.',
   busy: 'The assistant is working. You can still run your existing tools.',
   rate_limited: 'The assistant is unavailable. You can still run your existing tools. Try chat again shortly.',
+  offline: OFFLINE_SEND_REFUSAL,
   unreachable: 'The assistant is unavailable. You can still run your existing tools. Try chat again shortly.',
 }
 
@@ -26,6 +28,7 @@ export const OPERATOR_AGENT_BANNER_COPY = {
   workspace: CONSOLE_AGENT_BANNER_COPY.workspace,
   busy: CONSOLE_AGENT_BANNER_COPY.busy,
   rate_limited: CONSOLE_AGENT_BANNER_COPY.rate_limited,
+  offline: CONSOLE_AGENT_BANNER_COPY.offline,
   unreachable: CONSOLE_AGENT_BANNER_COPY.unreachable,
 }
 
@@ -37,5 +40,6 @@ export function agentBannerFor(error, { copy = CONSOLE_AGENT_BANNER_COPY } = {})
   if (kind === 'entitlement') return { kind, message: humanizeError(copy.entitlement) }
   if (kind === 'busy') return { kind, message: humanizeError(copy.busy) }
   if (kind === 'rate_limited') return { kind, message: humanizeError(copy.rate_limited) }
+  if (kind === 'offline') return { kind, message: humanizeError(copy.offline || OFFLINE_SEND_REFUSAL) }
   return { kind: 'unreachable', message: humanizeError(copy.unreachable) }
 }

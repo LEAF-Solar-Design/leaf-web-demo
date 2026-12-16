@@ -1,0 +1,121 @@
+.ticket-inbox-bar,
+.ticket-inbox-row,
+.ticket-chat-action {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--leaf-space-2, 8px);
+  justify-content: space-between;
+}
+
+.ticket-inbox-bar {
+  padding: var(--leaf-space-1, 4px) var(--leaf-space-3, 12px);
+  border-bottom: 1px solid var(--leaf-line, #262a27);
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--leaf-ink, #f4f4f5);
+}
+
+.ticket-chat-action {
+  padding: var(--leaf-space-2, 8px) var(--leaf-space-3, 12px);
+  border-top: 1px solid var(--leaf-line, #262a27);
+  background: var(--leaf-raised, #161a17);
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--leaf-ink, #f4f4f5);
+}
+
+.ticket-chat-action-label {
+  color: var(--leaf-ink, #f4f4f5);
+}
+
+.ticket-chat-action-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--leaf-space-2, 8px);
+}
+
+.ticket-inbox-dialog {
+  width: min(92vw, 520px);
+  max-height: 82vh;
+  margin: auto;
+  padding: var(--leaf-space-4, 16px);
+  color: var(--leaf-ink, #f4f4f5);
+  background: var(--leaf-surface, #0e110f);
+  border: 1px solid var(--leaf-line, #262a27);
+  border-radius: var(--leaf-radius-card, 10px);
+  font-family: var(--leaf-font-text, system-ui, sans-serif);
+  font-size: var(--leaf-size-dense, 13px);
+  line-height: var(--leaf-leading-body, 1.5);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  z-index: calc(var(--leaf-layer-modal, 60) + 20);
+}
+
+.ticket-inbox-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.ticket-inbox-dialog h2 {
+  font-size: var(--leaf-size-heading, 18px);
+  margin: 0;
+}
+
+.ticket-inbox-dialog h3 {
+  font-size: var(--leaf-size-body, 15px);
+  margin: var(--leaf-space-4, 16px) 0 var(--leaf-space-2, 8px);
+}
+
+.ticket-inbox-dialog p {
+  white-space: pre-wrap;
+  margin: var(--leaf-space-2, 8px) 0 var(--leaf-space-3, 12px);
+}
+
+.ticket-inbox-dialog form,
+.ticket-inbox-card {
+  padding-top: var(--leaf-space-3, 12px);
+  margin-top: var(--leaf-space-3, 12px);
+  border-top: 1px solid var(--leaf-line, #262a27);
+}
+
+.ticket-inbox-dialog label {
+  display: block;
+}
+
+.ticket-inbox-dialog textarea {
+  display: block;
+  box-sizing: border-box;
+  resize: vertical;
+  margin: var(--leaf-space-2, 8px) 0 var(--leaf-space-3, 12px);
+  width: 100%;
+  padding: var(--leaf-space-2, 8px);
+  background: var(--leaf-raised, #161a17);
+  color: var(--leaf-ink, #f4f4f5);
+  font: inherit;
+  border: 1px solid var(--leaf-line, #262a27);
+  border-radius: var(--leaf-radius-field, 7px);
+}
+
+.ticket-inbox-dialog small,
+.ticket-inbox-hint {
+  color: var(--leaf-ink-muted, #a1a1aa);
+  font-size: var(--leaf-size-caption, 12px);
+}
+
+.ticket-inbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--leaf-space-2, 8px);
+}
+
+.ticket-inbox-highlight {
+  color: var(--leaf-accent-text, #28d66f);
+}
+
+.ticket-inbox-notice {
+  margin-top: var(--leaf-space-2, 8px);
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--leaf-ink, #f4f4f5);
+}
+
+.ticket-inbox-notice:empty {
+  display: none;
+}

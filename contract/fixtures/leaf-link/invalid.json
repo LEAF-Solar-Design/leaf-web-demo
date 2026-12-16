@@ -1,0 +1,123 @@
+[
+  {
+    "kind": "module_manifest",
+    "schema": "leaf.link-module.v1",
+    "id": "ai.cloud",
+    "display_name": "Unknown module",
+    "version": "1.0.0",
+    "module_kind": "inproc",
+    "entry": "Unknown.dll",
+    "requires_link_api": "^1.0",
+    "provides": [],
+    "sha256": {}
+  },
+  {
+    "kind": "local_device_route",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "label": "LocalLink",
+    "offline_policy": "ask",
+    "base_url": "http://127.0.0.1:11434"
+  },
+  {
+    "kind": "local_device_route",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "label": "LocalLink",
+    "offline_policy": "ask",
+    "api_key_env": "OPENAI_API_KEY"
+  },
+  {
+    "kind": "usage_row",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "prompt_tokens": 10,
+    "completion_tokens": 5,
+    "duration_ms": 900,
+    "credit_usd": "0.01"
+  },
+  {
+    "kind": "usage_row",
+    "provider": "local_device",
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "model": "qwen3-coder:30b",
+    "prompt_tokens": -1,
+    "completion_tokens": 5,
+    "duration_ms": 900,
+    "credit_usd": "0"
+  },
+  {
+    "kind": "device_register",
+    "public_key": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1",
+    "label": "EVAN-DESKTOP",
+    "platform": "windows-x64",
+    "link_version": "1.0.0",
+    "link_api": "1.2"
+  },
+  {
+    "kind": "device_register",
+    "public_key": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "label": "EVAN-DESKTOP",
+    "platform": "linux-x64",
+    "link_version": "1.0.0",
+    "link_api": "1.2"
+  },
+  {
+    "kind": "heartbeat",
+    "link_version": "1.0.0",
+    "link_api": "1.2",
+    "modules": [],
+    "endpoints": [
+      {"preset": "ollama", "port": 0, "reachable": true, "models": []}
+    ]
+  },
+  {
+    "kind": "heartbeat",
+    "link_version": "1.0.0",
+    "link_api": "1.2",
+    "modules": [],
+    "tool_call_probe": {"model": "qwen3-coder:30b", "result": "maybe"}
+  },
+  {
+    "kind": "error",
+    "code": "totally_unknown_code",
+    "message": "This code is not in the table."
+  },
+  {
+    "kind": "module_manifest",
+    "schema": "leaf.link-module.v1",
+    "id": "cad.revit",
+    "display_name": "Revit connector",
+    "version": "2.0.1",
+    "module_kind": "external",
+    "entry": "LeafRevitBridge.exe",
+    "requires_link_api": "^1.0",
+    "provides": ["cad.revit.session"],
+    "sha256": {
+      "LeafRevitBridge.exe": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    }
+  },
+  {
+    "kind": "module_manifest",
+    "schema": "leaf.link-module.v1",
+    "id": "cad.revit",
+    "display_name": "Revit connector",
+    "version": "2.0.1",
+    "module_kind": "external",
+    "entry": "LeafRevitBridge.exe",
+    "requires_link_api": "^1.0",
+    "provides": ["cad.revit.session"],
+    "sha256": {},
+    "editions": ["hosted", "hosted"]
+  },
+  {
+    "public_key": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "label": "EVAN-DESKTOP",
+    "platform": "windows-x64",
+    "link_version": "1.0.0",
+    "link_api": "1.2"
+  }
+]

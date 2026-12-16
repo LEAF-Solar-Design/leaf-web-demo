@@ -86,9 +86,19 @@ export function BoardPaneState({ pane, context, onOpenConversation, children }) 
 }
 
 // The portal target and React position never change. Only its DOM placement does.
-export function PersistentSeat({ destination, children }) {
+export function PersistentSeat({ destination, id, role, ariaLabel, tabIndex, children }) {
   const [container] = useState(() => document.createElement('div'))
   const scrollStoreRef = useRef(new Map())
+  useLayoutEffect(() => {
+    if (id) container.id = id
+    else container.removeAttribute('id')
+    if (role) container.setAttribute('role', role)
+    else container.removeAttribute('role')
+    if (ariaLabel) container.setAttribute('aria-label', ariaLabel)
+    else container.removeAttribute('aria-label')
+    if (tabIndex !== undefined) container.setAttribute('tabindex', String(tabIndex))
+    else container.removeAttribute('tabindex')
+  }, [container, id, role, ariaLabel, tabIndex])
   useLayoutEffect(() => {
     if (container.isConnected) captureScrollState(container, scrollStoreRef.current)
     if (destination && container.parentNode !== destination) destination.appendChild(container)

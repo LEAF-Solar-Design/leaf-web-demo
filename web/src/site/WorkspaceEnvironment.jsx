@@ -3,6 +3,7 @@ import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { STUDIO_DRAWING_OCCLUDERS } from './drawingOccluders.js'
 import WorkspaceLayoutAsk from '../components/WorkspaceLayoutAsk.jsx'
 import { applyChatWidthCssVar, readStoredChatSize } from '../components/converse/useChatPanelSize.js'
+import { subscribe as subscribePreferences } from '../lib/preferences.js'
 import { composerDraftAccountScope } from '../lib/composerDraft.js'
 import { useSurfaceContract } from './useSurfaceContract.js'
 import useCanvasFocus, { CANVAS_FOCUS_SHORTCUT_LABEL } from './useCanvasFocus.js'
@@ -71,8 +72,12 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     onPanel('none')
   }, [profile, scopeKey])
   useEffect(() => {
-    const stored = readStoredChatSize({ scopeKey: composerDraftAccountScope() })
-    applyChatWidthCssVar(stored.width)
+    const sync = () => {
+      const stored = readStoredChatSize({ scopeKey: composerDraftAccountScope() })
+      applyChatWidthCssVar(stored.width)
+    }
+    sync()
+    return subscribePreferences('chatPanelSize', sync)
   }, [scopeKey])
   // Declared after the reset above, so a new adoption key opens the Project sidebar even
   // when the scope changes in the same update. Consumed by value: mounts and repeats never open it.

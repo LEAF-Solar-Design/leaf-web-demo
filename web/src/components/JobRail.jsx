@@ -17,12 +17,14 @@
 // broker rows and adds records that the recent-jobs list does not carry.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import './rails.css'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 
 import QueueCard from './BuildQueueCard.jsx'
 import { useDockController, useDockPanelReporter } from './DockController.jsx'
 import { currentJobCountsAsRunning, fromBrokerJob, runningBuildCount, toEpochMs } from '../lib/buildQueue.js'
 import { dayLabel, fmtWhen } from '../lib/railTime.js'
 import { useLoadingPhase } from '../lib/loadingTiming.js'
+import { useStoppedJobIds } from '../lib/stopOwner.js'
 
 // TM1 time helpers moved to lib/railTime.js (slice 11a); re-exported so
 // WorkspaceSummary and operator/SessionPanel keep importing from here.
@@ -47,7 +49,21 @@ function focusComposer() {
   if (el) el.focus()
 }
 
-function JobRow({ job, buildRecord, current, onSelect, onRetry }) {
+function isJobStopped(job, stoppedJobIds) {
+  if (!job || (job.status !== 'running' && job.status !== 'submitted')) return false
+  return job.progress === 'closed' || (!!job.job_id && stoppedJobIds.has(job.job_id))
+}
+
+function stoppedBrokerRecord(record) {
+  return Object.freeze({
+    ...record,
+    state: 'failed',
+    actions: Object.freeze([]),
+    status: Object.freeze({ word: 'stopped', tint: 'warn', detail: null }),
+  })
+}
+
+function JobRow({ job, buildRecord, current, stopped = false, onSelect, onRetry }) {
   const mapped = fromBrokerJob(job)
   // A job whose status this rail has no word for renders nothing rather than
   // a guessed row (fromBrokerJob fails closed on an unknown status).
@@ -55,16 +71,17 @@ function JobRow({ job, buildRecord, current, onSelect, onRetry }) {
   // GET /api/builds adds the terminal receipt that proves verification. Use
   // that record only when it describes the same job state, so an older build
   // poll cannot replace a newer jobs poll with stale status.
-  const record = buildRecord && buildRecord.lane === 'broker'
+  const baseRecord = buildRecord && buildRecord.lane === 'broker'
     && buildRecord.id === mapped.id && buildRecord.state === mapped.state
     ? buildRecord
     : mapped
+  const record = stopped ? stoppedBrokerRecord(baseRecord) : baseRecord
   const createdAt = toEpochMs(job.created_at)
   const startedAt = toEpochMs(job.started_at)
   const queueWaitMs = createdAt != null && startedAt != null && startedAt >= createdAt
     ? startedAt - createdAt
     : null
-  const canRetry = job.status === 'failed' && typeof onRetry === 'function'
+  const canRetry = !stopped && job.status === 'failed' && typeof onRetry === 'function'
   return (
     <BuildQueueCard
       record={canRetry && !record.actions.includes('retry')
@@ -72,7 +89,7 @@ function JobRow({ job, buildRecord, current, onSelect, onRetry }) {
         : record}
       current={current}
       queueWaitMs={queueWaitMs}
-      onSelect={onSelect ? () => onSelect(job) : undefined}
+      onSelect={!stopped && onSelect ? () => onSelect(job) : undefined}
       actions={canRetry ? { retry: () => onRetry(job) } : undefined}
     />
   )
@@ -166,6 +183,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
       restoreToggleFocus.current = false
     }
   }, [inDock, spine])
+  const stoppedJobIds = useStoppedJobIds()
   const list = jobs || []
   const knownIds = new Set(list.map((j) => j.job_id))
   const showCurrent = currentJob && (!currentJob.job_id || !knownIds.has(currentJob.job_id))
@@ -179,9 +197,9 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
   // open jobs, open records from the other lanes, plus the current-session
   // job when it is not already one of `jobs` — one shared definition
   // (currentJobCountsAsRunning) so the badge and this spine cannot drift.
-  const liveCount = list.filter((j) => j.status === 'running' || j.status === 'submitted').length
+  const liveCount = list.filter((j) => (j.status === 'running' || j.status === 'submitted') && !isJobStopped(j, stoppedJobIds)).length
     + runningBuildCount(extra)
-    + (currentJobCountsAsRunning(currentJob, list) ? 1 : 0)
+    + (currentJob && !isJobStopped(currentJob, stoppedJobIds) && currentJobCountsAsRunning(currentJob, list) ? 1 : 0)
   useEffect(() => {
     if (!dockReporter) return undefined
     dockReporter.reportStatusText(liveCount > 0 ? `${liveCount} live` : '')
@@ -228,6 +246,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
         job={job}
         buildRecord={brokerBuilds.get(job.job_id)}
         current={selectedId != null && job.job_id === selectedId}
+        stopped={isJobStopped(job, stoppedJobIds)}
         onSelect={onSelectJob}
         onRetry={onRetryJob}
       />,
@@ -323,6 +342,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
             job={currentJob}
             buildRecord={currentJob.job_id ? brokerBuilds.get(currentJob.job_id) : undefined}
             current
+            stopped={isJobStopped(currentJob, stoppedJobIds)}
             onSelect={onSelectJob}
             onRetry={onRetryJob}
           />
@@ -349,13 +369,13 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
   if (!inDock) {
     if (spine) {
       return (
-        <aside className="rail" data-spine="true">
+        <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-spine="true" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}>
           {spineToolbar}
         </aside>
       )
     }
     return (
-      <aside className="rail" style={{ minWidth: 240 }}>
+      <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-job-rail={ENV_STUDIO_CONCEPT_C || undefined} style={{ minWidth: 240 }}>
         {railContent}
       </aside>
     )
@@ -363,8 +383,13 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
 
   return (
     <aside
+      id="job-rail"
       className="rail"
+      role="complementary"
+      aria-label="Job monitor"
+      tabIndex={-1}
       data-spine={spine ? 'true' : undefined}
+      data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}
       data-live-count={liveCount}
       style={spine ? undefined : { minWidth: 240 }}
     >

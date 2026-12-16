@@ -1,22 +1,23 @@
-// S24 (A14): the URL keeps the studio's view state across a reload and Back.
+// S24 (A14) + NAV-04: the URL keeps the studio's route (project, drawing,
+// view) and view refinements (tool, drawer, sel, cam) across reload, Back,
+// Forward, and new-tab navigation.
 //
-// Four keys, and ONLY these four, are this module's (fork
-// F-studio-rollback-storage): `tool` (the opened catalog tool), `drawer` (the
-// open drawer), `sel` (the operator's own selection) and `cam` (the camera
-// view: a `focus` preset or a `x,y,zoom` pose). Every other search key is
-// somebody else's and survives every write BYTE FOR BYTE: the boot flags
-// (?demo= including demo=off, ?fixture= ?ops= ?dev= ?surface= ?proof=), the
-// drawing identity (?drawing= is DrawingIdentityProvider's), and the Auth0
-// callback (?code=&state=). The search is edited as raw `&` segments, never
-// round-tripped through URLSearchParams, because that re-encodes values
+// Route keys: `project` (projectId), `drawing` (drawingId), `surface` and
+// `view` (studio surface or project board pane).
+// View refinement keys (fork F-studio-rollback-storage): `tool` (the opened
+// catalog tool), `drawer` (the open drawer), `sel` (the operator's own
+// selection) and `cam` (the camera view: a `focus` preset or a `x,y,zoom`
+// pose). Every other search key survives every write BYTE FOR BYTE: the boot
+// flags (?demo= including demo=off, ?fixture= ?ops= ?dev= ?proof=), and the
+// Auth0 callback (?code=&state=). The search is edited as raw `&` segments,
+// never round-tripped through URLSearchParams, because that re-encodes values
 // (`%2F` and `+` come back different). The pathname and hash are kept as-is.
 //
-// Writes (fork A14-replace-vs-push): `replace` while interacting (selection,
-// camera, a close), `push` on a commit (opening a drawer or a tool), so Back
-// undoes the commit and nothing else floods the history. A patch naming an
-// unknown key, or a value outside its key's grammar, is refused whole and
-// writes nothing (fails closed). Reads fail closed too: a hand-edited or
-// hostile value reads as absent.
+// Writes (fork A14-replace-vs-push + NAV-04): `push` on user navigation
+// (opening/closing a project, switching drawings, switching views/panes,
+// opening a drawer or tool), `replace` on refinements (selection, camera,
+// closing a drawer/tool, automatic default drawing hydration, dropping
+// malformed params). Unknown or malformed params are dropped and never thrown.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 
@@ -342,4 +343,569 @@ export function useCameraViewParam(viewerRef, { ready = true, enabled = true, de
       if (typeof unsubscribe === 'function') unsubscribe()
     }
   }, [viewerRef, ready, enabled, delayMs])
+}
+
+// ---------------------------------------------------------------------------
+// NAV-04 route codec: project, drawing, and view in the URL.
+// ---------------------------------------------------------------------------
+
+export const ROUTE_EVENT = 'leaf:route'
+export const ROUTE_SURFACES = Object.freeze(['browser', 'cad', 'solar', 'ios', 'ops', 'lab'])
+export const ROUTE_PANES = Object.freeze([
+  'material', 'versions', 'conversation', 'tools', 'catalog',
+  'jobs', 'receipts', 'annotations', 'authoring', 'settings',
+])
+export const ROUTE_VIEWS = Object.freeze([...ROUTE_SURFACES, ...ROUTE_PANES])
+
+// Strict URL-safe identifier grammar for projectId and drawingId.
+// Disallows path separators, whitespace, control chars, traversal ('..'), and empty/oversize values.
+const ROUTE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const LAB_PATH_RE = /^\/app\/lab(?:\/|$)/
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//
+
+export function isRouteId(value) {
+  return typeof value === 'string' && ROUTE_ID.test(value) && !value.includes('..')
+}
+
+export function isRouteSurface(value) {
+  return typeof value === 'string' && ROUTE_SURFACES.includes(value)
+}
+
+export function isRoutePane(value) {
+  return typeof value === 'string' && ROUTE_PANES.includes(value)
+}
+
+export function isRouteView(value) {
+  return typeof value === 'string' && ROUTE_VIEWS.includes(value)
+}
+
+function splitUrlParts(input) {
+  if (input === undefined) {
+    if (typeof window === 'undefined' || !window.location) return { pathname: '', search: '', hash: '' }
+    return {
+      pathname: typeof window.location.pathname === 'string' ? window.location.pathname : '',
+      search: typeof window.location.search === 'string' ? window.location.search : '',
+      hash: typeof window.location.hash === 'string' ? window.location.hash : '',
+    }
+  }
+  if (input && typeof input === 'object' && typeof input.search === 'string') {
+    return {
+      pathname: typeof input.pathname === 'string' ? input.pathname : '',
+      search: input.search,
+      hash: typeof input.hash === 'string' ? input.hash : '',
+    }
+  }
+  if (typeof input !== 'string' || input === '') return { pathname: '', search: '', hash: '' }
+  const hashAt = input.indexOf('#')
+  const hash = hashAt === -1 ? '' : input.slice(hashAt)
+  const withoutHash = hashAt === -1 ? input : input.slice(0, hashAt)
+  const qAt = withoutHash.indexOf('?')
+  const rawPath = qAt === -1 ? withoutHash : withoutHash.slice(0, qAt)
+  const search = qAt === -1 ? '' : withoutHash.slice(qAt)
+  let pathname = rawPath
+  if (SCHEME_RE.test(rawPath)) {
+    try {
+      pathname = new URL(withoutHash).pathname
+    } catch {
+      const afterScheme = rawPath.indexOf('://') + 3
+      const slashAt = rawPath.indexOf('/', afterScheme)
+      pathname = slashAt === -1 ? '' : rawPath.slice(slashAt)
+    }
+  }
+  return { pathname, search, hash }
+}
+
+function readRawParam(search, key) {
+  if (typeof search !== 'string' || !search) return { present: false, value: null }
+  const body = search.startsWith('?') ? search.slice(1) : search
+  if (body === '') return { present: false, value: null }
+  for (const segment of body.split('&')) {
+    if (segment === '') continue
+    if (segmentKey(segment) !== key) continue
+    return { present: true, value: segmentValue(segment) }
+  }
+  return { present: false, value: null }
+}
+
+function applyRawSearchPatch(search, patch) {
+  const body = typeof search === 'string' && search.startsWith('?') ? search.slice(1) : (typeof search === 'string' ? search : '')
+  let parts = body === '' ? [] : body.split('&').filter((segment) => segment !== '')
+  for (const [key, value] of Object.entries(patch)) {
+    const next = []
+    let placed = false
+    for (const segment of parts) {
+      if (segmentKey(segment) !== key) { next.push(segment); continue }
+      if (value == null || placed) continue
+      next.push(`${key}=${value}`)
+      placed = true
+    }
+    if (value != null && !placed) next.push(`${key}=${value}`)
+    parts = next
+  }
+  return parts.length ? `?${parts.join('&')}` : ''
+}
+
+/**
+ * Parse a studio URL (full URL, path+search, search string, or Location-like
+ * object) into `{ projectId, drawingId, view }`. Unknown or malformed params
+ * are dropped and read as null; never throws.
+ */
+export function parse(url) {
+  try {
+    const { pathname, search } = splitUrlParts(url)
+    const rawProject = readRawParam(search, 'project')
+    const rawDrawing = readRawParam(search, 'drawing')
+    const rawSurface = readRawParam(search, 'surface')
+    const rawView = readRawParam(search, 'view')
+
+    const projectId = rawProject.present && isRouteId(rawProject.value) ? rawProject.value : null
+    const drawingId = rawDrawing.present && isRouteId(rawDrawing.value) ? rawDrawing.value : null
+
+    const onLabPath = LAB_PATH_RE.test(pathname)
+    const surface = onLabPath ? 'lab' : (rawSurface.present && isRouteSurface(rawSurface.value) ? rawSurface.value : null)
+    const validView = rawView.present && isRouteView(rawView.value) ? rawView.value : null
+
+    let view = null
+    if (surface === 'lab') {
+      view = 'lab'
+    } else if (validView && isRoutePane(validView) && (surface === null || surface === 'browser')) {
+      view = validView
+    } else if (surface) {
+      view = surface
+    } else if (validView && isRouteSurface(validView)) {
+      view = validView
+    }
+
+    return { projectId, drawingId, view }
+  } catch {
+    return { projectId: null, drawingId: null, view: null }
+  }
+}
+
+/**
+ * Format `{ projectId, drawingId, view }` into a studio URL.
+ * Malformed or unknown fields are dropped and never throw. When `base` (a URL
+ * string or `{ base, pathname, search, hash }`) is supplied, non-route search
+ * params and hash are preserved byte-for-byte.
+ */
+export function format(state = {}, options) {
+  try {
+    const safe = state && typeof state === 'object' && !Array.isArray(state) ? state : {}
+    const projectId = isRouteId(safe.projectId) ? safe.projectId : null
+    const drawingId = isRouteId(safe.drawingId) ? safe.drawingId : null
+    const view = isRouteView(safe.view) ? safe.view : null
+
+    const hasOptions = options !== undefined && options !== null
+    let pathname = '/app'
+    let baseSearch = ''
+    let hash = ''
+
+    if (hasOptions) {
+      if (typeof options === 'string' || (typeof options === 'object' && typeof options.search === 'string' && !('base' in options))) {
+        const parts = splitUrlParts(options)
+        pathname = parts.pathname || '/app'
+        baseSearch = parts.search
+        hash = parts.hash
+      } else if (typeof options === 'object') {
+        const baseParts = options.base !== undefined ? splitUrlParts(options.base) : { pathname: '', search: '', hash: '' }
+        pathname = typeof options.pathname === 'string' && options.pathname ? options.pathname : (baseParts.pathname || '/app')
+        baseSearch = typeof options.search === 'string' ? options.search : baseParts.search
+        hash = typeof options.hash === 'string' ? options.hash : baseParts.hash
+      }
+    }
+
+    const onLabPath = LAB_PATH_RE.test(pathname)
+    if (onLabPath && view !== 'lab') pathname = '/app'
+
+    const patch = {
+      project: projectId,
+      drawing: drawingId,
+    }
+    if (view === 'lab') {
+      patch.surface = LAB_PATH_RE.test(pathname) ? null : 'lab'
+    } else if (isRoutePane(view)) {
+      patch.surface = 'browser'
+      patch.view = view
+    } else if (isRouteSurface(view)) {
+      patch.surface = view
+      patch.view = null
+    } else {
+      patch.surface = null
+      patch.view = null
+    }
+
+    const nextSearch = applyRawSearchPatch(baseSearch, patch)
+    return `${pathname}${nextSearch}${hash}`
+  } catch {
+    return '/app'
+  }
+}
+
+/** True when any route query param in `url` is malformed or unknown. */
+export function hasMalformedRouteParams(url) {
+  try {
+    const { pathname, search } = splitUrlParts(url)
+    if (!search) return false
+    const onLabPath = LAB_PATH_RE.test(pathname)
+    const rawProject = readRawParam(search, 'project')
+    const rawDrawing = readRawParam(search, 'drawing')
+    const rawSurface = readRawParam(search, 'surface')
+    const rawView = readRawParam(search, 'view')
+    if (rawProject.present && !isRouteId(rawProject.value)) return true
+    if (rawDrawing.present && !isRouteId(rawDrawing.value)) return true
+    if (rawSurface.present && !isRouteSurface(rawSurface.value)) return true
+    const onLab = onLabPath || (rawSurface.present && rawSurface.value === 'lab')
+    if (!onLab && rawView.present) {
+      if (!isRouteView(rawView.value)) return true
+      if (isRoutePane(rawView.value) && rawSurface.present && rawSurface.value !== 'browser') return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * True only for a plain, unmodified primary-button click that has not been
+ * prevented. Modifier clicks (Ctrl, Meta, Shift, Alt) and middle/right clicks
+ * return false so an anchor link opens a new tab or context menu natively.
+ */
+export function isPlainLeftClick(event) {
+  if (!event || event.defaultPrevented) return false
+  if (event.button !== 0) return false
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false
+  return true
+}
+
+/**
+ * Write `{ projectId, drawingId, view }` to the live browser history via
+ * pushState ('push') or replaceState ('replace'). Preserves non-route search
+ * params and hash. No-op when the formatted URL matches the current location.
+ */
+export function writeRoute(state, { mode = 'push' } = {}) {
+  if (typeof window === 'undefined' || (mode !== 'push' && mode !== 'replace')) return false
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+  const next = format(state, window.location.href)
+  if (next === current) return true
+  try {
+    if (mode === 'push') window.history.pushState({}, '', next)
+    else window.history.replaceState(window.history.state, '', next)
+  } catch {
+    return false
+  }
+  window.dispatchEvent(new Event(ROUTE_EVENT))
+  return true
+}
+
+/**
+ * Resolve a URL `drawingId` against an open project's `drawing_versions`.
+ * Matches an exact `version_id` first, then the highest-seq active row with a
+ * matching `drawing_id`.
+ */
+export function resolveProjectVersionId(workspace, projectId, drawingId) {
+  if (!workspace || !projectId || !isRouteId(drawingId)) return null
+  const workspaceProjectId = workspace.project?.project_id ?? workspace.project?.id ?? null
+  if (workspaceProjectId !== projectId) return null
+  const rows = Array.isArray(workspace.drawing_versions) ? workspace.drawing_versions : []
+  const needle = drawingId.toLowerCase()
+  const byVersion = rows.find((row) => row && row.deleted_at == null && typeof row.version_id === 'string' && row.version_id === drawingId)
+  if (byVersion) return byVersion.version_id
+  let best = null
+  let bestSeq = -Infinity
+  for (const row of rows) {
+    if (!row || row.deleted_at != null || typeof row.version_id !== 'string' || typeof row.drawing_id !== 'string') continue
+    if (row.drawing_id.toLowerCase() !== needle) continue
+    const seq = Number.isFinite(Number(row.seq)) ? Number(row.seq) : -Infinity
+    if (best === null || seq >= bestSeq) { best = row; bestSeq = seq }
+  }
+  return best ? best.version_id : null
+}
+
+/**
+ * Synchronize Full Studio navigation state (`projectId`, `drawingId`, `view`)
+ * with the browser URL:
+ *  - Drops malformed route params on mount/popstate with replaceState.
+ *  - Pushes history on user navigation (open/switch/close project, explicit
+ *    drawing switch inside a project, project pane navigation).
+ *  - Replaces history on refinements (boot auto-resume, first default drawing
+ *    resolved after opening a project, clearing stale pane on surface switch).
+ *  - Restores project, drawing, and view on popstate through the exact same
+ *    open/close/select functions a click uses.
+ */
+export function useStudioRoute({
+  mock = false,
+  projectId = null,
+  drawingId = null,
+  canonicalVersionId = null,
+  surface = 'cad',
+  pane = null,
+  workspace = null,
+  openReason = null,
+  openProject,
+  closeProject,
+  selectDrawingVersion,
+  selectSurface,
+  selectPane,
+  selectStandaloneDrawing,
+} = {}) {
+  const stateRef = useRef(null)
+  stateRef.current = {
+    mock,
+    projectId: isRouteId(projectId) ? projectId : null,
+    drawingId: isRouteId(drawingId) ? drawingId : null,
+    canonicalVersionId,
+    surface: isRouteSurface(surface) ? surface : null,
+    pane: isRoutePane(pane) ? pane : null,
+    workspace,
+    openReason,
+  }
+  const actionsRef = useRef(null)
+  actionsRef.current = {
+    openProject,
+    closeProject,
+    selectDrawingVersion,
+    selectSurface,
+    selectPane,
+    selectStandaloneDrawing,
+  }
+
+  const pendingRestoreRef = useRef(null)
+  const suppressWriteRef = useRef(false)
+  const prevRef = useRef({
+    projectId: stateRef.current.projectId,
+    drawingId: stateRef.current.drawingId,
+    surface: stateRef.current.surface,
+    pane: stateRef.current.pane,
+  })
+
+  // Boot: drop malformed route params via replaceState and capture initial
+  // drawing/pane restoration targets from the boot URL.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const initial = parse(window.location.href)
+    if (hasMalformedRouteParams(window.location.href)) {
+      writeRoute(initial, { mode: 'replace' })
+    }
+    if (initial.view && isRoutePane(initial.view)) {
+      if (stateRef.current.surface !== 'browser') {
+        suppressWriteRef.current = true
+        actionsRef.current.selectSurface?.('browser')
+      }
+      if (!initial.projectId) {
+        suppressWriteRef.current = true
+        actionsRef.current.selectPane?.(initial.view)
+      }
+    }
+    if (initial.projectId && (initial.drawingId || isRoutePane(initial.view))) {
+      pendingRestoreRef.current = {
+        projectId: initial.projectId,
+        drawingId: initial.drawingId,
+        pane: isRoutePane(initial.view) ? initial.view : null,
+      }
+    }
+    return undefined
+  }, [])
+
+  // Back / Forward restoration through the exact same open/select functions a click uses.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onPopState = () => {
+      const target = parse(window.location.href)
+      if (hasMalformedRouteParams(window.location.href)) {
+        writeRoute(target, { mode: 'replace' })
+      }
+      const current = stateRef.current
+      const actions = actionsRef.current
+      let mutated = false
+      const runRestore = (fn, ...args) => {
+        if (typeof fn !== 'function') return
+        mutated = true
+        fn(...args)
+      }
+
+      // Restore view (surface + project pane). Always apply target surface so
+      // `?view=<pane|surface>` without `?surface=` wins over default surface fallback.
+      if (target.view && isRoutePane(target.view)) {
+        if (current.surface !== 'browser') runRestore(actions.selectSurface, 'browser')
+        else actions.selectSurface?.('browser')
+        if (target.projectId === current.projectId && current.pane !== target.view) {
+          runRestore(actions.selectPane, target.view)
+        }
+      } else {
+        if (current.pane !== null) runRestore(actions.selectPane, null)
+        if (target.view && isRouteSurface(target.view)) {
+          if (target.view !== current.surface) runRestore(actions.selectSurface, target.view)
+          else actions.selectSurface?.(target.view)
+        }
+      }
+
+      if (!current.mock) {
+        // Restore project and drawing.
+        if (target.projectId !== current.projectId) {
+          if (target.projectId) {
+            pendingRestoreRef.current = {
+              projectId: target.projectId,
+              drawingId: target.drawingId,
+              pane: isRoutePane(target.view) ? target.view : null,
+              urlView: target.view,
+            }
+            runRestore(actions.openProject, target.projectId, null, { reason: 'route' })
+          } else {
+            pendingRestoreRef.current = null
+            runRestore(actions.closeProject)
+            if (target.drawingId && target.drawingId !== current.drawingId) {
+              runRestore(actions.selectStandaloneDrawing, target.drawingId)
+            }
+          }
+        } else if (target.projectId) {
+          if (target.drawingId && target.drawingId !== current.drawingId) {
+            const versionId = resolveProjectVersionId(current.workspace, target.projectId, target.drawingId)
+            if (versionId) {
+              runRestore(actions.selectDrawingVersion, versionId)
+            } else if (!current.workspace) {
+              pendingRestoreRef.current = {
+                projectId: target.projectId,
+                drawingId: target.drawingId,
+                pane: isRoutePane(target.view) ? target.view : null,
+                urlView: target.view,
+              }
+            }
+          }
+        } else if (target.drawingId && target.drawingId !== current.drawingId) {
+          runRestore(actions.selectStandaloneDrawing, target.drawingId)
+        }
+      }
+
+      if (mutated) suppressWriteRef.current = true
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  // State -> URL synchronization. Declared before pending-restore fulfillment so
+  // a restore queued in the second effect is suppressed on the NEXT commit rather
+  // than consumed by the current commit. Never writes on initial mount.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const prev = prevRef.current
+    const curProject = isRouteId(projectId) ? projectId : null
+    const curDrawing = isRouteId(drawingId) ? drawingId : null
+    const curSurface = isRouteSurface(surface) ? surface : null
+    const curPane = isRoutePane(pane) ? pane : null
+
+    const projectChanged = curProject !== prev.projectId
+    const drawingChanged = curDrawing !== prev.drawingId
+    const surfaceChanged = curSurface !== prev.surface
+    const paneChanged = curPane !== prev.pane
+    prevRef.current = { projectId: curProject, drawingId: curDrawing, surface: curSurface, pane: curPane }
+
+    if (!projectChanged && !drawingChanged && !surfaceChanged && !paneChanged) return undefined
+
+    if (suppressWriteRef.current) {
+      suppressWriteRef.current = false
+      // If leaving browser while a pane was set, clear the stale pane silently.
+      if (surfaceChanged && curSurface !== 'browser' && curPane !== null) {
+        actionsRef.current.selectPane?.(null)
+      }
+      return undefined
+    }
+
+    // While a popped/boot drawing restore is still waiting on this project's
+    // hydration, do not overwrite the URL with a transient default drawing.
+    if (pendingRestoreRef.current && pendingRestoreRef.current.projectId === curProject
+      && !projectChanged && drawingChanged && pendingRestoreRef.current.drawingId) {
+      return undefined
+    }
+
+    const urlRoute = parse(window.location.href)
+
+    // Leaving browser drops any project pane via replaceState (surface switch already pushed).
+    if (surfaceChanged && curSurface !== 'browser' && curPane !== null) {
+      actionsRef.current.selectPane?.(null)
+      writeRoute({ projectId: mock ? null : curProject, drawingId: curProject ? curDrawing : urlRoute.drawingId, view: curSurface }, { mode: 'replace' })
+      return undefined
+    }
+
+    const effectiveProject = mock ? null : curProject
+    const effectiveDrawing = effectiveProject ? curDrawing : urlRoute.drawingId
+    const effectiveView = curSurface === 'browser' && curPane
+      ? curPane
+      : (surfaceChanged || paneChanged || urlRoute.view !== null || effectiveProject !== null)
+        ? curSurface
+        : null
+
+    if (projectChanged) {
+      if (mock) return undefined
+      const isSystemResume = openReason === 'resume' || openReason === 'route'
+      writeRoute({ projectId: effectiveProject, drawingId: effectiveDrawing, view: effectiveView }, {
+        mode: isSystemResume ? 'replace' : 'push',
+      })
+      return undefined
+    }
+
+    if (drawingChanged && effectiveProject) {
+      // First drawing resolved after opening a project is a refinement (replace);
+      // explicitly switching from one drawing to another in the same project pushes.
+      const mode = prev.drawingId == null || curDrawing == null ? 'replace' : 'push'
+      writeRoute({ projectId: effectiveProject, drawingId: effectiveDrawing, view: effectiveView }, { mode })
+      return undefined
+    }
+
+    if (paneChanged && curSurface === 'browser') {
+      writeRoute({ projectId: effectiveProject, drawingId: effectiveDrawing, view: effectiveView }, { mode: 'push' })
+      return undefined
+    }
+
+    if (surfaceChanged) {
+      // App's surface commit already pushed `?surface=`; only replace if stale pane remains.
+      if (urlRoute.view !== effectiveView) {
+        writeRoute({ projectId: effectiveProject, drawingId: effectiveDrawing, view: effectiveView }, { mode: 'replace' })
+      }
+    }
+    return undefined
+  }, [mock, projectId, drawingId, surface, pane, openReason])
+
+  // Fulfill pending pane/drawing restoration once the target project opens and hydrates.
+  useEffect(() => {
+    const pending = pendingRestoreRef.current
+    if (!pending) return
+    const current = stateRef.current
+    if (current.projectId && current.projectId !== pending.projectId) {
+      pendingRestoreRef.current = null
+      return
+    }
+    if (current.projectId !== pending.projectId) return
+
+    if (pending.pane) {
+      const targetPane = pending.pane
+      pending.pane = null
+      if (current.pane !== targetPane) {
+        suppressWriteRef.current = true
+        actionsRef.current.selectPane?.(targetPane)
+      }
+    }
+
+    if (pending.drawingId && current.workspace) {
+      const workspaceProjectId = current.workspace.project?.project_id ?? current.workspace.project?.id ?? null
+      if (workspaceProjectId === pending.projectId) {
+        const wantedDrawing = pending.drawingId
+        const versionId = resolveProjectVersionId(current.workspace, pending.projectId, wantedDrawing)
+        pending.drawingId = null
+        if (versionId && versionId !== current.canonicalVersionId) {
+          suppressWriteRef.current = true
+          actionsRef.current.selectDrawingVersion?.(versionId)
+        }
+        // If DrawingIdentityProvider's scope reset stripped `?drawing=` during a
+        // popped project switch, restore it via replaceState (never pushState).
+        if (typeof window !== 'undefined' && versionId) {
+          const urlRoute = parse(window.location.href)
+          if (urlRoute.projectId === pending.projectId && urlRoute.drawingId !== wantedDrawing) {
+            writeRoute({ projectId: urlRoute.projectId, drawingId: wantedDrawing, view: pending.urlView ?? urlRoute.view }, { mode: 'replace' })
+          }
+        }
+      }
+    }
+
+    if (!pending.drawingId && !pending.pane) pendingRestoreRef.current = null
+  }, [projectId, workspace, canonicalVersionId])
 }

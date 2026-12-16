@@ -1,4 +1,5 @@
 import StudioClient from './StudioClient.jsx'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 import { INVESTOR_LINK_CAPTURE_SOURCE } from '../lib/investorLinkCapture.js'
 
 export const metadata = {
@@ -12,10 +13,10 @@ export const viewport = { width: 'device-width', initialScale: 1, viewportFit: '
 
 export default function RootLayout({ children }) {
   return (
-    <html lang="en">
+    <html lang="en" data-studio-concept={ENV_STUDIO_CONCEPT_C ? 'c' : undefined}>
       <head>
         <script dangerouslySetInnerHTML={{ __html: INVESTOR_LINK_CAPTURE_SOURCE }} />
-        <link rel="preload" href="/fonts/barlow-400-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
+        <link rel="preload" href={ENV_STUDIO_CONCEPT_C ? '/fonts/inter-tight-400-latin.woff2' : '/fonts/barlow-400-latin.woff2'} as="font" type="font/woff2" crossOrigin="anonymous" />
         <link rel="preload" href="/fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
       </head>
       <body><div id="root"><StudioClient /></div>{children}</body>
