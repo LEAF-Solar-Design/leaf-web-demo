@@ -304,6 +304,7 @@ function bannerFor(e) {
     approval_stale: 'That request was already decided. Ask the assistant to propose it again.',
     confirmation_expired: 'That confirmation expired. Ask the assistant to propose it again.',
     too_large: 'That message is too large. Try fewer or smaller images.',
+    offline: 'You are offline. Your message is kept and will not send until you are back online.',
   }
   const fallback = fallbacks[kind] || 'Couldn’t reach the assistant. Your built tools keep working.'
   return { kind, ...errorPresentation(e, fallback), message: humanizeError(fallback) }
@@ -2319,7 +2320,6 @@ export default function ConversePanel({
     </>
   )
 
-  const unreadCount = engineChangesResult?.unread_count || 0
   const heightEdge = inDock ? 'top' : 'bottom'
   const cardStyle = {
     '--rank': 3,
@@ -2378,10 +2378,7 @@ export default function ConversePanel({
             <button type="button" role="tab" className="chip-neutral"
               id={`${assistantTabsId}-changes-tab`} aria-controls={`${assistantTabsId}-changes-panel`}
               aria-selected={assistantTab === 'engine-changes'} tabIndex={assistantTab === 'engine-changes' ? 0 : -1}
-              aria-label={unreadCount ? `Engine changes, ${unreadCount} unread` : 'Engine changes'}
-              onClick={() => openAssistantTab('engine-changes')}>
-              Engine changes{unreadCount > 0 && <span className="engine-changes-badge" aria-hidden="true">{unreadCount > 9 ? '9+' : unreadCount}</span>}
-            </button>
+              onClick={() => openAssistantTab('engine-changes')}>Engine changes</button>
           </div>
           <div className="engine-changes-conversation" role="tabpanel" id={`${assistantTabsId}-conversation-panel`}
             aria-labelledby={`${assistantTabsId}-conversation-tab`} hidden={assistantTab !== 'conversation'}>
