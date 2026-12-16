@@ -10,6 +10,7 @@ import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
 import { getByokSettings, getModelRoute, getGatewayModels, saveByokSettings, setModelRoute } from '../api.js'
 import { modelDisplayName } from '../usage.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 const ANTHROPIC_CONSOLE_KEYS_URL = 'https://platform.claude.com/settings/keys'
 const OPUS_UNAVAILABLE = true // remove when the harness SDK supports claude-opus-5-5 again (PR 4279 revert)
@@ -304,6 +305,7 @@ export default function ClaudeAccountPanel({
   const errorRef = useRef(null)
   const [success, setSuccess] = useState(null)
   const [formError, setFormError] = useState(null)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset: resetValidation } = useFieldValidation()
   useEffect(() => {
     if (open && !refreshOpen.current && !mock && !signedOut) onRefresh?.()
     refreshOpen.current = open
@@ -314,9 +316,10 @@ export default function ClaudeAccountPanel({
       setToken('')
       setFormError(null)
       setSuccess(null)
+      resetValidation()
       replacement.current = null
     }
-  }, [open, signedOut, mock])
+  }, [open, signedOut, mock, resetValidation])
   useEffect(() => () => { panelLifetime.current += 1 }, [])
   const rootRef = useRef(null)
   const triggerRef = useRef(null)
@@ -389,21 +392,37 @@ export default function ClaudeAccountPanel({
 
   if (mock) return null
 
-  const submit = async () => {
-    let value = token.trim()
+  const validateLabel = (raw) => (/sk-ant-/i.test(String(raw || ''))
+    ? 'The key goes in the key field, not the label.' : null)
+  const validateToken = (raw) => {
+    let value = String(raw || '').trim()
     if (value.startsWith('sk-ant-')) value = value.replace(/\s/g, '')
-    if (!canManage || signedOut || !value || busy || pending.current) return
-    setSuccess(null)
-    if (/sk-ant-/i.test(label)) { setLabel(''); setFormError('The key goes in the key field, not the label.'); return }
+    if (!value) return 'Enter your Anthropic API key.'
     if (/sk-ant-oat/i.test(value)) {
-      setFormError('That is not an API key. Create an API key in Claude Console and paste that instead.'); return
+      return 'That is not an API key. Create an API key in Claude Console and paste that instead.'
     }
     if (/[=\s]/.test(value) || value.includes('#') || /^https?:\/\//i.test(value) || /^claude /i.test(value)) {
-      setFormError('That is not an API key. Copy the key from Claude Console (it starts with sk-ant-api).'); return
+      return 'That is not an API key. Copy the key from Claude Console (it starts with sk-ant-api).'
     }
+    return null
+  }
+
+  const submit = async (event) => {
+    event?.preventDefault?.()
+    if (!canManage || signedOut || busy || pending.current) return
+    setSuccess(null)
     setFormError(null)
+    const labelHasKey = /sk-ant-/i.test(label)
+    if (!validateAll()) {
+      if (labelHasKey) setLabel('')
+      focusFirstInvalid()
+      return
+    }
+    let value = token.trim()
+    if (value.startsWith('sk-ant-')) value = value.replace(/\s/g, '')
     pending.current = true
     setToken('')
+    resetValidation()
     const oldId = replacement.current
     const lifetime = panelLifetime.current
     try {
@@ -526,7 +545,7 @@ export default function ClaudeAccountPanel({
           )}
 
           {addFormShown && (
-            <div className="ca-setup">
+            <form className="ca-setup" noValidate onSubmit={submit}>
               {!linked && (
                 <p className="ca-copy ca-empty">
                   No Anthropic API key is linked yet.
@@ -538,18 +557,27 @@ export default function ClaudeAccountPanel({
                 <li>Paste it below.</li>
               </ol>
               <p className="ca-copy">Usage bills to your Anthropic account at API rates. Add credit in Claude Console if your account has none.</p>
-              <label className="ca-field">
+              <label className={`ca-field${errors.label ? ' field-invalid' : ''}`}>
                 <span className="ca-field-k">Key label</span>
-                <input type="text" value={label} onChange={(event) => setLabel(event.target.value)} maxLength={120} disabled={busy} />
+                <input
+                  type="text"
+                  value={label}
+                  maxLength={120}
+                  disabled={busy}
+                  {...register('label', validateLabel, {
+                    value: label,
+                    onChange: (event) => setLabel(event.target.value),
+                  })}
+                />
               </label>
-              <label className={`ca-field${error ? ' field-invalid' : ''}`}>
+              {errors.label && <p id={errorId('label')} className="field-err ca-form-err" role="alert">{errors.label}</p>}
+              <label className={`ca-field${error || errors.token ? ' field-invalid' : ''}`}>
                 <span className="ca-field-k">Anthropic API key</span>
                 <input
                   // A masked text field, not type=password: Chrome offers to save a password
                   // field's value, and this token must never land in a password manager (issue 25).
                   type="text"
                   className="ca-secret"
-                  name="leaf-claude-credential"
                   autoCapitalize="off"
                   autoCorrect="off"
                   data-1p-ignore="true"
@@ -558,26 +586,31 @@ export default function ClaudeAccountPanel({
                   writingsuggestions="false"
                   data-form-type="other"
                   value={token}
-                  onChange={(event) => setToken(event.target.value)}
                   onKeyDown={(event) => {
                     if (isCompositionKey(event)) return
-                    if (event.key === 'Enter') submit()
+                    if (event.key === 'Enter') { event.preventDefault(); void submit() }
                   }}
                   placeholder="sk-ant-api03-…"
                   autoComplete="off"
                   spellCheck={false}
                   disabled={busy}
                   aria-label="Anthropic API key"
+                  {...register('token', validateToken, {
+                    value: token,
+                    onChange: (event) => setToken(event.target.value),
+                  })}
+                  name="leaf-claude-credential"
                 />
               </label>
-              <button className="btn primary ca-act" onClick={submit} disabled={busy || !token.trim()} title={busy ? 'Please wait for the account update.' : !token.trim() ? 'Enter your credential to link an account.' : undefined}>
+              {errors.token && <p id={errorId('token')} className="field-err ca-form-err" role="alert">{errors.token}</p>}
+              <button type="submit" className="btn primary ca-act" disabled={busy} title={busy ? 'Please wait for the account update.' : undefined}>
                 {busy ? 'Linking…' : 'Link API key'}
               </button>
               {formError && <p ref={formErrorRef} className="field-err ca-form-err" role="alert">{formError}</p>}
               {serverError}
-              {linked && <button className="chip-neutral" onClick={() => { replacement.current = null; setToken(''); setFormError(null); setShowAdd(false) }} disabled={busy}>Cancel</button>}
+              {linked && <button type="button" className="chip-neutral" onClick={() => { replacement.current = null; setToken(''); setFormError(null); resetValidation(); setShowAdd(false) }} disabled={busy}>Cancel</button>}
               <p className="ca-note">Credentials are stored securely for your workspace and are hidden after linking.</p>
-            </div>
+            </form>
           )}
           {!addFormShown && serverError}
           <ModelSwitch active={!!open && !signedOut} />

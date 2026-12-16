@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createOrgInvitation, listOrgInvitations, revokeOrgInvitation } from './api.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 function invitationError(error) {
   if (error.status === 409 && error.body?.detail === 'too_many_pending') {
@@ -15,8 +16,11 @@ function InvitationControls({ orgId, onForbidden }) {
   const [created, setCreated] = useState(null)
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset } = useFieldValidation()
   const current = useRef(false)
   const pending = useRef(false)
+  const validateLabel = (value) => (String(value || '').trim().length > 80
+    ? 'Invitation label must be 80 characters or fewer.' : null)
 
   useEffect(() => {
     current.current = true
@@ -49,19 +53,32 @@ function InvitationControls({ orgId, onForbidden }) {
 
   const link = created ? `${window.location.origin}/app#invite=${created.token}` : null
   return <>
-    <form onSubmit={(event) => {
+    <form noValidate onSubmit={(event) => {
       event.preventDefault()
+      if (!validateAll()) {
+        focusFirstInvalid()
+        return
+      }
       void run(async () => {
         setCreated(null)
         const result = await createOrgInvitation(orgId, label)
         if (!current.current) return
         setCreated(result)
         setLabel('')
+        reset()
         const data = await listOrgInvitations(orgId)
         if (current.current) setInvitations(data.invitations || [])
       })
     }}>
-      <label>Invitation label (optional)<input maxLength={80} value={label} onChange={event => setLabel(event.target.value)} /></label>
+      <label>Invitation label (optional)<input
+        maxLength={80}
+        value={label}
+        {...register('label', validateLabel, {
+          value: label,
+          onChange: (event) => setLabel(event.target.value),
+        })}
+      /></label>
+      {errors.label && <p id={errorId('label')} role="alert">{errors.label}</p>}
       <button type="submit" disabled={busy}>Create invite link</button>
     </form>
     {link && <div>

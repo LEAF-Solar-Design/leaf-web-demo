@@ -28,6 +28,7 @@ import ReceiptPanel from './ReceiptPanel.jsx'
 import ProjectOptimizerCoverage from './ProjectOptimizerCoverage.jsx'
 import { ENV_LIFECYCLE_UI } from './flag.js'
 import useProjectLifecycle from './useProjectLifecycle.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 // The export artifact is JSON (leaf.project-export.v1), already sanitized
 // server-side. Named from the server's project name so a downloaded file is
@@ -43,13 +44,25 @@ function RenameProject({ projectId, name, onRename }) {
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState(null)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset } = useFieldValidation()
   const current = useRef(projectId)
   current.current = projectId
-  useEffect(() => { setDraft(''); setBusy(false); setMessage(null) }, [projectId])
-  const proposed = draft.trim()
+  useEffect(() => { setDraft(''); setBusy(false); setMessage(null); reset() }, [projectId, reset])
+  const validateName = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return 'Enter a new project name.'
+    if (trimmed === name) return 'Enter a name different from the current project name.'
+    if (trimmed.length > 200) return 'Project name must be 200 characters or fewer.'
+    return null
+  }
   const submit = async (event) => {
     event.preventDefault()
-    if (!proposed || busy) return
+    if (busy) return
+    if (!validateAll()) {
+      focusFirstInvalid()
+      return
+    }
+    const proposed = draft.trim()
     const startedFor = projectId
     setBusy(true)
     setMessage(null)
@@ -58,6 +71,7 @@ function RenameProject({ projectId, name, onRename }) {
       if (current.current !== startedFor) return
       setMessage({ ok: true, text: `Renamed to ${result?.name ?? proposed}.` })
       setDraft('')
+      reset()
     } catch (error) {
       if (current.current !== startedFor) return
       setMessage({ ok: false, text: error?.message || 'The project was not renamed.' })
@@ -66,14 +80,23 @@ function RenameProject({ projectId, name, onRename }) {
     }
   }
   return (
-    <form className="project-lifecycle-rename" aria-label="Rename project" onSubmit={submit}>
+    <form className="project-lifecycle-rename" aria-label="Rename project" onSubmit={submit} noValidate>
       <p>Current name: <span data-testid="project-current-name">{name}</span></p>
       <label>
         New project name
-        <input type="text" value={draft} maxLength={200} disabled={busy}
-          onChange={(event) => setDraft(event.target.value)} />
+        <input
+          type="text"
+          value={draft}
+          maxLength={200}
+          disabled={busy}
+          {...register('name', validateName, {
+            value: draft,
+            onChange: (event) => setDraft(event.target.value),
+          })}
+        />
       </label>
-      <button type="submit" disabled={busy || !proposed || proposed === name}>
+      {errors.name && <p id={errorId('name')} role="alert">{errors.name}</p>}
+      <button type="submit" disabled={busy}>
         {busy ? 'Renaming…' : 'Rename project'}
       </button>
       {message && <p role={message.ok ? 'status' : 'alert'}>{message.text}</p>}

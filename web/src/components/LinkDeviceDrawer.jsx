@@ -4,6 +4,7 @@ import HomeAssistantSetup from './HomeAssistantSetup.jsx'
 import useExit from '../useExit.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { demoDevice, deviceError, projectAudit, projectDevice, useDeviceCommand } from '../useDeviceRegistry.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 import './popovers.css'
 
 const healthMessages = {
@@ -49,6 +50,7 @@ export default function LinkDeviceDrawer({
   const [results, setResults] = useState({})
   const [healthy, setHealthy] = useState({})
   const [copied, setCopied] = useState(false)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset: resetValidation } = useFieldValidation()
   const { run, pending } = useDeviceCommand({ active: open && !mock, onCommand, onGetCommand })
   const pop = useExit(open)
   const list = (mock ? [demoDevice] : Array.isArray(devices) ? devices : []).map(projectDevice)
@@ -77,6 +79,7 @@ export default function LinkDeviceDrawer({
     setConfirm(null)
     setLocalError(null)
     setLabel('')
+    resetValidation()
     setLinked(false)
     setCopied(false)
     setWorking(false)
@@ -149,18 +152,34 @@ export default function LinkDeviceDrawer({
     finally { if (epoch.current === gen) { setWorking(false); lock.current = false } }
   }
 
-  const enroll = () => act(async (valid) => {
-    if (loading || listFailed) return
-    enrollmentIds.current = new Set(list.map((device) => device.device_id))
-    const result = await onEnroll?.(label.trim())
-    if (!valid()) return
-    if (!result?.install_command || !Number.isFinite(Date.parse(result.expires_at))) throw new Error('The device link could not be created. Try again.')
-    setEnrollment({ install_command: result.install_command, expires_at: result.expires_at })
-    setLabel('')
-    setLinked(false)
-    setCopied(false)
-    setNow(Date.now())
-  })
+  const validateLabel = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return 'Enter a device label.'
+    if (trimmed.length > 128) return 'Device label must be 128 characters or fewer.'
+    return null
+  }
+
+  const enroll = (event) => {
+    event?.preventDefault?.()
+    if (unavailable || lock.current || !open || loading || listFailed || (!!enrollment && expiresIn > 0)) return
+    if (!validateAll()) {
+      focusFirstInvalid()
+      return
+    }
+    return act(async (valid) => {
+      if (loading || listFailed) return
+      enrollmentIds.current = new Set(list.map((device) => device.device_id))
+      const result = await onEnroll?.(label.trim())
+      if (!valid()) return
+      if (!result?.install_command || !Number.isFinite(Date.parse(result.expires_at))) throw new Error('The device link could not be created. Try again.')
+      setEnrollment({ install_command: result.install_command, expires_at: result.expires_at })
+      setLabel('')
+      resetValidation()
+      setLinked(false)
+      setCopied(false)
+      setNow(Date.now())
+    })
+  }
 
   const command = (device, op, args) => act(async (valid) => {
     setResults((current) => ({ ...current, [device.device_id]: { message: op === 'pkg.install' ? 'Installing Home Assistant' : 'Checking health', pending: true } }))
@@ -245,16 +264,28 @@ export default function LinkDeviceDrawer({
             </div>
           })}
         </div>
-        {open && <div className="ca-setup">
-          <label className="ca-field"><span className="ca-field-k">Device label</span>
-            <input value={label} onChange={(event) => setLabel(event.target.value)} maxLength={128} autoComplete="off" title="A label for this device only" enterKeyHint="done" disabled={unavailable} />
+        {open && <form className="ca-setup" noValidate onSubmit={enroll}>
+          <label className={`ca-field${errors.label ? ' field-invalid' : ''}`}><span className="ca-field-k">Device label</span>
+            <input
+              value={label}
+              maxLength={128}
+              autoComplete="off"
+              title="A label for this device only"
+              enterKeyHint="done"
+              disabled={unavailable}
+              {...register('label', validateLabel, {
+                value: label,
+                onChange: (event) => setLabel(event.target.value),
+              })}
+            />
           </label>
-          <button className="btn primary ca-act" disabled={unavailable || loading || listFailed || !label.trim() || !!enrollment && expiresIn > 0} onClick={enroll}>Link a device</button>
+          {errors.label && <p id={errorId('label')} className="field-err" role="alert"><span className="dot red" />{errors.label}</p>}
+          <button type="submit" className="btn primary ca-act" disabled={unavailable || loading || listFailed || (!!enrollment && expiresIn > 0)}>Link a device</button>
           {localError?.action === 'enroll' && <p className="field-err" role="alert"><span className="dot red" />{localError.message}</p>}
           {enrollment && !mock && (expiresIn > 0 ? <>
             <p className="ca-copy">Run this one-use command on your device. Expires in {expiresIn} s.</p>
             <pre className="code" aria-label="Install command">{enrollment.install_command}</pre>
-            <button className="chip-act" onClick={async () => {
+            <button type="button" className="chip-act" onClick={async () => {
               try { await navigator.clipboard.writeText(enrollment.install_command); if (live.current) setCopied(true) }
               catch { if (live.current) setLocalError({ action: 'enroll', message: 'Could not copy. Select and copy the command instead.' }) }
             }}>Copy</button>
@@ -262,7 +293,7 @@ export default function LinkDeviceDrawer({
           </> : <p className="field-err" role="status">Link expired. Enter a label and link a device again.</p>)}
           {linked && <p className="ca-copy" role="status">Linked</p>}
           <p className="ca-note">Device and Home Assistant credentials stay on your device. No secret paste is needed.</p>
-        </div>}
+        </form>}
       </div>}
     </span>
   )

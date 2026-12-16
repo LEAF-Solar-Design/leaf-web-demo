@@ -5,6 +5,7 @@ import useExit from '../useExit.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 // Standardization slice 8c. Reuses ClaudeAccountPanel.jsx's isolated-field
 // discipline verbatim: single-purpose fields (a URL and a label, nothing
@@ -65,6 +66,7 @@ export default function LinkServiceDrawer({
   const [registerError, setRegisterError] = useState(null)
   const [refreshedServers, setRefreshedServers] = useState(null)
   const [connecting, setConnecting] = useState(null)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset: resetValidation } = useFieldValidation()
   const connectLock = useRef(false)
   const activeAuthorizations = useRef(new Map())
   // Retain a successful registration for retry even if the hook's list refresh fails.
@@ -202,15 +204,38 @@ export default function LinkServiceDrawer({
   }, [open, onToggle])
 
   useEffect(() => {
-    if (!open) setConfirmUnlink(null)
-  }, [open])
+    if (!open) {
+      setConfirmUnlink(null)
+      resetValidation()
+    }
+  }, [open, resetValidation])
 
   if (mock) return null
 
-  const submit = async () => {
+  const validateLabel = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return 'Enter a service label.'
+    if (trimmed.length > 80) return 'Service label must be 80 characters or fewer.'
+    return null
+  }
+  const validateUrl = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return 'Enter a service URL.'
+    let parsed
+    try { parsed = new URL(trimmed) } catch { return 'Enter a valid HTTPS address, such as https://mcp.example.com/sse.' }
+    if (parsed.protocol !== 'https:') return 'Use a secure HTTPS address.'
+    return null
+  }
+
+  const submit = async (event) => {
+    event?.preventDefault?.()
+    if (serviceBusy || connectLock.current) return
+    if (!validateAll()) {
+      focusFirstInvalid()
+      return
+    }
     const u = url.trim()
     const l = label.trim()
-    if (!u || !l || serviceBusy || connectLock.current) return
     setRegisterError(null)
     try {
       const result = await onRegister(u, l)
@@ -220,6 +245,7 @@ export default function LinkServiceDrawer({
       }
       setUrl('')
       setLabel('')
+      resetValidation()
     } catch (e) {
       setRegisterError(humanizeError(e))
       // onRegister's caller (useTenantMcpRegistry) already recorded `error`;
@@ -440,40 +466,48 @@ export default function LinkServiceDrawer({
             </div>
           </div>
 
-          <div className="ca-setup">
+          <form className="ca-setup" noValidate onSubmit={submit}>
             <p className="ca-copy">Link a service by its secure <b>HTTPS</b> address. You may be asked to sign in to the service.</p>
-            <label className="ca-field">
+            <label className={`ca-field${errors.label ? ' field-invalid' : ''}`}>
               <span className="ca-field-k">Service label</span>
               <input
                 type="text"
                 value={label}
-                onChange={(event) => setLabel(event.target.value)}
                 placeholder="Billing tool"
                 maxLength={80}
                 disabled={serviceBusy}
+                {...register('label', validateLabel, {
+                  value: label,
+                  onChange: (event) => setLabel(event.target.value),
+                })}
               />
             </label>
-            <label className="ca-field">
+            {errors.label && <div id={errorId('label')} className="field-err" role="alert">{errors.label}</div>}
+            <label className={`ca-field${errors.url ? ' field-invalid' : ''}`}>
               <span className="ca-field-k">Service URL</span>
               <input
                 type="text"
                 value={url}
-                onChange={(event) => setUrl(event.target.value)}
                 onKeyDown={(event) => {
                   if (isCompositionKey(event)) return
-                  if (event.key === 'Enter') submit()
+                  if (event.key === 'Enter') { event.preventDefault(); void submit() }
                 }}
                 placeholder="https://mcp.example.com/sse"
                 autoComplete="off"
                 spellCheck={false}
                 disabled={serviceBusy}
+                {...register('url', validateUrl, {
+                  value: url,
+                  onChange: (event) => setUrl(event.target.value),
+                })}
               />
             </label>
-            <button className="btn primary ca-act" onClick={submit} disabled={serviceBusy || !url.trim() || !label.trim()} title={serviceBusy ? 'Please wait for the service update.' : !url.trim() || !label.trim() ? 'Enter a service label and address.' : undefined}>
+            {errors.url && <div id={errorId('url')} className="field-err" role="alert">{errors.url}</div>}
+            <button type="submit" className="btn primary ca-act" disabled={serviceBusy} title={serviceBusy ? 'Please wait for the service update.' : undefined}>
               {busy ? 'Linking…' : 'Link service'}
             </button>
             <p className="ca-note">Your sign-in details are stored securely and are hidden in this panel.</p>
-          </div>
+          </form>
           {registerError && <div className="field-err" role="alert">{registerError}</div>}
           {mutationError && <div className="field-err" role="alert"><span className="dot red" />{humanizeError(mutationError)}</div>}
         </div>
