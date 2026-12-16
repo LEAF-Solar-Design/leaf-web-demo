@@ -26,24 +26,52 @@ export function configureCadControls(controls, {
 }
 
 export function attachDoubleMiddleFit(element, onFit, {
-  now = () => performance.now(), windowMs = 400, slopPx = 6,
+  now = () => performance.now(), windowMs = 400, slopPx = 6, isEnabled = () => true,
 } = {}) {
   let previous = null
+  let press = null
+  const withinSlop = (event, start) =>
+    Math.hypot(event.clientX - start.x, event.clientY - start.y) <= slopPx
+
   function onPointerDown(event) {
     if (event.button !== 1) return
+    const first = previous
+    previous = null
+    press = null
+    if (!isEnabled()) return
     const time = now()
-    const { clientX: x, clientY: y } = event
-    if (previous && time - previous.time <= windowMs &&
-        Math.hypot(x - previous.x, y - previous.y) <= slopPx) {
-      previous = null
+    press = {
+      time, x: event.clientX, y: event.clientY, pointerId: event.pointerId,
+      second: first && time - first.time <= windowMs && withinSlop(event, first),
+    }
+  }
+
+  function onPointerMove(event) {
+    if (!press || event.pointerId !== press.pointerId || !(event.buttons & 4)) return
+    if (!isEnabled() || !withinSlop(event, press)) press = null
+  }
+
+  function onPointerUp(event) {
+    if (event.button !== 1 || !press || event.pointerId !== press.pointerId) return
+    const start = press
+    press = null
+    const time = now()
+    if (!isEnabled() || time - start.time > windowMs || !withinSlop(event, start)) return
+    if (start.second) {
       event.preventDefault()
       onFit()
-      return
+    } else {
+      previous = { time, x: start.x, y: start.y }
     }
-    previous = { time, x, y }
   }
   element.addEventListener('pointerdown', onPointerDown)
-  return () => element.removeEventListener('pointerdown', onPointerDown)
+  element.addEventListener('pointermove', onPointerMove)
+  element.addEventListener('pointerup', onPointerUp)
+  return () => {
+    element.removeEventListener('pointerdown', onPointerDown)
+    element.removeEventListener('pointermove', onPointerMove)
+    element.removeEventListener('pointerup', onPointerUp)
+  }
 }
 
 export function readCadMousePreset(storage) {

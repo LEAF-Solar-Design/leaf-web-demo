@@ -59,68 +59,97 @@ describe('configureCadControls', () => {
 });
 
 describe('attachDoubleMiddleFit', () => {
-  const pointer = (target, { button = 1, x = 0, y = 0 }) => {
-    const ev = new Event('pointerdown', { cancelable: true });
-    Object.assign(ev, { button, clientX: x, clientY: y });
+  const pointer = (target, type, { button = 1, buttons = 0, x = 0, y = 0 } = {}) => {
+    const ev = new Event(type, { cancelable: true });
+    Object.assign(ev, { button, buttons, clientX: x, clientY: y });
     target.dispatchEvent(ev);
     return ev;
   };
 
-  const setup = () => {
+  const click = (target, options) => {
+    pointer(target, 'pointerdown', options);
+    return pointer(target, 'pointerup', options);
+  };
+
+  const setup = (isEnabled) => {
     let t = 0;
     const now = () => t;
     const el = new EventTarget();
     const onFit = vi.fn();
-    const off = attachDoubleMiddleFit(el, onFit, { now });
+    const off = attachDoubleMiddleFit(el, onFit, { now, isEnabled });
     return { el, onFit, off, at: (ms) => { t = ms; } };
   };
 
   it('fits once on a middle double click within 400 ms and 6 px, and prevents the second click', () => {
     const { el, onFit, at } = setup();
     at(1000);
-    pointer(el, { x: 100, y: 100 });
+    pointer(el, 'pointerdown', { x: 100, y: 100 });
     at(1200);
-    const second = pointer(el, { x: 103, y: 103 });
+    pointer(el, 'pointerup', { x: 100, y: 100 });
+    at(1600);
+    pointer(el, 'pointerdown', { x: 103, y: 103 });
+    expect(onFit).not.toHaveBeenCalled();
+    at(1700);
+    const second = pointer(el, 'pointerup', { x: 103, y: 103 });
+    click(el, { x: 103, y: 103 });
     expect(onFit).toHaveBeenCalledTimes(1);
     expect(second.defaultPrevented).toBe(true);
   });
 
-  it('does not fit when the second click is more than 400 ms later', () => {
+  it('rejects gaps and presses longer than 400 ms', () => {
     const { el, onFit, at } = setup();
     at(0);
-    pointer(el, { x: 10, y: 10 });
+    click(el);
     at(401);
-    pointer(el, { x: 10, y: 10 });
+    click(el);
+    pointer(el, 'pointerdown');
+    at(802);
+    pointer(el, 'pointerup');
+    click(el);
     expect(onFit).not.toHaveBeenCalled();
   });
 
-  it('does not fit when the second click is more than 6 px away', () => {
+  it('rejects clicks more than 6 px apart and drags in either position', () => {
     const { el, onFit, at } = setup();
     at(0);
-    pointer(el, { x: 10, y: 10 });
+    click(el, { x: 7 });
     at(100);
-    pointer(el, { x: 17, y: 10 });
+    click(el);
+    pointer(el, 'pointerdown');
+    pointer(el, 'pointermove', { button: -1, buttons: 4, x: 7 });
+    pointer(el, 'pointerup');
+    click(el);
+    pointer(el, 'pointerdown');
+    pointer(el, 'pointerup', { y: 7 });
+    click(el);
     expect(onFit).not.toHaveBeenCalled();
   });
 
-  it('ignores non-middle buttons', () => {
-    const { el, onFit, at } = setup();
-    at(0);
-    pointer(el, { button: 0, x: 10, y: 10 });
-    at(100);
-    pointer(el, { button: 0, x: 10, y: 10 });
-    at(150);
-    pointer(el, { button: 1, x: 10, y: 10 });
+  it('ignores non-middle buttons and resets pending clicks when disabled', () => {
+    let enabled = true;
+    const { el, onFit } = setup(() => enabled);
+    click(el, { button: 0 });
+    click(el, { button: 0 });
+    click(el);
+    pointer(el, 'pointerdown');
+    enabled = false;
+    pointer(el, 'pointerup');
+    click(el);
+    click(el);
+    enabled = true;
+    click(el);
     expect(onFit).not.toHaveBeenCalled();
   });
 
-  it('cleanup removes the listener', () => {
-    const { el, onFit, off, at } = setup();
+  it('cleanup removes all three listeners', () => {
+    const { el, onFit, off } = setup();
+    const remove = vi.spyOn(el, 'removeEventListener');
     off();
-    at(0);
-    pointer(el, { x: 10, y: 10 });
-    at(100);
-    pointer(el, { x: 10, y: 10 });
+    for (const type of ['pointerdown', 'pointermove', 'pointerup']) {
+      expect(remove).toHaveBeenCalledWith(type, expect.any(Function));
+    }
+    click(el);
+    click(el);
     expect(onFit).not.toHaveBeenCalled();
   });
 });

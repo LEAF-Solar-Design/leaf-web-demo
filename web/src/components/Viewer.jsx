@@ -405,7 +405,9 @@ const Viewer = forwardRef(function Viewer(
       controlsEnabledRef.current,
       rotateEnabledRef.current,
     )
-    const detachDoubleMiddleFit = attachDoubleMiddleFit(renderer.domElement, () => fitToBounds())
+    const detachDoubleMiddleFit = attachDoubleMiddleFit(renderer.domElement, () => fitToBounds(), {
+      isEnabled: () => controlsEnabledRef.current !== false,
+    })
 
     // W4g-3b: circles and arcs a server intake carries (the contract v2's
     // additive lists) draw as sampled polylines; an intake without them
