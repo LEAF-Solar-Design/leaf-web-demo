@@ -550,6 +550,12 @@ _REQUIRED_COLUMNS = {
         "detect_requested", "created_at", "last_seen", "revoked_at",
     },
     "link_device_nonces": {"device_id", "nonce", "seen_at"},
+    # LocalLink local-model turn meter at $0 credit (0145, platform/studio_credits.py).
+    "studio_local_usage_events": {
+        "event_id", "principal_kind", "principal_id", "turn_ref", "provider", "device_id",
+        "model", "prompt_tokens", "completion_tokens", "duration_ms", "outcome",
+        "credit_usd", "created_at",
+    },
     # New Studio guest trial and tenancy wall (0126, server/studio_trial.py).
     "studio_guests": {
         "guest_id", "ip_hash", "created_at", "expires_at", "claimed_by_org_id",
@@ -1485,6 +1491,25 @@ _REQUIRED_CONSTRAINTS = {
         "link_devices", "CHECK", "public_key ~ '^[A-Za-z0-9_-]{43}$'"),
     "link_device_nonces_pkey": _catalog_contract(
         "link_device_nonces", "PRIMARY KEY (device_id, nonce)"),
+    # 0145 local-model turn meter. One row per turn and a $0 credit are the
+    # money guarantees for local turns, so drift fails readiness.
+    "studio_local_usage_events_pkey": _catalog_contract(
+        "studio_local_usage_events", "PRIMARY KEY (event_id)"),
+    "studio_local_usage_events_turn_ref_key": _catalog_contract(
+        "studio_local_usage_events", "UNIQUE (turn_ref)"),
+    "studio_local_usage_events_principal_kind_check": _catalog_contract(
+        "studio_local_usage_events", "CHECK", "principal_kind = ANY (ARRAY['guest', 'org'])"),
+    "studio_local_usage_events_provider_check": _catalog_contract(
+        "studio_local_usage_events", "CHECK", "provider = 'local_device'"),
+    "studio_local_usage_events_credit_check": _catalog_contract(
+        "studio_local_usage_events", "CHECK", "credit_usd = 0"),
+    "studio_local_usage_events_tokens_check": _catalog_contract(
+        "studio_local_usage_events", "CHECK", "prompt_tokens IS NULL", "prompt_tokens >= 0",
+        "completion_tokens IS NULL", "completion_tokens >= 0"),
+    "studio_local_usage_events_duration_check": _catalog_contract(
+        "studio_local_usage_events", "CHECK", "duration_ms >= 0"),
+    "studio_local_usage_events_outcome_check": _catalog_contract(
+        "studio_local_usage_events", "CHECK", "outcome = ANY (ARRAY['completed', 'failed'])"),
     # 0127 Studio Stripe billing.
     "studio_accounts_pkey": _catalog_contract("studio_accounts", "PRIMARY KEY (org_id)"),
     "studio_accounts_org_fkey": _catalog_contract(
@@ -1578,6 +1603,9 @@ _REQUIRED_INDEXES = {
     # 0144: every user-facing LocalLink device read is scoped by owner.
     "link_devices_owner_idx": _catalog_contract(
         "link_devices", "(tenant_id, owner_subject)"),
+    # 0145: the per-principal usage meter read.
+    "studio_local_usage_events_principal_period": _catalog_contract(
+        "studio_local_usage_events", "(principal_kind, principal_id, created_at)"),
     "org_invitations_pending_org_idx": _catalog_contract(
         "org_invitations", "(org_id)", "WHERE", "accepted_at IS NULL", "revoked_at IS NULL"),
     "idx_tenant_cost_events_org_period": _catalog_contract(
