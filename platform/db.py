@@ -88,6 +88,8 @@ _REQUIRED_COLUMNS = {
     "service_browser_sessions": {
         "binding_id", "secret_hash", "sealed_token", "subject", "environment",
         "origin", "created_at", "expires_at", "revoked_at",
+        # Migration 0149: own-session list (label + throttled last-active).
+        "client_label", "last_seen_at",
     },
     "lab_layouts": {
         "tenant_id", "doc_id", "sha256", "layout_text", "byte_count", "updated_at",
