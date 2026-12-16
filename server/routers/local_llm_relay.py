@@ -1,4 +1,5 @@
-"""Outbound CADBridge long poll and streamed reply, bound to the live JWT owner."""
+"""Outbound LocalLink long poll and streamed reply, bound to the live JWT owner
+and to one owned, signed LocalLink device (slot key tenant, subject, device)."""
 from __future__ import annotations
 
 import asyncio
@@ -8,12 +9,31 @@ from typing import AsyncIterator
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 import broker_client
 import deps
 import investor_demo
+from routers import link_devices
 
-router = APIRouter(prefix="/api/local-llm/relay")
+
+class _RelayRoute(APIRoute):
+    """Render LocalLink device errors as the S1 `{code}` body; others unchanged."""
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request):
+            try:
+                return await handler(request)
+            except link_devices.LinkError as exc:
+                return JSONResponse(status_code=exc.status_code, content={"code": exc.code},
+                                    headers={"Cache-Control": "no-store"})
+
+        return handle
+
+
+router = APIRouter(prefix="/api/local-llm/relay", route_class=_RelayRoute)
 MAX_UPLOAD = 32 * 1024 * 1024
 
 
@@ -33,6 +53,21 @@ def _owner(_auth=Depends(_bearer), context=Depends(deps.require_active_tenant)) 
             or not context.tenant_id.strip()):
         raise HTTPException(403, "Verified owner required")
     return {"tenantId": context.tenant_id, "subject": context.subject}
+
+
+def _device_owner(stream_body: bool):
+    """Owner checks first, then the LEAF-DEVICE-V1 signature of an owned device.
+
+    Claim signs its (empty) body. The response upload is streamed, so its
+    signature covers the empty-body hash and the NDJSON is bound by the lease
+    issued at claim. Unknown or foreign devices are 404 `device_not_found`.
+    """
+    async def dependency(request: Request, owner=Depends(_owner),
+                         context=Depends(deps.require_active_tenant)) -> dict[str, str]:
+        device = await link_devices.require_link_device(request, context, stream_body=stream_body)
+        return {**owner, "deviceId": device["device_id"]}
+
+    return dependency
 
 
 async def _forward(path: str, owner: dict[str, str], *, lease: str | None = None,
@@ -78,7 +113,7 @@ async def _disconnected(request: Request) -> None:
 
 
 @router.post("/claim")
-async def claim(request: Request, owner=Depends(_owner)) -> Response:
+async def claim(request: Request, owner=Depends(_device_owner(False))) -> Response:
     poll = asyncio.create_task(_forward("claim", owner))
     disconnect = asyncio.create_task(_disconnected(request))
     try:
@@ -105,7 +140,7 @@ async def _bounded_upload(request: Request) -> AsyncIterator[bytes]:
 
 
 @router.post("/requests/{request_id}/response")
-async def respond(request_id: str, request: Request, owner=Depends(_owner)) -> Response:
+async def respond(request_id: str, request: Request, owner=Depends(_device_owner(True))) -> Response:
     leases = request.headers.getlist("x-relay-lease")
     if (len(leases) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", leases[0])
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id)):

@@ -12,14 +12,14 @@ export default function useMaterialIntake({ upload, onAttached, onReady } = {}) 
     services: { importUpload: importUploadedDrawingVersion },
     isUploadInFlight: () => {
       const snapshot = uploadRef.current?.getSnapshot?.() || uploadRef.current
-      return snapshot?.busy === true || ['uploading', 'extracting', 'loading'].includes(snapshot?.phase)
+      return snapshot?.busy === true || ['preparing', 'uploading', 'extracting', 'loading'].includes(snapshot?.phase)
     },
   })
   const controller = ref.current
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   useEffect(() => {
     const snapshot = upload?.getSnapshot?.() || upload
-    if (snapshot?.busy !== true && !['uploading', 'extracting', 'loading'].includes(snapshot?.phase)) controller.clearRefusal()
+    if (snapshot?.busy !== true && !['preparing', 'uploading', 'extracting', 'loading'].includes(snapshot?.phase)) controller.clearRefusal()
   }, [controller, upload, state.beginRefused])
   useEffect(() => {
     let notified = null

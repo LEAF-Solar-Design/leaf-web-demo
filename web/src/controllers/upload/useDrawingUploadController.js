@@ -12,7 +12,7 @@ const services = {
   wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }
 
-export default function useDrawingUploadController({ onReady } = {}) {
+export default function useDrawingUploadController({ onReady, autoLoadPolicy = true } = {}) {
   const onReadyRef = useRef(onReady)
   onReadyRef.current = onReady
   const controllerRef = useRef(null)
@@ -23,9 +23,9 @@ export default function useDrawingUploadController({ onReady } = {}) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
   useEffect(() => {
     controller.start()
-    controller.loadPolicy()
+    if (autoLoadPolicy) controller.loadPolicy()
     return () => controller.dispose()
-  }, [controller])
+  }, [controller, autoLoadPolicy])
   useEffect(() => {
     let unsubscribe = () => {}
     try { unsubscribe = auth.subscribeTokenStored(() => controller.refreshAccess()) || unsubscribe } catch {}
@@ -37,7 +37,7 @@ export default function useDrawingUploadController({ onReady } = {}) {
     return unsubscribe
   }, [controller])
   const actions = useMemo(
-    () => ({ upload: controller.upload, cancel: controller.cancel, refreshPolicy: controller.loadPolicy, refreshAccess: controller.refreshAccess, setEngine: controller.setEngine }),
+    () => ({ upload: controller.upload, cancel: controller.cancel, clearError: controller.clearError, refreshPolicy: controller.loadPolicy, refreshAccess: controller.refreshAccess, setEngine: controller.setEngine }),
     [controller],
   )
   return { ...state, actions, subscribeReady: controller.subscribeReady, getSnapshot: controller.getSnapshot }

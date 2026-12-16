@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { config, stageAuthorTool as defaultStageAuthorTool, recoverAuthorStage as defaultRecoverAuthorStage, recoverAuthorStageById as defaultRecoverAuthorStageById, retryAuthorStage as defaultRetryAuthorStage, authorRetryDelay, authorPollSleep } from '../api.js'
+import { config, stageAuthorTool as defaultStageAuthorTool, recoverAuthorStage as defaultRecoverAuthorStage, recoverAuthorStageById as defaultRecoverAuthorStageById, retryAuthorStage as defaultRetryAuthorStage, withdrawAuthorStage as defaultWithdrawAuthorStage, authorRetryDelay, authorPollSleep } from '../api.js'
 import { SecretRefusedError, guardedText } from '../lib/secretGuardTransport.js'
 import {
   AUTHOR_POINTER_TTL_MS,
@@ -131,6 +131,7 @@ export default function useAuthorStageController({
   recoverAuthorStage = defaultRecoverAuthorStage,
   recoverAuthorStageById = defaultRecoverAuthorStageById,
   retryAuthorStage = defaultRetryAuthorStage,
+  withdrawAuthorStage = defaultWithdrawAuthorStage,
   // Optional turn-authority provider: async () => ({ sessionId, turnId } | null).
   // Called once per initial stage submission (never on a poll/reconnect, which
   // sends no new POST). When supplied, it must resolve a real turn before POST.
@@ -150,6 +151,7 @@ export default function useAuthorStageController({
   const [error, setError] = useState(pointer?.terminal_failed ? restoredFailure(pointer) : null)
   const [lookup, setLookup] = useState(null)
   const [lookupResult, setLookupResult] = useState(null)
+  const [cancelling, setCancelling] = useState(false)
   const lookupRef = useRef({ sequence: 0, abort: null })
   const retryRef = useRef(null)
   const sequenceRef = useRef(0)
@@ -632,6 +634,38 @@ export default function useAuthorStageController({
     return pending
   }, [accountScope, authorityProvider, enabled, lookup, mock, retryAuthorStage, stageAuthorTool])
 
+  const cancel = useCallback(async () => {
+    if (!enabled || cancelling) return false
+    const current = pointerRef.current
+    if (!current && !runningRef.current) return false
+    setCancelling(true)
+    try {
+      if (!mock && current?.change_set_id && typeof withdrawAuthorStage === 'function') {
+        const res = await withdrawAuthorStage(current.change_set_id)
+        if (!res?.withdrawn) {
+          setError(new Error(res?.revoked ? 'Authoring stopped. It will not start again.' : 'This build is already running and could not be cancelled.'))
+          return false
+        }
+      }
+      sequenceRef.current += 1
+      abortRef.current?.abort()
+      runningRef.current = false
+      if (!mock && current?.idempotency_key) clearInflightAuthor(current.idempotency_key, storageRef.current)
+      updatePointer(null)
+      setResult(null)
+      setError(null)
+      setProgress(null)
+      setElapsedMs(0)
+      setPhase('idle')
+      return true
+    } catch (cause) {
+      setError(cause)
+      return false
+    } finally {
+      setCancelling(false)
+    }
+  }, [cancelling, enabled, mock, updatePointer, withdrawAuthorStage])
+
   const completePublication = useCallback(() => {
     setLookupResult(null)
     setLookup(null)
@@ -671,6 +705,7 @@ export default function useAuthorStageController({
     result: lookupResult?.scope === accountScope ? lookupResult.value : result,
     error,
     active,
+    cancelling,
     enabled,
     draftOnly: !!pointer?.draft_only,
     previousStagedReceipt: pointer?.prior_staged?.receipt || null,
@@ -690,6 +725,7 @@ export default function useAuthorStageController({
     discardDraft,
     resume,
     checkStatus,
+    cancel,
     completePublication,
-  }), [accountScope, active, checkStatus, completePublication, discardDraft, elapsedMs, enabled, error, phase, pointer, progress, result, resume, reviseDraft, stage, lookup, lookupResult, lookupRequest, retryRequest])
+  }), [accountScope, active, cancel, cancelling, checkStatus, completePublication, discardDraft, elapsedMs, enabled, error, phase, pointer, progress, result, resume, reviseDraft, stage, lookup, lookupResult, lookupRequest, retryRequest])
 }

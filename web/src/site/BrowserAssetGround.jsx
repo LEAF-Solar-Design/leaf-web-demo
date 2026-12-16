@@ -10,6 +10,7 @@ import { composerDraftAccountScope } from '../lib/composerDraft.js'
 import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
 import { subscribeProjectPageProposals } from './projectPageProposalDelivery.js'
 import { readEditingStyle, writeEditingStyle } from '../lib/editingStylePreference.js'
+import { subscribe as subscribePreferences } from '../lib/preferences.js'
 import CanvasToolbar from './CanvasToolbar.jsx'
 import { authHeaders, getStoredOrgId, noteUnauthorized } from '../api.js'
 import { getStoredActorBindingId } from '../projects/api.js'
@@ -109,7 +110,9 @@ export function BrowserAssetGround({ browserActive = false, browserPanel: contro
   }, [currentScope])
   const pageEditor = editorSession?.scope === currentScope ? editorSession : null
   useEffect(() => {
-    setStylePreference({ accountScope: preferenceScope, value: readEditingStyle(preferenceScope) })
+    const sync = () => setStylePreference({ accountScope: preferenceScope, value: readEditingStyle(preferenceScope) })
+    sync()
+    return subscribePreferences('editingStyle', sync)
   }, [preferenceScope])
   useEffect(() => { setSelectedElement(null); setSelectedField(null); setOutline(false); setSettings(false); setEditing(false) }, [currentScope])
   useEffect(() => { if (browserPanel === 'project') setOutline(false) }, [browserPanel])
@@ -227,7 +230,7 @@ export function BrowserAssetGround({ browserActive = false, browserPanel: contro
     }
   }
   return <BrowserArtifactContext.Provider value={acceptArtifact}>
-    <section className="browser-asset-ground" data-ground="browser-asset" hidden={!browserActive} aria-label="Browser asset">
+    <section className="browser-asset-ground" data-ground="browser-asset" role="region" hidden={!browserActive} aria-label="Browser asset">
       <div ref={viewport} className="browser-asset-viewport" data-inspector={editingStyle === 'environment' && editing && outline || undefined}>
         {pageEditor && shown?.kind !== 'private-next' && <CanvasToolbar editor={pageEditor} editing={editing} onEditing={value => { setEditing(value); if (!value) setOutline(false) }} outline={outline} onOutline={value => { setOutline(value); if (value) setEditing(true) }} settings={settings} onSettings={setSettings} />}
         {settings && <section className="canvas-settings" aria-label="Settings"><label>Editing style <select value={editingStyle} onChange={event => {

@@ -1109,8 +1109,8 @@
   --leaf-font-mono: var(--font-mono);
 }
 
-/* .leaf-light: Browser board's opt-in light scope; it reads the v1 Paper roles, which [data-leaf-theme="paper"] sets on the same element. */
-.leaf-light {
+/* Only the legacy board couples light mode to Paper. */
+:where(html:not([data-studio-concept="c"])) .leaf-light {
   --background: var(--leaf-ground);
   --foreground: var(--leaf-ink);
   --card: var(--leaf-surface);
@@ -1128,6 +1128,11 @@
   --leaf-primary-hover: var(--primary-hover);
   --leaf-muted: var(--muted);
   --leaf-muted-2: var(--muted-2);
+}
+
+html[data-studio-concept="c"] .stage-root {
+  --font-sans: var(--leaf-font-text);
+  font-family: var(--leaf-font-text);
 }
 
 /* usage ledger (showcase #2): the cap bar rides inside the trust row */
@@ -1302,7 +1307,7 @@
     #0d100e;
 }
 :is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] { list-style: none; padding: 0; min-width: 0; }
-:is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; box-sizing: border-box; }
+:is(.studio-ground-board, .browser-project-panel) ul[aria-label="Projects"] :is(button, a) { max-width: 100%; overflow-wrap: anywhere; white-space: normal; box-sizing: border-box; }
 .studio-ground-device { background: radial-gradient(ellipse at 50% 45%, var(--leaf-raised) 0%, var(--leaf-ground) 68%); }
 .ground-desk, .ground-device-stage {
   position: absolute; top: var(--ground-top); left: var(--ground-left); right: var(--ground-right);
@@ -1540,6 +1545,9 @@
   .studio-shell .app:has(aside.rail[data-spine]) { grid-template-columns: 300px 1fr 56px; }
   .studio-shell .app:has(aside.nav[data-spine]):has(aside.rail[data-spine]) { grid-template-columns: 56px 1fr 56px; }
   .studio-shell .app:has(aside.nav[data-spine="hidden"]):has(aside.rail[data-spine]) { grid-template-columns: 0 1fr 56px; }
+  :where(html[data-studio-concept="c"]) .studio-shell .app:has(aside.rail[data-spine]) { grid-template-columns: 300px 1fr 40px; }
+  :where(html[data-studio-concept="c"]) .studio-shell .app:has(aside.nav[data-spine]):has(aside.rail[data-spine]) { grid-template-columns: 56px 1fr 40px; }
+  :where(html[data-studio-concept="c"]) .studio-shell .app:has(aside.nav[data-spine="hidden"]):has(aside.rail[data-spine]) { grid-template-columns: 0 1fr 40px; }
 }
 .studio-shell aside.nav[data-spine="hidden"] {
   width: 0; min-width: 0; margin: 0; padding: 0; border: 0; box-shadow: none;
@@ -1550,6 +1558,16 @@
   background: color-mix(in srgb, var(--leaf-ground) 88%, transparent);
 }
 .rail-spine { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+html[data-studio-concept="c"] .studio-shell aside.rail[data-job-rail][data-spine] {
+  margin-inline: 0;
+  padding-inline: 0;
+  border-inline: 0;
+  min-height: 40px;
+}
+html[data-studio-concept="c"] aside[data-job-rail] button {
+  min-width: 40px;
+  min-height: 40px;
+}
 .rail-spine-count { font: 600 var(--leaf-size-caption) var(--font-mono); color: color-mix(in srgb, var(--leaf-ink) 86%, transparent); }
 .studio-shell aside.rail .spine-collapse { margin-left: auto; }
 .studio-shell aside.nav[data-spine] { padding: 8px 4px; overflow-y: auto; overflow-x: hidden; background: color-mix(in srgb, var(--leaf-ground) 88%, transparent); }
@@ -1959,6 +1977,20 @@
    (kimi on #946). The assembly is one material, tab strip to toolbar. */
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar::before {
   background: color-mix(in srgb, var(--leaf-surface) 96%, transparent); backdrop-filter: none;
+}
+html[data-studio-concept="c"] .studio-shell :is(header.top, footer.foot-bar, aside.nav, aside.rail),
+html[data-studio-concept="c"] .studio-shell .drafting-ribbon::before,
+html[data-studio-concept="c"] .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .viewer-toolbar::before,
+html[data-studio-concept="c"] .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .tour-banner {
+  background: var(--leaf-surface);
+  backdrop-filter: none;
+}
+html[data-studio-concept="c"] .stage-root { --cv-panel-glass: var(--leaf-raised); }
+html[data-studio-concept="c"] .dock-section::before,
+html[data-studio-concept="c"] .cockpit-view,
+html[data-studio-concept="c"] .studio-shell .workspace-card .cad-edit-workbench {
+  background: var(--leaf-raised);
+  backdrop-filter: none;
 }
 /* The hidden nav posture must beat the spine rule above it (same
    specificity, earlier): the .app ancestor lifts this one, and it sits last. */

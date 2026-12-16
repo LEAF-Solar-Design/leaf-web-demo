@@ -1,6 +1,11 @@
+// In-memory relay broker. A single harness task is assumed: during a rolling
+// deploy overlap (staging max 200%) a turn whose claim lands on the other task
+// fails visibly with `local_model_unavailable`, never silently. S2b (a Postgres
+// queue) is required before the harness desired count is raised above 1.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
-export interface RelayPair { tenantId: string; subject: string }
+// deviceId is the canonical lower-case LocalLink device UUID the server verified.
+export interface RelayPair { tenantId: string; subject: string; deviceId: string }
 type Claim = { requestId: string; leaseToken: string; body: unknown };
 type Code = "local_model_unavailable" | "first_token_timeout" | "idle_timeout"
   | "total_timeout" | "too_large" | "cancelled" | "refused";
@@ -23,6 +28,7 @@ interface Pending {
   body: unknown;
   token?: Buffer;
   claimedAt?: number;
+  firstTokenMs: number;
   deadline: number;
   expire(): boolean;
   arm(ms: number, code: Code): void;
@@ -42,9 +48,12 @@ interface Slot {
   waiters: Set<Waiter>;
 }
 
+const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 function key(pair: RelayPair): string {
-  if (!pair.tenantId.trim() || !pair.subject.trim()) throw new LocalRelayError("refused");
-  return JSON.stringify([pair.tenantId, pair.subject]);
+  if (!pair.tenantId.trim() || !pair.subject.trim()
+      || typeof pair.deviceId !== "string" || !DEVICE_ID.test(pair.deviceId)) throw new LocalRelayError("refused");
+  return JSON.stringify([pair.tenantId, pair.subject, pair.deviceId]);
 }
 
 function digest(token: string): Buffer {
@@ -103,8 +112,13 @@ export class LocalRelayBroker {
     if (!slot.requests.size && !slot.waiters.size) this.idle.add(slot.key);
   }
 
-  enqueue(pair: RelayPair, body: unknown, { signal }: { signal?: AbortSignal } = {}): AsyncIterable<string> {
+  enqueue(pair: RelayPair, body: unknown,
+          { signal, firstTokenMs = 60_000 }: { signal?: AbortSignal; firstTokenMs?: number } = {}): AsyncIterable<string> {
     if (signal?.aborted) throw new LocalRelayError("cancelled");
+    // The local_device route passes 180000; anything outside 1..180000 is refused.
+    if (!Number.isInteger(firstTokenMs) || firstTokenMs < 1 || firstTokenMs > 180_000) {
+      throw new LocalRelayError("refused");
+    }
     const json = JSON.stringify(body);
     if (json === undefined || Buffer.byteLength(json) > 2_000_000) throw new LocalRelayError("too_large");
     const slot = this.slot(pair);
@@ -115,7 +129,7 @@ export class LocalRelayBroker {
     let timeout: Code;
     const abort = () => request.finish("cancelled");
     const request: Pending = {
-      id: randomUUID(), body: JSON.parse(json), lines: [], ended: false, deadline: 0,
+      id: randomUUID(), body: JSON.parse(json), lines: [], ended: false, deadline: 0, firstTokenMs,
       arm: (ms, code) => {
         if (timer !== undefined) this.clock.clearTimeout(timer);
         const now = this.clock.now();
@@ -202,7 +216,7 @@ export class LocalRelayBroker {
     }
     // Consume synchronously, before touching the caller's iterator.
     request.token = undefined;
-    request.arm(60_000 - (this.clock.now() - request.claimedAt!), "first_token_timeout");
+    request.arm(request.firstTokenMs - (this.clock.now() - request.claimedAt!), "first_token_timeout");
     const stopped = new Promise<void>(resolve => { request.stopUpload = resolve; });
     const pump = async () => {
       let total = 0;

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { subscribeUnauthorized } from '../../api.js'
-import { logout, subscribeTokenStored } from '../../auth.js'
+import { logout, subscribeSignOut, subscribeTokenStored } from '../../auth.js'
 import { createSessionController } from './createSessionController.js'
 
 export default function useSessionController({ storage, endSession = logout } = {}) {
@@ -10,6 +10,7 @@ export default function useSessionController({ storage, endSession = logout } = 
       storage: storage || globalThis.localStorage,
       subscribeUnauthorized,
       subscribeTokenStored,
+      subscribeSignOut,
       endSession,
     })
   }

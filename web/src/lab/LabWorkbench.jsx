@@ -5,6 +5,7 @@ import { guardSink } from './host/hostResidency.js'
 import { canonicalJSON } from './contract.js'
 import { fetchLabStatus, formatLabRoute, parseLabRoute } from './labRoute.js'
 import { registerLabViews } from './views.js'
+import { useRouteTitle } from '../site/router.js'
 import { login, loginWithPopupFromClick, preloadAuthClient, subscribeTokenStored } from '../auth.js'
 import './lab.css'
 
@@ -216,9 +217,10 @@ export function LabWorkbench({ route, hidden = false, status, embedded = false, 
   }
   const available = state === 'on'
   const activeView = views.some(({ id }) => id === viewRoute?.view) ? viewRoute.view : 'graph'
+  useRouteTitle({ labView: activeView }, { enabled: !hidden, merge: true })
 
   return (
-    <section className="lab-workbench" aria-label="Lab" hidden={hidden}>
+    <section className="lab-workbench" role="region" aria-label="Lab" hidden={hidden}>
       <h1>Lab</h1>
       {embedded && hostReloaded && <p role="status">Studio Lab reloaded by the dashboard</p>}
       {!available && <p role="status">{dormantMessages[state] || dormantMessages.unavailable}</p>}

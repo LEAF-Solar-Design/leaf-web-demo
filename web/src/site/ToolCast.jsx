@@ -48,6 +48,7 @@ import SurfaceFrame from './SurfaceFrame.jsx'
 import { stageRunDisabledReason, stageHelpPaletteRow } from './stageRunReasons.js'
 import { versionShortcutDecision } from '../lib/actionRegistry.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
+import { useActiveTurnForJob } from '../lib/stopOwner.js'
 import SessionGate from '../components/SessionGate.jsx'
 import OpsDrawer from '../components/OpsDrawer.jsx'
 import WorkspaceSummary from '../components/WorkspaceSummary.jsx'
@@ -102,7 +103,7 @@ import { isAccountUploadDrawingId } from '../workspace/createProjectFromDrawing.
 import {
   iosShipLaunchAffordance,
 } from './iosShipReadiness.js'
-import { authConfigured, isAuthRedirectCallback, isSignedIn, login } from '../auth.js'
+import { authConfigured, isAuthRedirectCallback, isSignedIn, login, subscribeBeforeLogout } from '../auth.js'
 import { agentBannerFor as agentBannerForKind, OPERATOR_AGENT_BANNER_COPY } from '../lib/agentBanner.js'
 import { selectEntity } from '../lib/selectEntity.js'
 import { countEntitiesByLayer } from '../lib/layerCounts.js'
@@ -612,6 +613,7 @@ export default function ToolCast({
         // the versions read below can report a newer auth failure (App.jsx).
         accountSessionObservedRef.current = true
         platformSession.actions.activate(data)
+        if (!PUBLIC_DEMO && platformSession.controller.getSnapshot().status === 'required') return
         // /api/session serves the HEAD intake without its version facts; seat
         // the real head from the versions summary, as App.jsx does. A failed
         // read seats head 1 and never fails a drawing that loaded fine.
@@ -750,6 +752,7 @@ export default function ToolCast({
     detachJob,
     reset: resetJob,
     adoptEnvelope,
+    refreshJobs,
   } = useJobController({
     mock: transportMock,
     onCompleteVersion,
@@ -1006,6 +1009,25 @@ export default function ToolCast({
     clearConverse()
     resetCached()
   }, [catalog.actions, clearConverse, resetCached, sessionAuthRequired])
+  useEffect(() => subscribeBeforeLogout(() => {
+    setTenantId('try-surface')
+    setSessionTier(null)
+    setSessionOrg(null)
+    setClaudeOpen(false)
+    closeDetails()
+    if (PUBLIC_DEMO) return
+    drawing.actions.reset()
+    setLeftView('operator')
+    setRightView('execution')
+    setError(null)
+    setPhase('signed-out')
+    runIntentStateRef.current = dismissRunIntent(runIntentStateRef.current)
+    catalog.actions.dismissRoute()
+    clearConverse()
+    resetCached()
+    onResultOverlayChange?.(null)
+    onSelectedHandleChange?.(null)
+  }), [catalog.actions, clearConverse, closeDetails, drawing.actions, onResultOverlayChange, onSelectedHandleChange, resetCached])
   const {
     tools,
     toolsError,
@@ -1427,7 +1449,19 @@ export default function ToolCast({
   useEscapeOwner('proposal', active && !!route, dismissProposalOnEscape, { layer: 'proposal' })
 
   // Run layer: Escape detaches from the running job without the page-close
-  // beacon (the job keeps running in Jobs).
+  // beacon (the job keeps running in Jobs). When the running job belongs to
+  // an active assistant turn, ConversePanel's stopOwner owns Escape instead.
+  const activeTurnForCurrentJob = useActiveTurnForJob(currentJob?.job_id)
+  const onTurnStopped = useCallback(({ stoppedJobIds: ids } = {}) => {
+    if (!ids?.length) return
+    if ((currentJob?.job_id && ids.includes(currentJob.job_id)) || (linkedJobId && ids.includes(linkedJobId))) {
+      detachJob()
+      setPhase((prev) => (prev === 'running' ? 'ready' : prev))
+    } else {
+      refreshJobs()
+    }
+    buildQueue.resume()
+  }, [buildQueue.resume, currentJob?.job_id, detachJob, linkedJobId, refreshJobs])
   const detachOnEscape = useCallback(() => {
     if (!jobRunning) return undefined
     const toolName = currentJob?.tool || selectedCatalogTool?.name || 'job'
@@ -1435,7 +1469,7 @@ export default function ToolCast({
     showToast({ text: `Detached from ${toolName}. The job keeps running in Jobs.` })
     return undefined
   }, [currentJob?.tool, detachJob, jobRunning, selectedCatalogTool?.name, showToast])
-  useEscapeOwner('detach', active && jobRunning, detachOnEscape, { layer: 'run' })
+  useEscapeOwner('detach', active && jobRunning && !activeTurnForCurrentJob, detachOnEscape, { layer: 'run' })
 
   const changePrompt = useCallback((value) => {
     setPrompt(value)
@@ -2171,6 +2205,7 @@ export default function ToolCast({
               onLinkClaude={() => { setRightView('trust'); setClaudeOpen(true); platform.actions.loadGrant() }}
               onAttachJob={attachJob}
               onJobLinked={attachJob}
+              onTurnStopped={onTurnStopped}
               writeLocked={writeLocked}
             />
             </>
@@ -2587,6 +2622,7 @@ export default function ToolCast({
               colorForLayer={() => '#96a0ac'}
               visibleLayers={drawing.visibleLayers}
               onToggle={toggleLayer}
+              onSetVisibleLayers={drawing.actions.setVisibleLayers}
             />
             <SelectionReadout selection={selection} onDeselect={() => onSelectedHandleChange?.(null)} />
             {sculpture && (
