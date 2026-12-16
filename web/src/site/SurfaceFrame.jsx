@@ -492,8 +492,20 @@ function Builds() {
 function Inbox() {
   const frame = useSlot()
   if (!frame?.jobRail) return null
+  const liveSession = frame.signedIn === true || frame.session?.status === 'active'
   // The scene's hide-when-empty choice for the rail column covers the inbox too.
-  return <JobInboxComponent hideWhenEmpty={frame.jobRail.hideWhenEmpty === true} />
+  return (
+    <JobInboxComponent
+      hideWhenEmpty={frame.jobRail.hideWhenEmpty === true}
+      mock={frame.mock === true}
+      signedIn={liveSession}
+      projectId={frame.devices?.projectId || null}
+      workspaceProject={frame.workspaceProject}
+      jobs={frame.jobRail.jobs}
+      builds={frame.jobRail.builds}
+      mcpServers={frame.integrations?.servers}
+    />
+  )
 }
 
 /** Toast. App.jsx:3502 / ToolCast.jsx:2040. */
