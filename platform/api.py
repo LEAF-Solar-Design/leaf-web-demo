@@ -894,6 +894,7 @@ def set_identity_display_name(
 def create_project(
     body: CreateProjectBody,
     actor: platform_deps.WriteActor = Depends(platform_deps.get_write_actor),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     # This route is the canonical platform project factory. Authority remains a
     # server policy and cannot be selected by request headers or body fields.
@@ -906,6 +907,12 @@ def create_project(
     # /api/projects/{id} 403 for the same verified subject. The auth-off dev seam
     # proves no identity, so it stays as it was unless the caller opts in by
     # sending X-Actor-Binding-Id.
+    if idempotency_key is not None:
+        if actor.binding_id is None:
+            raise HTTPException(status_code=400, detail="missing X-Actor-Binding-Id")
+        return _lifecycle_response(lambda: project_lifecycle.create_canonical_project(
+            actor.org_id, actor.binding_id, name=body.name, idempotency_key=idempotency_key,
+        ))
     try:
         project, created = store.get_or_create_project(
             actor.org_id,
