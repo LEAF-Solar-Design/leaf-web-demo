@@ -4,6 +4,7 @@ import { getPlatformChange, landPlatformChange, mergePlatformChange, proposePlat
 import { humanizeError } from '../errorHumanize.js'
 import './popovers.css'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 // Platform self-edit drawer (R7 admin lane) — opened by ?customize=1 or the
 // entitled admin's header entry. Both require a policy read that carries
@@ -110,6 +111,7 @@ export default function CustomizePanel({ onDismiss, exiting, tenant }) {
   const [submitting, setSubmitting] = useState(false)
   const [record, setRecord] = useState(null)
   const [err, setErr] = useState(null)
+  const { register, errors, errorId, summaryText, validateAll, focusFirstInvalid, clearErrors } = useFieldValidation()
   const [recent, setRecent] = useState(() => readRecent(tenant))
   // The tenant echo arrives asynchronously after mount (App learns it from
   // /api/session), so re-read the tenant-scoped bucket whenever it changes;
@@ -168,8 +170,34 @@ export default function CustomizePanel({ onDismiss, exiting, tenant }) {
     setEdits((prev) => prev.map((e, i) => (i === index ? { ...e, ...patch } : e)))
   }
 
-  const propose = useCallback(async () => {
+  const validateTitle = (value) => {
+    const trimmed = String(value || '').trim()
+    if (!trimmed) return 'Enter a title for this change.'
+    if (trimmed.length > 200) return 'Title must be 200 characters or fewer.'
+    return null
+  }
+  const validatePath = (index) => (value, allValues) => {
+    const trimmed = String(value || '').trim()
+    const hasAnyPath = edits.some((item, i) => {
+      const candidate = i === index ? trimmed : String(allValues?.[`edit-${i}-path`] ?? item.path ?? '').trim()
+      return Boolean(candidate)
+    })
+    if (!trimmed) {
+      return index === 0 && !hasAnyPath ? 'Enter at least one repo-relative file path.' : null
+    }
+    if (trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.split('/').some((seg) => seg === '..' || seg === '.git')) {
+      return 'Paths must be repo-relative with forward slashes; no leading slash, no "..", and no ".git".'
+    }
+    return null
+  }
+
+  const propose = useCallback(async (event) => {
+    event?.preventDefault?.()
     if (submitting || landing || merging) return
+    if (!validateAll()) {
+      focusFirstInvalid()
+      return
+    }
     const cleaned = edits
       .map((e) => ({ path: e.path.trim(), content: e.content, delete: !!e.delete }))
       .filter((e) => e.path)
@@ -197,7 +225,7 @@ export default function CustomizePanel({ onDismiss, exiting, tenant }) {
     } finally {
       setSubmitting(false)
     }
-  }, [title, edits, submitting, landing, merging])
+  }, [title, edits, submitting, landing, merging, validateAll, focusFirstInvalid])
 
   const refresh = useCallback(async (changeId) => {
     if (submitting || merging || landing) return
@@ -280,65 +308,77 @@ export default function CustomizePanel({ onDismiss, exiting, tenant }) {
             </div>
           </div>
 
-          <label className="param">
-            Title
-            <input
-              value={title}
-              maxLength={200}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="What this change does"
-            />
-          </label>
+          <form noValidate onSubmit={propose}>
+            {summaryText && <p className="field-err" role="alert">{summaryText}</p>}
+            <label className="param">
+              Title
+              <input
+                value={title}
+                maxLength={200}
+                placeholder="What this change does"
+                {...register('title', validateTitle, {
+                  value: title,
+                  onChange: (e) => setTitle(e.target.value),
+                })}
+              />
+            </label>
+            {errors.title && <p id={errorId('title')} className="field-err" role="alert">{errors.title}</p>}
 
-          {edits.map((edit, index) => (
-            <div className="cst-edit" key={index}>
-              <label className="param">
-                Path {index + 1}
-                <input
-                  value={edit.path}
-                  onChange={(e) => setEdit(index, { path: e.target.value })}
-                  placeholder="web/src/… (repo-relative, forward slashes)"
-                />
-              </label>
-              <label className="cst-check">
-                <input
-                  type="checkbox"
-                  checked={edit.delete}
-                  onChange={(e) => setEdit(index, { delete: e.target.checked })}
-                />
-                Delete this file
-              </label>
-              {!edit.delete && (
+            {edits.map((edit, index) => (
+              <div className="cst-edit" key={index}>
                 <label className="param">
-                  Content (full file)
-                  <textarea
-                    rows={6}
-                    value={edit.content}
-                    onChange={(e) => setEdit(index, { content: e.target.value })}
-                    placeholder="Entire new file content"
+                  Path {index + 1}
+                  <input
+                    value={edit.path}
+                    placeholder="web/src/… (repo-relative, forward slashes)"
+                    {...register(`edit-${index}-path`, validatePath(index), {
+                      value: edit.path,
+                      onChange: (e) => setEdit(index, { path: e.target.value }),
+                    })}
                   />
                 </label>
-              )}
-              {edits.length > 1 && (
-                <button className="chip-neutral" onClick={() => setEdits((prev) => prev.filter((_, i) => i !== index))}>
-                  Remove edit {index + 1}
-                </button>
-              )}
-            </div>
-          ))}
+                {errors[`edit-${index}-path`] && <p id={errorId(`edit-${index}-path`)} className="field-err" role="alert">{errors[`edit-${index}-path`]}</p>}
+                <label className="cst-check">
+                  <input
+                    type="checkbox"
+                    checked={edit.delete}
+                    onChange={(e) => setEdit(index, { delete: e.target.checked })}
+                  />
+                  Delete this file
+                </label>
+                {!edit.delete && (
+                  <label className="param">
+                    Content (full file)
+                    <textarea
+                      rows={6}
+                      value={edit.content}
+                      onChange={(e) => setEdit(index, { content: e.target.value })}
+                      placeholder="Entire new file content"
+                    />
+                  </label>
+                )}
+                {edits.length > 1 && (
+                  <button type="button" className="chip-neutral" onClick={() => { clearErrors(); setEdits((prev) => prev.filter((_, i) => i !== index)) }}>
+                    Remove edit {index + 1}
+                  </button>
+                )}
+              </div>
+            ))}
 
-          <div className="cst-actions">
-            <button
-              className="chip-neutral"
-              onClick={() => setEdits((prev) => (prev.length >= MAX_EDITS ? prev : [...prev, { ...EMPTY_EDIT }]))}
-              disabled={edits.length >= MAX_EDITS}
-            >
-              {edits.length >= MAX_EDITS ? `At the ${MAX_EDITS}-edit limit` : 'Add another edit'}
-            </button>
-            <button className="chip-act" onClick={propose} disabled={submitting || landing || merging}>
-              {submitting ? 'Proposing…' : 'Propose'}
-            </button>
-          </div>
+            <div className="cst-actions">
+              <button
+                type="button"
+                className="chip-neutral"
+                onClick={() => setEdits((prev) => (prev.length >= MAX_EDITS ? prev : [...prev, { ...EMPTY_EDIT }]))}
+                disabled={edits.length >= MAX_EDITS}
+              >
+                {edits.length >= MAX_EDITS ? `At the ${MAX_EDITS}-edit limit` : 'Add another edit'}
+              </button>
+              <button type="submit" className="chip-act" disabled={submitting || landing || merging}>
+                {submitting ? 'Proposing…' : 'Propose'}
+              </button>
+            </div>
+          </form>
         </section>
 
         {err && (

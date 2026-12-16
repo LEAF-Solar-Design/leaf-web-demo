@@ -3,6 +3,7 @@ import { boundedIntegrationBody, validateDatasetRegistration } from './client.js
 import { ConnectorDefinitionV1 } from '../../../vendor/assistant-contract/src/integration'
 import { humanizeError } from '../errorHumanize.js'
 import { VercelConnectionPanel } from './VercelConnectionPanel.jsx'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 const kinds = ['text', 'boolean', 'identifier', 'count', 'instant', 'date', 'number', 'ratio', 'money', 'duration']
 const newField = () => ({ id: '', label: '', kind: '', nullable: false, sensitivity: 'internal', pointer: '', conversion: 'identity',
@@ -68,6 +69,10 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
   const [recovery, setRecovery] = useState(null)
   const [recoveryVersion, setRecoveryVersion] = useState('1')
   const [abandoned, setAbandoned] = useState([])
+  const importVal = useFieldValidation()
+  const connectionVal = useFieldValidation()
+  const credentialVal = useFieldValidation()
+  const datasetVal = useFieldValidation()
   const alive = () => !signal.aborted && Boolean(lifetime) && !lifetime.signal.aborted
   useLayoutEffect(() => {
     const controller = new AbortController()
@@ -114,8 +119,40 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
     }
   }
   function localError() { setError('Enter valid IDs, titles, JSON, typed fields, keys and mapping within the displayed limits. Nothing was submitted.') }
+  function validateImportId(value) {
+    const v = String(value || '')
+    if (!validSlug(v)) return 'Enter a stable ID using lowercase letters, digits, hyphens, or underscores (1 to 128 characters).'
+    if (abandoned.includes(`connector:${v}`)) return 'Choose a new stable ID. The previous resource may still exist.'
+    return null
+  }
+  function validateImportTitle(value) {
+    return validName(String(value || '')) ? null : 'Enter a connector title (1 to 120 characters).'
+  }
+  function validateImportOrigin(value) {
+    const v = String(value || '')
+    if (!v) return null
+    return ConnectorDefinitionV1.shape.origins.element.safeParse(v).success
+      ? null : 'Enter a valid HTTPS origin override, such as https://api.example.com.'
+  }
+  function validateImportText(value) {
+    const v = String(value || '')
+    if (!v.trim()) return 'Paste or upload an OpenAPI 3.0 or 3.1 JSON document.'
+    try {
+      const document = JSON.parse(v)
+      if (!document || Array.isArray(document) || !/^3\.(0|1)\.[0-9]+$/.test(document.openapi || '')) {
+        return 'Use an OpenAPI 3.0 or 3.1 JSON object.'
+      }
+      return null
+    } catch {
+      return 'Enter valid OpenAPI 3.0 or 3.1 JSON.'
+    }
+  }
   function importDocument(event) {
     event.preventDefault()
+    if (!importVal.validateAll()) {
+      importVal.focusFirstInvalid()
+      return
+    }
     let input
     try {
       if (!validSlug(source.id) || !validName(source.title) || abandoned.includes(`connector:${source.id}`)) throw new Error()
@@ -135,7 +172,7 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
       const resource = await client.getConnector(projectId, source.id, options)
       if (!alive()) return
       if (!sameRef(resource.reference, imported.reference) || resource.revision !== imported.revision) throw new Error()
-      setDraft(resource); setUnknown(null); setOperationId('')
+      setDraft(resource); setUnknown(null); setOperationId(''); importVal.reset()
       setMessage('Imported. Review the normalized destination, authentication and operations.')
     }, { kind: 'import', id: source.id })
   }
@@ -221,18 +258,29 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
   }
   function createConnection(event) {
     event.preventDefault()
+    if (!connectionVal.validateAll()) {
+      connectionVal.focusFirstInvalid()
+      return
+    }
     if (!validSlug(connectionForm.id) || !validName(connectionForm.title) || !published.definition.origins.includes(connectionForm.origin) || abandoned.includes(`connection:${connectionForm.id}`)) { localError(); return }
     const input = { ...connectionForm, connectorRef: published.reference, operationIds: [operationId] }
     run('Creating connection…', async (send) => {
       const resource = await send(() => client.createConnection(projectId, input, options))
       if (!alive()) return
       if (!connectionMatches(resource, input)) throw new Error()
-      setConnection(resource); setCustody(resource.auth_kind === 'none'); setMessage('Connection created. No provider request has been made.')
+      setConnection(resource); setCustody(resource.auth_kind === 'none'); connectionVal.reset(); setMessage('Connection created. No provider request has been made.')
     }, { kind: 'connection', id: input.id, input })
   }
   function saveCredential(event) {
     event.preventDefault()
     if (busy.current || unknown || !alive() || connection?.state === 'revoked') return
+    if (!credentialVal.validateAll()) {
+      if (password.current && new TextEncoder().encode(password.current.value).byteLength > 16384) {
+        password.current.value = ''
+      }
+      credentialVal.focusFirstInvalid()
+      return
+    }
     // Keep entry in the DOM during authority preflight, so disposal can clear it immediately.
     if (!password.current?.value || new TextEncoder().encode(password.current.value).byteLength > 16384) {
       if (password.current) password.current.value = ''
@@ -246,13 +294,17 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
           { purpose, value, expectedRevision: connection.revision }, options))
         if (!alive()) return
         if (!connectionMatches(resource, { ...connectionForm, connectorRef: published.reference, operationIds: [operationId] })) throw new Error()
-        setConnection(resource); setCustody(true); setMessage('Credential custody configured. Provider authentication will be observed only at synchronization.')
+        setConnection(resource); setCustody(true); credentialVal.reset(); setMessage('Credential custody configured. Provider authentication will be observed only at synchronization.')
       } finally { value = '' }
     }, { kind: 'credential', id: connection.id })
   }
   function register(event) {
     event.preventDefault()
     if (connection?.state === 'revoked') return
+    if (!datasetVal.validateAll()) {
+      datasetVal.focusFirstInvalid()
+      return
+    }
     let input
     try {
       if (abandoned.includes(`dataset:${form.id}:${form.version}`)) throw new Error()
@@ -261,7 +313,7 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
     run('Registering typed dataset…', async (send) => {
       const saved = await send(() => client.registerDataset(projectId, input, options))
       if (!alive()) return
-      setDataset(saved); setMessage('Dataset registered. Explicitly synchronize to request provider data.')
+      setDataset(saved); datasetVal.reset(); setMessage('Dataset registered. Explicitly synchronize to request provider data.')
     }, { kind: 'dataset', id: input.definition.id, version: input.definition.version, input })
   }
   function sync() {
@@ -367,12 +419,21 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
     </ol>
     <p role="status" aria-live="polite">{pending || message}</p>
     {error && <p role="alert">{humanizeError(error)}</p>}
-    {!draft ? <form onSubmit={importDocument} aria-label="Import connector JSON"><fieldset disabled={locked}>
+    {!draft ? <form noValidate onSubmit={importDocument} aria-label="Import connector JSON"><fieldset disabled={locked}>
       <legend>1. Import supported JSON</legend>
-      <label>Connector stable ID<input required maxLength={128} value={source.id} onChange={(e) => setSource({ ...source, id: e.target.value })} /></label>
-      <label>Connector title<input required maxLength={120} value={source.title} onChange={(e) => setSource({ ...source, title: e.target.value })} /></label>
-      <label>Optional HTTPS origin override<input type="url" value={source.origin} onChange={(e) => setSource({ ...source, origin: e.target.value })} /></label>
-      <label>OpenAPI JSON<textarea required rows={7} value={source.text} onChange={(e) => setSource({ ...source, text: e.target.value })} /></label>
+      {importVal.summaryText && <p role="alert">{importVal.summaryText}</p>}
+      <label>Connector stable ID<input required maxLength={128} value={source.id}
+        {...importVal.register('source-id', validateImportId, { value: source.id, onChange: (e) => setSource({ ...source, id: e.target.value }) })} /></label>
+      {importVal.errors['source-id'] && <p id={importVal.errorId('source-id')} role="alert">{importVal.errors['source-id']}</p>}
+      <label>Connector title<input required maxLength={120} value={source.title}
+        {...importVal.register('source-title', validateImportTitle, { value: source.title, onChange: (e) => setSource({ ...source, title: e.target.value }) })} /></label>
+      {importVal.errors['source-title'] && <p id={importVal.errorId('source-title')} role="alert">{importVal.errors['source-title']}</p>}
+      <label>Optional HTTPS origin override<input type="url" value={source.origin}
+        {...importVal.register('source-origin', validateImportOrigin, { value: source.origin, onChange: (e) => setSource({ ...source, origin: e.target.value }) })} /></label>
+      {importVal.errors['source-origin'] && <p id={importVal.errorId('source-origin')} role="alert">{importVal.errors['source-origin']}</p>}
+      <label>OpenAPI JSON<textarea required rows={7} value={source.text}
+        {...importVal.register('source-text', validateImportText, { value: source.text, onChange: (e) => setSource({ ...source, text: e.target.value }) })} /></label>
+      {importVal.errors['source-text'] && <p id={importVal.errorId('source-text')} role="alert">{importVal.errors['source-text']}</p>}
       <label>Upload JSON file<input type="file" accept=".json,application/json" onChange={chooseFile} /></label>
       <p>Public request limit: 256 KiB including options. Paste a public specification without credentials. URL fetching and manual operation editing are unavailable.</p>
       <button type="submit">Import JSON</button>
@@ -404,13 +465,26 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
       setDataset(null); setResult(null); setRecovery(null); setError(''); setMessage('')
       setForm({ id: '', title: '', version: '1', timezone: 'UTC', retention: '30', timeField: '', fields: [newField()] })
     }}>Create another connection</button>}
-    {published && !connection && <form onSubmit={createConnection} aria-label="Create connection"><fieldset disabled={locked}>
+    {published && !connection && <form noValidate onSubmit={createConnection} aria-label="Create connection"><fieldset disabled={locked}>
       <legend>3. Create connection</legend>
-      <label>Connection stable ID<input required maxLength={128} value={connectionForm.id} onChange={(e) => setConnectionForm({ ...connectionForm, id: e.target.value })} /></label>
-      <label>Connection title<input required maxLength={120} value={connectionForm.title} onChange={(e) => setConnectionForm({ ...connectionForm, title: e.target.value })} /></label>
-      <label>Reviewed destination<select required value={connectionForm.origin} onChange={(e) => setConnectionForm({ ...connectionForm, origin: e.target.value })}>
+      {connectionVal.summaryText && <p role="alert">{connectionVal.summaryText}</p>}
+      <label>Connection stable ID<input required maxLength={128} value={connectionForm.id}
+        {...connectionVal.register('conn-id', (v) => {
+          const text = String(v || '')
+          if (!validSlug(text)) return 'Enter a stable ID using lowercase letters, digits, hyphens, or underscores (1 to 128 characters).'
+          if (abandoned.includes(`connection:${text}`)) return 'Choose a new stable ID. The previous resource may still exist.'
+          return null
+        }, { value: connectionForm.id, onChange: (e) => setConnectionForm({ ...connectionForm, id: e.target.value }) })} /></label>
+      {connectionVal.errors['conn-id'] && <p id={connectionVal.errorId('conn-id')} role="alert">{connectionVal.errors['conn-id']}</p>}
+      <label>Connection title<input required maxLength={120} value={connectionForm.title}
+        {...connectionVal.register('conn-title', (v) => (validName(String(v || '')) ? null : 'Enter a connection title (1 to 120 characters).'), { value: connectionForm.title, onChange: (e) => setConnectionForm({ ...connectionForm, title: e.target.value }) })} /></label>
+      {connectionVal.errors['conn-title'] && <p id={connectionVal.errorId('conn-title')} role="alert">{connectionVal.errors['conn-title']}</p>}
+      <label>Reviewed destination<select required value={connectionForm.origin}
+        {...connectionVal.register('conn-origin', (v) => (published.definition.origins.includes(v) ? null : 'Choose a reviewed destination.'), { value: connectionForm.origin, onChange: (e) => setConnectionForm({ ...connectionForm, origin: e.target.value }) })}>
         <option value="">Choose destination</option>{published.definition.origins.map((origin) => <option key={origin}>{origin}</option>)}
-      </select></label><button type="submit">Create connection</button>
+      </select></label>
+      {connectionVal.errors['conn-origin'] && <p id={connectionVal.errorId('conn-origin')} role="alert">{connectionVal.errors['conn-origin']}</p>}
+      <button type="submit">Create connection</button>
       <button type="button" onClick={() => recoverChosen('connection')}>Recover chosen connection</button>
     </fieldset></form>}
     {connection && <p>Connection: {connection.title} · {connection.id} · revision {connection.revision} · {connection.state} · health {connection.health.code} · cleanup {connection.cleanup}. Configured custody does not verify provider identity.</p>}
@@ -421,46 +495,100 @@ export function IntegrationSetupPanel({ client, projectId, scope, signal, guard,
         {connection.state === 'revoked' ? 'Retry stored credential cleanup' : 'Revoke connection and erase stored credential'}
       </button>}
     </section>}
-    {connection && connection.state !== 'revoked' && purpose && !custody && <form onSubmit={saveCredential} aria-label="Private credential"><fieldset disabled={locked}>
+    {connection && connection.state !== 'revoked' && purpose && !custody && <form noValidate onSubmit={saveCredential} aria-label="Private credential"><fieldset disabled={locked}>
       <legend>Private credential custody</legend>
-      <label>{purpose === 'access_token' ? 'Bearer token' : 'Header API key'}<input ref={password} type="password" autoComplete="off" required maxLength={16384} /></label>
+      <label>{purpose === 'access_token' ? 'Bearer token' : 'Header API key'}<input type="password" autoComplete="off" required maxLength={16384}
+        {...credentialVal.register('credential', (v) => {
+          const text = String(v || '')
+          if (!text) return purpose === 'access_token' ? 'Enter a bearer token.' : 'Enter a header API key.'
+          if (new TextEncoder().encode(text).byteLength > 16384) return 'Credential must be 16 KiB or smaller.'
+          return null
+        }, { ref: password })} /></label>
+      {credentialVal.errors.credential && <p id={credentialVal.errorId('credential')} role="alert">{credentialVal.errors.credential}</p>}
       <p>Transient entry, up to 16 KiB UTF-8. Cleared after settlement. Provider authentication is observed at explicit sync.</p>
       <button type="submit">Save private credential</button>
-      <button type="button" onClick={() => { if (password.current) password.current.value = ''; setUnknown({ kind: 'credential', id: connection.id }); setRecovery(null) }}>Read configured custody without upload</button>
+      <button type="button" onClick={() => { if (password.current) password.current.value = ''; credentialVal.reset(); setUnknown({ kind: 'credential', id: connection.id }); setRecovery(null) }}>Read configured custody without upload</button>
     </fieldset></form>}
-    {connection && connection.state !== 'revoked' && custody && !dataset && <form onSubmit={register} aria-label="Define typed dataset"><fieldset disabled={locked}>
+    {connection && connection.state !== 'revoked' && custody && !dataset && <form noValidate onSubmit={register} aria-label="Define typed dataset"><fieldset disabled={locked}>
       <legend>4. Define typed dataset and mapping</legend>
+      {datasetVal.summaryText && <p role="alert">{datasetVal.summaryText}</p>}
       <p>Choose meaning explicitly. Reporting timezone belongs to this dataset and is separate from personal display preferences.</p>
       <div className="integration-setup-grid">
-        <label>Dataset stable ID<input required maxLength={128} value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} /></label>
-        <label>Dataset title<input required maxLength={120} value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} /></label>
-        <label>Dataset version<input type="number" min="1" step="1" required value={form.version} onChange={(e) => setForm({ ...form, version: e.target.value })} /></label>
-        <label>Reporting timezone<input required value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} /></label>
-        <label>Retention days<input type="number" min="1" max="3650" step="1" required value={form.retention} onChange={(e) => setForm({ ...form, retention: e.target.value })} /></label>
+        <label>Dataset stable ID<input required maxLength={128} value={form.id}
+          {...datasetVal.register('ds-id', (v) => {
+            const text = String(v || '')
+            if (!validSlug(text)) return 'Enter a dataset ID using lowercase letters, digits, hyphens, or underscores.'
+            if (abandoned.includes(`dataset:${text}:${form.version}`)) return 'Choose a new dataset ID or version.'
+            return null
+          }, { value: form.id, onChange: (e) => setForm({ ...form, id: e.target.value }) })} /></label>
+        {datasetVal.errors['ds-id'] && <p id={datasetVal.errorId('ds-id')} role="alert">{datasetVal.errors['ds-id']}</p>}
+        <label>Dataset title<input required maxLength={120} value={form.title}
+          {...datasetVal.register('ds-title', (v) => (validName(String(v || '')) ? null : 'Enter a dataset title (1 to 120 characters).'), { value: form.title, onChange: (e) => setForm({ ...form, title: e.target.value }) })} /></label>
+        {datasetVal.errors['ds-title'] && <p id={datasetVal.errorId('ds-title')} role="alert">{datasetVal.errors['ds-title']}</p>}
+        <label>Dataset version<input type="number" min="1" step="1" required value={form.version}
+          {...datasetVal.register('ds-version', (v) => {
+            const n = Number(v)
+            return String(v || '').trim() && Number.isSafeInteger(n) && n >= 1 ? null : 'Enter a whole version number of 1 or more.'
+          }, { value: form.version, onChange: (e) => setForm({ ...form, version: e.target.value }) })} /></label>
+        {datasetVal.errors['ds-version'] && <p id={datasetVal.errorId('ds-version')} role="alert">{datasetVal.errors['ds-version']}</p>}
+        <label>Reporting timezone<input required value={form.timezone}
+          {...datasetVal.register('ds-timezone', (v) => (String(v || '').trim() ? null : 'Enter a reporting timezone.'), { value: form.timezone, onChange: (e) => setForm({ ...form, timezone: e.target.value }) })} /></label>
+        {datasetVal.errors['ds-timezone'] && <p id={datasetVal.errorId('ds-timezone')} role="alert">{datasetVal.errors['ds-timezone']}</p>}
+        <label>Retention days<input type="number" min="1" max="3650" step="1" required value={form.retention}
+          {...datasetVal.register('ds-retention', (v) => {
+            const n = Number(v)
+            return String(v || '').trim() && Number.isSafeInteger(n) && n >= 1 && n <= 3650 ? null : 'Enter a whole number of days from 1 to 3650.'
+          }, { value: form.retention, onChange: (e) => setForm({ ...form, retention: e.target.value }) })} /></label>
+        {datasetVal.errors['ds-retention'] && <p id={datasetVal.errorId('ds-retention')} role="alert">{datasetVal.errors['ds-retention']}</p>}
       </div>
       {form.fields.map((field, index) => <fieldset key={index}><legend>Field {index + 1}</legend><div className="integration-setup-grid">
-        <label>Field {index + 1} ID<input required maxLength={128} value={field.id} onChange={(e) => updateField(index, { id: e.target.value })} /></label>
-        <label>Field {index + 1} label<input required maxLength={120} value={field.label} onChange={(e) => updateField(index, { label: e.target.value })} /></label>
-        <label>Field {index + 1} type<select required value={field.kind} onChange={(e) => updateField(index, { kind: e.target.value, unit: '', precision: '', scale: '', currency: '' })}>
+        <label>Field {index + 1} ID<input required maxLength={128} value={field.id}
+          {...datasetVal.register(`ds-f-${index}-id`, (v) => (validSlug(String(v || '')) ? null : 'Enter a valid field ID.'), { value: field.id, onChange: (e) => updateField(index, { id: e.target.value }) })} /></label>
+        {datasetVal.errors[`ds-f-${index}-id`] && <p id={datasetVal.errorId(`ds-f-${index}-id`)} role="alert">{datasetVal.errors[`ds-f-${index}-id`]}</p>}
+        <label>Field {index + 1} label<input required maxLength={120} value={field.label}
+          {...datasetVal.register(`ds-f-${index}-label`, (v) => (validName(String(v || '')) ? null : 'Enter a field label.'), { value: field.label, onChange: (e) => updateField(index, { label: e.target.value }) })} /></label>
+        {datasetVal.errors[`ds-f-${index}-label`] && <p id={datasetVal.errorId(`ds-f-${index}-label`)} role="alert">{datasetVal.errors[`ds-f-${index}-label`]}</p>}
+        <label>Field {index + 1} type<select required value={field.kind}
+          {...datasetVal.register(`ds-f-${index}-kind`, (v) => (kinds.includes(v) ? null : 'Choose a semantic type.'), { value: field.kind, onChange: (e) => updateField(index, { kind: e.target.value, unit: '', precision: '', scale: '', currency: '' }) })}>
           <option value="">Choose semantic type</option>{kinds.map((kind) => <option key={kind}>{kind}</option>)}
         </select></label>
+        {datasetVal.errors[`ds-f-${index}-kind`] && <p id={datasetVal.errorId(`ds-f-${index}-kind`)} role="alert">{datasetVal.errors[`ds-f-${index}-kind`]}</p>}
         {field.kind === 'number' && <>
           <label>Field {index + 1} optional unit<input maxLength={40} value={field.unit} onChange={(e) => updateField(index, { unit: e.target.value })} /></label>
-          <label>Field {index + 1} optional precision<input type="number" min="0" max="12" step="1" value={field.precision} onChange={(e) => updateField(index, { precision: e.target.value })} /></label>
+          <label>Field {index + 1} optional precision<input type="number" min="0" max="12" step="1" value={field.precision}
+            {...datasetVal.register(`ds-f-${index}-precision`, (v) => {
+              const text = String(v ?? '').trim()
+              if (!text) return null
+              const n = Number(text)
+              return Number.isSafeInteger(n) && n >= 0 && n <= 12 ? null : 'Enter a whole precision from 0 to 12.'
+            }, { value: field.precision, onChange: (e) => updateField(index, { precision: e.target.value }) })} /></label>
+          {datasetVal.errors[`ds-f-${index}-precision`] && <p id={datasetVal.errorId(`ds-f-${index}-precision`)} role="alert">{datasetVal.errors[`ds-f-${index}-precision`]}</p>}
         </>}
-        {['ratio', 'money'].includes(field.kind) && <label>Field {index + 1} scale<select required value={field.scale} onChange={(e) => updateField(index, { scale: e.target.value })}>
-          <option value="">Choose scale</option>{(field.kind === 'ratio' ? ['fraction', 'percent'] : ['minor', 'major']).map((scale) => <option key={scale}>{scale}</option>)}
-        </select></label>}
-        {field.kind === 'money' && <label>Field {index + 1} currency<input required maxLength={3} placeholder="USD" value={field.currency} onChange={(e) => updateField(index, { currency: e.target.value })} /></label>}
-        {field.kind === 'duration' && <label>Field {index + 1} duration unit<select required value={field.unit} onChange={(e) => updateField(index, { unit: e.target.value })}>
-          <option value="">Choose unit</option>{['ms', 's', 'minutes', 'hours'].map((unit) => <option key={unit}>{unit}</option>)}
-        </select></label>}
+        {['ratio', 'money'].includes(field.kind) && <>
+          <label>Field {index + 1} scale<select required value={field.scale}
+            {...datasetVal.register(`ds-f-${index}-scale`, (v) => (v ? null : 'Choose a scale.'), { value: field.scale, onChange: (e) => updateField(index, { scale: e.target.value }) })}>
+            <option value="">Choose scale</option>{(field.kind === 'ratio' ? ['fraction', 'percent'] : ['minor', 'major']).map((scale) => <option key={scale}>{scale}</option>)}
+          </select></label>
+          {datasetVal.errors[`ds-f-${index}-scale`] && <p id={datasetVal.errorId(`ds-f-${index}-scale`)} role="alert">{datasetVal.errors[`ds-f-${index}-scale`]}</p>}
+        </>}
+        {field.kind === 'money' && <>
+          <label>Field {index + 1} currency<input required maxLength={3} placeholder="USD" value={field.currency}
+            {...datasetVal.register(`ds-f-${index}-currency`, (v) => (/^[A-Z]{3}$/.test(String(v || '')) ? null : 'Enter a 3-letter uppercase currency code, such as USD.'), { value: field.currency, onChange: (e) => updateField(index, { currency: e.target.value }) })} /></label>
+          {datasetVal.errors[`ds-f-${index}-currency`] && <p id={datasetVal.errorId(`ds-f-${index}-currency`)} role="alert">{datasetVal.errors[`ds-f-${index}-currency`]}</p>}
+        </>}
+        {field.kind === 'duration' && <>
+          <label>Field {index + 1} duration unit<select required value={field.unit}
+            {...datasetVal.register(`ds-f-${index}-duration-unit`, (v) => (v ? null : 'Choose a duration unit.'), { value: field.unit, onChange: (e) => updateField(index, { unit: e.target.value }) })}>
+            <option value="">Choose unit</option>{['ms', 's', 'minutes', 'hours'].map((unit) => <option key={unit}>{unit}</option>)}
+          </select></label>
+          {datasetVal.errors[`ds-f-${index}-duration-unit`] && <p id={datasetVal.errorId(`ds-f-${index}-duration-unit`)} role="alert">{datasetVal.errors[`ds-f-${index}-duration-unit`]}</p>}
+        </>}
         <label>Field {index + 1} sensitivity<select value={field.sensitivity} onChange={(e) => updateField(index, { sensitivity: e.target.value })}>{['public', 'internal', 'restricted'].map((value) => <option key={value}>{value}</option>)}</select></label>
         <label>Field {index + 1} JSON pointer<input maxLength={1024} value={field.pointer} onChange={(e) => updateField(index, { pointer: e.target.value })} /></label>
         <label>Field {index + 1} conversion<select value={field.conversion} onChange={(e) => updateField(index, { conversion: e.target.value })}>{['identity', 'string_number', 'iso_instant'].map((value) => <option key={value}>{value}</option>)}</select></label>
         <label><input type="checkbox" checked={field.nullable} onChange={(e) => updateField(index, { nullable: e.target.checked })} />Field {index + 1} nullable</label>
         <label><input type="checkbox" checked={field.key} onChange={(e) => updateField(index, { key: e.target.checked })} />Field {index + 1} stable key</label>
-      </div><button type="button" disabled={form.fields.length === 1} onClick={() => setForm({ ...form, fields: form.fields.filter((_, i) => i !== index) })}>Remove field {index + 1}</button></fieldset>)}
+      </div><button type="button" disabled={form.fields.length === 1} onClick={() => { datasetVal.clearErrors(); setForm({ ...form, fields: form.fields.filter((_, i) => i !== index) }) }}>Remove field {index + 1}</button></fieldset>)}
       <button type="button" disabled={form.fields.length >= 100} onClick={() => setForm({ ...form, fields: [...form.fields, newField()] })}>Add field</button>
       <label>Optional time field<select value={form.timeField} onChange={(e) => setForm({ ...form, timeField: e.target.value })}>
         <option value="">No time field</option>{form.fields.filter((field) => ['instant', 'date'].includes(field.kind) && field.id).map((field, i) => <option key={i} value={field.id}>{field.label || field.id}</option>)}

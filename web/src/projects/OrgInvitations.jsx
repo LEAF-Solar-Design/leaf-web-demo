@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { humanizeError } from '../errorHumanize.js'
 import { createOrgInvitation, listOrgInvitations, revokeOrgInvitation } from './api.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 import { createRequestGuard, describeListState } from '../fetchBudget.js'
 
 function invitationError(error) {
@@ -20,11 +21,14 @@ function InvitationControls({ orgId, onForbidden }) {
   const [errorStatus, setErrorStatus] = useState(null)
   const [retryAction, setRetryAction] = useState(null)
   const [busy, setBusy] = useState(false)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset } = useFieldValidation()
   const current = useRef(false)
   const pending = useRef(false)
   const inputRef = useRef(null)
   const listGuardRef = useRef(null)
   if (!listGuardRef.current) listGuardRef.current = createRequestGuard()
+  const validateLabel = (value) => (String(value || '').trim().length > 80
+    ? 'Invitation label must be 80 characters or fewer.' : null)
 
   const load = useCallback(async () => {
     const req = listGuardRef.current.begin(orgId)
@@ -79,19 +83,33 @@ function InvitationControls({ orgId, onForbidden }) {
 
   const link = created ? `${window.location.origin}/app#invite=${created.token}` : null
   return <>
-    <form onSubmit={(event) => {
+    <form noValidate onSubmit={(event) => {
       event.preventDefault()
+      if (!validateAll()) {
+        focusFirstInvalid()
+        return
+      }
       void run(async () => {
         setCreated(null)
         const result = await createOrgInvitation(orgId, label)
         if (!current.current) return
         setCreated(result)
         setLabel('')
+        reset()
         const data = await listOrgInvitations(orgId)
         if (current.current) setInvitations(data.invitations || [])
       })
     }}>
-      <label>Invitation label (optional)<input ref={inputRef} maxLength={80} value={label} onChange={event => setLabel(event.target.value)} /></label>
+      <label>Invitation label (optional)<input
+        maxLength={80}
+        value={label}
+        {...register('label', validateLabel, {
+          value: label,
+          ref: inputRef,
+          onChange: (event) => setLabel(event.target.value),
+        })}
+      /></label>
+      {errors.label && <p id={errorId('label')} role="alert">{errors.label}</p>}
       <button type="submit" disabled={busy}>Create invite link</button>
     </form>
     {link && <div>
