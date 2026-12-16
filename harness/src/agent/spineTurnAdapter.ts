@@ -421,6 +421,8 @@ export class SpineTurnAdapter implements ConverseRunner {
         },
         store,
         instantExecutor: this.ports.instantExecutor,
+        // A keyed gateway turn without a Claude lease can author Branch tools only.
+        ...(keyedGateway && !lease && !input.credential_grant ? { branchOnlyAuthoring: true } : {}),
         ...(this.ports.intentFor && !tenantRunner ? { intent: this.ports.intentFor(grant) } : {}),
       },
       {

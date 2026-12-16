@@ -3692,10 +3692,11 @@ class CustomizationService:
                     pass
             import studio_paid_turns
             # The org's own OpenRouter key, or Leaf's platform key ONLY while
-            # the authority turn holds an open free AI grant hold.
+            # the authority turn holds an open free AI grant hold. The hold is
+            # keyed by the real authority turn, never a plan build's minted
+            # stage authority id, so a plan-bound build keeps the turn's route.
             gateway_headers = studio_paid_turns.author_gateway_headers(
-                tenant_id, change.authority_session_id,
-                build_authority or change.authority_turn_id)
+                tenant_id, change.authority_session_id, change.authority_turn_id)
             response = requests.post(
                 f"{url}/author/stage", timeout=_harness_stage_timeout_s(),
                 headers={
