@@ -128,7 +128,10 @@ _SUBSCRIPTION_STATUS = {
 
 # Stripe subscription statuses an account may be activated on. Anything else
 # (canceled, incomplete_expired, unpaid, past_due, incomplete, paused) never
-# activates, whatever a checkout or invoice event says about payment.
+# activates, whatever a checkout or invoice event says about payment. A live
+# status alone is not enough: activation also needs its latest invoice paid
+# (_subscription_state), because Stripe reports ACH active while the first
+# payment processes and after a past_due invoice is marked uncollectible.
 _LIVE_SUBSCRIPTION_STATUSES = frozenset({"active", "trialing"})
 
 _ACCOUNT_COLUMNS = (
@@ -619,7 +622,8 @@ def _confirmed_expiry(row: Mapping[str, Any], org: uuid.UUID, key: str,
         found = _recover_session_id(row, org, key, http)
         if found == _ABSENT:
             # No session was ever created, and none can be: expires_at is past.
-            return confirmed if bound is None and now >= row["checkout_expires"] + CHECKOUT_SKEW_S                 else None
+            settled = bound is None and now >= row["checkout_expires"] + CHECKOUT_SKEW_S
+            return confirmed if settled else None
         if not found:
             return None
         session = found
@@ -1112,19 +1116,23 @@ def _on_checkout_expired(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
 
 
 def _on_async_checkout_paid(cur: Any, obj: Mapping[str, Any], *,
-                            live: frozenset = frozenset()) -> _Outcome:
+                            live: frozenset = frozenset(),
+                            ended: frozenset = frozenset()) -> _Outcome:
     """A delayed payment method settled; only a reserved attempt may activate,
     and only on a subscription Stripe reports live (``live``, as in
     _on_checkout_completed). Same attempt, mismatch and liveness checks."""
     if not _own_meta(obj, "checkout_attempt") or obj.get("payment_status") != "paid":
         return _ignored("unmatched asynchronous payment")
-    return _on_checkout_completed(cur, obj, live=live)
+    return _on_checkout_completed(cur, obj, live=live, ended=ended)
 
 
-def _checkout_mismatch(cur: Any, account: Mapping[str, Any],
-                       obj: Mapping[str, Any]) -> Optional[str]:
+def _checkout_mismatch(cur: Any, account: Mapping[str, Any], obj: Mapping[str, Any],
+                       settled: frozenset) -> Optional[str]:
     """Bind a completion to the workspace reservation. -> an ignore reason, or
-    None after settling (paid) or binding (unpaid) the reserved attempt."""
+    None after settling or binding the reserved attempt. A paid completion
+    settles only when its subscription is in ``settled`` (Stripe reported it
+    live or ended); a paid one still past_due, unpaid, incomplete or paused
+    binds like an unpaid one, so the reservation outlives it."""
     attempt = _own_meta(obj, "checkout_attempt")
     ref = _subscription_ref(obj)
     org = account["org_id"]
@@ -1142,17 +1150,20 @@ def _checkout_mismatch(cur: Any, account: Mapping[str, Any],
         return "different checkout session"
     if pending["checkout_subscription"] and pending["checkout_subscription"] != ref:
         return "different pending subscription"
+    same_owner = (_own_meta(obj, "org_id") == str(org) and bool(account["stripe_customer"])
+                  and _stripe_id(obj.get("customer")) == account["stripe_customer"])
     if not pending["checkout_attempt"] and not attempt:
-        # A session opened before reservations existed.
+        # A session opened before reservations existed. On an inactive account
+        # it binds its subscription (the completion records it), so a later
+        # deletion of that subscription is never ignored as stale.
         if (account["stripe_subscription_id"] and account["stripe_subscription_id"] != ref
-                and account["status"] != "canceled"):
+                and account["status"] != "canceled"
+                and not (account["status"] == "inactive" and ref and same_owner)):
             return "obsolete checkout"
         return None
-    if (pending["checkout_attempt"] != attempt or _own_meta(obj, "org_id") != str(org)
-            or not account["stripe_customer"] or not ref
-            or _stripe_id(obj.get("customer")) != account["stripe_customer"]):
+    if pending["checkout_attempt"] != attempt or not same_owner or not ref:
         return "checkout does not match pending attempt"
-    if obj.get("payment_status") == "paid":
+    if obj.get("payment_status") == "paid" and ref in settled:
         cur.execute(f"UPDATE studio_accounts SET {_CLEAR_CHECKOUT} "
                     "WHERE org_id = %s AND checkout_attempt = %s", (org, attempt))
     else:
@@ -1162,9 +1173,12 @@ def _checkout_mismatch(cur: Any, account: Mapping[str, Any],
 
 
 def _on_checkout_completed(cur: Any, obj: Mapping[str, Any], *,
-                           live: frozenset = frozenset()) -> _Outcome:
-    """``live``: subscription ids confirmed active or trialing before this
-    transaction; the default (empty) fails closed and never activates."""
+                           live: frozenset = frozenset(),
+                           ended: frozenset = frozenset()) -> _Outcome:
+    """``live``: subscription ids confirmed active or trialing with a paid
+    latest invoice before this transaction (handle_webhook_event); the default
+    (empty) fails closed and never activates.
+    ``ended``: ids Stripe reported canceled or incomplete_expired."""
     if obj.get("mode") != "subscription":
         return _ignored("not a subscription checkout")
     # A reserved attempt names an account checkout already created; never create one.
@@ -1172,7 +1186,7 @@ def _on_checkout_completed(cur: Any, obj: Mapping[str, Any], *,
                             create_from_metadata=not _own_meta(obj, "checkout_attempt"))
     if account is None:
         return _ignored("unknown account")
-    mismatch = _checkout_mismatch(cur, account, obj)
+    mismatch = _checkout_mismatch(cur, account, obj, live | ended)
     if mismatch is not None:
         return _ignored(mismatch)
     plan = _meta(obj, "plan")
@@ -1242,22 +1256,30 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any], *,
     period_end = _invoice_period_end(obj)
     if reason == "subscription_cycle":
         _set_renewal_windows(cur, org, "paid")
-    if account["status"] == "canceled":
+    subscription, recorded = _subscription_ref(obj), account["stripe_subscription_id"]
+    # A subscription the account does not track yet: record it when the account
+    # tracks none, or when the recorded one ended (canceled) and this one is
+    # live, so its later deletion is never ignored as stale.
+    fresh = subscription is not None and subscription != recorded and (
+        recorded is None or (account["status"] == "canceled" and subscription in live))
+    if account["status"] == "canceled" and not fresh:
         status = "canceled"
     elif _has_failed_usage_invoice(cur, org):
         status = "past_due"
-    elif _subscription_ref(obj) not in live:
+    elif subscription not in live or (recorded not in (None, subscription) and not fresh):
         # Paid, but Stripe does not report the subscription active or trialing
-        # (canceled, incomplete_expired, unpaid, ...): never promote. The
-        # account keeps its status until customer.subscription.updated says so.
+        # (canceled, incomplete_expired, unpaid, ...), or it is not the one this
+        # account tracks: never promote. The account keeps its status until its
+        # completion or customer.subscription.updated says so.
         status = account["status"]
     else:
         status = "active"
     cur.execute(
         "UPDATE studio_accounts SET subscription_paid_count = subscription_paid_count + 1, "
-        "period_end = COALESCE(%s, period_end), status = %s, updated_at = now() "
+        "period_end = COALESCE(%s, period_end), status = %s, "
+        "stripe_subscription_id = COALESCE(%s, stripe_subscription_id), updated_at = now() "
         "WHERE org_id = %s",
-        (period_end, status, org))
+        (period_end, status, subscription if fresh else None, org))
     return _Outcome({"received": True, "status": status, "counted": True})
 
 
@@ -1290,17 +1312,29 @@ def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool,
     subscription = _stripe_id(obj.get("id"))
     current = account["stripe_subscription_id"]
     org = account["org_id"]
+    pending = cur.execute("SELECT checkout_attempt, checkout_expires, checkout_subscription "
+                          "FROM studio_accounts WHERE org_id = %s", (org,)).fetchone()
     if current is not None and subscription != current:
         ended = deleted or _SUBSCRIPTION_STATUS.get(obj.get("status")) == "canceled"
-        if not ended or subscription is None or account["status"] != "canceled":
+        # Inactive counts only while a reserved checkout's completion is still
+        # outstanding (an unpaid completion binds checkout_subscription, and its
+        # payment-pending subscription is never displaced) and the reservation
+        # has not expired (with the same skew as _confirmed_expiry, so a
+        # completion made just before expiry may still arrive late).
+        expires = pending["checkout_expires"]
+        awaiting = (account["status"] == "inactive" and pending["checkout_attempt"]
+                    and pending["checkout_subscription"] is None
+                    and (expires is None or int(time.time()) < expires + CHECKOUT_SKEW_S))
+        if (not ended or subscription is None
+                or not (account["status"] == "canceled" or awaiting)):
             return _ignored("not the current subscription")
-        # The account's recorded subscription already ended, so this ended one
+        # The account's recorded subscription is not live, so this ended one
         # belongs to a newer checkout whose completion has not landed yet.
         # Bind it as canceled so that completion (or its invoice.paid) can
         # never activate it. A live or payment-pending account is never
         # touched, so a stale event for an older subscription cancels nothing.
-        cur.execute("UPDATE studio_accounts SET stripe_subscription_id = %s, "
-                    "updated_at = now() WHERE org_id = %s AND status = 'canceled'",
+        cur.execute("UPDATE studio_accounts SET stripe_subscription_id = %s, status = 'canceled', "
+                    "updated_at = now() WHERE org_id = %s AND status IN ('canceled', 'inactive')",
                     (subscription, org))
         return _Outcome({"received": True, "status": "canceled"})
     if deleted:
@@ -1314,8 +1348,17 @@ def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool,
             # canceled and incomplete_expired are terminal in Stripe: a stale
             # or replayed update for the recorded subscription never revives it.
             status = "canceled"
-        elif status == "active" and subscription not in live:
-            # Not confirmed active or trialing by Stripe: never promote.
+        elif status == "active" and (subscription not in live
+                                     or account["subscription_paid_count"] < 1
+                                     or pending["checkout_subscription"] == subscription):
+            # Never promote unless Stripe confirms the subscription live (active
+            # or trialing with its latest invoice paid), the account has paid a
+            # subscription invoice, and no checkout is still bound unpaid to it.
+            # This holds from past_due too: a failed first ACH debit moves an
+            # inactive account to past_due, and Stripe reports the subscription
+            # active while that payment processes. First activation comes only
+            # from a paid completion, async_payment_succeeded or invoice.paid;
+            # recovery from a failed invoice comes through invoice.paid.
             status = account["status"]
         if status == "active" and _has_failed_usage_invoice(cur, org):
             status = "past_due"
@@ -1470,9 +1513,9 @@ _HANDLERS: Dict[str, Callable[[Any, Mapping[str, Any]], _Outcome]] = {
 }
 
 
-_ACTIVATING_EVENTS = frozenset({"checkout.session.completed",
-                                "checkout.session.async_payment_succeeded",
-                                "invoice.paid", "customer.subscription.updated"})
+_CHECKOUT_PAID_EVENTS = frozenset({"checkout.session.completed",
+                                   "checkout.session.async_payment_succeeded"})
+_ACTIVATING_EVENTS = _CHECKOUT_PAID_EVENTS | {"invoice.paid", "customer.subscription.updated"}
 
 
 def _activation_subscription(event_type: str, obj: Mapping[str, Any]) -> Optional[str]:
@@ -1495,23 +1538,41 @@ def _activation_subscription(event_type: str, obj: Mapping[str, Any]) -> Optiona
     return _subscription_ref(obj)
 
 
-def _subscription_is_live(subscription: str, *,
-                          http: Optional[Callable[..., Any]],
-                          api_key: Optional[str]) -> bool:
-    """True only when Stripe reports ``subscription`` active or trialing.
+def _invoice_settled(invoice: Any) -> bool:
+    """True only for an expanded invoice Stripe reports paid, or one with
+    nothing to pay (integer amount_due of 0). An unexpanded id, a missing
+    invoice or a malformed field fails closed."""
+    if not isinstance(invoice, dict):
+        return False
+    due = invoice.get("amount_due")
+    return invoice.get("status") == "paid" or (type(due) is int and due == 0)
 
-    Always one bounded GET of the current state (webhook payloads never expand
-    the subscription, and an event's own status may be stale). Never called
-    while a database transaction is open. Any failure, including a 404 (Stripe
-    keeps canceled subscriptions retrievable, so a 404 means a key or mode
-    mismatch), raises StripeUnavailable: the webhook answers 503 and Stripe
-    redelivers.
+
+def _subscription_state(subscription: str, *,
+                        http: Optional[Callable[..., Any]],
+                        api_key: Optional[str]) -> Tuple[str, bool]:
+    """-> (Stripe's current status for ``subscription``, "" when not a string;
+    whether its latest invoice is settled). Callers compare the status with
+    _LIVE_SUBSCRIPTION_STATUSES and _ENDED_SUBSCRIPTION_STATUSES only, and
+    treat a live status as live for activation only when the invoice is
+    settled: Stripe reports a subscription active while its first ACH debit
+    processes and after a past_due invoice is marked uncollectible.
+
+    Always one bounded GET of the current state with latest_invoice expanded
+    (webhook payloads never expand the subscription, and an event's own status
+    may be stale). Never called while a database transaction is open. Any
+    failure, including a 404 (Stripe keeps canceled subscriptions retrievable,
+    so a 404 means a key or mode mismatch), raises StripeUnavailable: the
+    webhook answers 503 and Stripe redelivers.
     """
     body = _stripe_get(f"/v1/subscriptions/{subscription}",
-                       api_key=resolve_api_key(api_key), http=http)
+                       api_key=resolve_api_key(api_key),
+                       params={"expand[]": "latest_invoice"}, http=http)
     if _stripe_id(body.get("id")) != subscription:
         raise StripeUnavailable("stripe subscription response is incomplete")
-    return body.get("status") in _LIVE_SUBSCRIPTION_STATUSES
+    status = body.get("status")
+    return (status if isinstance(status, str) else "",
+            _invoice_settled(body.get("latest_invoice")))
 
 
 def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], *,
@@ -1548,13 +1609,17 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
     # Confirm liveness BEFORE the event transaction: no Stripe call while a
     # row lock is held. A failure records nothing, so Stripe's retry is clean.
     live: frozenset = frozenset()
+    ended: frozenset = frozenset()
     candidate = _activation_subscription(event_type, obj)
     if candidate is not None:
         try:
-            if _subscription_is_live(candidate, http=http, api_key=api_key):
-                live = frozenset({candidate})
+            state, invoice_paid = _subscription_state(candidate, http=http, api_key=api_key)
         except (StripeUnavailable, StripeRequestError):
             return 503, {"detail": "stripe unavailable; retry"}
+        if state in _LIVE_SUBSCRIPTION_STATUSES and invoice_paid:
+            live = frozenset({candidate})
+        elif state in _ENDED_SUBSCRIPTION_STATUSES:
+            ended = frozenset({candidate})
 
     outcome: Optional[_Outcome] = None
     with _Tx(conn) as cur:
@@ -1570,6 +1635,8 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
             handler = _HANDLERS.get(event_type)
             if handler is None:
                 outcome = _ignored("unhandled type")
+            elif event_type in _CHECKOUT_PAID_EVENTS:
+                outcome = handler(cur, obj, live=live, ended=ended)
             elif event_type in _ACTIVATING_EVENTS:
                 outcome = handler(cur, obj, live=live)
             else:
