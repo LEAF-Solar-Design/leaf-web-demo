@@ -27,6 +27,7 @@
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
     "measure:cad-edit-closeout": "node scripts/measure_cad_edit_closeout.mjs",
+    "perf:frames": "node scripts/measure-frame-budget.mjs",
     "check:bundle-budget": "npm run build && node scripts/check_bundle_budget.mjs",
     "check:token-repin": "node scripts/check_token_repin.mjs"
   },
