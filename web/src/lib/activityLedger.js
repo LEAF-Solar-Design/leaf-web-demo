@@ -160,6 +160,27 @@ function normalizeScopeId(value) {
   return cleaned ? cleaned.slice(0, 128) : null
 }
 
+// Stable refresh key derived strictly from primitive scope inputs so callers
+// passing freshly constructed storage or services objects never trigger a
+// refetch loop.
+export function activityScopeKey({
+  projectId = null,
+  orgId = null,
+  drawingId = null,
+  mock = false,
+  signedIn = false,
+  hasServices = false,
+} = {}) {
+  return [
+    normalizeScopeId(projectId) || '',
+    normalizeScopeId(orgId) || '',
+    cleanId(drawingId) || '',
+    mock ? '1' : '0',
+    signedIn ? '1' : '0',
+    hasServices ? '1' : '0',
+  ].join('|')
+}
+
 function freezeEntry({ id, kind, projectId = null, at, summary, detail = null, source, tone = 'ok', receiptRef = null }) {
   const safeId = cleanId(id)
   const safeSummary = cleanString(summary, MAX_SUMMARY_LEN)

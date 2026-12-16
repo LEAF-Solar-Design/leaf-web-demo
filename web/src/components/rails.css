@@ -92,7 +92,14 @@ aside.job-inbox {
   min-height: 0;
 }
 .job-inbox h2 .n { margin-left: 6px; }
-.job-inbox h2 .activity-refresh { margin-left: auto; margin-right: 6px; font-weight: 400; }
+.activity-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.activity-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  margin: 0 0 8px;
+  font-family: var(--font-mono); font-size: var(--leaf-size-caption);
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted-2);
+}
+.activity-head .activity-refresh { margin-left: auto; font-weight: 400; text-transform: none; letter-spacing: 0; }
 .activity-list { list-style: none; margin: 0; padding: 0; }
 .activity-row { min-height: 32px; height: auto; padding: 5px 2px; }
 .activity-summary { color: var(--foreground); font-size: var(--leaf-size-dense); overflow: hidden; text-overflow: ellipsis; }

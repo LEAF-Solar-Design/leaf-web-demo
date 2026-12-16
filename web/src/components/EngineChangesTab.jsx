@@ -261,6 +261,7 @@ export default function EngineChangesTab({
                 <span className="engine-changes-state">{STATES[card.state] || 'Unknown'}</span>
                 <span className="dim">{text(card.feature_id)}</span>
                 <time className="dim" dateTime={text(card.created_at)} title={absoluteWithZone(Date.parse(card.created_at))}>{relativeTime(Date.parse(card.created_at), now)}</time>
+                {card.unread && <span className="engine-changes-unread" role="img" aria-label="Unread" />}
               </button>
             </li>
           ))}
