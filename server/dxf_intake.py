@@ -285,6 +285,7 @@ def parse_dxf_bytes(
     n = len(pairs)
     active_layer = None
     insunits = None
+    measurement = None
     declared_units = set()
     format_header_codes = {"$ACADVER": 1, "$DWGCODEPAGE": 3}
     format_declarations: dict[str, str] = {}
@@ -321,6 +322,14 @@ def parse_dxf_bytes(
                 declared_units.add(insunits)
             else:
                 declared_units.add(None)
+        if section == "HEADER" and (code, value) == (9, "$MEASUREMENT"):
+            if i + 1 < n and pairs[i + 1][0] == 70:
+                try:
+                    candidate = int(pairs[i + 1][1])
+                    if candidate in (0, 1):
+                        measurement = candidate
+                except ValueError:
+                    pass
         if section == "HEADER" and code == 9 and value == "$LTSCALE":
             if i + 1 < n and pairs[i + 1][0] == 40:
                 try:
@@ -856,6 +865,8 @@ def parse_dxf_bytes(
         out["insunits_error"] = "Conflicting drawing insertion units."
     elif insunits is not None:
         out["insunits"] = insunits
+    if measurement is not None:
+        out["measurement"] = measurement
     if active_layer is not None:
         out["active_layer"] = active_layer
     if hidden_layers:

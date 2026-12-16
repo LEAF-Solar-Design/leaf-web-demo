@@ -289,7 +289,7 @@ export default function LinkServiceDrawer({
       }
     } catch (e) {
       popup?.close()
-      const reason = e?.body?.error?.message || humanizeError(e)
+      const reason = humanizeError(e?.body?.error?.message || e)
       if (id) setConnectErrors((current) => ({ ...current, [id]: reason }))
       else setRegisterError(reason)
     } finally {
@@ -334,7 +334,7 @@ export default function LinkServiceDrawer({
       setConnectErrors((current) => { const next = { ...current }; delete next[id]; return next })
       setHealthResults((current) => { const next = { ...current }; delete next[id]; return next })
     } catch (e) {
-      const reason = e?.body?.error?.message || humanizeError(e)
+      const reason = humanizeError(e?.body?.error?.message || e)
       setConnectErrors((current) => ({ ...current, [id]: reason }))
     } finally {
       setConfirmUnlink(null)

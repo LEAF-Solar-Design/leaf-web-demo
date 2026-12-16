@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
+import EscCap from './EscCap.jsx'
 import { formatEstimatedUsd } from '../usage.js'
 import './CostMeter.css'
 
@@ -227,9 +229,15 @@ export function CostMeterPanel({ meter, onClose }) {
     >
       <div className="cost-meter-header">
         <h2 id="cost-meter-title" className="cost-meter-title">API spend</h2>
-        <button type="button" className="cost-meter-close" aria-label="Close API spend" onClick={() => onClose?.()}>
-          ×
-        </button>
+        {ENV_STUDIO_CONCEPT_C ? (
+          <label className="cost-meter-close">
+            Close <EscCap label="Close API spend" onClick={() => onClose?.()} />
+          </label>
+        ) : (
+          <button type="button" className="cost-meter-close" aria-label="Close API spend" onClick={() => onClose?.()}>
+            ×
+          </button>
+        )}
       </div>
 
       <p id="cost-meter-description" className="cost-meter-disclaimer">

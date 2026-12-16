@@ -3,6 +3,7 @@ import EscCap from './EscCap.jsx'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { config, getDrawingVersions, restoreDrawingVersion } from '../api.js'
 import { createRequestGuard, describeListState } from '../fetchBudget.js'
+import { humanizeError } from '../errorHumanize.js'
 import VersionList, { VersionPreviewStrip } from './VersionList.jsx'
 import { relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
@@ -158,7 +159,7 @@ export default function VersionHistory({
           // rows, and this warning must outlive that refresh (see headWarning
           // above). role=alert so the state change is announced.
           <div className="field-err vh-restore-err" role="alert" data-testid="vh-head-warning">
-            {headWarning.message}
+            {humanizeError(headWarning.message)}
           </div>
         )}
         <VersionPreviewStrip
@@ -176,12 +177,12 @@ export default function VersionHistory({
             error,
             errorStatus,
             totalCount: rows.length,
-            visibleCount: rows.length,
+            visibleCount: (loading || error) ? 0 : rows.length,
             filtered: Boolean(filterQuery) && rows.length === 0,
             sentences: {
               loading: 'Loading versions...',
               noAccess: 'You do not have access to version history for this drawing.',
-              failed: error || 'Could not load versions. Try again.',
+              failed: error ? humanizeError(error) : 'Could not load versions. Try again.',
               filtered: 'No versions match your filter.',
               empty: 'Versions land here after your first edit runs.',
             },

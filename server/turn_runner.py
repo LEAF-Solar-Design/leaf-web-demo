@@ -1368,7 +1368,8 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             grant_turn = paid
 
             def finish_grant(completed_id, usage, reason, error_code=None):
-                grant_turn.finish(usage, error_code)
+                # A capped turn ends turn_complete{cap_hit}; its terminal carries no error code.
+                grant_turn.finish(usage, error_code or ("cap_hit" if reason == "cap_hit" else None))
                 if grant_terminal is not None:
                     grant_terminal(completed_id, usage, reason)
 
@@ -1437,6 +1438,14 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         resp = requests.post(f"{harness_url}/turn", data=body,
                              headers=harness_headers,
                              stream=True, timeout=(5, max_s))
+        if resp.status_code == 503 and (_safe_json(resp) or {}).get("errorCode") == "harness_draining":
+            # A draining harness task refused before reading the body or entering the runner, so
+            # nothing ran. One retry on a fresh connection reaches a healthy task.
+            resp.close()
+            time.sleep(1)
+            resp = requests.post(f"{harness_url}/turn", data=body,
+                                 headers=harness_headers,
+                                 stream=True, timeout=(5, max_s))
     except requests.exceptions.ConnectTimeout as exc:
         # The ONLY pre_harness leg here. A connect-phase timeout means the TCP
         # connection was never established, so no byte of this request reached

@@ -18,6 +18,7 @@ import './standard/parity-foundation.css'
 import { installSurfaceConfigProofBridge } from './proofBridge.js'
 import { getSession, getSurfaceConfig, submitSurfaceConfig } from './api.js'
 import { canonicalizeDemoEntry } from './site/authBoot.js'
+import { ENV_STUDIO_CONCEPT_C } from './projects/flag.js'
 
 if (typeof window !== 'undefined') canonicalizeDemoEntry()
 const link = typeof window !== 'undefined' ? takeInvestorLink() : undefined
@@ -27,7 +28,12 @@ const siteRootPromise = consumeLocalLoginHash().catch(() => false)
   .then(() => bootstrapServiceAuth())
   .then(() => bootstrapInvestorLink({ link, apiBase: import.meta.env?.VITE_API_BASE ?? '' }))
   .then(() => import('./site/SiteRoot.jsx'))
-  .then(module => ({ Component: module.default }))
+  // App is lazy. Establish the shell cascade before showing any scene.
+  .then(ENV_STUDIO_CONCEPT_C ? async module => {
+    await import('./site/studioShell.css')
+    await import('./tokens.css')
+    return { Component: module.default }
+  } : module => ({ Component: module.default }))
   .catch(error => ({ error }))
 
 // Next owns the root and development StrictMode. This module is imported

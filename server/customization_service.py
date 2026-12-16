@@ -183,6 +183,67 @@ def finish_stage_authority_for_change(change: ChangeSet) -> None:
         _LOG.warning("stage_authority_cleanup_failed: exception=%s", type(exc).__name__)
 
 
+class _LiveTurnStages:
+    """In-process outcomes of live-turn author jobs run off the request thread.
+
+    2026-12-16 staging: the harness back-edge held POST /api/author open for the
+    whole ~140 s author job, the edge proxy cut it at ~125 s (524), and the
+    model's retries were refused while the job still ran. The live-turn path now
+    answers 202 at once and runs the job here; the harness re-POSTs the same
+    request to collect the exact receipt and spend. Bounded (entries and age),
+    keyed by the exact request, and an outcome is handed out once.
+    """
+
+    MAX_ENTRIES = 256
+    TTL_S = 1800.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    def _prune(self, now: float) -> None:
+        stale = [key for key, entry in self._entries.items()
+                 if entry["done"] and now - entry["at"] > self.TTL_S]
+        for key in stale:
+            del self._entries[key]
+
+    def start(self, key: tuple[str, ...], change_set_id: str) -> bool:
+        """Register a running job; False when the bound is full of live jobs."""
+        now = time.monotonic()
+        with self._lock:
+            self._prune(now)
+            if len(self._entries) >= self.MAX_ENTRIES:
+                done = [k for k, e in self._entries.items() if e["done"]]
+                if not done:
+                    return False
+                del self._entries[min(done, key=lambda k: self._entries[k]["at"])]
+            self._entries[key] = {"change_set_id": change_set_id, "done": False,
+                                  "result": None, "error": None, "at": now}
+            return True
+
+    def finish(self, key: tuple[str, ...], *, result: dict[str, Any] | None = None,
+               error: BaseException | None = None) -> None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                entry.update(done=True, result=result, error=error, at=time.monotonic())
+
+    def take(self, key: tuple[str, ...]) -> dict[str, Any] | None:
+        """The entry; a finished one is removed so its spend is reported once."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry["done"]:
+                del self._entries[key]
+            return dict(entry) if entry is not None else None
+
+    def forget(self, key: tuple[str, ...]) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+
+_LIVE_TURN_STAGES = _LiveTurnStages()
+
+
 _REPOSITORY_VISIBILITY_DELAYS = (0.0, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 # Bound the extra wait to the rare dangling-worktree recovery path.
 _DANGLING_RECHECK_S = 0.25
@@ -1395,9 +1456,12 @@ class CustomizationService:
                     )
                 if prior.state is not ChangeState.FAILED:
                     return key
+                # A retryable failure (provider blip, timeout, abandoned lease) in
+                # this same turn is retried as a fresh attempt; a deterministic
+                # one stays refused so a turn cannot loop on it.
                 if (prior.authority_session_id, prior.authority_turn_id) == (
                     authority_session_id, authority_turn_id,
-                ):
+                ) and not prior.stage_error_retryable:
                     return key
                 fingerprint = (named_create_fingerprint if prior.change_kind == "create" and named_create_fingerprint
                                else request_fingerprint)
@@ -1721,6 +1785,8 @@ class CustomizationService:
         credential_grant: dict[str, Any] | None = None,
         plan_confirmation_id: str | None = None,
         retry_of_change_set_id: str | None = None,
+        live_turn_async: bool = False,
+        poll_change_set_id: str | None = None,
     ) -> dict[str, Any]:
         if budget_usd is not None:
             # Money path, fails closed: a budget is an exact finite Decimal > 0,
@@ -1738,6 +1804,21 @@ class CustomizationService:
         if target not in (None, "studio", "branch", "archicad", "revit"):
             raise CustomizationServiceError("invalid_target", 422)
         tenant_id = _tenant_id(tenant)
+        # Live-turn async (harness back-edge, budgeted, bound to its authority
+        # turn): the author job runs off the request thread and the same request
+        # re-sent collects it, so no back-edge request outlives the edge proxy.
+        live_key: tuple[str, ...] | None = None
+        if (live_turn_async and budget_usd is not None
+                and isinstance(idempotency_key, str) and idempotency_key
+                and authority_session_id and authority_turn_id):
+            live_key = (tenant_id, idempotency_key, authority_session_id, authority_turn_id)
+            held = _LIVE_TURN_STAGES.take(live_key)
+            if held is not None:
+                return self._live_turn_outcome(tenant_id, held)
+            if poll_change_set_id is not None:
+                return self._live_turn_poll_miss(tenant_id, poll_change_set_id, authority_turn_id)
+        elif poll_change_set_id is not None:
+            raise CustomizationServiceError("invalid_stage_request", 422)
         plan_enabled = customization_flags.plan_mode_enabled(tenant_id)
         if plan_enabled and budget_usd is None:
             return self.enqueue_stage(
@@ -1912,8 +1993,20 @@ class CustomizationService:
         else:
             claimed = self._claim_sync_stage(change, sync_owner)
         if claimed is None:
+            if self._release_abandoned_sync_stage(change):
+                # The dead caller's row is FAILED now; the very next attempt runs.
+                error = CustomizationServiceError("customization_stage_previous_attempt", 409)
+                error.harness_not_called = True
+                error.author_cost_usd = 0.0
+                error.retry_now = True
+                raise error
             raise self._stage_in_progress(change)
         change = claimed
+        if live_key is not None:
+            return self._start_live_turn_stage(
+                live_key, change, sync_owner, tenant_id, tier, description,
+                budget_usd=budget_usd, credential_grant=credential_grant,
+            )
         try:
             # The daily authoring cap is charged HERE, at the last point before
             # authoring spends money, and never refunded. Everything deterministic
@@ -1973,6 +2066,135 @@ class CustomizationService:
             error.harness_not_called = True
             raise error from exc
 
+    def _start_live_turn_stage(
+        self, live_key: tuple[str, ...], change: ChangeSet, sync_owner: str,
+        tenant_id: str, tier: Any, description: str, *,
+        budget_usd: Decimal | None, credential_grant: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Charge, start the author job on a daemon thread, answer 202 at once.
+
+        The row is already leased to ``sync_owner`` (no second job can start on
+        it). The job thread fails its own row on any error, so a failed attempt
+        releases the lease the moment it ends and the next attempt is admitted.
+        """
+        try:
+            author_quota.enforce(
+                tenant_id, tier, authority_session_id=change.authority_session_id,
+                tool_target=change.tool_target,
+            )
+            if not _LIVE_TURN_STAGES.start(live_key, change.change_set_id):
+                full = CustomizationServiceError("customization_stage_queue_full", 503)
+                full.harness_not_called = True
+                raise full
+
+            def run() -> None:
+                try:
+                    body = self._harness_stage(
+                        tenant_id, description, change,
+                        budget_usd=budget_usd, credential_grant=credential_grant,
+                    )
+                    result = self._reconcile_staging(
+                        change, body, author_cost_usd=_author_cost_usd(body),
+                    )
+                except BaseException as exc:  # noqa: BLE001 - recorded for the collecting request
+                    self._fail_sync_stage(change, sync_owner, exc)
+                    _LIVE_TURN_STAGES.finish(live_key, error=exc if isinstance(exc, Exception)
+                                             else CustomizationServiceError("customization_stage_failed", 503))
+                    if not isinstance(exc, Exception):
+                        raise
+                else:
+                    _LIVE_TURN_STAGES.finish(live_key, result=result)
+
+            worker = threading.Thread(
+                target=run, name=f"live-turn-stage-{change.change_set_id[:8]}", daemon=True)
+            try:
+                worker.start()
+            except BaseException:
+                _LIVE_TURN_STAGES.forget(live_key)
+                raise
+        except BaseException as exc:
+            self._fail_sync_stage(change, sync_owner, exc)
+            raise
+        _LOG.info("customization_stage_started: tenant=%s change_set=%s live_turn_async=1",
+                  tenant_id, change.change_set_id)
+        return self.stage_status_change(change)
+
+    def _live_turn_outcome(self, tenant_id: str, held: Mapping[str, Any]) -> dict[str, Any]:
+        """A registered live-turn job: its status while running, else its exact outcome once."""
+        if not held["done"]:
+            try:
+                change = self.store.get_change_set(
+                    tenant_id=tenant_id, change_set_id=held["change_set_id"])
+            except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
+                raise CustomizationServiceError("record_fields_read_failed", 503) from exc
+            return self.stage_status_change(change)
+        if held["error"] is not None:
+            raise held["error"]
+        return held["result"]
+
+    def _live_turn_poll_miss(
+        self, tenant_id: str, change_set_id: str, authority_turn_id: str,
+    ) -> dict[str, Any]:
+        """A poll for a job this process does not hold (another replica, a restart).
+
+        Read from the durable row only and never start work. A STAGED receipt
+        carries no ``author_cost_usd`` because this process never saw the spend,
+        so the turn meter charges its cap (fails closed).
+        """
+        try:
+            change_set_id = require_uuid(change_set_id)
+        except ValueError as exc:
+            raise CustomizationServiceError("invalid_stage_request", 422) from exc
+        try:
+            change = self.store.get_change_set(tenant_id=tenant_id, change_set_id=change_set_id)
+        except ChangeSetNotFoundError as exc:
+            raise CustomizationServiceError("stage_not_available", 404) from exc
+        except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
+            raise CustomizationServiceError("record_fields_read_failed", 503) from exc
+        if change.authority_turn_id != authority_turn_id:
+            raise CustomizationServiceError("stage_not_available", 404)
+        if change.state is ChangeState.STAGING:
+            return self.stage_status_change(change)
+        if change.state is ChangeState.STAGED:
+            return self._receipt(change, changed=self._verify_bound_stage_policy(change))
+        if change.state is ChangeState.FAILED:
+            error = CustomizationServiceError(
+                change.stage_error_code or "customization_stage_failed", 502)
+            if change.stage_error_message:
+                error.harness_reason = change.stage_error_message
+            raise error
+        raise CustomizationServiceError("stage_not_available", 409)
+
+    def _release_abandoned_sync_stage(self, change: ChangeSet) -> bool:
+        """FAIL this row now when a synchronous caller's lease on it has expired.
+
+        Same terminal end the worker's reaper gives it, without waiting for the
+        next worker tick, so a retry right after an abandoned attempt is admitted.
+        A live lease (a job still running) is never touched.
+        """
+        from customization_store import SYNC_STAGE_ABANDONED, is_sync_stage_owner
+        try:
+            fresh = self.store.get_change_set(
+                tenant_id=change.tenant_id, change_set_id=change.change_set_id)
+            if (fresh.state is not ChangeState.STAGING
+                    or not is_sync_stage_owner(fresh.stage_lease_owner)
+                    or (fresh.stage_lease_expires_at or 0) > int(time.time() * 1000)):
+                return False
+            failed = self.store.fail_stage_claim(
+                tenant_id=fresh.tenant_id, change_set_id=fresh.change_set_id,
+                owner=fresh.stage_lease_owner, reason_code=SYNC_STAGE_ABANDONED, retryable=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - the refusal stands either way
+            _LOG.warning("customization_sync_stage_release_failed: change_set=%s exception=%s",
+                         change.change_set_id, type(exc).__name__)
+            return False
+        if failed is None:
+            return False
+        _LOG.warning("customization_stage_failed: tenant=%s change_set=%s code=%s sync=1",
+                     failed.tenant_id, failed.change_set_id, SYNC_STAGE_ABANDONED)
+        finish_stage_authority_for_change(failed)
+        return True
+
     def _stage_in_progress(self, change: ChangeSet) -> CustomizationServiceError:
         """A second request for a change set another job owns.
 
@@ -1991,6 +2213,9 @@ class CustomizationService:
         error = CustomizationServiceError(code, 409)
         error.harness_not_called = True
         error.author_cost_usd = 0.0
+        # The running attempt's status URL, so a caller can wait on it instead of failing.
+        error.change_set_id = change.change_set_id
+        error.poll_url = f"/api/author/stages/{change.change_set_id}"
         return error
 
     def _fail_sync_stage(self, change: ChangeSet, owner: str, exc: BaseException) -> None:
@@ -3467,10 +3692,11 @@ class CustomizationService:
                     pass
             import studio_paid_turns
             # The org's own OpenRouter key, or Leaf's platform key ONLY while
-            # the authority turn holds an open free AI grant hold.
+            # the authority turn holds an open free AI grant hold. The hold is
+            # keyed by the real authority turn, never a plan build's minted
+            # stage authority id, so a plan-bound build keeps the turn's route.
             gateway_headers = studio_paid_turns.author_gateway_headers(
-                tenant_id, change.authority_session_id,
-                build_authority or change.authority_turn_id)
+                tenant_id, change.authority_session_id, change.authority_turn_id)
             response = requests.post(
                 f"{url}/author/stage", timeout=_harness_stage_timeout_s(),
                 headers={

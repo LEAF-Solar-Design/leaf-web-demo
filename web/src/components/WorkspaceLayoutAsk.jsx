@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { getSurfaceConfig, submitSurfaceConfig } from '../api.js'
+import { humanizeError } from '../errorHumanize.js'
 import { refreshSurfaceConfigOverlay } from '../site/useSurfaceContract.js'
 import { confirmedLayout, headerField, headerPosition, patchHeader, requestedHeaderPosition, sameHeaderField } from '../site/workspaceLayout.js'
 
@@ -56,7 +57,7 @@ export default function WorkspaceLayoutAsk({ profile, scopeKey, position, mock =
     } catch (error) {
       if (alive.current && authority.current.identity === identity) {
         if (submitted) setUncertain(true)
-        setStatus(submitted ? 'Save outcome is unconfirmed. Reload workspace settings before another change.' : error.message)
+        setStatus(submitted ? 'Save outcome is unconfirmed. Reload workspace settings before another change.' : humanizeError(error))
       }
     } finally {
       inFlight.current = false

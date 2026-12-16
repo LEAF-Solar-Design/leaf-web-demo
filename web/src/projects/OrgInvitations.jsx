@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 import { createOrgInvitation, listOrgInvitations, revokeOrgInvitation } from './api.js'
 import { createRequestGuard, describeListState } from '../fetchBudget.js'
 
 function invitationError(error) {
-  if (error.status === 409 && error.body?.detail === 'too_many_pending') {
+  if (error?.status === 409 && error?.body?.detail === 'too_many_pending') {
     return 'This organization already has 20 pending invitations.'
   }
-  return error.message || 'The invitation action could not be completed.'
+  return humanizeError(error)
 }
 
 function InvitationControls({ orgId, onForbidden }) {
@@ -17,7 +18,7 @@ function InvitationControls({ orgId, onForbidden }) {
   const [created, setCreated] = useState(null)
   const [error, setError] = useState(null)
   const [errorStatus, setErrorStatus] = useState(null)
-  const [attempt, setAttempt] = useState(0)
+  const [retryAction, setRetryAction] = useState(null)
   const [busy, setBusy] = useState(false)
   const current = useRef(false)
   const pending = useRef(false)
@@ -25,43 +26,54 @@ function InvitationControls({ orgId, onForbidden }) {
   const listGuardRef = useRef(null)
   if (!listGuardRef.current) listGuardRef.current = createRequestGuard()
 
-  useEffect(() => {
-    current.current = true
+  const load = useCallback(async () => {
     const req = listGuardRef.current.begin(orgId)
     setLoading(true)
     setError(null)
     setErrorStatus(null)
-    async function load() {
-      try {
-        const data = await listOrgInvitations(orgId, { signal: req.signal })
-        if (!req.isCurrent()) return
-        setInvitations(data.invitations || [])
-        setLoaded(true)
-      } catch (e) {
-        if (!req.isCurrent()) return
-        if (e.status === 403) onForbidden(true)
-        else {
-          setError(invitationError(e))
-          setErrorStatus(typeof e?.status === 'number' ? e.status : null)
-        }
-      } finally {
-        if (req.isCurrent()) setLoading(false)
+    setRetryAction(null)
+    try {
+      const data = await listOrgInvitations(orgId, { signal: req.signal })
+      if (!req.isCurrent()) return
+      setInvitations(data.invitations || [])
+      setLoaded(true)
+    } catch (e) {
+      if (!req.isCurrent()) return
+      if (e.status === 403) onForbidden(true)
+      else {
+        setError(invitationError(e))
+        setErrorStatus(typeof e?.status === 'number' ? e.status : null)
+        setRetryAction(() => () => void load())
       }
+    } finally {
+      if (req.isCurrent()) setLoading(false)
     }
+  }, [orgId, onForbidden])
+
+  useEffect(() => {
+    current.current = true
     void load()
     return () => {
       current.current = false
       listGuardRef.current.abort()
     }
-  }, [orgId, onForbidden, attempt])
+  }, [load])
 
   async function run(action) {
     if (pending.current) return
     pending.current = true
     setBusy(true)
     setError(null)
+    setErrorStatus(null)
+    setRetryAction(null)
     try { await action() }
-    catch (e) { if (current.current) setError(invitationError(e)) }
+    catch (e) {
+      if (current.current) {
+        setError(invitationError(e))
+        setErrorStatus(typeof e?.status === 'number' ? e.status : null)
+        setRetryAction(() => () => void run(action))
+      }
+    }
     finally { pending.current = false; if (current.current) setBusy(false) }
   }
 
@@ -118,7 +130,7 @@ function InvitationControls({ orgId, onForbidden }) {
         return (
           <div role="alert" data-list-state="no-access">
             <p>{listState.sentence}</p>
-            <button type="button" onClick={() => setAttempt((value) => value + 1)}>{listState.actionLabel}</button>
+            <button type="button" className="chip-act" disabled={busy || loading} onClick={retryAction || (() => void load())}>{listState.actionLabel}</button>
           </div>
         )
       }
@@ -126,7 +138,7 @@ function InvitationControls({ orgId, onForbidden }) {
         return (
           <div role="alert" data-list-state="failed">
             <p>{listState.sentence}</p>
-            <button type="button" onClick={() => setAttempt((value) => value + 1)}>{listState.actionLabel}</button>
+            <button type="button" className="chip-act" disabled={busy || loading} onClick={retryAction || (() => void load())}>{listState.actionLabel}</button>
           </div>
         )
       }
@@ -138,7 +150,17 @@ function InvitationControls({ orgId, onForbidden }) {
           </div>
         )
       }
-      return error ? <p role="alert">{error}</p> : null
+      return error ? (
+        <p role="alert">
+          {error}
+          {retryAction && (
+            <>
+              {' '}
+              <button type="button" className="chip-act" disabled={busy || loading} onClick={retryAction}>Retry</button>
+            </>
+          )}
+        </p>
+      ) : null
     })()}
     <ul aria-label="Pending invitations">
       {invitations.map(invitation => <li key={invitation.invitation_id}>

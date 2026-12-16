@@ -209,6 +209,9 @@ function removeExactToolRow(raw: string, toolName: string): string {
   return raw.slice(0, removeStart) + raw.slice(removeEnd);
 }
 
+export const GATEWAY_TARGET_UNSUPPORTED =
+  "This workspace's OpenRouter model builds AutoCAD (Branch) tools only. Ask for an AutoCAD tool instead.";
+
 export class AuthorLoopError extends Error {
   constructor(
     message: string,
@@ -651,6 +654,23 @@ export class AuthorLoop {
     return { packagePath, version };
   }
 
+  /**
+   * A workspace on a gateway model route (Studio Lite: the free-credit OpenRouter
+   * gateway or the user's OpenRouter key) has no Claude seat, and only Branch
+   * tools build on that route. A missing Claude grant there becomes a clear
+   * refusal instead of a Claude-grant requirement. Any other error, or a tenant
+   * without a gateway route, is returned unchanged.
+   */
+  private async gatewayTargetRefusal(tenantId: string, error: unknown): Promise<unknown> {
+    if ((error as { grantRequired?: unknown } | null)?.grantRequired !== true || !this.ports.branchRoute) return error;
+    try {
+      if (await this.ports.branchRoute(tenantId) === null) return error;
+    } catch {
+      return error;
+    }
+    return new AuthorLoopError(GATEWAY_TARGET_UNSUPPORTED, 422, undefined, { code: "gateway_target_unsupported" });
+  }
+
   private async authorBranchInRepo(
     tenantId: string, description: string, repoDir: string,
     request: StageCustomizationRequest, scrub: ScrubState,
@@ -663,11 +683,17 @@ export class AuthorLoop {
     scrub.progress?.("grant");
     const route = !scriptHost && this.ports.branchRoute ? await this.ports.branchRoute(tenantId) : null;
     if (route && request.credentialGrant) throw new Error("provider_credential_grant_conflict");
-    const lease = !route && request.credentialGrant === undefined
-      && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
-      ? await this.ports.oauth.acquireGrant(tenantId) : null;
-    const grant = request.credentialGrant ?? lease?.grant
-      ?? (route ? { kind: "api_key" as const, apiKey: "" } : await this.ports.oauth.getGrant(tenantId));
+    let lease: Awaited<ReturnType<NonNullable<HarnessPorts["oauth"]["acquireGrant"]>>> | null = null;
+    let grant: AgentGrant;
+    try {
+      lease = !route && request.credentialGrant === undefined
+        && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
+        ? await this.ports.oauth.acquireGrant(tenantId) : null;
+      grant = request.credentialGrant ?? lease?.grant
+        ?? (route ? { kind: "api_key" as const, apiKey: "" } : await this.ports.oauth.getGrant(tenantId));
+    } catch (error) {
+      throw await this.gatewayTargetRefusal(tenantId, error);
+    }
     scrub.grantResolved = true;
     for (const key of ["oauthToken", "apiKey"]) {
       const value = (grant as unknown as Record<string, unknown>)[key];
@@ -1334,10 +1360,16 @@ export class AuthorLoop {
     // trusted app (P4-S2c) is used directly: no lease is taken or settled, and it
     // is held for scrubbing exactly like a leased grant. Never logged.
     scrubSink?.progress?.("grant");
-    const lease = credentialGrant === undefined && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
-      ? await this.ports.oauth.acquireGrant(tenantId)
-      : null;
-    const grant = credentialGrant ?? lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
+    let lease: Awaited<ReturnType<NonNullable<HarnessPorts["oauth"]["acquireGrant"]>>> | null = null;
+    let grant: AgentGrant;
+    try {
+      lease = credentialGrant === undefined && this.ports.oauth.acquireGrant && this.ports.oauth.settleGrant
+        ? await this.ports.oauth.acquireGrant(tenantId)
+        : null;
+      grant = credentialGrant ?? lease?.grant ?? await this.ports.oauth.getGrant(tenantId);
+    } catch (error) {
+      throw await this.gatewayTargetRefusal(tenantId, error);
+    }
     // Past this line a grant EXISTS, so an empty scrub list genuinely means
     // "this grant carried nothing to scrub" rather than "we never looked".
     if (scrubSink) scrubSink.grantResolved = true;

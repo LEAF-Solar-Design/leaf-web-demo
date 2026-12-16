@@ -16,6 +16,8 @@
 // server-loaded, which ACCEPTANCE's engine-ownership rule excludes from the
 // readout regardless. Owned by the W3 tail's session provider.
 import { useState } from 'react'
+import EscCap from '../components/EscCap.jsx'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 
 import { formatUnits } from '../lib/entityMetrics.js'
 
@@ -145,9 +147,13 @@ export default function PropertiesDock({ layers, selection, geometry, plan = nul
     <aside className="properties-dock" aria-label="Properties" data-testid="properties-dock">
       <div className="dock-title">
         <span>Properties</span>
-        {onClose && (
+        {onClose && (ENV_STUDIO_CONCEPT_C ? (
+          <label className="dock-close" title="Close (View tab: Properties brings it back)">
+            Close <EscCap label="Close the properties pane" onClick={onClose} />
+          </label>
+        ) : (
           <button type="button" className="dock-close" aria-label="Close the properties pane" title="Close (View tab: Properties brings it back)" onClick={onClose}>×</button>
-        )}
+        ))}
       </div>
       <DockSection title="Layers">{layers}</DockSection>
       {drawing && <DockSection title="Drawing"><DrawingRows drawing={drawing} offscreenResult={offscreenResult} onShowResult={onShowResult} /></DockSection>}

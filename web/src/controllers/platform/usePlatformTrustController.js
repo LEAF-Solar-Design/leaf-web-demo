@@ -10,6 +10,7 @@ import {
   unlinkClaudeGrant,
 } from '../../api.js'
 import { humanizeError } from '../../errorHumanize.js'
+import { subscribeBeforeLogout } from '../../auth.js'
 import createPlatformTrustController from './createPlatformTrustController.js'
 import { classifyHealth, entitlementAllowed, resolveQuotaStatus } from './platformTrustModel.js'
 
@@ -57,6 +58,10 @@ export default function usePlatformTrustController({
     controller.start()
     return () => controller.destroy()
   }, [controller])
+
+  useEffect(() => subscribeBeforeLogout(() => {
+    controller.clearSessionReads()
+  }), [controller])
 
   // A known guest reads only public health; clearing the pause runs the normal refresh once.
   useEffect(() => {

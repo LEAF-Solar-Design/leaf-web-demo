@@ -1,6 +1,8 @@
 import { useRef, useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { describeListState } from '../fetchBudget.js'
+import { format, isPlainLeftClick, isRouteSurface, parse } from '../lib/urlState.js'
 
 // First-run project entry for the board. The workspace controller owns all IO.
 export function ProjectStartPanel({
@@ -38,27 +40,28 @@ export function ProjectStartPanel({
         const id = result.project_id || result.id
         if (attach && id && onAttachDrawing) await onAttachDrawing(id)
       }
-    } catch (failure) { setError(String(failure?.message || failure)) }
+    } catch (failure) { setError(humanizeError(failure)) }
     finally { inFlight.current = false; setPending(false) }
   }
   const retry = async () => {
     try { await onLoadProjects?.() }
-    catch (failure) { setError(String(failure?.message || failure)) }
+    catch (failure) { setError(humanizeError(failure)) }
   }
 
   if (openProjectId) return null
   if (bootstrapState === 'unavailable') {
+    const unavailableMessage = error || (projectsError ? humanizeError(projectsError) : 'Workspace projects are unavailable. Please retry.')
     const failedState = describeListState({
       noun: 'projects',
       loading: false,
       loaded: false,
-      error: error || projectsError || 'Workspace projects are unavailable. Please retry.',
+      error: unavailableMessage,
       errorStatus: projectsErrorStatus,
       totalCount: 0,
       visibleCount: 0,
       sentences: {
         noAccess: 'You do not have access to projects in this workspace.',
-        failed: error || projectsError || 'Workspace projects are unavailable. Please retry.',
+        failed: unavailableMessage,
       },
       actions: { noAccess: 'Retry', failed: 'Retry' },
     })
@@ -87,19 +90,55 @@ export function ProjectStartPanel({
     <section aria-label="Workspace projects">
       <h2>Open a project</h2>
       {projectsLoading && <p role="status">Loading projects...</p>}
+      {!projectsLoading && projectsError && (() => {
+        const failedState = describeListState({
+          noun: 'projects',
+          loading: false,
+          loaded: false,
+          error: projectsError,
+          errorStatus: projectsErrorStatus,
+          totalCount: 0,
+          visibleCount: 0,
+          sentences: {
+            noAccess: 'You do not have access to projects in this workspace.',
+            failed: humanizeError(projectsError),
+          },
+          actions: { noAccess: 'Retry', failed: 'Retry' },
+        })
+        return (
+          <div role={failedState.role} data-list-state={failedState.kind}>
+            <p>{failedState.sentence}</p>
+            <button type="button" onClick={retry}>{failedState.actionLabel}</button>
+          </div>
+        )
+      })()}
       {!projectsLoading && !projectsError && projectsLoaded && projects.length === 0 && <p>No projects yet.</p>}
       <ul aria-label="Projects">
-        {projects.map((project, index) => (
-          <li key={project.project_id || project.id}>
-            <button type="button" ref={(node) => { rows.current[index] = node }}
-              onClick={() => onOpenProject(project.project_id || project.id)}
-              onKeyDown={(event) => {
-                if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-                event.preventDefault()
-                rows.current[(index + (event.key === 'ArrowDown' ? 1 : projects.length - 1)) % projects.length]?.focus()
-              }}>{project.name}</button>
-          </li>
-        ))}
+        {projects.map((project, index) => {
+          const projectId = project.project_id || project.id
+          const currentBase = typeof window !== 'undefined' ? window.location.href : undefined
+          const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/app'
+          const currentView = currentBase ? parse(currentBase).view : null
+          const href = format(
+            { projectId, drawingId: null, view: isRouteSurface(currentView) ? currentView : null },
+            currentBase ? { base: currentBase, pathname: currentPath === '/' ? '/app' : currentPath } : undefined,
+          )
+          return (
+            <li key={projectId}>
+              <a href={href} ref={(node) => { rows.current[index] = node }}
+                onClick={(event) => {
+                  if (!isPlainLeftClick(event)) return
+                  event.preventDefault()
+                  onOpenProject(projectId)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+                  event.preventDefault()
+                  rows.current[(index + (event.key === 'ArrowDown' ? 1 : projects.length - 1)) % projects.length]?.focus()
+                }}>{project.name}</a>
+            </li>
+          )
+        })}
       </ul>
       <form onSubmit={(event) => { event.preventDefault(); submit('project') }}>
         <label>Project name<input value={projectName} onChange={(event) => setProjectName(event.target.value)} onKeyDown={submitOnEnter} required /></label>
