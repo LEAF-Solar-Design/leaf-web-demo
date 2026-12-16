@@ -28,7 +28,8 @@
     "test:unit:watch": "vitest",
     "measure:cad-edit-closeout": "node scripts/measure_cad_edit_closeout.mjs",
     "check:bundle-budget": "npm run build && node scripts/check_bundle_budget.mjs",
-    "check:token-repin": "node scripts/check_token_repin.mjs"
+    "check:token-repin": "node scripts/check_token_repin.mjs",
+    "check:contrast": "node scripts/check-contrast.mjs"
   },
   "dependencies": {
     "@auth0/auth0-spa-js": "^2.23.0",
