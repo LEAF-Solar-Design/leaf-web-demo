@@ -231,6 +231,8 @@ import { TopBar } from './vendor/studio-shell/chrome/TopBar.jsx'
 import { IconRail } from './vendor/studio-shell/chrome/IconRail.jsx'
 import { ProfileMenu } from './vendor/studio-shell/chrome/ProfileMenu.jsx'
 import { CreditChip } from './vendor/studio-shell/chrome/CreditChip.jsx'
+import AiPanel, { ModelPicker, useStudioAi } from './ai/AiPanel.jsx'
+import { consumeOpenRouterCallback } from './ai/openrouter.js'
 import './vendor/studio-shell/chrome/chrome.css'
 import './site/conceptC.css'
 import {
@@ -320,6 +322,14 @@ const fmtElapsed = (ms) => {
   const m = Math.floor(ms / 60000)
   const s = Math.floor((ms % 60000) / 1000)
   return `${m}:${String(s).padStart(2, '0')}`
+}
+
+let openRouterCallback = ENV_STUDIO_CONCEPT_C ? consumeOpenRouterCallback() : null
+if (openRouterCallback && !isSignedIn()) openRouterCallback = null
+function takeOpenRouterCallback() {
+  const exchange = openRouterCallback
+  openRouterCallback = null
+  return exchange
 }
 
 // `?fixture=edit` (mock only) loads the synthetic edit fixture that exercises
@@ -2311,6 +2321,7 @@ export default function App() {
   const sessionProofScope = useMemo(() => ({}), [mock, orgId, openProjectId,
     sessionAuthorization, session.tokenRevision, session.recoveries, intakeRetryKey])
   const [meterScope, setMeterScope] = useState(null)
+  const [aiIdentity, setAiIdentity] = useState(null)
   const [openMeterScope, setOpenMeterScope] = useState(null)
   const meter = useCostMeter({
     enabled: meterScope === sessionProofScope && session.status === 'active',
@@ -2354,6 +2365,10 @@ export default function App() {
         if (!current()) return
         setMeterScope(identity.costMeterEnabled ? sessionProofScope : null)
         sessionProof.activate(identity)
+        if (ENV_STUDIO_CONCEPT_C && identity.org && isSignedIn()) {
+          setAiIdentity({ scope: sessionProofScope, org: identity.org, budget: identity.ai_budget,
+            current: () => sessionProof.current() && isSignedIn() && session.controller.getSnapshot().status === 'active' })
+        }
       })
       .catch((e) => {
         if (!current()) return
@@ -4775,6 +4790,9 @@ export default function App() {
   // derivation and one state machine behind it. `isSignedIn` is handed in as a
   // function so the storage read keeps its short circuit.
   const signedOut = consoleSignedOut({ mock, authRequired, authConfigured, isSignedIn })
+  const aiEnabled = ENV_STUDIO_CONCEPT_C && signedIn && !signedOut && !knownGuest && !mock
+    && session.status === 'active' && aiIdentity?.scope === sessionProofScope && aiIdentity.org === org
+  const ai = useStudioAi(aiEnabled ? aiIdentity : null, agentSessionId, takeOpenRouterCallback)
   // A signed-out visitor's catalog read can only 401; SignedOutGate already tells them to sign in.
   const visibleCatalogErr = signedOut ? null : catalogErr
   // Take-3 film cleanup: which account chips the CAD drawing header keeps (see headerChromeFor).
@@ -6125,6 +6143,7 @@ export default function App() {
     const words = (account || '').split(/[\s@._-]+/).filter(Boolean)
     const initials = (words.length > 1 ? words[0][0] + words[1][0] : words[0]?.slice(0, 2) || 'LA').toUpperCase()
     const sections = [
+      ai && { id: 'ai', label: 'AI and credit', onOpen: () => ai.update({ open: true }) },
       !accountPanelsLocked && { id: 'details', label: 'Details', onOpen: openSessionDetails,
         title: `Session details · plan and usage · build ${__BUILD_HASH__}` },
       canOpenCustomize && { id: 'customize', label: 'Customize', onOpen: () => setCustomizeOpen(true) },
@@ -6179,7 +6198,8 @@ export default function App() {
         breadcrumb={projectCrumb}
         nav={[home, projectAction, builds].filter(Boolean)}
         onOpenPalette={() => barInputRef.current?.focus()}
-        credit={meter.enabled && <CreditChip amount={amount}
+        credit={ai?.line ? <CreditChip {...ai.line} expanded={ai.open}
+          onOpen={() => ai.update({ open: true })} /> : meter.enabled && <CreditChip amount={amount}
           label={`API spend this month${partial ? ` (${month.coverage})` : ''}`}
           tone={partial || !Number.isFinite(usd) ? 'low' : 'ok'} expanded={meterOpen}
           onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
@@ -6328,6 +6348,10 @@ export default function App() {
           hideRun={mock && tourOn && route?.tool === 'delete-marked-panel'}
           mcpDiscoveryEnabled={!mock && !knownGuest}
           liveCallsAllowed={signedIn && !mock && !knownGuest && !signedOut}
+          aiControls={ai && (ai.connected || ai.budget?.source === 'free_grant' || ai.lastCost) && <>
+            <ModelPicker ai={ai} compact />
+            {ai.lastCost && <span role="status">Last turn {ai.lastCost}</span>}
+          </>}
           starter={signedIn && !mock && !knownGuest && !signedOut && drafting ? BUILD_TOOL_STARTER : null}
           mock={mock}
           onOpenAuthor={onOpenAuthor}
@@ -6498,6 +6522,7 @@ export default function App() {
           </>
         )}
       </header>
+      {ai?.open && <AiPanel ai={ai} />}
       {ENV_STUDIO_CONCEPT_C && conceptRail}
       {meterOpen && <CostMeterPanel meter={meter} onClose={() => setOpenMeterScope(null)} />}
 
