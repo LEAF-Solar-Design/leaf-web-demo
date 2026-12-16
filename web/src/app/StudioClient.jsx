@@ -1,19 +1,36 @@
 'use client'
 
 import dynamic from 'next/dynamic'
+import { usePathname } from 'next/navigation'
 import { Component, useMemo, useState } from 'react'
 import GroundSkeleton from '../components/GroundSkeleton.jsx'
 
+function WorkspaceLoading({ error }) {
+  const path = usePathname()
+  const demo = path === '/try' || path === '/try/'
+  if (error) throw error
+  return (
+    <div style={{ minHeight: '100dvh', background: '#131614', color: '#a3aca3', fontFamily: "'Barlow',system-ui,-apple-system,sans-serif" }}>
+      {demo ? (
+        <div style={{ padding: 'clamp(20px, 8vw, 64px)', maxWidth: 480 }}>
+          <div role="status">
+            <h1 style={{ color: '#fff', fontSize: 24 }}>Loading the rooftop demo</h1>
+            <p style={{ lineHeight: 1.5 }}>Opening a sample drawing with 2,345 solar panels.</p>
+          </div>
+          {/* A plain link also works before the client bundle has arrived. */}
+          <a href="" role="link"
+            style={{ display: 'inline-flex', alignItems: 'center', boxSizing: 'border-box', minHeight: 44, marginTop: 16, padding: '10px 18px', border: 0, borderRadius: 6, background: '#31d68a', color: '#101713', fontWeight: 600, cursor: 'pointer' }}>
+            Reload demo
+          </a>
+        </div>
+      ) : <GroundSkeleton label="workspace" />}
+    </div>
+  )
+}
+
 const createStudioRoot = () => dynamic(() => import('../main.jsx'), {
   ssr: false,
-  loading: ({ error }) => {
-    if (error) throw error
-    return (
-      <div style={{ minHeight: '100dvh', background: '#131614', color: '#a3aca3', fontFamily: "'Barlow',system-ui,-apple-system,sans-serif" }}>
-        <GroundSkeleton label="workspace" />
-      </div>
-    )
-  },
+  loading: WorkspaceLoading,
 })
 
 class StudioLoadBoundary extends Component {
