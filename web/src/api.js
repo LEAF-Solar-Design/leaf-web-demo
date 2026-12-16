@@ -1283,7 +1283,7 @@ export async function setLocalDeviceRoute({ deviceId, model, label, offlinePolic
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
     body: JSON.stringify({
-      provider: 'local_device',
+      choice: 'local_device',
       device_id: deviceId,
       model,
       label,
