@@ -8,6 +8,7 @@ import { useSolarGraphOverlay, SOLAR_OVERLAY_REASONS } from './solar/useSolarGra
 import { solarOverlayCanvasIntake } from './solar/solarGraphOverlay.js'
 import { withHiddenLayerDefaults } from './lib/hiddenLayers.js'
 import './site/studioShell.css'
+import './site/cadReview.css'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, Suspense } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { tourEntry } from './tourEntry.js'
@@ -118,6 +119,8 @@ import ProjectWorkspaceControls, { useProjectWorkspaceLayout } from './component
 import OpsDrawer from './components/OpsDrawer.jsx'
 import CustomizePanel from './components/CustomizePanel.jsx'
 import CheckoutControls from './components/CheckoutControls.jsx'
+import CheckoutChip from './components/CheckoutChip.jsx'
+import EscCap from './components/EscCap.jsx'
 import ClaudeAccountPanel from './components/ClaudeAccountPanel.jsx'
 import AddonsPanel from './components/AddonsPanel.jsx'
 import CostTransparencyPanel from './components/CostTransparencyPanel.jsx'
@@ -390,7 +393,7 @@ function SignedOutGate({ onDemo, onSignIn }) {
 const SOLAR_SETTINGS_LOADERS = ENV_SOLAR_SETTINGS_FORM ? solarSettingsLoaders({ getDrawingIntake, getDrawingVersions }) : null
 const PROJECT_SOLAR_INTENTS = Object.freeze([])
 
-function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
+function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent, statusOnly }) {
   const { actions } = useProjectCheckoutController(projectClient)
 
   useEffect(() => {
@@ -399,9 +402,11 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
 
   return React.createElement('div',
     { role: 'group', 'aria-label': 'Project checkout', className: 'checkout-controls project-checkout' },
-    React.createElement('p', { role: 'status', title: projectSolarAppReason(checkout.reason) },
-      projectSolarAppReason(checkout.reason)),
-    React.createElement('button', {
+    statusOnly && checkout.reason === 'checkout_held'
+      ? React.createElement(CheckoutChip, { checkout: checkout.checkout })
+      : React.createElement('p', { role: 'status', title: projectSolarAppReason(checkout.reason) },
+        projectSolarAppReason(checkout.reason)),
+    !statusOnly && React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
       disabled: !checkout.canTake,
@@ -412,7 +417,7 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
     }, 'Take'),
     // A live lease this tab cannot prove, e.g. one left by a closed tab. The server
     // grants the takeover only to the same signed-in user.
-    checkout.canTakeOver && React.createElement('button', {
+    !statusOnly && checkout.canTakeOver && React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
       onClick: () => {
@@ -420,7 +425,7 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
         return actions.take({ takeover: true })
       },
     }, 'Take over'),
-    React.createElement('button', {
+    !statusOnly && React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
       disabled: !checkout.canRelease,
@@ -874,6 +879,15 @@ function ConsoleDrawingObjects({ index, selectedHandle }) {
   const { publish, publishSelection } = useDrawingObjects()
   useEffect(() => index ? publish('console', { index }) : undefined, [index, publish])
   useEffect(() => { publishSelection('console', selectedHandle == null ? [] : [selectedHandle]) }, [index, selectedHandle, publishSelection])
+  return null
+}
+
+function CancelDrawingCommand() {
+  const { setArmed, setPending } = useEngineSessionContext()
+  useLayoutEffect(() => {
+    setArmed(null)
+    setPending(null)
+  }, [setArmed, setPending])
   return null
 }
 
@@ -1645,7 +1659,7 @@ export default function App() {
     previewing,
     refreshFailure: refreshFail,
     unreadableHead,
-    mutationsBlocked: drawingMutationsBlocked,
+    mutationsBlocked: versionMutationsBlocked,
     actions: drawingActions,
   } = drawing
   const {
@@ -2223,6 +2237,8 @@ export default function App() {
     onHolderRemint: setOwnHolder,
   })
   checkoutCapabilityRef.current = checkout.actions.getCapability
+  const reviewFirst = ENV_STUDIO_CONCEPT_C && !!studioGround && surfaceSlots.chrome.cockpit
+    && (activeSurface === 'cad' || activeSurface === 'solar')
   // `?demo=locked` (DEV-only) fabricates ANOTHER session's lock so the chip and
   // the write suppression can be exercised without touching the demo drawing's
   // real manifest. It replaces the DERIVED state only — the controller's scope,
@@ -2237,13 +2253,23 @@ export default function App() {
       // holder, never an answer. A read still in flight or failed keeps
       // suppressing writes exactly as it does without the hook.
       checkout.unknown,
-      mock,
+      mock && !reviewFirst,
       !!checkout.actions.getCapability(),
     )
     : checkout
   const otherHeldCheckout = lock.lockedByOther
-  const writeLocked = lock.writeLocked || drawingMutationsBlocked
   const heldByUs = lock.heldByUs
+  // A retained checkout alone never opts a newly opened document into editing.
+  const cadDocument = useMemo(() => ({}), [reviewFirst, mock, openProjectId, ownHolder,
+    REQUESTED_DRAWING_ID, drawingState?.drawing_id, projectSelectedDrawingVersion?.drawing_id,
+    activeIntake?.documentId, session.generation])
+  const [editingDocument, setEditingDocument] = useState(null)
+  const ownsDrawing = mock ? !demoLocked : projectMode
+    ? projectSolar.ready && projectSolar.checkout.ownsCheckout : heldByUs
+  const cadReview = reviewFirst && (editingDocument !== cadDocument || !ownsDrawing
+    || !!previewing || localCadActive || knownGuest)
+  const drawingMutationsBlocked = versionMutationsBlocked || cadReview
+  const writeLocked = lock.writeLocked || drawingMutationsBlocked
 
   // Current open project's display name (from the hydration payload, else the list).
   const currentProjectName = openProjectId
@@ -3318,7 +3344,7 @@ export default function App() {
       showToast({ text: `Reverted to version ${view.head}`, action: versionViewAction(drawingState?.drawing_id, view.head) })
     }
   }, [drawingState, showToast, undoDrawingVersion, versionViewAction, workspaceController, projectEditorTarget])
-  undoActionRef.current = undoCurrentVersion
+  undoActionRef.current = cadReview ? null : undoCurrentVersion
 
   const onRedo = useCallback(async () => {
     if (projectModeRef.current) return null
@@ -4899,6 +4925,44 @@ export default function App() {
   // View tab's Properties tool reopens it; while closed the canvas takes the
   // column (cockpit.css keys off the pane's absence, never a root attribute).
   const [paneOpen, setPaneOpen] = useState(true)
+  const cadBusy = projectMode ? projectSolar.checkout?.pending : checkout.busy
+  const currentCadDocument = useRef(null)
+  useLayoutEffect(() => {
+    if (!reviewFirst) return
+    currentCadDocument.current = cadDocument
+    return () => { currentCadDocument.current = null }
+  }, [reviewFirst, cadDocument])
+  const changeCadMode = async () => {
+    if (cadBusy || (projectMode && (!projectSolar.ready || !projectSolar.isCurrent()))) return
+    const current = () => currentCadDocument.current === cadDocument
+    try {
+      if (cadReview && !ownsDrawing) {
+        if (projectMode) {
+          await projectSolar.projectClient.acquireCheckout()
+          if (!projectSolar.isCurrent() || !projectSolar.projectClient.getSnapshot().ownsCheckout) return
+        } else if (!(await checkout.actions.take())?.acquired) {
+          if (current()) showToast({ text: 'Could not take the edit lock. Try again.' })
+          return
+        }
+      } else if (!cadReview && !mock) {
+        if (projectMode) {
+          await projectSolar.projectClient.releaseCheckout()
+          if (projectSolar.projectClient.getSnapshot().ownsCheckout) throw new Error()
+        } else if (await checkout.actions.release() === null) throw new Error()
+      }
+      if (!current()) return
+      setEditingDocument(cadReview ? cadDocument : null)
+      if (cadReview) setPaneOpen(true)
+      return true
+    } catch {
+      if (current()) showToast({ text: 'Could not update the edit lock. Try again.' })
+    }
+  }
+  const closeCadView = async (event) => {
+    const currentTarget = event.currentTarget
+    if (cadBusy || (!cadReview && !(await changeCadMode()))) return
+    onOpenStart({ currentTarget })
+  }
   // <=1023px the shell stacks into one column (styles.css) — a 44px spine
   // there is a full-width sliver, so the posture neutralizes to expanded.
   const [wideViewport, setWideViewport] = useState(() => {
@@ -5958,8 +6022,9 @@ export default function App() {
     }
   }
   const engineScope = (node) => (ENV_CAD_EDIT ? (
-    <EngineSessionProvider saveTarget={localCadActive ? null : projectMode ? projectEditorTarget : engineSaveTarget} onSaved={onEngineSaved} onDirtyChange={onEngineDirtyChange} onDocumentChange={setEngineDocument} onBeforeEdit={closeStartForChange} onBeforeArm={onBeforeArm}>
+    <EngineSessionProvider saveTarget={localCadActive ? null : projectMode ? projectEditorTarget : engineSaveTarget} onSaved={onEngineSaved} onDirtyChange={onEngineDirtyChange} onDocumentChange={setEngineDocument} onBeforeEdit={closeStartForChange} onBeforeArm={cadReview ? () => false : onBeforeArm}>
       <LocalCadEngineHold active={localCadActive} />
+      {cadReview && <CancelDrawingCommand />}
       {projectMode && <ProjectDrawingEditorBridge key={session.generation} scope={projectEditorBinding} onTarget={setProjectEditorTarget} projectClient={projectSolar.projectClient} />}
       {projectMode && <ProjectDrawingEngineOpener scope={projectEditorBinding} target={projectEditorTarget} />}
       {node}
@@ -6358,8 +6423,14 @@ export default function App() {
       }}
     >
     <div className="app" ref={projectLayout.appRef} data-project-workspace={!studioShell && projectLayout.active ? 'results' : undefined} data-project-tools={projectLayout.toolsOpen ? 'open' : 'closed'} data-project-activity={projectLayout.activityOpen ? 'open' : 'closed'} data-studio-transition={studioGround && phase !== 'idle' ? phase : undefined} data-drawer={studioShell && !browserAssetActive ? studioDrawer : undefined} data-studio-shell={studioShell ? 'cockpit' : undefined} data-surface={studioGround ? activeSurface : undefined} data-start-open={studioGround && startOpen ? 'true' : undefined} data-tour="shell"
+      data-cad-mode={reviewFirst ? (cadReview ? 'review' : 'edit') : undefined}
       data-environment-panel={studioShell ? browserPanel : undefined}
       onClickCapture={(event) => {
+        if (cadReview && event.target instanceof Element && event.target.closest('.cad-edit-workbench-ops, .cad-edit-workbench-save')) {
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
         if (event.target instanceof Element && event.target.closest('.ribbon-tool:not(:disabled), .cockpit-quick button:not(:disabled), .cp-run:not(:disabled)')) {
           if (exitPending()) { event.preventDefault(); event.stopPropagation(); return }
           settle()
@@ -6376,7 +6447,7 @@ export default function App() {
         {ENV_STUDIO_CONCEPT_C ? conceptBar : (
           <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
         )}
-        {studioShell && surfaceSlots.toolbar.ribbon && (
+        {studioShell && surfaceSlots.toolbar.ribbon && !cadReview && (
           <CockpitTopBand tabs={profileTabs} tab={activeRibbonTab} onTab={setRibbonTab} before={ribbon.quickBefore.map((tool) => profileLockedQuickTool(tool, demoEnv))} after={ribbon.quickAfter} />
         )}
         {ENV_STUDIO_CONCEPT_C ? (
@@ -6871,7 +6942,7 @@ export default function App() {
                   context={catalogRunContext}
                   readIntake={SOLAR_SETTINGS_LOADERS.readIntake}
                   readVersions={SOLAR_SETTINGS_LOADERS.readVersions}
-                  checkoutHeld={heldByUs}
+                  checkoutHeld={heldByUs && !cadReview}
                   busy={!!running}
                   onSubmit={(params) => {
                     const armed = onRequestCatalogRun(solarFormTool, params, RIBBON_RATIONALE, 'ribbon', { complete: true })
@@ -6939,10 +7010,10 @@ export default function App() {
                   projectId={catalogRunContext?.projectId ?? null}
                   drawingVersion={catalogRunContext?.drawingVersion ?? null}
                   flow={solarFlow}
-                  checkoutHeld={heldByUs}
+                  checkoutHeld={heldByUs && !cadReview}
                   busy={!!running}
                   getCheckoutCapability={() => {
-                    if (refuseProjectSolar(SOLAR_SETTINGS_TOOL_NAME)) return undefined
+                    if (cadReview || refuseProjectSolar(SOLAR_SETTINGS_TOOL_NAME)) return undefined
                     return checkoutCapabilityRef.current?.()
                   }}
                   onPhysicalHeadChanged={() => loadCatalog()}
@@ -6980,7 +7051,9 @@ export default function App() {
               strip, in the cockpit grammar. Studio-only (nothing renders
               before the ground attaches); tools are the ACTIVE SURFACE's fold, wired through
               the same run-decision path as the rail (source 'ribbon'). */}
-          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(
+          {/* Keep the band observer measuring the document row in review, without mounting edit tools. */}
+          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(cadReview ?
+            <DraftingRibbon clusters={[]} tab={activeRibbonTab} /> :
             <DraftingRibbon
               clusters={ribbonClusters}
               tab={activeRibbonTab}
@@ -7137,7 +7210,19 @@ export default function App() {
               </>}
             </div>
             <SentCopyLine mock={mock} workspace={workspace} shownDrawingId={projectMode ? projectSelectedDrawingVersion?.drawing_id : REQUESTED_DRAWING_ID} />
-            {studioGround && drafting && shown && (
+            {reviewFirst && activeDrawingName && (
+              <>
+                <button type="button" className="doc-tab-close" onClick={closeCadView}>Close</button>
+                <EscCap className="doc-tab-esc" label="Close the drawing view and return to Start" onClick={closeCadView} />
+                <button type="button" className="doc-tab-edit dp-focus" onClick={changeCadMode}
+                  disabled={cadBusy || signedOut || knownGuest || localCadActive || !!previewing || demoLocked
+                    || (!mock && !projectMode && lock.unknown)
+                    || (projectMode && (!projectSolar.ready || (!ownsDrawing && !projectSolar.checkout.canTake)))}>
+                  {cadReview ? 'Edit drawing' : 'Done editing'}
+                </button>
+              </>
+            )}
+            {!reviewFirst && studioGround && drafting && shown && (
               <button
                 type="button"
                 className="doc-tab-close"
@@ -7203,10 +7288,12 @@ export default function App() {
               {!mock && previewing && (
                 <span className="version-note readonly">viewing v{previewing.version} · read-only</span>
               )}
+              {reviewFirst && mock && otherHeldCheckout && <CheckoutChip checkout={otherHeldCheckout} />}
               {!mock && !signedOut && (
                 projectMode ? (
                   projectSolar.ready ? (
                     <ProjectSolarCheckoutControls
+                      statusOnly={reviewFirst}
                       projectClient={projectSolar.projectClient}
                       checkout={projectSolar.checkout}
                       isCurrent={projectSolar.isCurrent}
@@ -7216,6 +7303,8 @@ export default function App() {
                       {projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}
                     </p>
                   )
+                ) : reviewFirst && !lock.unknown ? (
+                  otherHeldCheckout && <CheckoutChip checkout={otherHeldCheckout} />
                 ) : (
                   <CheckoutControls
                     lockedByOther={otherHeldCheckout}
@@ -7285,7 +7374,7 @@ export default function App() {
                   </div>}
                 </>
               )}
-              {isEditFixture && (
+              {isEditFixture && !cadReview && (
                 <>
                   <button
                     className="btn ghost"
@@ -7332,7 +7421,7 @@ export default function App() {
               rows render in both shells), the same way CadEditSurface above
               is. Portals into the cockpit-dock-properties-slot div rendered
               further down, wherever propertyRowsEl sits. */}
-          {ENV_CAD_EDIT && !projectMode && <EngineDockProperties />}
+          {ENV_CAD_EDIT && !projectMode && !cadReview && <EngineDockProperties />}
           <div className="viewer-wrap">
             {projectMode ? (
               <>
@@ -7507,6 +7596,7 @@ export default function App() {
               // Slice 2: `dockSections` (contract.rails.dock) replaces
               // `drafting` here: a surface declares its dock, or declares
               // none. paneOpen below is the SECOND gate, unchanged.
+              if (cadReview) return null
               if (studioGround && dockSections && wideViewport) {
                 // Closed by its own control: nothing renders here until the View
                 // tab's Properties tool reopens it (the condition above stays

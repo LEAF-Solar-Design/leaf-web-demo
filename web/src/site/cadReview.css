@@ -1,0 +1,45 @@
+html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface][data-cad-mode="review"] {
+  --ck-ribbon: 0px;
+  --ck-pane: 0px;
+  --ck-canvas-top: var(--cockpit-stack-top, var(--cockpit-band-bottom, calc(var(--ck-top) + var(--ck-ribbon) + var(--ck-doctabs))));
+}
+
+html[data-studio-concept="c"] .app[data-cad-mode="review"] #drafting-ribbon,
+html[data-studio-concept="c"] .app[data-cad-mode="review"] .cad-edit-workbench :is(.cad-edit-workbench-ops, .cad-edit-workbench-save) {
+  display: none;
+}
+
+html[data-studio-concept="c"] .app[data-cad-mode] .viewer-toolbar .doc-tab-close {
+  width: auto;
+  padding-inline: 8px;
+}
+
+html[data-studio-concept="c"] .app[data-cad-mode] .viewer-toolbar .doc-tab-esc {
+  order: 2;
+  align-self: center;
+  flex: none;
+  margin-inline: 4px;
+}
+
+html[data-studio-concept="c"] .app[data-cad-mode] .viewer-toolbar .doc-tab-edit {
+  order: 2;
+  flex: none;
+  margin: 2px 6px;
+  padding-inline: 10px;
+  border: 0;
+  border-radius: var(--leaf-radius-key);
+  font: 500 var(--leaf-size-dense) var(--font-label);
+  color: var(--leaf-on-accent, var(--on-primary));
+  background: var(--leaf-accent, var(--primary));
+  cursor: pointer;
+}
+
+html[data-studio-concept="c"] .app[data-cad-mode] .doc-tab-edit:hover:enabled {
+  background: var(--leaf-accent-hover, var(--primary-hover));
+}
+
+html[data-studio-concept="c"] .app[data-cad-mode] .doc-tab-edit:disabled {
+  color: var(--leaf-ink-muted);
+  background: var(--leaf-raised);
+  cursor: default;
+}
