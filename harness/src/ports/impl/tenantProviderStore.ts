@@ -1,3 +1,4 @@
+import { gatewayPolicy } from "./gatewayModelPolicy.js";
 import { catalog, gatewayOptions, gatewayRecord, hasRequestGatewayKey, invalidate, preset, ProviderError,
   resolveGateway, selection, type GatewayRecord } from "./gatewayProvider.js";
 // Per-tenant converse provider override (default OFF for every tenant).
@@ -397,9 +398,12 @@ export function createModelRouteAdmin(options: {
       if (route) {
         const { preset, model, effort } = route;
         state.gateway = { preset, model, ...(effort ? { effort } : {}),
+          // Keyless reads (a free-credit tenant: the platform key rides only on its turns) report the
+          // reviewed policy row; builds are still checked at the build call by resolveGateway.
           author_supported: env.LEAF_STUDIO_GATEWAY_AUTHOR === "1" &&
-            presets.some(p => p.id === preset && p.available) && (await catalog(tenantId, preset, env, fetchImpl)
-              .catch(() => [])).some(m => m.id === model && m.author_supported) };
+            (presets.some(p => p.id === preset && p.available) ? (await catalog(tenantId, preset, env, fetchImpl)
+              .catch(() => [])).some(m => m.id === model && m.author_supported)
+              : gatewayPolicy.authors.some(a => a.id === model)) };
       }
     }
     return state;
