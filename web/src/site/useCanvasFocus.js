@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from '../lib/preferences.js'
 
 // Focus drawing (operator 2026-12-09: "Studio's CAD environment is too small and
 // hard to see"). One switch collapses the Studio sidebar, the Project sidebar and
@@ -8,37 +9,26 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 export const CANVAS_FOCUS_KEY = 'leaf.canvasFocus'
 export const CANVAS_FOCUS_SHORTCUT_LABEL = 'Alt+Shift+F'
 
-function defaultStorage() {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null
-  } catch {
-    return null
-  }
-}
-
 export function canvasFocusStorageKey(scopeKey) {
   const scope = typeof scopeKey === 'string' ? scopeKey.trim() : ''
   return scope ? `${CANVAS_FOCUS_KEY}:${scope}` : CANVAS_FOCUS_KEY
 }
 
-/** True only when the stored value is exactly 'on'. Fails closed (off) on any storage error. */
-export function readCanvasFocus({ storage = defaultStorage(), scopeKey = '' } = {}) {
-  try {
-    return storage?.getItem(canvasFocusStorageKey(scopeKey)) === 'on'
-  } catch {
-    return false
-  }
+/** True only when the stored preference is true. Fails closed (off) on any storage error. */
+export function readCanvasFocus({ storage, scopeKey = '' } = {}) {
+  return getPreference('canvasFocus', {
+    ...(storage === undefined ? {} : { storage }),
+    legacyAccountScope: scopeKey,
+  })
 }
 
 /** Persists the switch. False, and nothing written, on a non-boolean or a storage error. */
-export function writeCanvasFocus(on, { storage = defaultStorage(), scopeKey = '' } = {}) {
-  if (typeof on !== 'boolean' || !storage) return false
-  try {
-    storage.setItem(canvasFocusStorageKey(scopeKey), on ? 'on' : 'off')
-    return true
-  } catch {
-    return false
-  }
+export function writeCanvasFocus(on, { storage, scopeKey = '' } = {}) {
+  if (typeof on !== 'boolean') return false
+  return setPreference('canvasFocus', on, {
+    ...(storage === undefined ? {} : { storage }),
+    legacyAccountScope: scopeKey,
+  })
 }
 
 /** Alt+Shift+F, read by physical key so macOS Option characters still match. */
@@ -82,6 +72,15 @@ export default function useCanvasFocus({ enabled = true, scopeKey = '', storage 
     })
   }, [scopeKey])
   const toggle = useCallback(() => setFocused((on) => !on), [setFocused])
+  useEffect(() => {
+    if (storage !== undefined) return undefined
+    return subscribePreferences('canvasFocus', () => {
+      setState((previous) => {
+        const next = readCanvasFocus({ ...storageRef.current, scopeKey })
+        return previous.scopeKey === scopeKey && previous.on === next ? previous : { scopeKey, on: next }
+      })
+    })
+  }, [scopeKey, storage])
   useEffect(() => {
     if (!enabled || typeof document === 'undefined') return undefined
     const onKeyDown = (event) => {

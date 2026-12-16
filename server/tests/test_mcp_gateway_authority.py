@@ -1816,3 +1816,113 @@ def test_chat_review_binds_actor_effect_and_exact_broker_arguments(authority, mo
     for _ in range(2):
         assert client.post(route, json=ref, headers={"Authorization": "Bearer test-human"}).json() == {"status": "completed", "receipt_id": "b" * 64}
     assert executions == ["execute"]
+
+
+def test_live_turn_author_returns_at_once_then_collects_and_releases_on_failure(tmp_path, monkeypatch):
+    """2026-12-16 staging: the harness back-edge held POST /api/author open for a
+    ~140 s author job, the edge proxy cut it at ~125 s (524) and the model's
+    retries were refused as customization_stage_previous_attempt while it ran.
+    The live-turn path answers at once, the same request collects the exact
+    receipt and spend once, a running job is never started twice, a failed job
+    releases its row for the next attempt, and an abandoned sync lease is freed
+    by the next attempt instead of waiting for the worker's reaper."""
+    import threading
+    from decimal import Decimal
+    from customization_store import SYNC_STAGE_ABANDONED
+
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.delenv("LEAF_TENANT_MCP_BROKER_URL", raising=False)
+    service = customization_service.CustomizationService(
+        SQLiteCustomizationStore(tmp_path / "customization.db"))
+    monkeypatch.setattr(customization_service, "_harness_config", lambda: ("http://harness.invalid", "secret"))
+    monkeypatch.setattr(customization_service.customization_flags, "plan_mode_enabled", lambda *_: False)
+    monkeypatch.setattr(customization_service, "_binding",
+                        lambda ctx: TenantBinding(str(ctx), ctx.subject, "owner", True))
+    monkeypatch.setattr(customization_service.entitlements, "resolve_tier", lambda *_: "hosted_pro")
+    monkeypatch.setattr(customization_service.entitlements, "resolve_roles", lambda *_: ((), False))
+    monkeypatch.setattr(customization_service.entitlements, "entitlements_for",
+                        lambda *_, **__: {"build": True})
+    monkeypatch.setattr(customization_service.author_quota, "enforce", lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_authority", lambda: SimpleNamespace(authorize_stage=lambda **_: None))
+    monkeypatch.setattr(service, "_release", lambda: SimpleNamespace(
+        release_id="release-a", workspace_contract_sha256="d" * 64))
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_a, **_k: ("a" * 40, None))
+    gate, calls = threading.Event(), []
+
+    def harness_stage(tenant_id, description, change, **kwargs):
+        calls.append(change.change_set_id)
+        assert gate.wait(5)
+        if description == "a failing tool":
+            failed = customization_service.CustomizationServiceError("customization_author_job_failed", 502)
+            failed.author_cost_usd = 0.07
+            raise failed
+        return {"author_cost_usd": 0.12}
+
+    monkeypatch.setattr(service, "_harness_stage", harness_stage)
+    monkeypatch.setattr(service, "_reconcile_staging", lambda change, body, author_cost_usd=None: {
+        "receipt": {"change_set_id": change.change_set_id}, "author_cost_usd": author_cost_usd})
+    tenant = deps.TenantContext(TENANT, subject=SUBJECT)
+
+    def call(key, description="a box tool", **extra):
+        return service.stage(tenant=tenant, description=description, mode="build", idempotency_key=key,
+                             authority_session_id="sess-a", authority_turn_id=TURN,
+                             budget_usd=Decimal("0.25"), live_turn_async=True, **extra)
+
+    def settle(key):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            entry = customization_service._LIVE_TURN_STAGES._entries.get(
+                (TENANT, key, "sess-a", TURN))
+            if entry is None or entry["done"]:
+                return
+            time.sleep(0.01)
+        raise AssertionError("live-turn job did not finish")
+
+    started = time.monotonic()
+    first = call("live-a")
+    assert time.monotonic() - started < 2
+    assert (first["contract"], first["status"]) == ("leaf.customization-stage-job.v1", "running")
+    assert first["poll_url"] == f"/api/author/stages/{first['change_set_id']}"
+    # The model's retry of the same request waits on the running job; it never starts another.
+    again = call("live-a", poll_change_set_id=first["change_set_id"])
+    assert again["status"] == "running"
+    gate.set()
+    settle("live-a")
+    done = call("live-a", poll_change_set_id=first["change_set_id"])
+    assert done["author_cost_usd"] == 0.12 and calls == [first["change_set_id"]]
+
+    failing = call("live-b", description="a failing tool")
+    settle("live-b")
+    with pytest.raises(customization_service.CustomizationServiceError) as failure:
+        call("live-b", description="a failing tool", poll_change_set_id=failing["change_set_id"])
+    assert (failure.value.code, failure.value.author_cost_usd) == ("customization_author_job_failed", 0.07)
+    row = service.store.get_change_set(tenant_id=TENANT, change_set_id=failing["change_set_id"])
+    assert row.state is ChangeState.FAILED and row.stage_lease_owner is None
+    retried = call("live-b", description="a failing tool")
+    assert retried["status"] == "running" and retried["change_set_id"] != failing["change_set_id"]
+    settle("live-b")
+
+    # Another replica's poll reads the durable row only: no work, no invented spend.
+    customization_service._LIVE_TURN_STAGES.forget((TENANT, "live-b", "sess-a", TURN))
+    with pytest.raises(customization_service.CustomizationServiceError) as missed:
+        call("live-b", description="a failing tool", poll_change_set_id=retried["change_set_id"])
+    assert missed.value.code == "customization_author_job_failed"
+    assert getattr(missed.value, "author_cost_usd", None) is None
+    assert len(calls) == 3
+
+    # An abandoned sync lease (dead caller) is freed by the next attempt, not refused for minutes.
+    gate.clear()
+    stuck = call("live-c")
+    customization_service._LIVE_TURN_STAGES.forget((TENANT, "live-c", "sess-a", TURN))
+    with service.store._transaction() as conn:
+        conn.execute("UPDATE customization_change_sets SET stage_lease_expires_at = 1"
+                     " WHERE change_set_id = ?", (stuck["change_set_id"],))
+    with pytest.raises(customization_service.CustomizationServiceError) as released:
+        call("live-c")
+    assert (released.value.code, released.value.retry_now, released.value.author_cost_usd) == (
+        "customization_stage_previous_attempt", True, 0.0)
+    abandoned = service.store.get_change_set(tenant_id=TENANT, change_set_id=stuck["change_set_id"])
+    assert abandoned.state is ChangeState.FAILED and abandoned.stage_error_code == SYNC_STAGE_ABANDONED
+    gate.set()
+    assert call("live-c")["change_set_id"] != stuck["change_set_id"]
+    settle("live-c")

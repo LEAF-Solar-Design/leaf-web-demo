@@ -7,7 +7,7 @@ import './shortcutParity.css'
 
 // Shortcut rows and preference membership come from the action registry.
 // The modal keeps the resolver anatomy and the shared Escape owner stack.
-export default function ShortcutSheet({ open, onClose }) {
+export default function ShortcutSheet({ open, onClose, onOpenTickets = null, ticketReadyCount = 0 }) {
   const rootRef = useRef(null)
   const openerRef = useRef(null)
   const close = () => {
@@ -142,6 +142,23 @@ export default function ShortcutSheet({ open, onClose }) {
           <span className="label">{doc.label}</span>
         </a>
       ))}
+      {typeof onOpenTickets === 'function' && (
+        <section aria-label="Support">
+          <h2 className="resolver-header">Support</h2>
+          <button
+            type="button"
+            className="resolver-row"
+            data-testid="shortcut-support-tickets"
+            onClick={() => { close(); onOpenTickets() }}
+          >
+            <span className="lbar" aria-hidden="true" />
+            <span className="label">My tickets and report a problem</span>
+            {ticketReadyCount > 0 && (
+              <span className="context">{ticketReadyCount} ready to test</span>
+            )}
+          </button>
+        </section>
+      )}
     </dialog>
   )
 }

@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import useWorkspaceIntegrations from '../useWorkspaceIntegrations.js'
+import InlineConfirm, { useInlineConfirm } from './InlineConfirm.jsx'
 
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 const canonical = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -134,6 +135,7 @@ function AddIntegration({ model, finish }) {
 
 function WorkspacePanel({ onClose, ...props }) {
   const model = useWorkspaceIntegrations(props)
+  const removal = useInlineConfirm()
   const [adding, setAdding] = useState(false)
   const [notice, setNotice] = useState('')
   const panel = useRef(null)
@@ -161,7 +163,7 @@ function WorkspacePanel({ onClose, ...props }) {
     }} /> : <>
       <div className="integration-actions">
         {model.owner && <button disabled={!model.loaded || model.integrations.length >= model.limit}
-          onClick={() => { model.clearError(); setNotice(''); setAdding(true) }}>Add integration</button>}
+          onClick={() => { removal.close(); model.clearError(); setNotice(''); setAdding(true) }}>Add integration</button>}
         <button disabled={model.loading} onClick={model.refresh}>{model.loading ? 'Refreshing...' : 'Refresh'}</button>
       </div>
       {model.loaded && model.integrations.length > 0 && <p role="status">
@@ -196,9 +198,17 @@ function WorkspacePanel({ onClose, ...props }) {
             {row.auth_type === 'oauth2' && row.state !== 'connected' &&
               <button onClick={() => authorize(() => model.connect(row.id)).then(setNotice)}>Connect</button>}
             <button onClick={() => model.test(row.id)}>Sync / Test</button>
-            <button onClick={() => {
-              if (window.confirm('Remove ' + row.slug + ' from this workspace? Plugins will lose access.')) model.remove(row.id)
-            }}>Remove</button>
+            {removal.confirmingId === row.id ? (
+              <InlineConfirm
+                question={`Remove ${row.slug} from this workspace? Plugins will lose access.`}
+                confirmLabel="Remove"
+                busy={!!model.busyIds[row.id]}
+                onCancel={removal.cancel}
+                onConfirm={() => { removal.close(); model.remove(row.id) }}
+              />
+            ) : (
+              <button ref={removal.triggerRef(row.id)} onClick={() => removal.open(row.id)}>Remove</button>
+            )}
           </div>
         </fieldset>}
       </article>)}

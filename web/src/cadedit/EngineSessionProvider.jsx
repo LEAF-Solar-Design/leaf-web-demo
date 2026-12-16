@@ -40,6 +40,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import { useDrawingIdentityOptional } from '../drawing/DrawingIdentityProvider.jsx'
 import { byId } from '../lib/actionRegistry.js'
+import { dirtyRegistry } from '../lib/dirtyRegistry.js'
 
 import useEngineSession, { SESSION_ERROR } from './engineSession.js'
 import { PROMPTS, promptKeys } from './promptKeys.js'
@@ -404,6 +405,48 @@ export default function EngineSessionProvider({
   useEffect(() => () => { onDocumentChangeRef.current?.(null) }, [])
 
   const canSave = saveTarget !== null && saveTarget !== undefined
+  // SAV-03: register in-browser CAD edits with the shared dirty registry so
+  // beforeunload is attached only while dirty and removed on clean or unmount.
+  const dirtyRef = useRef(dirty)
+  dirtyRef.current = dirty
+  const canSaveRef = useRef(canSave)
+  canSaveRef.current = canSave
+  useEffect(() => {
+    const unregister = dirtyRegistry.register({
+      id: 'cad-engine',
+      label: 'drawing edits',
+      isDirty: () => dirtyRef.current,
+      canSave: () => canSaveRef.current && sessionRef.current.engineParsed && !sessionRef.current.busy,
+      save: async () => {
+        if (!canSaveRef.current) {
+          return { ok: false, error: 'No save target is open for these drawing edits.' }
+        }
+        const receipt = await sessionRef.current.actions.save()
+        if (!receipt) {
+          const status = sessionRef.current.status
+          return {
+            ok: false,
+            error: typeof status === 'string' && /^Save\b/i.test(status)
+              ? status
+              : 'The drawing edits could not be saved. Review the status bar or discard to leave.',
+          }
+        }
+        dirtyRef.current = false
+        dirtyRegistry.notify()
+        return { ok: true }
+      },
+      discard: () => {
+        dirtyRef.current = false
+        sessionRef.current.actions.reset()
+        dirtyRegistry.notify()
+      },
+    })
+    return () => { unregister() }
+  }, [])
+  useEffect(() => {
+    dirtyRef.current = dirty
+    dirtyRegistry.notify()
+  }, [dirty, canSave, session.engineParsed, session.busy])
   // A live refusal overrides only the status a consumer READS; every other
   // field (engineParsed, busy, errorKind, entities...) stays the real
   // session's own, so the reason ladders above never see a phantom refusal.

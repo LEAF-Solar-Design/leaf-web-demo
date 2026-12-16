@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
+import { format, isPlainLeftClick, isRouteSurface, parse } from '../lib/urlState.js'
 import { subscribeBeforeLogout } from '../auth.js'
 import {
   addRecentProject,
@@ -114,12 +116,12 @@ export function ProjectStartPanel({
         const id = result.project_id || result.id
         if (attach && id && onAttachDrawing) await onAttachDrawing(id)
       }
-    } catch (failure) { setError(String(failure?.message || failure)) }
+    } catch (failure) { setError(humanizeError(failure)) }
     finally { inFlight.current = false; setPending(false) }
   }
   const retry = async () => {
     try { await onLoadProjects?.() }
-    catch (failure) { setError(String(failure?.message || failure)) }
+    catch (failure) { setError(humanizeError(failure)) }
   }
 
   if (openProjectId) return null
@@ -152,12 +154,25 @@ export function ProjectStartPanel({
         )}
       </div>
       {projectsLoading && <p role="status">Loading projects…</p>}
-      {!projectsLoading && projectsLoaded && orderedProjects.length === 0 && <p>No projects yet.</p>}
+      {!projectsLoading && projectsError && (
+        <div role="alert">
+          <p>{humanizeError(projectsError)}</p>
+          <button type="button" onClick={retry}>Retry</button>
+        </div>
+      )}
+      {!projectsLoading && !projectsError && projectsLoaded && orderedProjects.length === 0 && <p>No projects yet.</p>}
       <ul aria-label="Projects" ref={listRef}>
         {orderedProjects.map((project, index) => {
           const pid = project.project_id || project.id
           const isPinned = pinnedIds.has(pid)
           const menuOpen = openMenuId === pid
+          const currentBase = typeof window !== 'undefined' ? window.location.href : undefined
+          const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/app'
+          const currentView = currentBase ? parse(currentBase).view : null
+          const href = format(
+            { projectId: pid, drawingId: null, view: isRouteSurface(currentView) ? currentView : null },
+            currentBase ? { base: currentBase, pathname: currentPath === '/' ? '/app' : currentPath } : undefined,
+          )
           return (
             <li
               key={pid}
@@ -165,10 +180,14 @@ export function ProjectStartPanel({
               data-pinned={isPinned ? 'true' : undefined}
               style={{ display: 'flex', alignItems: 'center', gap: 6, position: 'relative' }}
             >
-              <button
-                type="button"
+              <a
+                href={href}
                 ref={(node) => { rows.current[index] = node }}
-                onClick={() => openProjectRow(pid)}
+                onClick={(event) => {
+                  if (!isPlainLeftClick(event)) return
+                  event.preventDefault()
+                  openProjectRow(pid)
+                }}
                 onKeyDown={(event) => {
                   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
                   event.preventDefault()
@@ -176,7 +195,7 @@ export function ProjectStartPanel({
                 }}
               >
                 {project.name}
-              </button>
+              </a>
               {isPinned && <span className="dim" data-pinned-badge="true">Pinned</span>}
               {resolvedPrincipal && (
                 <>

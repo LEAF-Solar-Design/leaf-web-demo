@@ -791,22 +791,29 @@ export function railCluster({ onExpand } = {}) {
  * `onBeforeJump` (S3), when given, runs once before Fit so the caller can
  * record a Back snapshot; zoom steps are not jumps and never call it.
  */
-export function viewCluster({ viewerRef, hasDrawing = false, paneOpen = null, onTogglePane = null, onBeforeJump = null } = {}) {
-  // The four records live in the registry; this builder supplies the CONTEXT
+export function viewCluster({ viewerRef, hasDrawing = false, paneOpen = null, onTogglePane = null, measureActive = false, onToggleMeasure = null, onBeforeJump = null } = {}) {
+  // The view records live in the registry; this builder supplies the CONTEXT
   // they close over (the viewer ref surface is React's, never the registry's).
   const ctx = {
     hasDrawing,
     paneOpen,
+    measureActive: !!measureActive,
     onFit: () => {
       if (typeof onBeforeJump === 'function') onBeforeJump()
       viewerRef?.current?.setView?.('home')
     },
     onZoomIn: () => { zoomViewer(viewerRef?.current, ZOOM_IN) },
     onZoomOut: () => { zoomViewer(viewerRef?.current, ZOOM_OUT) },
+    onToggleMeasure: () => onToggleMeasure?.(),
     onTogglePane: () => onTogglePane?.(),
   }
   const tools = []
   for (const action of forCluster('view')) {
+    if (action.id === 'measure') {
+      if (typeof onToggleMeasure !== 'function') continue
+      tools.push(ribbonTool(action, ctx, { pressed: !!measureActive }))
+      continue
+    }
     // The pane toggle is seated only when the caller owns a pane; without one
     // there is nothing to toggle, so the record is absent rather than dead.
     if (action.id === 'properties-pane') {

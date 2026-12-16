@@ -16,7 +16,7 @@ import { byokEffortOptions } from "../src/agent/byokEffort.js";
 import { validateConverseTurnInput } from "../src/server.js";
 import { studioDirectPrompt } from "../src/agent/spineSystemPrompt.js";
 import { OpenAiConverseRunner } from "../src/ports/impl/openaiConverseRunner.js";
-import { ConverseLoop, explicitTakeoff, namedHeightRequest, runNamedHeight, storeyEdit, pendingHeightNotice } from "../src/agent/converseLoop.js";
+import { ConverseLoop, explicitTakeoff, namedHeightRequest, runNamedHeight, storeyEdit, pendingHeightNotice, withCatalogSearchBudget, CATALOG_SEARCH_BUDGET_SPENT } from "../src/agent/converseLoop.js";
 import { SPINE_TOOL_NAMES } from "../src/ports/index.js";
 import { ConverseSdkRunner } from "../src/ports/impl/converseSdkRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
@@ -1251,4 +1251,18 @@ it.each([
   for(const contents of [{...files,"main.csx":files["main.csx"]+"\n"},{...files,"tool.json":files["tool.json"]+" "},{...files,"lib/extra.csx":"// custom"}]){
     expect(stagedPins("customer",{manifest,contents,package_digest:branchPackageDigest(contents)})).toBe("");
   }
+});
+
+it("caps catalog searches at three per turn and serves repeats from the turn cache", async () => {
+  const ran: string[] = [];
+  const execute = withCatalogSearchBudget(async (_tool, args) => {
+    ran.push(String(args.query));
+    return { content: "hits:" + String(args.query) };
+  }, async () => {});
+  for (const query of ["sdk:autocad", "check Studio library references", "  CHECK studio  library references ", "circle radius"]) {
+    await execute("mcp__spine__catalog_search", { query });
+  }
+  expect((await execute("catalog_search", { query: "sdk:autocad" })).content).toBe("hits:sdk:autocad");
+  expect(await execute("catalog_search", { query: "sdk:autocad:draw.circle" })).toEqual({ content: CATALOG_SEARCH_BUDGET_SPENT });
+  expect(ran).toEqual(["sdk:autocad", "check Studio library references", "circle radius"]);
 });

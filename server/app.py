@@ -101,6 +101,7 @@ from routers import (
     devices,
     device_relay,
     local_llm_relay,
+    link_devices,
     tools,
     uploads,
     usage, overlay, cost as cost_router)
@@ -564,6 +565,8 @@ app.include_router(drawings.router)  # M2 write loop: versioned drawing endpoint
 from routers import project_drawings  # noqa: E402
 app.middleware("http")(project_drawings.no_store_responses)
 app.include_router(project_drawings.router)
+from routers import drawing_comments  # noqa: E402
+app.include_router(drawing_comments.router)  # COL-02 shared drawing comment pins
 from routers import x07_profiles  # noqa: E402
 app.middleware("http")(x07_profiles.no_store_responses)
 app.include_router(x07_profiles.router)
@@ -587,6 +590,7 @@ app.include_router(workspace_integrations.router)
 app.include_router(devices.router)  # Device bridge: tenant management and signed outbound agent polling
 app.include_router(device_relay.router)
 app.include_router(local_llm_relay.router)
+app.include_router(link_devices.router)  # LocalLink per-user device registry (owner-bound, LEAF-DEVICE-V1 signed heartbeat)
 app.include_router(site.router)  # public site-facing namespace for the leaf_website Next app (/api/site/*)
 app.include_router(investor_exchange.router)
 app.include_router(uploads.router)  # §19 guest/account drawing uploads (+ /api/site/guest-upload-policy in site.router)

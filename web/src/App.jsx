@@ -8,6 +8,8 @@ import { useSolarGraphOverlay, SOLAR_OVERLAY_REASONS } from './solar/useSolarGra
 import { solarOverlayCanvasIntake } from './solar/solarGraphOverlay.js'
 import { withHiddenLayerDefaults } from './lib/hiddenLayers.js'
 import './site/studioShell.css'
+import './site/cadReview.css'
+import './site/cadStatusBar.css'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, Suspense } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { tourEntry } from './tourEntry.js'
@@ -27,9 +29,10 @@ import SurfaceGrounds, { groundShowsDrawing } from './site/SurfaceGrounds.jsx'
 import { useLabSurfaceStatus } from './lab/useLabSurfaceStatus.js'
 import { useEstimatorSurfaceStatus } from './estimator/useEstimatorSurfaceStatus.js'
 import { parseLabRoute } from './lab/labRoute.js'
-import { useRoute } from './site/router.js'
+import { cleanDrawingTitle, useRoute, useRouteTitle } from './site/router.js'
+import { LiveAnnouncerProvider, useJobPhaseAnnouncements, usePoliteAnnouncer } from './lib/liveAnnouncements.js'
 import { START_BOARD_COPY } from './site/startBoardCopy.js'
-import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
+import { CockpitStatus, DraftingStatus, FootRegion, StatusTabs, ViewCluster, ViewerMeasure, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
 import { createViewHistory } from './lib/viewHistory.js'
 // Slice 4a: the ONE shell wrapper both scenes mount, and the console nav
 // rail it used to spell inline. Every shared chrome gate lives there now.
@@ -44,15 +47,17 @@ import PropertiesDock, { drawingExtents, drawingPropertyName } from './site/Prop
 import { drawingHeaderName, drawingHeaderSource, editedDrawingFileName } from './site/drawingHeaderName.js'
 import { familiesForSurface, familyMonogram } from './lib/surfaceRails.js'
 import { byId, ladderListener, slashCommandHandlers } from './lib/actionRegistry.js'
-import useEscapeOwner from './lib/useEscapeOwner.js'
+import useEscapeOwner, { closeTopEscapeOwner, topEscapeOwnerId } from './lib/useEscapeOwner.js'
+import { stopOwner } from './lib/stopOwner.js'
 import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
 import { isWriteTool } from './lib/toolRecord.js'
 import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
-import { pushOnOpen, useAsyncScope, useCameraViewParam, useViewParamSeat } from './lib/urlState.js'
+import { parse, pushOnOpen, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParamSeat } from './lib/urlState.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
+import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from './lib/preferences.js'
 import { useLoadingPhase } from './lib/loadingTiming.js'
 import SolarToolForm from './solar/SolarToolForm.jsx'
 import SolarSettingsForm from './solar/SolarSettingsForm.jsx'
@@ -96,13 +101,15 @@ import ResultPanel from './components/ResultPanel.jsx'
 import { requiresReconciliation } from './errorPresentation.js'
 import DrawingDependencyReport from './components/DrawingDependencyReport.jsx'
 import SelectionReadout from './components/SelectionReadout.jsx'
+import ObjectProperties from './components/ObjectProperties.jsx'
 import PromptBox, { shouldSkipPromptFocus } from './components/PromptBox.jsx'
+import TermsAcceptance from './legal/TermsAcceptance.jsx'
 import { BUILD_TOOL_STARTER } from './lib/starterPrompts.js'
 import RoutePanel from './components/RoutePanel.jsx'
-import DegradedBanner from './components/DegradedBanner.jsx'
+import ConditionBanner from './components/ConditionBanner.jsx'
 import OperatorEntry from './components/operator/OperatorEntry.jsx'
 import { EntitlementNotice } from './components/EntitlementGate.jsx'
-import QuotaCard from './components/QuotaCard.jsx'
+import { CONDITION_PRIORITY, useCondition, useOnlineCondition } from './lib/conditions.js'
 import OverlayDecisionCard from './components/OverlayDecisionCard.jsx'
 import { useOverlay } from './useOverlay.js'
 import AnnotationDecisionCard from './components/AnnotationDecisionCard.jsx'
@@ -116,12 +123,15 @@ import ProjectWorkspaceControls, { useProjectWorkspaceLayout } from './component
 import OpsDrawer from './components/OpsDrawer.jsx'
 import CustomizePanel from './components/CustomizePanel.jsx'
 import CheckoutControls from './components/CheckoutControls.jsx'
+import CheckoutChip from './components/CheckoutChip.jsx'
+import EscCap from './components/EscCap.jsx'
 import ClaudeAccountPanel from './components/ClaudeAccountPanel.jsx'
 import AddonsPanel from './components/AddonsPanel.jsx'
 import CostTransparencyPanel from './components/CostTransparencyPanel.jsx'
 import useTenantMcpRegistry from './useTenantMcpRegistry.js'
 import useDeviceRegistry from './useDeviceRegistry.js'
-import DemoBanner from './components/DemoBanner.jsx'
+import DirtyLeavePrompt from './components/DirtyLeavePrompt.jsx'
+import { dirtyRegistry } from './lib/dirtyRegistry.js'
 import { AccountSignOut } from './components/ProductSurfaceTabs.jsx'
 import { deriveWorkspaceProjectState } from './site/workspaceProjectState.js'
 import IosSurface from './ios/IosSurface.jsx'
@@ -129,7 +139,7 @@ import { useIosShipController } from './ios/useIosShipController.js'
 import { shipLaunchReason, shipErrorSentence } from './lib/ribbonClusters.js'
 import { ENV_IOS_SURFACE } from './ios/flag.js'
 import CadEditSurface from './cadedit/CadEditSurface.jsx'
-import EngineSessionProvider, { useEngineSessionContext, REACH_STATE } from './cadedit/EngineSessionProvider.jsx'
+import EngineSessionProvider, { useEngineSessionContext, useEngineSessionOptional, REACH_STATE } from './cadedit/EngineSessionProvider.jsx'
 import EngineRibbonClusters from './cadedit/EngineRibbonClusters.jsx'
 // W4g-7b-03c-d: the dock's Color/Linetype/Lineweight rows portal into the
 // slot below from a consumer INSIDE the provider (App itself sits outside
@@ -150,6 +160,7 @@ import { parsePointExpression } from './cadedit/pointExpression.js'
 import { markInstant } from './lib/instant.js'
 import { agentBannerFor } from './lib/agentBanner.js'
 import { selectEntity } from './lib/selectEntity.js'
+import { useSelectedObjectProperties } from './lib/useSelectedObjectProperties.js'
 import { countEntitiesByLayer } from './lib/layerCounts.js'
 import { ENV_CAD_EDIT } from './cadedit/flag.js'
 import {
@@ -171,7 +182,7 @@ const AuthoringGuideDock = React.lazy(() => import('./demo/AuthoringGuideDock.js
 import { fetchIosSurfaceStatus } from './ios/iosSurfaceStatus.js'
 // `logout` is no longer imported here: the session controller owns ending a
 // session (useSessionController defaults endSession to auth.js logout).
-import { authConfigured, login as authLogin, isSignedIn, handleRedirectCallback, isAuthRedirectCallback } from './auth.js'
+import { authConfigured, login as authLogin, isSignedIn, handleRedirectCallback, isAuthRedirectCallback, subscribeBeforeLogout } from './auth.js'
 import { readActiveScope, subscribeActiveScope } from './auth/activeScope.js'
 import IntegrationsPanel from './components/IntegrationsPanel.jsx'
 import { JobIntegrationApproval } from './components/IntegrationApprovalCard.jsx'
@@ -195,6 +206,8 @@ import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
 import WorkspaceSearchDialog from './components/WorkspaceSearchDialog.jsx'
 import { modChord } from './lib/keys.js'
+import TicketInbox, { openTicketInbox, openReportProblem } from './components/TicketInbox.jsx'
+import StudioHelpHost from './components/StudioHelpHost.jsx'
 import {
   config, authHeaders, getSessionIdentity, getSession, getTools, getCapabilities, runTool, runToolAsync, attachToJob,
   getJob, recordToEnvelope, publishStagedAuthor, getDrawingIntake, fetchInlineAuthoringFlags,
@@ -219,7 +232,17 @@ import AuthorPanel from './components/AuthorPanel.jsx'
 import useProjectSourceController from './site/useProjectSourceController.js'
 import ProjectSourceCandidateReview from './site/ProjectSourceCandidateReview.jsx'
 import ProjectLifecyclePanel from './projects/ProjectLifecyclePanel.jsx'
-import { ENV_LIFECYCLE_UI } from './projects/flag.js'
+import { ENV_LIFECYCLE_UI, ENV_STUDIO_CONCEPT_C } from './projects/flag.js'
+import { formatEstimatedUsd } from './usage.js'
+import { TopBar } from './vendor/studio-shell/chrome/TopBar.jsx'
+import { IconRail } from './vendor/studio-shell/chrome/IconRail.jsx'
+import { ProfileMenu } from './vendor/studio-shell/chrome/ProfileMenu.jsx'
+import { CreditChip } from './vendor/studio-shell/chrome/CreditChip.jsx'
+import AiPanel, { ModelPicker, useStudioAi } from './ai/AiPanel.jsx'
+import { consumeOpenRouterCallback } from './ai/openrouter.js'
+import './vendor/studio-shell/chrome/chrome.css'
+import './site/conceptC.css'
+import './site/contrastC.css'
 import {
   PLAN_MODE_CONTEXT_KEY, THRESHOLDS, classifyAgentError, fetchSkills, listPendingApprovals,
 } from './converse.js'
@@ -227,6 +250,7 @@ import { useWorkspaceControllers } from './controllers/WorkspaceControllerProvid
 import { entitlementAllowed } from './controllers/platform/index.js'
 import useBuildQueue from './controllers/useBuildQueue.js'
 import useJobController from './controllers/useJobController.js'
+import { useOnlineJobReattach } from './lib/streamResume.js'
 import useAuthorStageController from './controllers/useAuthorStageController.js'
 import useAuthorPlanHandoff from './lib/useAuthorPlanHandoff.js'
 import useDrawingVersionController from './controllers/useDrawingVersionController.js'
@@ -264,6 +288,7 @@ import { labPreviewEnabled } from './lab/labPreview.js'
 import { checkoutScopeDrawingId, deriveCheckout } from './controllers/checkout/createCheckoutController.js'
 import { useDrawingIdentity, useDrawingScopeReset } from './drawing/DrawingIdentityProvider.jsx'
 import SentCopyLine, { useLandOnQueryDrawing } from './drawing/SentCopyHeader.jsx'
+import DrawingHeadsLine from './drawing/DrawingHeadsLine.jsx'
 import { hasDrawingSelection } from './drawing/drawingIdentity.js'
 
 // Calm layer palette, re-derived at higher lightness for the DARK CADViewport
@@ -306,6 +331,14 @@ const fmtElapsed = (ms) => {
   const m = Math.floor(ms / 60000)
   const s = Math.floor((ms % 60000) / 1000)
   return `${m}:${String(s).padStart(2, '0')}`
+}
+
+let openRouterCallback = ENV_STUDIO_CONCEPT_C ? consumeOpenRouterCallback() : null
+if (openRouterCallback && !isSignedIn()) openRouterCallback = null
+function takeOpenRouterCallback() {
+  const exchange = openRouterCallback
+  openRouterCallback = null
+  return exchange
 }
 
 // `?fixture=edit` (mock only) loads the synthetic edit fixture that exercises
@@ -379,7 +412,7 @@ function SignedOutGate({ onDemo, onSignIn }) {
 const SOLAR_SETTINGS_LOADERS = ENV_SOLAR_SETTINGS_FORM ? solarSettingsLoaders({ getDrawingIntake, getDrawingVersions }) : null
 const PROJECT_SOLAR_INTENTS = Object.freeze([])
 
-function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
+function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent, statusOnly }) {
   const { actions } = useProjectCheckoutController(projectClient)
 
   useEffect(() => {
@@ -388,9 +421,11 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
 
   return React.createElement('div',
     { role: 'group', 'aria-label': 'Project checkout', className: 'checkout-controls project-checkout' },
-    React.createElement('p', { role: 'status', title: projectSolarAppReason(checkout.reason) },
-      projectSolarAppReason(checkout.reason)),
-    React.createElement('button', {
+    statusOnly && checkout.reason === 'checkout_held'
+      ? React.createElement(CheckoutChip, { checkout: checkout.checkout })
+      : React.createElement('p', { role: 'status', title: projectSolarAppReason(checkout.reason) },
+        projectSolarAppReason(checkout.reason)),
+    !statusOnly && React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
       disabled: !checkout.canTake,
@@ -401,7 +436,7 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
     }, 'Take'),
     // A live lease this tab cannot prove, e.g. one left by a closed tab. The server
     // grants the takeover only to the same signed-in user.
-    checkout.canTakeOver && React.createElement('button', {
+    !statusOnly && checkout.canTakeOver && React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
       onClick: () => {
@@ -409,7 +444,7 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
         return actions.take({ takeover: true })
       },
     }, 'Take over'),
-    React.createElement('button', {
+    !statusOnly && React.createElement('button', {
       type: 'button',
       className: 'btn ghost',
       disabled: !checkout.canRelease,
@@ -430,30 +465,12 @@ function ProjectSolarCheckoutControls({ projectClient, checkout, isCurrent }) {
   )
 }
 
-// Mount the upload controller only on the live material pane. Its policy
-// request must not run when the drawing profiles or offline demo boot.
-function LiveProjectMaterialIntake({ project, artifacts, onAttachmentStarted, onAttached, onAdopted, onRunArlo }) {
-  const projectUpload = useDrawingUploadController()
-  const attachmentRef = useRef(null)
-  const materialIntake = useMaterialIntake({ upload: projectUpload,
-    onAttached: (row) => {
-      const seated = onAttached(row, attachmentRef.current)
-      // Only a drawing the controller actually seated counts as adopted; the result is returned unchanged.
-      if (typeof onAdopted === 'function') Promise.resolve(seated).then(ok => { if (ok === true) onAdopted(row) }, () => {})
-      return seated
-    } })
-  useEffect(() => () => attachmentRef.current?.dispose(), [])
-  const startMaterialUpload = (file) => {
-    if (!project?.project_id) return
-    if (!materialIntake.begin({ projectId: project.project_id, projectName: project.name,
-      fileName: file?.name })) return
-    attachmentRef.current?.dispose()
-    attachmentRef.current = onAttachmentStarted()
-    return projectUpload.actions.upload(file)
-  }
-  return <ProjectMaterialIntake project={project} upload={projectUpload}
-    intake={materialIntake} artifacts={artifacts} onStartUpload={startMaterialUpload}
-    onRetry={materialIntake.retry} mock={false} onRunArlo={onRunArlo}
+// Reuse the shared workspace upload and material intake controllers so the
+// Material pane and composer drop well share one drawing upload path.
+function LiveProjectMaterialIntake({ project, upload, intake, artifacts, onStartUpload, onRunArlo }) {
+  return <ProjectMaterialIntake project={project} upload={upload}
+    intake={intake} artifacts={artifacts} onStartUpload={onStartUpload}
+    onRetry={intake?.retry} mock={false} onRunArlo={onRunArlo}
     photos={<PhotoMaterialIntake projectId={project?.project_id} />} />
 }
 
@@ -778,9 +795,7 @@ function promoteStandaloneUpload({ receipt }, attempt, current, setFromUpload) {
   setFromUpload(receipt)
 }
 
-export function StandaloneMaterialUpload({ token, pane, selection, getContext, onPolicy, onReady, onBack }) {
-  const lifetime = useRef(false)
-  const attempt = useRef(null)
+function StandaloneMaterialUploadView({ upload, token, pane, onPolicy, onStart, onCancel, onBack }) {
   const origin = useRef(null)
   const heading = useRef(null)
   useLayoutEffect(() => {
@@ -793,6 +808,23 @@ export function StandaloneMaterialUpload({ token, pane, selection, getContext, o
       if (target?.isConnected) target.focus()
     }
   }, [pane])
+  const policyReady = upload.policyLoading === false && upload.policy?.enabled === true
+  useLayoutEffect(() => { onPolicy(token, policyReady) }, [token, policyReady, onPolicy])
+  if (pane !== 'material') return null
+  return <section className="project-material-intake">
+    <h2 tabIndex={-1} ref={heading}>Material</h2>
+    <button type="button" className="btn ghost" onClick={() => { onCancel(); onBack() }}>Back to board</button>
+    {!policyReady && <p>{PROFILE_REASONS.uploadDrawing}</p>}
+    <DrawingUploadControl policy={upload.policy} policyLoading={upload.policyLoading}
+      busy={upload.busy} phase={upload.phase} error={upload.error} engine={upload.engine}
+      disabled={!policyReady || upload.busy} onUpload={onStart} onCancel={onCancel}
+      onEngineChange={upload.actions.setEngine} />
+  </section>
+}
+
+function StandaloneMaterialUploadOwned({ token, pane, selection, getContext, onPolicy, onReady, onBack }) {
+  const lifetime = useRef(false)
+  const attempt = useRef(null)
   // Render-time context changes invalidate callbacks before passive cleanup.
   const current = getContext()
   if (attempt.current && (current.token !== token || pane !== 'material'
@@ -808,12 +840,10 @@ export function StandaloneMaterialUpload({ token, pane, selection, getContext, o
     attempt.current = null
     onReady(result, pending)
   } })
-  const policyReady = upload.policyLoading === false && upload.policy?.enabled === true
   useLayoutEffect(() => {
     lifetime.current = true
     return () => { lifetime.current = false; attempt.current = null }
   }, [])
-  useLayoutEffect(() => { onPolicy(token, policyReady) }, [token, policyReady, onPolicy])
   useLayoutEffect(() => {
     if (attempt.current && !attempt.current.valid) {
       attempt.current = null
@@ -829,16 +859,13 @@ export function StandaloneMaterialUpload({ token, pane, selection, getContext, o
     attempt.current = { token, selection: context.selection, valid: true }
     return upload.actions.upload(file)
   }
-  if (pane !== 'material') return null
-  return <section className="project-material-intake">
-    <h2 tabIndex={-1} ref={heading}>Material</h2>
-    <button type="button" className="btn ghost" onClick={() => { cancel(); onBack() }}>Back to board</button>
-    {!policyReady && <p>{PROFILE_REASONS.uploadDrawing}</p>}
-    <DrawingUploadControl policy={upload.policy} policyLoading={upload.policyLoading}
-      busy={upload.busy} phase={upload.phase} error={upload.error} engine={upload.engine}
-      disabled={!policyReady || upload.busy} onUpload={start} onCancel={cancel}
-      onEngineChange={upload.actions.setEngine} />
-  </section>
+  return <StandaloneMaterialUploadView upload={upload} token={token} pane={pane}
+    onPolicy={onPolicy} onStart={start} onCancel={cancel} onBack={onBack} />
+}
+
+export function StandaloneMaterialUpload(props) {
+  if (props.upload) return <StandaloneMaterialUploadView {...props} />
+  return <StandaloneMaterialUploadOwned {...props} />
 }
 
 // The engine view mounts one layout pass after the standalone Viewer does. A standalone Viewer mount
@@ -866,6 +893,15 @@ function ConsoleDrawingObjects({ index, selectedHandle }) {
   return null
 }
 
+function CancelDrawingCommand() {
+  const { setArmed, setPending } = useEngineSessionContext()
+  useLayoutEffect(() => {
+    setArmed(null)
+    setPending(null)
+  }, [setArmed, setPending])
+  return null
+}
+
 const LOCAL_CAD_EDIT_REASON = 'AutoCAD is connected. Disconnect to edit this drawing.'
 function LocalCadEngineHold({ active }) {
   const { reach, setReach, setArmed } = useEngineSessionContext()
@@ -876,6 +912,29 @@ function LocalCadEngineHold({ active }) {
     return () => setReach(reach)
   }, [active, setReach, setArmed])
   return null
+}
+
+function EngineObjectPropertiesMount({ intake, selectedHandle, selection }) {
+  const engine = useEngineSessionOptional()
+  const objectProps = useSelectedObjectProperties({
+    intake,
+    selectedHandle,
+    selection,
+    engine,
+    editable: true,
+  })
+  return <ObjectProperties {...objectProps} />
+}
+
+function ReadOnlyObjectPropertiesMount({ intake, selectedHandle, selection }) {
+  const objectProps = useSelectedObjectProperties({
+    intake,
+    selectedHandle,
+    selection,
+    engine: null,
+    editable: false,
+  })
+  return <ObjectProperties {...objectProps} />
 }
 
 // A Lab deep link selects Lab unless the authoring demo profile hides it: the
@@ -1133,13 +1192,13 @@ export default function App() {
     setLocalCadActive(false)
     localCadStartedRef.current = false
     if (forget) {
-      try { localStorage.removeItem('leaf.localCad.connect') } catch { /* storage may be unavailable */ }
+      setPreference('localCadConnect', false)
     }
   }, [])
   const connectLocalCad = useCallback(() => {
     localCadStartedRef.current = true
     localCadLoadGenerationRef.current = requestedDrawingIdRef.loadGeneration ?? 0
-    try { localStorage.setItem('leaf.localCad.connect', '1') } catch { /* connection still works */ }
+    setPreference('localCadConnect', true)
     localCadBridgeRef.current?.start()
   }, [])
   // The drawing loader's existing selection fence also hands ownership back
@@ -1221,7 +1280,96 @@ export default function App() {
   // shared latch neither owns — the opposite of the per-mode isolation
   // DrawingIdentityProvider had to grow (see its header).
   const session = useSessionController()
-  const sessionActions = session.actions
+  const rawSessionActions = session.actions
+  // SAV-03: ask once through an inline prompt before leaving dirty work
+  // (project switch, project close, or sign-out). Never block when clean.
+  const [pendingLeave, setPendingLeave] = useState(null)
+  const pendingLeaveRef = useRef(null)
+  pendingLeaveRef.current = pendingLeave
+  useEffect(() => () => {
+    pendingLeaveRef.current?.resolve(false)
+    pendingLeaveRef.current = null
+  }, [])
+  const guardLeaveAction = useCallback((meta, proceed) => {
+    dirtyRegistry.notify()
+    if (!dirtyRegistry.isDirty()) return proceed()
+    if (pendingLeaveRef.current?.busy) return Promise.resolve(false)
+    if (pendingLeaveRef.current) pendingLeaveRef.current.resolve(false)
+    const caps = dirtyRegistry.capabilities()
+    return new Promise((resolve) => {
+      const entry = {
+        ...meta,
+        canSave: caps.canSave,
+        canKeepDraft: caps.canKeepDraft,
+        labels: caps.labels,
+        busy: false,
+        error: '',
+        proceed,
+        resolve,
+      }
+      pendingLeaveRef.current = entry
+      setPendingLeave(entry)
+    })
+  }, [])
+  const onLeaveChoice = useCallback(async (choice) => {
+    const current = pendingLeaveRef.current
+    if (!current || current.busy) return
+    if (choice === 'stay') {
+      pendingLeaveRef.current = null
+      setPendingLeave(null)
+      current.resolve(false)
+      return
+    }
+    const busyEntry = { ...current, busy: true, error: '' }
+    pendingLeaveRef.current = busyEntry
+    setPendingLeave(busyEntry)
+    if (choice === 'save') {
+      const outcome = await dirtyRegistry.saveAll()
+      if (pendingLeaveRef.current !== busyEntry) return
+      if (!outcome.ok) {
+        const failed = { ...busyEntry, busy: false, error: outcome.error || 'Could not save your changes.' }
+        pendingLeaveRef.current = failed
+        setPendingLeave(failed)
+        return
+      }
+    } else if (choice === 'keep-draft') {
+      const outcome = await dirtyRegistry.keepDraftAll()
+      if (pendingLeaveRef.current !== busyEntry) return
+      if (!outcome.ok) {
+        const failed = { ...busyEntry, busy: false, error: outcome.error || 'Could not keep a draft.' }
+        pendingLeaveRef.current = failed
+        setPendingLeave(failed)
+        return
+      }
+    } else if (choice === 'discard') {
+      await dirtyRegistry.discardAll()
+      if (pendingLeaveRef.current !== busyEntry) return
+    } else {
+      pendingLeaveRef.current = null
+      setPendingLeave(null)
+      current.resolve(false)
+      return
+    }
+    pendingLeaveRef.current = null
+    setPendingLeave(null)
+    try {
+      const result = await current.proceed()
+      current.resolve(result)
+    } catch {
+      current.resolve(false)
+    }
+  }, [])
+  const sessionActions = useMemo(() => ({
+    ...rawSessionActions,
+    signOut: () => guardLeaveAction(
+      {
+        kind: 'sign-out',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'signing out',
+      },
+      () => rawSessionActions.signOut(),
+    ),
+  }), [rawSessionActions, guardLeaveAction])
   // Byte-identical to the retired boolean: "live mode with no session: 401s
   // observed -> polls stop, footer says so".
   const authRequired = consoleAuthRequired(session.status)
@@ -1290,6 +1438,35 @@ export default function App() {
     }
     window.addEventListener('keydown', onSearchShortcut)
     return () => window.removeEventListener('keydown', onSearchShortcut)
+  }, [])
+
+  // CAD-12: read-only viewer Measure tool mode (never mutates drawing or history).
+  const [measureActive, setMeasureActive] = useState(false)
+  const measureActiveRef = useRef(false)
+  measureActiveRef.current = measureActive
+  const [cockpitPicking, setCockpitPicking] = useState(false)
+  const cockpitPickingRef = useRef(false)
+  cockpitPickingRef.current = cockpitPicking
+  const [commandArmed, setCommandArmed] = useState(false)
+  const commandArmedRef = useRef(false)
+  commandArmedRef.current = commandArmed
+  const onToggleMeasure = useCallback(() => {
+    if (measureActiveRef.current) {
+      setMeasureActive(false)
+      return
+    }
+    if (topEscapeOwnerId() === 'armed-command') closeTopEscapeOwner()
+    setMeasureActive(true)
+  }, [])
+  const onToggleMeasureKey = useCallback(() => {
+    if (measureActiveRef.current) {
+      setMeasureActive(false)
+      return
+    }
+    if (cockpitPickingRef.current || commandArmedRef.current
+        || workspaceCardRef.current?.dataset.cockpitPicking === '1'
+        || topEscapeOwnerId() === 'armed-command') return
+    setMeasureActive(true)
   }, [])
 
   // --- Claude account grant (Concern 2 — the user's Claude login) ---
@@ -1506,7 +1683,7 @@ export default function App() {
     previewing,
     refreshFailure: refreshFail,
     unreadableHead,
-    mutationsBlocked: drawingMutationsBlocked,
+    mutationsBlocked: versionMutationsBlocked,
     actions: drawingActions,
   } = drawing
   const {
@@ -1536,7 +1713,7 @@ export default function App() {
     closeStartForChange()
     return retryUnreadableHeadRaw(...args)
   }, [retryUnreadableHeadRaw, closeStartForChange])
-  const platform = usePlatformTrustController({ mock, guestReadsPaused: knownGuest })
+  const platform = usePlatformTrustController({ mock, guestReadsPaused: knownGuest || session.reason === 'signed_out' })
   const {
     usage,
     usageAt,
@@ -1573,8 +1750,10 @@ export default function App() {
   const workspaceProvisionedRef = useRef(null)
   const workspaceController = useWorkspaceController({
     mock,
-    readsPaused: knownGuest,
+    readsPaused: knownGuest || session.reason === 'signed_out',
     services: workspaceServices,
+    readRouteProjectId: () => parse().projectId,
+    readRouteDrawingId: () => parse().drawingId,
     formatError: humanizeError,
     autoProvision: {
       enabled: autoProvisionEnabled,
@@ -1585,6 +1764,7 @@ export default function App() {
     orgId,
     projects,
     projectsError: projectsErr,
+    openReason,
     projectsLoading,
     openProjectId,
     workspace,
@@ -1594,16 +1774,49 @@ export default function App() {
     orgBusy,
     projectBusy,
     adoptOrgId,
-    openProject: onOpenProject,
+    openProject: rawOpenProject,
     createOrg: createWorkspaceOrg,
     createProject: createWorkspaceProjectRequest,
     rehydrate,
-    closeProject: onCloseProject,
+    closeProject: rawCloseProject,
     selectCanonicalVersion,
   } = workspaceController
-  const createWorkspaceProject = useCallback((name) => (
-    createWorkspaceProjectRequest(name, { requireCreated: true })
-  ), [createWorkspaceProjectRequest])
+  const onOpenProject = useCallback((projectId, ...rest) => {
+    const snap = workspaceController.getSnapshot()
+    const binding = rest[0]
+    const sameTarget = projectId === snap.openProjectId
+      && (!binding?.input_version_id || binding.input_version_id === snap.canonicalVersionId)
+    if (sameTarget) return rawOpenProject(projectId, ...rest)
+    return guardLeaveAction(
+      {
+        kind: 'project-switch',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'switching projects',
+      },
+      () => rawOpenProject(projectId, ...rest),
+    )
+  }, [workspaceController, rawOpenProject, guardLeaveAction])
+  const onCloseProject = useCallback((...args) => (
+    guardLeaveAction(
+      {
+        kind: 'project-close',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'closing this project',
+      },
+      () => rawCloseProject(...args),
+    )
+  ), [rawCloseProject, guardLeaveAction])
+  const createWorkspaceProject = useCallback((name) => {
+    if (typeof name !== 'string' || !name.trim()) return null
+    return guardLeaveAction(
+      {
+        kind: 'project-switch',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'creating a new project',
+      },
+      () => createWorkspaceProjectRequest(name, { requireCreated: true }),
+    )
+  }, [createWorkspaceProjectRequest, guardLeaveAction])
   const deviceRegistry = useDeviceRegistry({ mock: mock || knownGuest, projectId: openProjectId })
   const [linkDeviceOpen, setLinkDeviceOpen] = useState(false)
   useDrawingScopeReset(openProjectId)
@@ -1614,6 +1827,7 @@ export default function App() {
   const [projectPane, setProjectPane] = useState(null)
   const [conversationSource, setConversationSource] = useState(null)
   const [commandTranscriptHost, setCommandTranscriptHost] = useState(null)
+  const [cadCommandHost, setCadCommandHost] = useState(null)
   const [conversationDestination, setConversationDestination] = useState(null)
   const [annotationSource, setAnnotationSource] = useState(null)
   const [annotationDestination, setAnnotationDestination] = useState(null)
@@ -1658,7 +1872,7 @@ export default function App() {
   }, [openProjectId])
   const onLifecycleProjectDeleted = useCallback((projectId, receiptId) => {
     if (projectId && workspaceController.getSnapshot().openProjectId === projectId) {
-      onCloseProject()
+      rawCloseProject()
       setProjectPane(null)
       setBoardJob(null)
     }
@@ -1668,7 +1882,7 @@ export default function App() {
         : 'Project deleted.',
     })
     void workspaceController.loadProjects()
-  }, [workspaceController, onCloseProject, showToast])
+  }, [workspaceController, rawCloseProject, showToast])
   // What the panels/legend/selection reflect: a read-only version PREVIEW wins,
   // else the applied write-loop version, else the base intake.
   // The MOUNTED DRAWING's own name — deliberately NOT called a project. It is
@@ -1734,6 +1948,22 @@ export default function App() {
   const projectEditorKey = projectDrawingEditorScopeKey(projectEditorBinding)
   const projectSelectedDrawingVersion = workspace?.drawing_versions?.find((row) => row.version_id === canonicalVersionId)
   useLandOnQueryDrawing({ mock, openProjectId, workspace, canonicalVersionId, selectCanonicalVersion })
+  useStudioRoute({
+    mock,
+    projectId: openProjectId,
+    drawingId: openProjectId ? (projectSelectedDrawingVersion?.drawing_id ?? null) : DRAWING_SOURCE,
+    canonicalVersionId,
+    surface: activeSurface,
+    pane: projectPane,
+    workspace,
+    openReason,
+    openProject: onOpenProject,
+    closeProject: onCloseProject,
+    selectDrawingVersion: selectCanonicalVersion,
+    selectSurface: setActiveSurface,
+    selectPane: setProjectPane,
+    selectStandaloneDrawing: selectNoticeDrawing,
+  })
   const canUndo = projectMode ? !!projectSelectedDrawingVersion && !!projectEditorTarget?.restoreVersion
     && workspace.drawing_versions.some((row) => row.drawing_id === projectSelectedDrawingVersion.drawing_id
       && row.seq < projectSelectedDrawingVersion.seq) : standaloneCanUndo
@@ -1867,7 +2097,12 @@ export default function App() {
     }
   }, [armedPromptAsk, returnToDrawing])
   useEffect(() => {
-    const onArmed = (event) => setArmedPromptAsk(typeof event.detail?.ask === 'string' ? event.detail.ask : '')
+    const onArmed = (event) => {
+      const hasArmed = event.detail !== null && event.detail !== undefined
+      commandArmedRef.current = hasArmed
+      setCommandArmed(hasArmed)
+      setArmedPromptAsk(typeof event.detail?.ask === 'string' ? event.detail.ask : '')
+    }
     window.addEventListener('cockpit:armed', onArmed)
     window.dispatchEvent(new CustomEvent('cockpit:armed-request'))
     return () => window.removeEventListener('cockpit:armed', onArmed)
@@ -2027,6 +2262,8 @@ export default function App() {
     onHolderRemint: setOwnHolder,
   })
   checkoutCapabilityRef.current = checkout.actions.getCapability
+  const reviewFirst = ENV_STUDIO_CONCEPT_C && !!studioGround && surfaceSlots.chrome.cockpit
+    && (activeSurface === 'cad' || activeSurface === 'solar')
   // `?demo=locked` (DEV-only) fabricates ANOTHER session's lock so the chip and
   // the write suppression can be exercised without touching the demo drawing's
   // real manifest. It replaces the DERIVED state only — the controller's scope,
@@ -2041,13 +2278,23 @@ export default function App() {
       // holder, never an answer. A read still in flight or failed keeps
       // suppressing writes exactly as it does without the hook.
       checkout.unknown,
-      mock,
+      mock && !reviewFirst,
       !!checkout.actions.getCapability(),
     )
     : checkout
   const otherHeldCheckout = lock.lockedByOther
-  const writeLocked = lock.writeLocked || drawingMutationsBlocked
   const heldByUs = lock.heldByUs
+  // A retained checkout alone never opts a newly opened document into editing.
+  const cadDocument = useMemo(() => ({}), [reviewFirst, mock, openProjectId, ownHolder,
+    REQUESTED_DRAWING_ID, drawingState?.drawing_id, projectSelectedDrawingVersion?.drawing_id,
+    activeIntake?.documentId, session.generation])
+  const [editingDocument, setEditingDocument] = useState(null)
+  const ownsDrawing = mock ? !demoLocked : projectMode
+    ? projectSolar.ready && projectSolar.checkout.ownsCheckout : heldByUs
+  const cadReview = reviewFirst && (editingDocument !== cadDocument || !ownsDrawing
+    || !!previewing || localCadActive || knownGuest)
+  const drawingMutationsBlocked = versionMutationsBlocked || cadReview
+  const writeLocked = lock.writeLocked || drawingMutationsBlocked
 
   // Current open project's display name (from the hydration payload, else the list).
   const currentProjectName = openProjectId
@@ -2089,7 +2336,15 @@ export default function App() {
   const sessionProofScope = useMemo(() => ({}), [mock, orgId, openProjectId,
     sessionAuthorization, session.tokenRevision, session.recoveries, intakeRetryKey])
   const [meterScope, setMeterScope] = useState(null)
+  const [aiIdentity, setAiIdentity] = useState(null)
   const [openMeterScope, setOpenMeterScope] = useState(null)
+  const [ticketsScope, setTicketsScope] = useState(null)
+  const [ticketReadyCount, setTicketReadyCount] = useState(0)
+  const ticketInboxRef = useRef(null)
+  const ticketsEnabled = !mock && !knownGuest && ticketsScope === sessionProofScope && session.status === 'active'
+  const openTickets = useCallback((draft = null) => {
+    ticketInboxRef.current?.open(draft)
+  }, [])
   const meter = useCostMeter({
     enabled: meterScope === sessionProofScope && session.status === 'active',
     tenantId: tenant, sessionScope: sessionProofScope, mock, knownGuest,
@@ -2131,7 +2386,12 @@ export default function App() {
       .then((identity) => {
         if (!current()) return
         setMeterScope(identity.costMeterEnabled ? sessionProofScope : null)
+        setTicketsScope(identity.ticketsEnabled ? sessionProofScope : null)
         sessionProof.activate(identity)
+        if (ENV_STUDIO_CONCEPT_C && identity.org && isSignedIn()) {
+          setAiIdentity({ scope: sessionProofScope, org: identity.org, budget: identity.ai_budget,
+            current: () => sessionProof.current() && isSignedIn() && session.controller.getSnapshot().status === 'active' })
+        }
       })
       .catch((e) => {
         if (!current()) return
@@ -2546,6 +2806,18 @@ export default function App() {
     onNotice: ({ text }) => showToast({ text, action: { label: 'View', onClick: viewResult } }),
     onCompleteVersion: (...args) => completedVersionRef.current?.(...args),
   })
+  const onlineJobReattach = useOnlineJobReattach({
+    mock,
+    readsPaused: knownGuest,
+    running,
+    currentJobId,
+    currentJobTool: currentJob?.tool || selectedTool?.name || null,
+    inflight: inflightPtr,
+    result,
+    error: runErr,
+    resetKey: `${isEditFixture}:${intakeRetryKey}`,
+    attachJob: attachSharedJob,
+  })
   drawingErrorRef.current = setRunErr
   const projectSolarRuntime = useAppProjectSolarRuntime({
     projectMode,
@@ -2823,6 +3095,21 @@ export default function App() {
     previousProjectDrawing.current = { projectMode, drawingKey: projectDrawingScopeKey }
   }, [projectMode, projectDrawingScopeKey, clearViewHistory])
   const consoleDrawingKey = `console:${drawingLoad.drawingId}`
+  const authorDrawing = useMemo(() => {
+    if (!drawingFidelity || !drawingIntake || mock) return null
+    if (projectMode && projectDrawing.mode !== 'ready') return null
+    const engine = drawingIntake.source === 'engine'
+    if (engine && drawingIntake.documentId !== engineDocument?.documentId) return null
+    if (!projectMode && (!activeIntake || (engine && engineDocument?.documentOrigin === 'head'))) {
+      if (unreadableHead || drawingLoad.drawingId !== REQUESTED_DRAWING_ID
+        || (engine && !holdsHeadDocument(engineDocument, REQUESTED_DRAWING_ID))) return null
+    }
+    return { intake: drawingIntake, visibleLayers: shownLayers,
+      key: projectMode ? projectDrawingScopeKey : activeIntake?.documentId || consoleDrawingKey,
+      version: engine ? engineDocument?.committedVersion : drawingState?.version }
+  }, [drawingFidelity, drawingIntake, mock, projectMode, projectDrawing.mode, activeIntake,
+    unreadableHead, drawingLoad.drawingId, REQUESTED_DRAWING_ID, shownLayers, projectDrawingScopeKey,
+    consoleDrawingKey, engineDocument, drawingState?.version])
   const consoleObjectIndex = useMemo(() => projectMode
     ? projectDrawing.mode === 'ready' ? buildDrawingObjectIndex({
         drawingKey: projectDrawing.drawingKey, intake: projectDrawing.intake,
@@ -3107,7 +3394,7 @@ export default function App() {
       showToast({ text: `Reverted to version ${view.head}`, action: versionViewAction(drawingState?.drawing_id, view.head) })
     }
   }, [drawingState, showToast, undoDrawingVersion, versionViewAction, workspaceController, projectEditorTarget])
-  undoActionRef.current = undoCurrentVersion
+  undoActionRef.current = cadReview ? null : undoCurrentVersion
 
   const onRedo = useCallback(async () => {
     if (projectModeRef.current) return null
@@ -3182,7 +3469,7 @@ export default function App() {
       if (drawingAttachProjectRef.current === projectId) await rehydrate()
     } else if (result.reason === 'attach-failed') {
       const notifyAttachFailure = (error) => showToast({
-        text: `Project created, but this drawing was not added: ${error?.message || String(error)}.`,
+        text: `Project created, but this drawing was not added: ${humanizeError(error)}`,
         kind: 'error',
         action: { label: 'Retry', onClick: async () => {
           try {
@@ -3962,7 +4249,7 @@ export default function App() {
     try {
       runnableTool = resolvePublishedCatalogTool(tool, refreshedTools)
     } catch (cause) {
-      showToast({ text: cause?.message || 'The published tool is not ready to run yet.' })
+      showToast({ text: humanizeError(cause) })
       return
     }
     setLastAuthoredTool(runnableTool)
@@ -4369,11 +4656,17 @@ export default function App() {
   */
 
   const onStopRun = useCallback(() => {
+    const linkedTurn = currentJob?.job_id ? stopOwner.activeTurnForJob(currentJob.job_id) : null
+    if (linkedTurn) {
+      void stopOwner.stop(linkedTurn)
+      return
+    }
     track('run.interrupted', {
       ...(interruptSnapshotRef.current.tool ? { tool: interruptSnapshotRef.current.tool } : {}),
       ...(interruptSnapshotRef.current.elapsedMs != null
         ? { elapsed_ms: interruptSnapshotRef.current.elapsedMs } : {}),
     })
+    onlineJobReattach.clear()
     interruptRun()
     const tool = selectedTool?.label || selectedTool?.name || 'the run'
     showToast(result != null
@@ -4383,7 +4676,7 @@ export default function App() {
         : currentJob?.job_id
           ? `Stopped following ${tool}. It keeps running; find it in Jobs.`
           : `Stopped waiting for ${tool} to be accepted. If the server accepts it, it will appear in Jobs.` })
-  }, [interruptRun, selectedTool?.label, selectedTool?.name, currentJob?.job_id, result, mock, showToast])
+  }, [interruptRun, onlineJobReattach.clear, selectedTool?.label, selectedTool?.name, currentJob?.job_id, result, mock, showToast])
 
   // R ladder (item D): every displayed R keycap must be live, and only the
   // HIGHEST-PRIORITY visible error responds — one keypress, one retry, never
@@ -4429,8 +4722,36 @@ export default function App() {
   }, [])
 
   const toggleLayer = useCallback((layer) => {
-    setVisibleLayers((v) => ({ ...v, [layer]: projectMode ? withHiddenLayerDefaults(v, projectHiddenLayers)?.[layer] === false : !v[layer] }))
+    setVisibleLayers((v) => ({
+      ...v,
+      [layer]: (projectMode ? withHiddenLayerDefaults(v, projectHiddenLayers)?.[layer] : v?.[layer]) === false,
+    }))
   }, [projectMode, setVisibleLayers, projectHiddenLayers])
+
+  const canEditLayers = ENV_CAD_EDIT && !writeLocked && canRunWrite
+  const [lockedLayers, setLockedLayers] = useState({})
+  const layerDrawingScope = projectMode ? projectDrawingScopeKey : (activeIntake?.documentId || consoleDrawingKey)
+  useEffect(() => { setLockedLayers({}) }, [layerDrawingScope])
+  const shownLockedLayers = useMemo(() => {
+    const defaults = Array.isArray(drawingIntake?.locked_layers) ? drawingIntake.locked_layers : []
+    if (defaults.length === 0) return lockedLayers
+    const out = { ...lockedLayers }
+    for (const name of defaults) {
+      if (typeof name === 'string' && !Object.prototype.hasOwnProperty.call(out, name)) out[name] = true
+    }
+    return out
+  }, [lockedLayers, drawingIntake?.locked_layers])
+  const toggleLayerLock = useCallback((layer) => {
+    if (!canEditLayers) return
+    setLockedLayers((prev) => {
+      const defaultLocked = Array.isArray(drawingIntake?.locked_layers) && drawingIntake.locked_layers.includes(layer)
+      const wasLocked = Object.prototype.hasOwnProperty.call(prev, layer) ? !!prev[layer] : defaultLocked
+      return { ...prev, [layer]: !wasLocked }
+    })
+  }, [canEditLayers, drawingIntake?.locked_layers])
+  const handleOnlyLayer = useCallback((layer, undo) => {
+    showToast({ text: `Showing only ${layer}`, action: { label: 'Undo', undo: true, onClick: undo } })
+  }, [showToast])
 
   const applyVersion = useCallback(() => {
     seatDrawingVersion({ intake: editFixtureV2 }, { source: 'fixture' })
@@ -4510,6 +4831,9 @@ export default function App() {
   // derivation and one state machine behind it. `isSignedIn` is handed in as a
   // function so the storage read keeps its short circuit.
   const signedOut = consoleSignedOut({ mock, authRequired, authConfigured, isSignedIn })
+  const aiEnabled = ENV_STUDIO_CONCEPT_C && signedIn && !signedOut && !knownGuest && !mock
+    && session.status === 'active' && aiIdentity?.scope === sessionProofScope && aiIdentity.org === org
+  const ai = useStudioAi(aiEnabled ? aiIdentity : null, agentSessionId, takeOpenRouterCallback)
   // A signed-out visitor's catalog read can only 401; SignedOutGate already tells them to sign in.
   const visibleCatalogErr = signedOut ? null : catalogErr
   // Take-3 film cleanup: which account chips the CAD drawing header keeps (see headerChromeFor).
@@ -4547,6 +4871,7 @@ export default function App() {
   // exactly the duplication ACCEPTANCE deferred the ribbon to avoid.
   const [studioDrawer, setStudioDrawer] = useState('none')
   const [navExpanded, setNavExpandedState] = useState(() => readNavExpanded())
+  useEffect(() => subscribePreferences('navExpanded', () => setNavExpandedState(readNavExpanded())), [])
   const setNavExpanded = useCallback((open) => {
     setNavExpandedState(open)
     writeNavExpanded(!!open)
@@ -4638,6 +4963,12 @@ export default function App() {
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
   const buildQueue = useBuildQueue({ mock: mock || knownGuest })
+  const onTurnStopped = useCallback(({ stoppedJobIds: ids } = {}) => {
+    if (!ids?.length) return
+    if (currentJobId && ids.includes(currentJobId)) interruptRun()
+    else refreshJobs()
+    buildQueue.resume()
+  }, [buildQueue.resume, currentJobId, interruptRun, refreshJobs])
   // W4e: the ribbon shows ONE tab's panels at a time (the reference's
   // Draw / Insert / Annotate / View / Manage); the top band switches it.
   // Slice 2: the opening tab is the contract's declared home tab, not a
@@ -4660,6 +4991,44 @@ export default function App() {
   // View tab's Properties tool reopens it; while closed the canvas takes the
   // column (cockpit.css keys off the pane's absence, never a root attribute).
   const [paneOpen, setPaneOpen] = useState(true)
+  const cadBusy = projectMode ? projectSolar.checkout?.pending : checkout.busy
+  const currentCadDocument = useRef(null)
+  useLayoutEffect(() => {
+    if (!reviewFirst) return
+    currentCadDocument.current = cadDocument
+    return () => { currentCadDocument.current = null }
+  }, [reviewFirst, cadDocument])
+  const changeCadMode = async () => {
+    if (cadBusy || (projectMode && (!projectSolar.ready || !projectSolar.isCurrent()))) return
+    const current = () => currentCadDocument.current === cadDocument
+    try {
+      if (cadReview && !ownsDrawing) {
+        if (projectMode) {
+          await projectSolar.projectClient.acquireCheckout()
+          if (!projectSolar.isCurrent() || !projectSolar.projectClient.getSnapshot().ownsCheckout) return
+        } else if (!(await checkout.actions.take())?.acquired) {
+          if (current()) showToast({ text: 'Could not take the edit lock. Try again.' })
+          return
+        }
+      } else if (!cadReview && !mock) {
+        if (projectMode) {
+          await projectSolar.projectClient.releaseCheckout()
+          if (projectSolar.projectClient.getSnapshot().ownsCheckout) throw new Error()
+        } else if (await checkout.actions.release() === null) throw new Error()
+      }
+      if (!current()) return
+      setEditingDocument(cadReview ? cadDocument : null)
+      if (cadReview) setPaneOpen(true)
+      return true
+    } catch {
+      if (current()) showToast({ text: 'Could not update the edit lock. Try again.' })
+    }
+  }
+  const closeCadView = async (event) => {
+    const currentTarget = event.currentTarget
+    if (cadBusy || (!cadReview && !(await changeCadMode()))) return
+    onOpenStart({ currentTarget })
+  }
   // <=1023px the shell stacks into one column (styles.css) — a 44px spine
   // there is a full-width sliver, so the posture neutralizes to expanded.
   const [wideViewport, setWideViewport] = useState(() => {
@@ -4755,6 +5124,176 @@ export default function App() {
   // selection resolve. WorkspaceEnvironment consumes it as projectRequest and opens the Project
   // sidebar, which holds the version picker; it is the only opener for an adoption.
   const [projectAdoption, setProjectAdoption] = useState(null)
+  const standaloneUploadAttemptRef = useRef(null)
+  const projectUploadAttachmentRef = useRef(null)
+  const [composerUploadError, setComposerUploadError] = useState(null)
+  const [composerUploadSource, setComposerUploadSource] = useState(null)
+  const uploadScopeRef = useRef({ mock, openProjectId })
+  uploadScopeRef.current = { mock, openProjectId }
+  const studioUpload = useDrawingUploadController({
+    autoLoadPolicy: false,
+    onReady: (result) => {
+      const pending = standaloneUploadAttemptRef.current
+      if (!pending?.valid) return
+      if (pending.origin === 'pane') {
+        const context = standaloneContextRef.current
+        if (!standaloneAliveRef.current || context.token !== pending.token
+          || context.pane !== 'material' || context.selection !== pending.selection) {
+          pending.valid = false
+          return
+        }
+        standaloneUploadAttemptRef.current = null
+        promoteStandaloneUpload(result, pending, context, setFromUpload)
+        return
+      }
+      if (!standaloneAliveRef.current || uploadScopeRef.current.mock || uploadScopeRef.current.openProjectId
+        || standaloneContextRef.current?.selection !== pending.selection) {
+        pending.valid = false
+        return
+      }
+      standaloneUploadAttemptRef.current = null
+      if (typeof result?.receipt?.drawing_id === 'string' && result.receipt.drawing_id) {
+        setFromUpload(result.receipt)
+      }
+    },
+  })
+  const projectMaterialIntake = useMaterialIntake({
+    upload: studioUpload,
+    onAttached: (row) => {
+      const seated = seatAttachedProjectDrawing(workspaceController, row, projectUploadAttachmentRef.current)
+      Promise.resolve(seated).then((ok) => { if (ok === true) setProjectAdoption(row.version_id) }, () => {})
+      return seated
+    },
+  })
+  useEffect(() => () => projectUploadAttachmentRef.current?.dispose(), [])
+  const shouldPreloadUploadPolicy = !mock && (standaloneMounted || (signedIn && openProjectId && projectPane === 'material'))
+  useEffect(() => {
+    if (shouldPreloadUploadPolicy && !studioUpload.policy && !studioUpload.policyLoading) {
+      void studioUpload.actions.refreshPolicy()
+    }
+  }, [shouldPreloadUploadPolicy, studioUpload.policy, studioUpload.policyLoading, studioUpload.actions])
+  const prevUploadScopeRef = useRef({ orgId, openProjectId, mock })
+  useEffect(() => {
+    const prev = prevUploadScopeRef.current
+    prevUploadScopeRef.current = { orgId, openProjectId, mock }
+    if (prev.orgId === orgId && prev.openProjectId === openProjectId && prev.mock === mock) return
+    standaloneUploadAttemptRef.current = null
+    projectUploadAttachmentRef.current?.dispose()
+    projectUploadAttachmentRef.current = null
+    projectMaterialIntake.reset()
+    setComposerUploadError(null)
+    setComposerUploadSource(null)
+    studioUpload.actions.cancel()
+  }, [orgId, openProjectId, mock, projectMaterialIntake.reset, studioUpload.actions])
+  useLayoutEffect(() => {
+    const pending = standaloneUploadAttemptRef.current
+    if (!pending) return
+    if (pending.origin === 'pane' && (standaloneContextRef.current?.token !== pending.token
+      || projectPane !== 'material' || standaloneSelection !== pending.selection)) {
+      pending.valid = false
+      standaloneUploadAttemptRef.current = null
+      studioUpload.actions.cancel()
+    } else if (pending.origin === 'composer' && standaloneSelection !== pending.selection) {
+      pending.valid = false
+      standaloneUploadAttemptRef.current = null
+      studioUpload.actions.cancel()
+    }
+  }, [projectPane, standaloneSelection, standaloneToken, studioUpload.actions])
+  const cancelStandalonePaneUpload = useCallback(() => {
+    standaloneUploadAttemptRef.current = null
+    studioUpload.actions.cancel()
+  }, [studioUpload.actions])
+  const startStandalonePaneUpload = useCallback((file) => {
+    const snapshot = studioUpload.getSnapshot()
+    const context = standaloneContextRef.current
+    if (!standaloneAliveRef.current || context.token !== standaloneToken || context.pane !== 'material'
+      || snapshot.busy || snapshot.policyLoading !== false || snapshot.policy?.enabled !== true) return null
+    setComposerUploadError(null)
+    setComposerUploadSource('pane')
+    projectMaterialIntake.reset()
+    standaloneUploadAttemptRef.current = { origin: 'pane', token: standaloneToken, selection: context.selection, valid: true }
+    return studioUpload.actions.upload(file)
+  }, [standaloneToken, projectMaterialIntake.reset, studioUpload.getSnapshot, studioUpload.actions])
+  const startProjectMaterialUpload = useCallback((file, { origin = 'pane' } = {}) => {
+    if (!file) return null
+    if (!workspace?.project?.project_id) {
+      if (origin === 'composer') {
+        setComposerUploadSource('composer')
+        setComposerUploadError('Wait for the project to finish loading, then drop the drawing again.')
+      }
+      return null
+    }
+    setComposerUploadError(null)
+    standaloneUploadAttemptRef.current = null
+    if (!projectMaterialIntake.begin({
+      projectId: workspace.project.project_id,
+      projectName: workspace.project.name,
+      fileName: file.name,
+    })) return null
+    setComposerUploadSource(origin)
+    projectUploadAttachmentRef.current?.dispose()
+    projectUploadAttachmentRef.current = captureProjectMaterialSelection(workspaceController, session.controller)
+    return studioUpload.actions.upload(file)
+  }, [workspace?.project?.project_id, workspace?.project?.name, projectMaterialIntake.begin, workspaceController, session.controller, studioUpload.actions])
+  const startComposerDrawingUpload = useCallback((file) => {
+    if (!file) return null
+    if (mock) {
+      setComposerUploadSource('composer')
+      setComposerUploadError('Drawing uploads are unavailable in this demo.')
+      return null
+    }
+    setComposerUploadError(null)
+    if (openProjectId) {
+      if (!signedIn) {
+        setComposerUploadSource('composer')
+        setComposerUploadError('Sign in to upload drawings.')
+        return null
+      }
+      return startProjectMaterialUpload(file, { origin: 'composer' })
+    }
+    projectMaterialIntake.reset()
+    setComposerUploadSource('composer')
+    standaloneUploadAttemptRef.current = {
+      origin: 'composer',
+      selection: standaloneContextRef.current?.selection ?? standaloneSelection,
+      valid: true,
+    }
+    return studioUpload.actions.upload(file)
+  }, [mock, openProjectId, signedIn, startProjectMaterialUpload, projectMaterialIntake.reset, standaloneSelection, studioUpload.actions])
+  const composerDrawingUpload = useMemo(() => ({
+    active: composerUploadSource === 'composer',
+    policy: studioUpload.policy,
+    busy: studioUpload.busy,
+    phase: studioUpload.phase,
+    error: composerUploadError || studioUpload.error,
+    fileName: studioUpload.fileName || projectMaterialIntake.target?.fileName || null,
+    targetName: openProjectId ? (currentProjectName || workspace?.project?.name || 'this project') : null,
+    attachPhase: openProjectId ? projectMaterialIntake.phase : 'idle',
+    attachError: openProjectId ? projectMaterialIntake.error : null,
+    onCancel: () => {
+      standaloneUploadAttemptRef.current = null
+      projectUploadAttachmentRef.current?.dispose()
+      projectUploadAttachmentRef.current = null
+      projectMaterialIntake.reset()
+      studioUpload.actions.cancel()
+      setComposerUploadError(null)
+      setComposerUploadSource(null)
+    },
+    onRetryAttach: openProjectId ? projectMaterialIntake.retry : null,
+    onDismiss: () => {
+      setComposerUploadError(null)
+      setComposerUploadSource(null)
+      studioUpload.actions.clearError()
+      if (projectMaterialIntake.phase === 'attached' || projectMaterialIntake.phase === 'attach-failed') {
+        projectMaterialIntake.reset()
+      }
+    },
+  }), [
+    composerUploadSource, studioUpload.policy, studioUpload.busy, studioUpload.phase, studioUpload.error, studioUpload.fileName,
+    studioUpload.actions, composerUploadError, openProjectId, currentProjectName, workspace?.project?.name,
+    projectMaterialIntake.target?.fileName, projectMaterialIntake.phase, projectMaterialIntake.error,
+    projectMaterialIntake.retry, projectMaterialIntake.reset,
+  ])
   const [browserHeaderActionsOpen, setBrowserHeaderActionsOpen] = useState(false)
   const transcriptDestination = resolveConversationDestination({
     hasDockHost: Boolean(commandTranscriptHost), agentMode, sessionId: agentSessionId,
@@ -4794,6 +5333,53 @@ export default function App() {
   useLayoutEffect(() => {
     if (mock || session.status !== 'active') clearAgentSession()
   }, [mock, session.status, clearAgentSession])
+  useLayoutEffect(() => subscribeBeforeLogout(() => {
+    setSignedIn(false)
+    setTenant(null)
+    setTier(null)
+    setOrg(null)
+    setDrawer(null)
+    setCustomizeOpen(false)
+    setClaudeOpen(false)
+    setAddonsOpen(false)
+    setLinkServiceOpen(false)
+    setLinkDeviceOpen(false)
+    if (mock) return
+    setIdentityFailure(null)
+    setMeterScope(null)
+    setOpenMeterScope(null)
+    setLoadErr(null)
+    setDrawingLoad({ drawingId: null, state: 'idle' })
+    resetDrawing()
+    setActiveIntake(null)
+    setEngineDocument(null)
+    setViewerOverride(null)
+    setSelectedHandle(null)
+    setPendingEdit(null)
+    setResultCandidate(null)
+    setOffscreenResult(null)
+    setEngineHistory(null)
+    clearToast()
+    clearAgentSession()
+    resetCatalogTransient()
+    setAuthorOpen(false)
+    setStudioDrawer('none')
+    setProjectPane(null)
+    setBoardJob(null)
+    setBoardTransferStatus('')
+    setPendingApprovalCount(0)
+    setPendingApprovalsUnavailable(false)
+    setCatalogSkills([])
+    setLastAuthoredTool(null)
+    setStartOpen(false)
+    setBrowserPanel('none')
+    setProjectAdoption(null)
+    setProjectEditorTarget(null)
+    setProjectEditorEngine(null)
+    setSolarFlowEditor(null)
+    setSolarFlowPending(null)
+    setSolarFlowRuns(null)
+  }), [clearAgentSession, clearToast, mock, resetCatalogTransient, resetDrawing, setAuthorOpen])
   useEffect(() => {
     if (boardConversation && conversationEligible && agentSessionId) openAgentMode()
   }, [boardConversation, conversationEligible, agentSessionId, openAgentMode])
@@ -4837,7 +5423,7 @@ export default function App() {
     Promise.resolve().then(() => {
       if (cancelled || localCadStartedRef.current) return
       try {
-        if (localStorage.getItem('leaf.localCad.connect') === '1' && notYetAvailable('cad.connect-autocad') === null) connectLocalCad()
+        if (getPreference('localCadConnect') && notYetAvailable('cad.connect-autocad') === null) connectLocalCad()
       } catch { /* reconnect is optional when storage is unavailable */ }
     })
     return () => { cancelled = true }
@@ -4992,6 +5578,20 @@ export default function App() {
   // function actionRegistry.test.js walks against the old if/else as literals,
   // and the listener is the registry's `ladderListener`. What stays here is
   // what only this shell can supply: the shell state and the handlers.
+  const drawingHasContent = projectMode ? projectDrawing.mode === 'ready' : !!drawingIntake
+  const canMeasureDrawing = !!studioGround && groundShowsDrawing(activeSurface) && drawingHasContent
+  const measureDrawingKey = projectMode ? projectDrawing.drawingKey : consoleDrawingKey
+  useEffect(() => {
+    setMeasureActive(false)
+  }, [canMeasureDrawing, measureDrawingKey])
+  useEffect(() => {
+    const el = workspaceCardRef.current
+    if (!el) return undefined
+    if (measureActive && canMeasureDrawing) el.dataset.cockpitMeasuring = '1'
+    else delete el.dataset.cockpitMeasuring
+    return () => { delete el.dataset.cockpitMeasuring }
+  }, [measureActive, canMeasureDrawing])
+
   useEffect(() => {
     // The plain shell state the decision reads, built ONCE per subscription
     // (this effect re-runs when any of it changes), never per keystroke: a key
@@ -5010,6 +5610,11 @@ export default function App() {
       selectedHandle,
       openProjectId,
       rTarget,
+      hasDrawing: drawingHasContent,
+      canMeasure: canMeasureDrawing,
+      measureActive,
+      picking: cockpitPicking,
+      armedCommand: commandArmed,
       // S25: the version undo / redo records' own gates, so Mod+Z off the
       // drafting surface answers to exactly the ribbon's Undo and Redo.
       hasVersions,
@@ -5040,6 +5645,7 @@ export default function App() {
       onRetryCatalog: () => loadCatalog(),
       onRetryRefresh: () => onRetryViewerRefresh(),
       onOpenShortcuts: () => setShortcutsOpen(true),
+      onToggleMeasure: onToggleMeasureKey,
       onUndo: () => { void onUndo() },
       onRedo: () => { void onRedo() },
     })
@@ -5050,7 +5656,7 @@ export default function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [startOpen, onReturnToDrawing, drawer, drawerViewport, studioShell, studioDrawer, historyOpen, route, routeErr, runErr, running, selectedHandle,
-      onStopRun, onDispatch, openProjectId, onCloseProject, rTarget,
+      onStopRun, onDispatch, openProjectId, onCloseProject, rTarget, drawingHasContent, canMeasureDrawing, measureActive, cockpitPicking, commandArmed, onToggleMeasureKey,
       closeHistory, loadHistory, retryTools, loadCatalog, onRetryViewerRefresh, dismissRoute, clearRouteError,
       onDismissSolarFlowRoute, drawingState, hasVersions, canUndo, canRedo, versionBusy, previewing, drawingMutationsBlocked, onUndo, onRedo])
   // S27: Escape from inside the typed Solar settings form closes it through
@@ -5075,6 +5681,12 @@ export default function App() {
     ? (studioActivityHost ? createPortal(content, studioActivityHost) : null)
     : content
   const projectSwitcherRef = useRef(null)
+  const conceptPanelsRef = useRef(null)
+  const openProjects = useCallback(() => {
+    const button = projectSwitcherRef.current?.querySelector('button.proj-chip')
+    flushSync(() => { if (button?.getAttribute('aria-expanded') !== 'true') button?.click() })
+    button?.focus()
+  }, [])
   // Each bump opens the header switcher on its inline create field.
   const [projectCreateRequest, setProjectCreateRequest] = useState(0)
   // Every studio profile shares the status regions at the wide breakpoint.
@@ -5209,12 +5821,81 @@ export default function App() {
     solarReady,
   }), [mock, signedOut, shown, health, iosShipController.phase, solarReady])
 
-  const advisories = [
-    quotaShown && 'spend cap',
-    runQuotaShown && 'daily limit',
-    entitlementError && 'plan',
-    degraded && 'local fallback',
-  ].filter(Boolean)
+  const online = useOnlineCondition()
+  const degradedTrackedRef = useRef(false)
+  useEffect(() => {
+    if (!degraded) { degradedTrackedRef.current = false; return }
+    if (degradedTrackedRef.current) return
+    degradedTrackedRef.current = true
+    track('degraded.shown', { source: 'workspace' })
+  }, [degraded])
+  useEffect(() => {
+    if ((agentBanner?.kind === 'grant' && grant?.linked) || (agentBanner?.kind === 'authentication' && signedIn && !signedOut)) {
+      clearAgentBanner()
+    }
+  }, [agentBanner, grant?.linked, signedIn, signedOut, clearAgentBanner])
+  useCondition('service-health', online && !mock && !signedOut && healthError ? {
+    text: 'Service unavailable. Leaf Automation could not reach the backend service.',
+    priority: CONDITION_PRIORITY.maintenance,
+    action: { label: 'Retry', onClick: loadHealth },
+  } : null)
+  const spendRemaining = usage?.cap?.remaining
+  useCondition('spend-cap', quotaShown ? {
+    text: `Spend cap reached. ${quotaShown.message || 'Nothing ran on the cloud.'}${typeof spendRemaining === 'number' && Number.isFinite(spendRemaining) ? ` $${spendRemaining.toFixed(2)} left under the cap.` : ''} Clears when spend falls under the cap.`,
+    priority: CONDITION_PRIORITY.credit,
+    action: { label: 'View usage', onClick: openSessionDetails },
+  } : null)
+  const dailyCounts = runQuotaShown && Number.isFinite(Number(runQuotaShown.used)) && Number.isFinite(Number(runQuotaShown.limit))
+  useCondition('daily-limit', runQuotaShown ? {
+    text: `Daily limit reached${dailyCounts ? ` (${runQuotaShown.used}/${runQuotaShown.limit} runs used)` : ''}${runQuotaShown.tier ? ` on the ${runQuotaShown.tier} tier` : ''}. ${runQuotaShown.error?.message || 'Nothing was charged.'} Resets at 00:00 UTC.`,
+    priority: CONDITION_PRIORITY.quota,
+    action: { label: 'View usage', onClick: openSessionDetails },
+  } : null)
+  const entNeed = entitlementError?.required === 'build' ? 'authoring tools (build)'
+    : entitlementError?.required === 'run_write' ? 'editing tools (write)'
+      : entitlementError?.required === 'run_read' ? 'read tools'
+        : (entitlementError?.required || 'this capability')
+  useCondition('entitlement', entitlementError ? {
+    text: `Plan limit: ${entitlementError.error?.message || `your ${entitlementError.tier || entTier || 'current'} plan does not include ${entNeed}`}. Clears when the plan includes it.`,
+    priority: CONDITION_PRIORITY.entitlement,
+  } : null)
+  useCondition('degraded', degraded ? {
+    text: 'Degraded mode. This result used the local solver because the cloud path was unavailable. Clears on the next cloud run.',
+    priority: CONDITION_PRIORITY.degraded,
+  } : null)
+  const agentConditionActive = !!(agentBanner && !running && !(agentBanner.kind === 'grant' && grant?.linked))
+  const agentPriority = agentBanner?.kind === 'authentication' || agentBanner?.kind === 'workspace' ? CONDITION_PRIORITY.auth
+    : agentBanner?.kind === 'quota' ? CONDITION_PRIORITY.credit
+      : agentBanner?.kind === 'grant' ? CONDITION_PRIORITY.account
+        : agentBanner?.kind === 'entitlement' ? CONDITION_PRIORITY.entitlement
+          : CONDITION_PRIORITY.degraded + 5
+  useCondition('agent-advisory', agentConditionActive ? {
+    text: agentBanner.message,
+    priority: agentPriority,
+    action: agentBanner.kind === 'grant'
+      ? { label: 'Link account', onClick: () => setClaudeOpen(true) }
+      : agentBanner.kind === 'authentication' && authConfigured
+        ? { label: 'Sign in', onClick: onLogin }
+        : null,
+    dismissible: true,
+    onDismiss: clearAgentBanner,
+  } : null)
+  useCondition('readonly-preview', !mock && previewing ? {
+    text: `Read-only preview of v${previewing.version}. Return to head to edit.`,
+    priority: CONDITION_PRIORITY.readonly,
+    action: { label: 'Back to head', onClick: onBackToHeadTracked },
+  } : null)
+  useCondition('project-solar', projectMode && (projectSolarRuntime.notice || projectDrawing.mode !== 'ready') ? {
+    text: `${projectSolarRuntime.notice || projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}${projectSolarRuntime.publishedVersionId ? ` (${projectSolarRuntime.publishedVersionId})` : ''}`,
+    priority: CONDITION_PRIORITY.project,
+    action: projectSolarRuntime.canRetryReadback && !projectSolarRuntime.busy
+      ? { label: 'Retry', onClick: projectSolarRuntime.retryReadback }
+      : null,
+  } : null)
+  useCondition('demo-mode', mock && !tourOn && !studioShell ? {
+    text: 'Guided demo: sample rooftop. Type what you want to run a real CAD tool on this sample.',
+    priority: CONDITION_PRIORITY.info,
+  } : null)
 
   // Publish the MEASURED chrome heights that structural.css's drawer offsets
   // read. The header wraps on a phone (~95px, not the hardcoded 49px fallback),
@@ -5263,11 +5944,6 @@ export default function App() {
   [agentDisabled, signedIn, running, routing, clearAgentSession, openAgentMode])
   // One profile ribbon over the same project, catalog and conversation owners.
   const profileTabs = useMemo(() => {
-    const openProjects = () => {
-      const button = projectSwitcherRef.current?.querySelector('button.proj-chip')
-      flushSync(() => { if (button?.getAttribute('aria-expanded') !== 'true') button?.click() })
-      button?.focus()
-    }
     const openJobs = () => setJobRailExpanded(true)
     return profileRibbonTabs(surfaceSlots.toolbar.profile, {
       families: railFamilies,
@@ -5299,7 +5975,7 @@ export default function App() {
       activity: { onJobs: openJobs, onReceipts: jobs.length ? openJobs : null },
       ship,
     }).filter((tab) => !profileHidesChrome(`ribbon.${tab.id}`, demoEnv))
-  }, [surfaceSlots.toolbar.profile, railFamilies, onRequestCatalogRun, setFamilyOpen,
+  }, [surfaceSlots.toolbar.profile, railFamilies, onRequestCatalogRun, setFamilyOpen, openProjects,
     running, previewing, writeLocked, canRunWrite, engineDirty, mock, signedIn, projectsErr,
     orgId, openProjectId, standalonePolicyReady, projectBusy, startNewConversation, jobs.length, ship, openToolRail, setJobRailExpanded,
     solarRoutesStatus, showSolarStrings, selectedHandle, drafting, catalog.families, solarFormTool, catalogRunContext?.projectId, onOpenSolarForm])
@@ -5334,6 +6010,8 @@ export default function App() {
     const view = viewCluster({
       viewerRef, hasDrawing: projectMode ? projectDrawing.mode === 'ready' : !!shown, paneOpen: drawerViewport ? studioDrawer === 'plan' : paneOpen,
       onTogglePane: () => drawerViewport ? toggleStudioDrawer('plan') : setPaneOpen((open) => !open),
+      measureActive,
+      onToggleMeasure,
       onBeforeJump: pushViewSnapshot,
     })
     const version = versionCluster({
@@ -5499,6 +6177,7 @@ export default function App() {
     shown, drawingState, hasVersions, canUndo, canRedo, versionBusy, running, previewing,
     drawingMutationsBlocked, historyOpen, onUndo, onRedo, onToggleHistoryTracked, layerCounts, shownLayers,
     toggleLayer, railFamilies, onRequestCatalogRun, writeLocked, canRunWrite, canBuild, entOf, ribbonTab, colorForLayer, paneOpen,
+    measureActive, onToggleMeasure,
     pushViewSnapshot, lastAuthoredTool, onUseAuthored, setFamilyOpen, engineDirty])
   const ribbonClusters = (() => {
     if (!projectMode) return ribbon.clusters
@@ -5704,8 +6383,9 @@ export default function App() {
     }
   }
   const engineScope = (node) => (ENV_CAD_EDIT ? (
-    <EngineSessionProvider saveTarget={localCadActive ? null : projectMode ? projectEditorTarget : engineSaveTarget} onSaved={onEngineSaved} onDirtyChange={onEngineDirtyChange} onDocumentChange={setEngineDocument} onBeforeEdit={closeStartForChange} onBeforeArm={onBeforeArm}>
+    <EngineSessionProvider saveTarget={localCadActive ? null : projectMode ? projectEditorTarget : engineSaveTarget} onSaved={onEngineSaved} onDirtyChange={onEngineDirtyChange} onDocumentChange={setEngineDocument} onBeforeEdit={closeStartForChange} onBeforeArm={cadReview ? () => false : onBeforeArm}>
       <LocalCadEngineHold active={localCadActive} />
+      {cadReview && <CancelDrawingCommand />}
       {projectMode && <ProjectDrawingEditorBridge key={session.generation} scope={projectEditorBinding} onTarget={setProjectEditorTarget} projectClient={projectSolar.projectClient} />}
       {projectMode && <ProjectDrawingEngineOpener scope={projectEditorBinding} target={projectEditorTarget} />}
       {node}
@@ -5769,12 +6449,236 @@ export default function App() {
     ...(jobs || []),
   ], [buildQueue.builds, jobs])
 
+  const projectCrumb = (
+    <>
+      {projectMode && (
+        <>
+          {projectSolarRuntime.canRetryReadback && !projectSolarRuntime.busy && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Refresh</button>}
+        </>
+      )}
+      <div className="proj" ref={projectSwitcherRef}>
+        {!profileHidesChrome('header.projects', demoEnv) && <ProjectSwitcher
+          mock={mock}
+          projectName={projectName}
+          orgId={orgId}
+          projects={projects}
+          openProjectId={openProjectId}
+          workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
+          unavailable={projectsErr}
+          loading={projectsLoading}
+          orgBusy={orgBusy}
+          projectBusy={projectBusy}
+          projectDraftError={workspaceController.projectDraftError}
+          createRequest={projectCreateRequest}
+          onCreateOrg={onCreateOrg}
+          onCreateProject={onCreateProject}
+          onOpenProject={onOpenProject}
+        />}
+        <span className="meta">
+          {drawingMetadata
+            ? drawingMetadata
+            : signedIn && !signedOut && drafting && drawingLoadShown && (
+              <span className="meta-loading" role="status">
+                <span className="dot hollow" aria-hidden="true" />Loading drawing
+              </span>
+            )}
+        </span>
+        {mock && <span className="tag amber">Demo</span>}
+      </div>
+      {investorDemo && <span className="tag amber">View-only demo</span>}
+      <ProjectWorkspaceControls {...projectLayout} active={!studioShell && projectLayout.active} />
+    </>
+  )
+  const accountPanels = (
+    <>
+      {headerChrome.cost && <CostTransparencyPanel mock={mock} readsPaused={knownGuest} />}
+      {!mock && headerChrome.accounts && (
+        <ClaudeAccountPanel
+          mock={mock}
+          signedOut={signedOut}
+          grant={grant}
+          loading={grantLoading}
+          busy={grantBusy}
+          error={grantErr}
+          open={claudeOpen}
+          onToggle={setClaudeOpen}
+          onLink={onLinkClaude}
+          onRefresh={platformActions.loadGrant}
+          onUnlink={onUnlinkClaude}
+        />
+      )}
+      {!addonsLocked && (
+        <>{!mock && !knownGuest && !signedOut && signedIn && <AddonsPanel mock={mock} orgId={orgId} open={addonsOpen} onToggle={setAddonsOpen} />}</>
+      )}
+    </>
+  )
+  const mockSwitch = devControls && (
+    <label className="switch">
+      <input
+        type="checkbox"
+        checked={mock}
+        disabled={tourOn}
+        onChange={(e) => setMock(e.target.checked)}
+        aria-label="Use mock data (off = live backend)"
+      />
+      <span>Mock</span>
+    </label>
+  )
+  let conceptBar = null
+  let conceptRail = null
+  if (ENV_STUDIO_CONCEPT_C) {
+    const account = mock ? 'Demo' : signedIn && !knownGuest && !accountPanelsLocked ? tenantLabel : 'Guest'
+    const words = (account || '').split(/[\s@._-]+/).filter(Boolean)
+    const initials = (words.length > 1 ? words[0][0] + words[1][0] : words[0]?.slice(0, 2) || 'LA').toUpperCase()
+    const sections = [
+      ai && { id: 'ai', label: 'AI and credit', onOpen: () => ai.update({ open: true }) },
+      !accountPanelsLocked && { id: 'details', label: 'Details', onOpen: openSessionDetails,
+        title: `Session details · plan and usage · build ${__BUILD_HASH__}` },
+      canOpenCustomize && { id: 'customize', label: 'Customize', onOpen: () => setCustomizeOpen(true) },
+      !mock && agentSessionId && {
+        id: 'approvals', onOpen: openAgentMode, ariaLabel: `Pending approvals ${pendingApprovalCount}`,
+        title: pendingApprovalsUnavailable ? 'Pending approvals could not be refreshed. Open the inbox to retry.' : 'Open pending approvals',
+        label: <>Approvals
+          {pendingApprovalCount > 0 && !pendingApprovalsUnavailable && <span className="dot approvals-dot" aria-hidden="true" />}
+          {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
+        </>,
+      },
+      integrationsVisible && (!drawerViewport || browserAssetActive) && {
+        id: 'integrations', label: 'Integrations', onOpen: () => toggleStudioDrawer('integrations'),
+      },
+      !mock && headerChrome.cost && { id: 'cost', label: 'What Leaf costs to operate',
+        onOpen: () => conceptPanelsRef.current?.querySelector('.chip-neutral')?.click() },
+      !mock && headerChrome.accounts && { id: 'claude', label: 'Claude accounts', onOpen: () => setClaudeOpen(true) },
+      !addonsLocked && !mock && !knownGuest && !signedOut && signedIn && {
+        id: 'addons', label: 'Add-ons', onOpen: () => setAddonsOpen(true),
+      },
+      ticketsEnabled && { id: 'my-tickets', label: 'My tickets', onOpen: () => openTicketInbox() },
+    ].filter(Boolean)
+    const helpItems = [
+      { id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) },
+      ticketsEnabled && { id: 'report-problem', label: 'Report a problem', onOpen: openReportProblem },
+    ].filter(Boolean)
+
+    const projectAction = !mock && !profileHidesChrome('header.projects', demoEnv) && {
+      id: 'projects', label: 'Projects', icon: 'M3 6h7l2 2h9v12H3z M3 10h18', onSelect: openProjects,
+    }
+    const builds = (!emptySidebarHidden || jobs.length || currentJob || buildQueue.builds?.length ||
+      (reattaching && inflightPtr) || pendingRun || staleResults?.length) && {
+      id: 'builds', label: 'Builds', icon: 'M4 5h16v14H4z M10 9l5 3-5 3z',
+      active: jobRailExpanded && (!studioShell || browserPanel === 'studio'),
+      onSelect: () => {
+        if (studioShell) setBrowserPanel('studio')
+        else if (projectLayout.active && !projectLayout.activityOpen) projectLayout.toggleActivity()
+        setJobRailExpanded(true)
+      },
+    }
+    const home = studioGround && { id: 'home', label: 'Home', current: boardVisible, onSelect: () => {
+      setProjectPane(null)
+      setBrowserPanel('none')
+      onOpenStart()
+    } }
+    // Match CostMeterChip. Partial coverage only supports an observed subtotal.
+    const month = meter.summary?.month
+    const partial = ['partial', 'truncated'].includes(month?.coverage)
+    const value = partial ? month.observed_usd : month?.coverage === 'complete' ? month.total_usd : null
+    const usd = (typeof value === 'number' || (typeof value === 'string' && value.trim())) ? Number(value) : NaN
+    const amount = Number.isFinite(usd) ? (usd > 0 && usd < 0.01 ? '<$0.01' : formatEstimatedUsd(usd))
+      : meter.loading && !meter.summary ? 'Loading' : 'Unavailable'
+    conceptBar = (
+      <TopBar productLabel="Studio" homeHref="/"
+        markSrcDark="/brand/leaf-automation-horizontal-on-dark.svg"
+        markSrcLight="/brand/leaf-automation-horizontal-on-light.svg"
+        breadcrumb={projectCrumb}
+        nav={[home, projectAction, builds].filter(Boolean)}
+        onOpenPalette={() => barInputRef.current?.focus()}
+        credit={ai?.line ? <CreditChip {...ai.line} expanded={ai.open}
+          onOpen={() => ai.update({ open: true })} /> : meter.enabled && <CreditChip amount={amount}
+          label={`API spend this month${partial ? ` (${month.coverage})` : ''}`}
+          tone={partial || !Number.isFinite(usd) ? 'low' : 'ok'} expanded={meterOpen}
+          onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
+        profile={<ProfileMenu initials={initials} accountName={account} compact={drawerViewport}
+          sections={sections} help={helpItems}
+          footer={<>{mockSwitch}<AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} /></>} />}
+      />
+    )
+    conceptRail = (
+      <IconRail mode="icons" groups={[
+        [
+          projectAction,
+          boardHostsProject && { id: 'drawings', label: 'Drawings', icon: 'M5 3h10l4 4v14H5z M14 3v5h5 M8 17l3-5 2 3 2-2 2 4z',
+            active: projectPane === 'material' && browserPanel === 'project',
+            onSelect: () => { setProjectPane('material'); setBrowserPanel('project') } },
+          builds,
+        ].filter(Boolean),
+        [
+          drawingIntake?.layers?.length > 0 && { id: 'layers', label: 'Layers', icon: 'M2 8l10-5 10 5-10 5z M2 12l10 5 10-5 M2 16l10 5 10-5',
+            onSelect: () => {
+              returnToDrawing()
+              flushSync(() => {
+                setPaneOpen(true)
+                if (drawerViewport) setStudioDrawer('plan')
+              })
+              const app = projectLayout.appRef.current
+              const layers = Array.from(app?.querySelectorAll('.dock-section-head') || [])
+                .find(button => button.textContent.startsWith('Layers'))
+              if (layers?.getAttribute('aria-expanded') === 'false') flushSync(() => layers.click())
+              const target = app?.querySelector('.legend-row:not(:disabled)') || layers
+              target?.focus()
+              target?.scrollIntoView?.({ block: 'nearest' })
+            } },
+          (projectMode || drawingState) && !versionBusy && { id: 'versions', label: 'Versions',
+            icon: 'M3 4v6h6 M3 10a9 9 0 1 1 2 8 M12 7v5l4 2', active: projectMode ? projectPane === 'versions' && browserPanel === 'project' : historyOpen,
+            onSelect: onToggleHistoryTracked },
+          (!emptySidebarHidden || railFamilies.length || (catalogErr && !signedOut) || canBuild) && { id: 'tools', label: 'Tools',
+            icon: 'M14 4a6 6 0 0 0-7 7l-5 6 4 4 6-6a6 6 0 0 0 8-7l-4 4-4-4z',
+            active: navExpanded && (!studioShell || browserPanel === 'studio') && (toolsOpen || authorOpen),
+            onSelect: () => {
+              openToolRail()
+              projectLayout.revealTools()
+              if (catalogErr && !signedOut) setToolsOpen(true)
+              else if (canBuild) setAuthorOpen(true)
+            } },
+        ].filter(Boolean),
+        !accountPanelsLocked ? [{ id: 'settings', label: 'Settings', icon: 'M3 7h5m4 0h9M3 17h10m4 0h4 M8 4h4v6H8z M13 14h4v6h-4z',
+          active: drawer?.urlKey === 'details', onSelect: openSessionDetails }] : [],
+      ]} />
+    )
+  }
+  useRouteTitle({
+    scene: 'app',
+    surface: activeSurface,
+    project: currentProjectName,
+    drawing: activeDrawingName,
+    boardVisible,
+    path: surfacePath,
+  }, { merge: true })
+
+  const politeAnnouncer = usePoliteAnnouncer()
+  useJobPhaseAnnouncements({
+    running,
+    status: runStatus,
+    progress: runProgress,
+    result,
+    error: runErr,
+    toolName: selectedTool?.name || currentJob?.tool || result?.tool || null,
+    currentJob,
+    announce: politeAnnouncer.announce,
+  })
+  const drawingTitleForRegion = cleanDrawingTitle(activeDrawingName)
+  const drawingCanvasLabel = drawingTitleForRegion
+    ? `Drawing canvas: ${drawingTitleForRegion}`
+    : 'Drawing canvas'
+  const viewerPortaled = Boolean(
+    studioGround && (projectMode ? projectDrawing.mode === 'ready' : (intake || solarStarter === 'open')),
+  )
+
   return (
     // Slice 4a: THE SURFACE FRAME (site/SurfaceFrame.jsx). One wrapper both
     // scenes mount, carrying the normalized shell contract; its slots below
     // render each shared element exactly where it already stood, so this adds
     // no DOM. Local names are aliased HERE, at the call boundary, so the frame
     // never learns App's private vocabulary.
+    <LiveAnnouncerProvider announce={politeAnnouncer.announce}>
     <DrawingObjectsProvider viewerRef={viewerRef}>
     <DrawingOriginBridge onChange={setResultDrawingKey} />
     <ConsoleDrawingObjects index={consoleObjectIndex} selectedHandle={selectedHandle} />
@@ -5855,6 +6759,10 @@ export default function App() {
           hideRun={mock && tourOn && route?.tool === 'delete-marked-panel'}
           mcpDiscoveryEnabled={!mock && !knownGuest}
           liveCallsAllowed={signedIn && !mock && !knownGuest && !signedOut}
+          aiControls={ai && (ai.connected || ai.budget?.source === 'free_grant' || ai.lastCost) && <>
+            <ModelPicker ai={ai} compact />
+            {ai.lastCost && <span role="status">Last turn {ai.lastCost}</span>}
+          </>}
           starter={signedIn && !mock && !knownGuest && !signedOut && drafting ? BUILD_TOOL_STARTER : null}
           mock={mock}
           onOpenAuthor={onOpenAuthor}
@@ -5888,6 +6796,8 @@ export default function App() {
           // Slice 8c: connected Link-a-service servers join the @ mounts
           // list by label, through the same mcpDiscoveryEnabled gate.
           connectedMcpServers={connectedMcpServers}
+          onUploadDrawing={startComposerDrawingUpload}
+          drawingUpload={composerDrawingUpload}
         />
       )}
       jobRail={{
@@ -5950,8 +6860,14 @@ export default function App() {
       }}
     >
     <div className="app" ref={projectLayout.appRef} data-project-workspace={!studioShell && projectLayout.active ? 'results' : undefined} data-project-tools={projectLayout.toolsOpen ? 'open' : 'closed'} data-project-activity={projectLayout.activityOpen ? 'open' : 'closed'} data-studio-transition={studioGround && phase !== 'idle' ? phase : undefined} data-drawer={studioShell && !browserAssetActive ? studioDrawer : undefined} data-studio-shell={studioShell ? 'cockpit' : undefined} data-surface={studioGround ? activeSurface : undefined} data-start-open={studioGround && startOpen ? 'true' : undefined} data-tour="shell"
+      data-cad-mode={reviewFirst ? (cadReview ? 'review' : 'edit') : undefined}
       data-environment-panel={studioShell ? browserPanel : undefined}
       onClickCapture={(event) => {
+        if (cadReview && event.target instanceof Element && event.target.closest('.cad-edit-workbench-ops, .cad-edit-workbench-save')) {
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
         if (event.target instanceof Element && event.target.closest('.ribbon-tool:not(:disabled), .cockpit-quick button:not(:disabled), .cp-run:not(:disabled)')) {
           if (exitPending()) { event.preventDefault(); event.stopPropagation(); return }
           settle()
@@ -5965,122 +6881,62 @@ export default function App() {
     >
       <InviteAccept signedIn={signedIn} onAccepted={async ({ org_id }) => { adoptOrgId(org_id); await workspaceController.loadProjects() }} />
       <header className="top">
-        <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
-        {/* W4e: on the studio's drafting surfaces the header IS the
-            reference's top band: quick access, then the ribbon tabs. The
-            engine's Open/Save portal into the band's slot. Every other
-            surface: nothing here. */}
-        {studioShell && surfaceSlots.toolbar.ribbon && (
+        {ENV_STUDIO_CONCEPT_C ? conceptBar : (
+          <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
+        )}
+        {studioShell && surfaceSlots.toolbar.ribbon && !cadReview && (
           <CockpitTopBand tabs={profileTabs} tab={activeRibbonTab} onTab={setRibbonTab} before={ribbon.quickBefore.map((tool) => profileLockedQuickTool(tool, demoEnv))} after={ribbon.quickAfter} />
         )}
-        {projectMode && (
+        {ENV_STUDIO_CONCEPT_C ? (
+          <div className="concept-panels" ref={conceptPanelsRef}>{accountPanels}</div>
+        ) : (
           <>
-            {projectSolarRuntime.canRetryReadback && !projectSolarRuntime.busy && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Refresh</button>}
+            {projectCrumb}
+            <div className="spacer" />
+            <div className="who">
+              <CostMeterChip meter={meter} open={meterOpen} onOpen={() => setOpenMeterScope(sessionProofScope)} />
+              <SurfaceFrame.Integrations triggerOnly />
+              <AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} />
+              {browserAssetActive && (
+                <button type="button" className="chip-act browser-header-actions-toggle"
+                  aria-expanded={browserHeaderActionsOpen} aria-controls="studio-header-actions"
+                  onClick={() => setBrowserHeaderActionsOpen(open => !open)}>
+                  Workspace actions
+                </button>
+              )}
+              <div id="studio-header-actions" className="studio-header-actions">
+                {/* Header metadata (org · tenant · tier · spend · API base) is demoted
+                    behind Details -> the DT2 session drawer, per the standard. */}
+                {canOpenCustomize && (
+                  <button type="button" className="chip-act" onClick={() => setCustomizeOpen(true)}>Customize</button>
+                )}
+                {!mock && agentSessionId && (
+                  <button
+                    type="button"
+                    className="chip-act"
+                    onClick={openAgentMode}
+                    aria-label={`Pending approvals ${pendingApprovalCount}`}
+                    title={pendingApprovalsUnavailable
+                      ? 'Pending approvals could not be refreshed. Open the inbox to retry.'
+                      : 'Open pending approvals'}
+                  >
+                    Approvals
+                    {/* S20 (F-studio-nt2-count): a dot, never a visible number, while
+                        items wait; the count lives in the aria-label above. */}
+                    {pendingApprovalCount > 0 && !pendingApprovalsUnavailable && <span className="dot approvals-dot" aria-hidden="true" />}
+                    {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
+                  </button>
+                )}
+                {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · plan and usage · build ${__BUILD_HASH__}`}>Details</button>}
+                {mockSwitch}
+                {accountPanels}
+              </div>
+            </div>
           </>
         )}
-        <div className="proj" ref={projectSwitcherRef}>
-          {!profileHidesChrome('header.projects', demoEnv) && <ProjectSwitcher
-            mock={mock}
-            projectName={projectName}
-            orgId={orgId}
-            projects={projects}
-            openProjectId={openProjectId}
-            workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
-            unavailable={projectsErr}
-            loading={projectsLoading}
-            orgBusy={orgBusy}
-            projectBusy={projectBusy}
-            projectDraftError={workspaceController.projectDraftError}
-            createRequest={projectCreateRequest}
-            onCreateOrg={onCreateOrg}
-            onCreateProject={onCreateProject}
-            onOpenProject={onOpenProject}
-          />}
-          <span className="meta">
-            {drawingMetadata
-              ? drawingMetadata
-              : signedIn && !signedOut && drafting && drawingLoadShown && (
-                <span className="meta-loading" role="status">
-                  <span className="dot hollow" aria-hidden="true" />Loading drawing
-                </span>
-              )}
-          </span>
-          {mock && <span className="tag amber">Demo</span>}
-        </div>
-        {investorDemo && <span className="tag amber">View-only demo</span>}
-        <ProjectWorkspaceControls {...projectLayout} active={!studioShell && projectLayout.active} />
-        <div className="spacer" />
-        <div className="who">
-          <CostMeterChip meter={meter} open={meterOpen} onOpen={() => setOpenMeterScope(sessionProofScope)} />
-          <SurfaceFrame.Integrations triggerOnly />
-          <AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} />
-          {browserAssetActive && (
-            <button type="button" className="chip-act browser-header-actions-toggle"
-              aria-expanded={browserHeaderActionsOpen} aria-controls="studio-header-actions"
-              onClick={() => setBrowserHeaderActionsOpen(open => !open)}>
-              Workspace actions
-            </button>
-          )}
-          <div id="studio-header-actions" className="studio-header-actions">
-            {/* Header metadata (org · tenant · tier · spend · API base) is demoted
-                behind Details -> the DT2 session drawer, per the standard. */}
-            {canOpenCustomize && (
-              <button type="button" className="chip-act" onClick={() => setCustomizeOpen(true)}>Customize</button>
-            )}
-            {!mock && agentSessionId && (
-              <button
-                type="button"
-                className="chip-act"
-                onClick={openAgentMode}
-                aria-label={`Pending approvals ${pendingApprovalCount}`}
-                title={pendingApprovalsUnavailable
-                  ? 'Pending approvals could not be refreshed. Open the inbox to retry.'
-                  : 'Open pending approvals'}
-              >
-                Approvals
-                {/* S20 (F-studio-nt2-count): a dot, never a visible number, while
-                    items wait; the count lives in the aria-label above. */}
-                {pendingApprovalCount > 0 && !pendingApprovalsUnavailable && <span className="dot approvals-dot" aria-hidden="true" />}
-                {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
-              </button>
-            )}
-            {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · plan and usage · build ${__BUILD_HASH__}`}>Details</button>}
-            {devControls && (
-              <label className="switch">
-                <input
-                  type="checkbox"
-                  checked={mock}
-                  disabled={tourOn}
-                  onChange={(e) => setMock(e.target.checked)}
-                  aria-label="Use mock data (off = live backend)"
-                />
-                <span>Mock</span>
-              </label>
-            )}
-            {/* Live-only chrome (Claude-account terminal panel) is hidden in the
-                demo — it can't work signed-out. Guarded on !mock. */}
-            {headerChrome.cost && <CostTransparencyPanel mock={mock} readsPaused={knownGuest} />}
-            {!mock && headerChrome.accounts && (
-              <ClaudeAccountPanel
-                mock={mock}
-                signedOut={signedOut}
-                grant={grant}
-                loading={grantLoading}
-                busy={grantBusy}
-                error={grantErr}
-                open={claudeOpen}
-                onToggle={setClaudeOpen}
-                onLink={onLinkClaude}
-                onRefresh={platformActions.loadGrant}
-                onUnlink={onUnlinkClaude}
-              />
-            )}
-            {!addonsLocked && (
-              <>{!mock && !knownGuest && !signedOut && signedIn && <AddonsPanel mock={mock} orgId={orgId} open={addonsOpen} onToggle={setAddonsOpen} />}</>
-            )}
-          </div>
-        </div>
       </header>
+      {ai?.open && <AiPanel ai={ai} />}
+      {ENV_STUDIO_CONCEPT_C && conceptRail}
       {meterOpen && <CostMeterPanel meter={meter} onClose={() => setOpenMeterScope(null)} />}
 
       {/* Slice 4a: the rail's DOM moved to site/NavRail.jsx byte-identically.
@@ -6140,9 +6996,9 @@ export default function App() {
       />)}
 
       <div className="center-col">
-        <main className="center-scroll">
-        {/* the tour carries its own persistent banner — don't stack two */}
-        {mock && !tourOn && <DemoBanner />}
+        <ConditionBanner />
+        <main id="workspace" className="center-scroll" aria-label="Workspace" tabIndex={-1}>
+        {/* Guided demo condition routes through ConditionBanner (NOT-02). */}
         {/* There is a way back IN: leaving the tour (Skip / Exit) used to be
             one-way, with a hard reload the only re-entry — forbidden on stage. */}
         {mock && !tourOn && tourAvailable.current && !studioShell && (
@@ -6183,18 +7039,18 @@ export default function App() {
             <button type="button" className="btn ghost" onClick={() => setMock(true)}>Explore the demo</button>
           </div>
         )}
-        {signedOut && authConfigured && !identityFailure && !profileWelcome && (
+        {signedOut && (authConfigured || session.reason === 'signed_out') && !identityFailure && !profileWelcome && (
           <SignedOutGate
             onDemo={() => {
               // P2 (pre-auth allowlisted): the stranger split at the front door.
               track('gate.choice', { choice: 'demo' })
               setMock(true)
             }}
-            onSignIn={() => {
+            onSignIn={authConfigured ? () => {
               // The redirect to Auth0 follows; the pagehide beacon carries this.
               track('gate.choice', { choice: 'sign_in' })
               onLogin()
-            }}
+            } : null}
           />
         )}
         {!boardVisible && (!mock && openProjectId ? <h1 className="home-q">{currentProjectName}</h1> : <>
@@ -6341,10 +7197,10 @@ export default function App() {
                     : workspace ? <LiveProjectMaterialIntake
                       key={`${orgId}:${openProjectId}`}
                       project={workspace.project}
+                      upload={studioUpload}
+                      intake={projectMaterialIntake}
                       artifacts={workspace.drawing_artifacts || []}
-                      onAttachmentStarted={() => captureProjectMaterialSelection(workspaceController, session.controller)}
-                      onAttached={(row, capture) => seatAttachedProjectDrawing(workspaceController, row, capture)}
-                      onAdopted={(row) => setProjectAdoption(row.version_id)}
+                      onStartUpload={(file) => startProjectMaterialUpload(file, { origin: 'pane' })}
                       onRunArlo={onRunArloReference}
                     /> : <p>Material will be available after the project opens.</p>,
                   catalog: <ul>{railFamilies.map((family) => <li key={family.family_id}>{family.label}</li>)}</ul>,
@@ -6367,8 +7223,10 @@ export default function App() {
                 mock={mock}
               />
               {standaloneMounted && <StandaloneMaterialUpload
+                upload={studioUpload}
                 token={standaloneToken} pane={projectPane} selection={standaloneSelection}
                 getContext={getStandaloneContext} onPolicy={publishStandalonePolicy}
+                onStart={startStandalonePaneUpload} onCancel={cancelStandalonePaneUpload}
                 onReady={onStandaloneReady} onBack={() => setProjectPane(null)}
               />}
               {!mock && openProjectId && (
@@ -6526,7 +7384,7 @@ export default function App() {
                   context={catalogRunContext}
                   readIntake={SOLAR_SETTINGS_LOADERS.readIntake}
                   readVersions={SOLAR_SETTINGS_LOADERS.readVersions}
-                  checkoutHeld={heldByUs}
+                  checkoutHeld={heldByUs && !cadReview}
                   busy={!!running}
                   onSubmit={(params) => {
                     const armed = onRequestCatalogRun(solarFormTool, params, RIBBON_RATIONALE, 'ribbon', { complete: true })
@@ -6594,10 +7452,10 @@ export default function App() {
                   projectId={catalogRunContext?.projectId ?? null}
                   drawingVersion={catalogRunContext?.drawingVersion ?? null}
                   flow={solarFlow}
-                  checkoutHeld={heldByUs}
+                  checkoutHeld={heldByUs && !cadReview}
                   busy={!!running}
                   getCheckoutCapability={() => {
-                    if (refuseProjectSolar(SOLAR_SETTINGS_TOOL_NAME)) return undefined
+                    if (cadReview || refuseProjectSolar(SOLAR_SETTINGS_TOOL_NAME)) return undefined
                     return checkoutCapabilityRef.current?.()
                   }}
                   onPhysicalHeadChanged={() => loadCatalog()}
@@ -6635,7 +7493,9 @@ export default function App() {
               strip, in the cockpit grammar. Studio-only (nothing renders
               before the ground attaches); tools are the ACTIVE SURFACE's fold, wired through
               the same run-decision path as the rail (source 'ribbon'). */}
-          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(
+          {/* Keep the band observer measuring the document row in review, without mounting edit tools. */}
+          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(cadReview ?
+            <DraftingRibbon clusters={[]} tab={activeRibbonTab} /> :
             <DraftingRibbon
               clusters={ribbonClusters}
               tab={activeRibbonTab}
@@ -6670,9 +7530,12 @@ export default function App() {
                   ground={studioGround}
                   canvasSelector=".viewer-canvas"
                   onPicking={(live) => {
+                    const active = !!live
+                    cockpitPickingRef.current = active
+                    setCockpitPicking(active)
                     const el = workspaceCardRef.current
                     if (!el) return
-                    if (live) el.dataset.cockpitPicking = '1'
+                    if (active) el.dataset.cockpitPicking = '1'
                     else delete el.dataset.cockpitPicking
                   }}
                 />
@@ -6789,7 +7652,19 @@ export default function App() {
               </>}
             </div>
             <SentCopyLine mock={mock} workspace={workspace} shownDrawingId={projectMode ? projectSelectedDrawingVersion?.drawing_id : REQUESTED_DRAWING_ID} />
-            {studioGround && drafting && shown && (
+            {reviewFirst && activeDrawingName && (
+              <>
+                <button type="button" className="doc-tab-close" onClick={closeCadView}>Close</button>
+                <EscCap className="doc-tab-esc" label="Close the drawing view and return to Start" onClick={closeCadView} />
+                <button type="button" className="doc-tab-edit dp-focus" onClick={changeCadMode}
+                  disabled={cadBusy || signedOut || knownGuest || localCadActive || !!previewing || demoLocked
+                    || (!mock && !projectMode && lock.unknown)
+                    || (projectMode && (!projectSolar.ready || (!ownsDrawing && !projectSolar.checkout.canTake)))}>
+                  {cadReview ? 'Edit drawing' : 'Done editing'}
+                </button>
+              </>
+            )}
+            {!reviewFirst && studioGround && drafting && shown && (
               <button
                 type="button"
                 className="doc-tab-close"
@@ -6819,15 +7694,44 @@ export default function App() {
                   and where the contract declares no build card, so the idle
                   band is byte-identical; one click expands the job spine. */}
               <SurfaceFrame.Builds />
-              {/* Version-completed events surface as NT2 toasts; only the genuine
-                  read-only-preview advisory keeps an amber note here. */}
-              {!mock && previewing && (
-                <span className="version-note readonly">viewing v{previewing.version} · read-only</span>
-              )}
+              <DrawingHeadsLine
+                mock={mock}
+                signedOut={signedOut}
+                knownGuest={knownGuest}
+                localCadActive={localCadActive}
+                projectMode={projectMode}
+                drawingState={drawingState}
+                previewing={previewing}
+                checkoutServerHead={checkout.serverHead}
+                checkoutRefreshSeq={checkout.serverHeadSeq}
+                workspace={workspace}
+                canonicalVersionId={canonicalVersionId}
+                engineDirty={engineDirty}
+                engineHistory={engineHistory}
+                engineDocument={engineDocument}
+                onReload={async ({ projectMode: inProject, latestVersionId, serverHead, confirmedDiscard }) => {
+                  if (engineDirtyRef.current && !confirmedDiscard) return
+                  if (inProject) {
+                    if (latestVersionId) selectCanonicalVersion(latestVersionId)
+                    else await rehydrate()
+                    return
+                  }
+                  if (previewing && drawingState?.head != null && serverHead === drawingState.head) {
+                    await onBackToHeadTracked()
+                    return
+                  }
+                  closeStartForChange()
+                  const view = await drawingActions.refreshHead()
+                  if (view) checkout.actions.refresh()
+                }}
+              />
+              {/* Version-completed events surface as NT2 toasts; read-only preview routes through ConditionBanner. */}
+              {reviewFirst && mock && otherHeldCheckout && <CheckoutChip checkout={otherHeldCheckout} />}
               {!mock && !signedOut && (
                 projectMode ? (
                   projectSolar.ready ? (
                     <ProjectSolarCheckoutControls
+                      statusOnly={reviewFirst}
                       projectClient={projectSolar.projectClient}
                       checkout={projectSolar.checkout}
                       isCurrent={projectSolar.isCurrent}
@@ -6837,6 +7741,8 @@ export default function App() {
                       {projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}
                     </p>
                   )
+                ) : reviewFirst && !lock.unknown ? (
+                  otherHeldCheckout && <CheckoutChip checkout={otherHeldCheckout} />
                 ) : (
                   <CheckoutControls
                     lockedByOther={otherHeldCheckout}
@@ -6906,7 +7812,7 @@ export default function App() {
                   </div>}
                 </>
               )}
-              {isEditFixture && (
+              {isEditFixture && !cadReview && (
                 <>
                   <button
                     className="btn ghost"
@@ -6953,19 +7859,15 @@ export default function App() {
               rows render in both shells), the same way CadEditSurface above
               is. Portals into the cockpit-dock-properties-slot div rendered
               further down, wherever propertyRowsEl sits. */}
-          {ENV_CAD_EDIT && !projectMode && <EngineDockProperties />}
-          <div className="viewer-wrap">
-            {projectMode ? (
-              <>
-                {(projectSolarRuntime.notice || projectDrawing.mode !== 'ready') && (
-                  <p className="project-solar-banner" role="status" aria-live="polite">
-                    {projectSolarRuntime.notice || projectSolarAppReason(projectSolar.scope.reason || 'scope_pending')}
-                    {projectSolarRuntime.publishedVersionId && <code>{projectSolarRuntime.publishedVersionId}</code>}
-                    {projectSolarRuntime.canRetryReadback && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Retry</button>}
-                  </p>
-                )}
-              </>
-            ) : <>
+          {ENV_CAD_EDIT && !projectMode && !cadReview && <EngineDockProperties />}
+          <div
+            className="viewer-wrap"
+            id={!viewerPortaled ? 'drawing-canvas' : undefined}
+            role={!viewerPortaled ? 'region' : undefined}
+            aria-label={!viewerPortaled ? drawingCanvasLabel : undefined}
+            tabIndex={!viewerPortaled ? -1 : undefined}
+          >
+            {projectMode ? null : <>
             {!mock && drawingLoad.drawingId === REQUESTED_DRAWING_ID && drawingLoad.state === 'absent' && surfaceSlots.toolbar.profile === 'solar' && solarStarter === 'failed' && (
               <div className="loading-line dim" role="status">
                 <span>The rooftop starter could not be opened. Retry or import a DXF.</span>
@@ -7020,6 +7922,7 @@ export default function App() {
                   solarOverlay={projectMode ? projectStringFocusView.overlay : solarOverlay}
                   onIntakeOverride={onViewerIntakeOverride}
                   onSceneReady={onDrawingSceneReady}
+                  reportCadCursor={reviewFirst}
                   colorForLayer={studioGround ? studioColorForLayer : surfaceColorForLayer}
                   paletteRevision={studioGround ? (surfaceSlots.groundMaterial.layerAccent === 'solar' ? 'solar' : 'base') : undefined}
                   stringRoutes={projectMode ? undefined : solarStringRoutes}
@@ -7032,14 +7935,18 @@ export default function App() {
                   // is not a selection (the picker stamps the card while a
                   // point command is live).
                   onSelectEntity={(handle, gesture) => {
+                    if (workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
                     if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
                     if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
                     if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
                     setSelectedHandle(handle)
                   }}
-                  marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function') && workspaceCardRef.current?.dataset.cockpitPicking !== '1'}
+                  marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function')
+                    && workspaceCardRef.current?.dataset.cockpitPicking !== '1'
+                    && workspaceCardRef.current?.dataset.cockpitMeasuring !== '1'}
                   onMarqueeSelect={(handles, gesture) => {
-                    if (workspaceCardRef.current?.dataset.cockpitPicking === '1') return
+                    if (workspaceCardRef.current?.dataset.cockpitPicking === '1'
+                      || workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
                     if (projectMode) {
                       if (gesture?.subtract) {
                         if (!handles.length) return
@@ -7063,7 +7970,12 @@ export default function App() {
               // on Browser/iOS it stays mounted (WebGL, lock, job state
               // survive) but hidden while that surface's own ground shows.
               return studioGround
-                ? createPortal(<div className="studio-ground-viewer"
+                ? createPortal(<div
+                    id="drawing-canvas"
+                    className="studio-ground-viewer"
+                    role="region"
+                    aria-label={drawingCanvasLabel}
+                    tabIndex={-1}
                     hidden={effectiveGround !== 'drawing' && leavingGround !== 'drawing'}
                     data-ground-phase={leavingGround === 'drawing' ? 'leaving' : effectiveGround === 'drawing' && leavingGround ? 'entering' : undefined}
                     aria-hidden={leavingGround === 'drawing' ? 'true' : undefined}
@@ -7084,6 +7996,12 @@ export default function App() {
                   colorForLayer={surfaceColorForLayer}
                   visibleLayers={shownLayers}
                   onToggle={toggleLayer}
+                  onSetVisibleLayers={setVisibleLayers}
+                  lockedLayers={shownLockedLayers}
+                  onToggleLock={toggleLayerLock}
+                  canEdit={canEditLayers}
+                  onOnlyLayer={handleOnlyLayer}
+                  drawingKey={layerDrawingScope}
                 />
               ) : null
               // W4g-7b-03c-d: an empty SLOT only (ENV_CAD_EDIT first, the
@@ -7099,9 +8017,13 @@ export default function App() {
               const propertyRowsEl = ENV_CAD_EDIT && !projectMode
                 ? <div id="cockpit-dock-properties-slot" className="dock-properties-slot" />
                 : null
+              const objectPropsEl = ENV_CAD_EDIT
+                ? <EngineObjectPropertiesMount intake={drawingIntake} selectedHandle={selectedHandle} selection={selection} />
+                : <ReadOnlyObjectPropertiesMount intake={drawingIntake} selectedHandle={selectedHandle} selection={selection} />
               const readoutEl = (projectMode ? projectDrawing.mode === 'ready' : intake) ? (
                 <>
                   <SelectionReadout selection={selection} onDeselect={() => setSelectedHandle(null)} />
+                  {objectPropsEl}
                   {propertyRowsEl}
                 </>
               ) : null
@@ -7114,6 +8036,7 @@ export default function App() {
               // Slice 2: `dockSections` (contract.rails.dock) replaces
               // `drafting` here: a surface declares its dock, or declares
               // none. paneOpen below is the SECOND gate, unchanged.
+              if (cadReview) return null
               if (studioGround && dockSections && wideViewport) {
                 // Closed by its own control: nothing renders here until the View
                 // tab's Properties tool reopens it (the condition above stays
@@ -7135,7 +8058,24 @@ export default function App() {
               return <>{legendEl}{readoutEl}</>
             })()}
             {/* W4b cockpit: view snaps on the drawing (studio only). */}
-            <DrawingNavigationTools viewerRef={viewerRef} navigationSourceRef={navigationSourceRef} navigation={viewNavigation} />
+            <DrawingNavigationTools
+              viewerRef={viewerRef}
+              navigationSourceRef={navigationSourceRef}
+              navigation={viewNavigation}
+              layerPanelProps={drawingIntake ? {
+                layers: drawingIntake.layers,
+                counts: layerCounts,
+                colorForLayer: surfaceColorForLayer,
+                visibleLayers: shownLayers,
+                onToggle: toggleLayer,
+                onSetVisibleLayers: setVisibleLayers,
+                lockedLayers: shownLockedLayers,
+                onToggleLock: toggleLayerLock,
+                canEdit: canEditLayers,
+                onOnlyLayer: handleOnlyLayer,
+                drawingKey: layerDrawingScope,
+              } : null}
+            />
             {studioGround && groundShowsDrawing(activeSurface) && <CadOverview viewerRef={viewerRef} />}
             {studioGround && (projectMode ? projectDrawing.mode === 'ready' : intake) && groundShowsDrawing(activeSurface) && (
               <ViewCluster
@@ -7144,7 +8084,20 @@ export default function App() {
                 canBack={viewHistorySize > 0}
                 onBack={viewBack}
                 onUp={viewUp}
+                measureActive={measureActive}
+                onToggleMeasure={onToggleMeasure}
                 announcement={viewAnnouncement}
+              />
+            )}
+            {canMeasureDrawing && (
+              <ViewerMeasure
+                active={measureActive}
+                onActiveChange={setMeasureActive}
+                ground={studioGround}
+                viewerRef={viewerRef}
+                intake={drawingIntake}
+                visibleLayers={shownLayers}
+                canvasSelector=".viewer-canvas"
               />
             )}
           </div>
@@ -7173,38 +8126,6 @@ export default function App() {
               }, null, 'catalog', { complete: true })
               : undefined}
             onRetry={onRetry}
-            notices={
-              /* NR banners dock UNDER the header of the affected pane (the
-                 result) — rendered right after its <h3>; 2+ conditions collapse
-                 to one line with a count instead of stacking. */
-              advisories.length >= 2 ? (
-                <div className="banner">
-                  <span>{advisories.length} advisories: {advisories.join(' · ')}</span>
-                </div>
-              ) : (
-                <>
-                  {quotaShown && <QuotaCard message={quotaShown.message} remaining={usage?.cap?.remaining} onAction={openSessionDetails} />}
-                  {runQuotaShown && (
-                    <QuotaCard
-                      kind="daily_runs"
-                      message={runQuotaShown.error?.message}
-                      tier={runQuotaShown.tier}
-                      limit={runQuotaShown.limit}
-                      used={runQuotaShown.used}
-                      onAction={openSessionDetails}
-                    />
-                  )}
-                  {entitlementError && (
-                    <EntitlementNotice
-                      required={entitlementError.required}
-                      tier={entitlementError.tier || entTier}
-                      message={entitlementError.error?.message}
-                    />
-                  )}
-                  {degraded && <DegradedBanner />}
-                </>
-              )
-            }
           />
           {/* Quiet Details -> the run's DT2 provenance drawer (receipt area). */}
           {result && !running && (
@@ -7251,16 +8172,28 @@ export default function App() {
         <PersistentSeat destination={studioShell ? studioActivityHost : activityFallback}>
         <div ref={setConversationSource} />
         {paneSeats.conversationMounted && (
-          <PersistentSeat destination={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}>
+          <PersistentSeat
+            destination={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}
+            id="conversation"
+            role="region"
+            ariaLabel="Conversation"
+            tabIndex={-1}
+          >
           <ConversePanel
             costMeterEnabled={meter.enabled}
             onTurnSettled={meter.onTurnSettled}
+            onTurnStopped={onTurnStopped}
             sessionId={agentSessionId}
+            ticketsEnabled={ticketsEnabled}
+            onReportTicket={ticketsEnabled ? openTickets : null}
             projectContext={conversationProjectContext}
             userTurns={agentTurns}
             onCatalogChanged={refreshCatalog}
             consumeCatalogPublication={catalogController.consumeCatalogPublication}
             onHostTestResult={onHostTestResult}
+            drawingFidelity={drawingFidelity}
+            authorDrawing={authorDrawing}
+            selectedHandle={drawingFidelity ? selectedHandle : null}
             onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
             onNewConversation={startNewConversation}
             onLinkClaude={() => setClaudeOpen(true)}
@@ -7270,6 +8203,8 @@ export default function App() {
             prepareApprovedProjectRun={prepareApprovedProjectRun}
             canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
             engineDirty={engineDirty}
+            onUploadDrawing={startComposerDrawingUpload}
+            drawingUpload={composerDrawingUpload}
           />
           </PersistentSeat>
         )}
@@ -7321,7 +8256,13 @@ export default function App() {
         {(!studioShell || drafting) && <SurfaceFrame.Entitlement at="inline" />}
         </main>
 
-        <div className="bar-dock">
+        <div
+          className="bar-dock"
+          id={!paneSeats.conversationMounted ? 'conversation' : undefined}
+          role="region"
+          aria-label={paneSeats.conversationMounted ? 'Command bar' : 'Conversation'}
+          tabIndex={!paneSeats.conversationMounted ? -1 : undefined}
+        >
           <div className="command-transcript-host" data-testid="command-transcript-host" ref={setCommandTranscriptHost} />
           {boardVisible && <p className="start-board-gloss">{START_BOARD_COPY.gloss}{mock && <> {START_BOARD_COPY.mockGloss}</>}</p>}
           {/* W4e slice H: the engine's command prompt ("LINE  Specify first
@@ -7355,23 +8296,7 @@ export default function App() {
               </>}
             </div>
           )}
-          {/* Calm agent-tier advisory (degraded fallback / quota / grant):
-              amber square dot + sentence — the deterministic result above it
-              rendered exactly as today; this only says why there's no chat. */}
-          {agentBanner && !running && (
-            <div className="strip-decision enter" role="status">
-              <span className="dot square" aria-hidden="true" />
-              <span className="strip-sentence">{agentBanner.message}</span>
-              {agentBanner.kind === 'grant' && (
-                <button type="button" className="chip-act" onClick={() => setClaudeOpen(true)}>
-                  Link account
-                </button>
-              )}
-              <button type="button" className="chip-neutral" onClick={clearAgentBanner}>
-                Dismiss
-              </button>
-            </div>
-          )}
+          {/* Agent-tier ongoing advisories route through ConditionBanner (NOT-02). */}
           <RoutePanel
             guidedSample={mock && tourOn}
             route={route}
@@ -7389,7 +8314,9 @@ export default function App() {
               seat to unify. The element and its props are unchanged. Slice 8a
               round 3 wires secretRefusal at that same declaration (the bar has
               no guard of its own; the transport raises the refusal), not here. */}
-          <SurfaceFrame.CommandBar />
+          {reviewFirst
+            ? <div className="cad-command-host" ref={setCadCommandHost} />
+            : <SurfaceFrame.CommandBar />}
           {ENV_CAD_EDIT && studioGround && drafting && <div id="cockpit-engine-status-slot" />}
         </div>
 
@@ -7397,12 +8324,8 @@ export default function App() {
             both silent to a screen reader. One PERMANENTLY-mounted polite region
             announces the mutation; styles inline because no .sr-only utility
             exists in the sheet. */}
-        <LiveRegion role="status" visuallyHidden={HIDE_WITH_STYLE}>
-          {running
-            ? `Running ${selectedTool?.name || 'tool'}`
-            : result?.ok
-              ? `${result.tool} complete${result.result?.total != null ? `, total ${Number(result.result.total).toLocaleString()}` : ''}`
-              : ''}
+        <LiveRegion role="status" atomic visuallyHidden={HIDE_WITH_STYLE}>
+          {politeAnnouncer.announcement}
         </LiveRegion>
 
         <SurfaceFrame.Toast />
@@ -7494,6 +8417,19 @@ export default function App() {
           jobId={currentJobId} workspace={tenant} account={integrationAccount} />}
 
       <footer className="foot-bar" data-checkout-instance={checkout.instanceId} data-controller-instance={workspaceInstanceId}>
+        {reviewFirst ? (
+          <DraftingStatus
+            ground={studioGround}
+            viewerRef={viewerRef}
+            review={cadReview}
+            commandLine={cadCommandHost && createPortal(<SurfaceFrame.CommandBar />, cadCommandHost)}
+            modes={<SurfaceFrame.Cockpit />}
+            localCad={localCadStatus}
+            eligible={localCadEligible}
+            onConnect={connectLocalCad}
+            onDisconnect={() => stopLocalCad({ forget: true })}
+          />
+        ) : <>
         {/* P1: on the studio's drafting surfaces the bar is three REGIONS —
             documents, our honesty band, the drawing instruments — each a real
             element, so the boundary between a coordinate readout and a build
@@ -7565,6 +8501,7 @@ export default function App() {
         {/* W4e: ORTHO and OSNAP real through StatusModesBridge; the rest honestly off, plus fullscreen. */}
         <SurfaceFrame.Cockpit />
         </FootRegion>
+        </>}
       </footer>
 
       {opsExit.shown && <OpsDrawer onDismiss={() => setOpsDismissed(true)} exiting={opsExit.exiting} />}
@@ -7574,7 +8511,12 @@ export default function App() {
       {/* Details stays over the events list; the header control closes it. */}
       <DetailsDrawer data={sessionDetails} onClose={() => setDrawer(null)} />
 
-      <ShortcutSheet open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <ShortcutSheet
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        onOpenTickets={ticketsEnabled ? () => openTickets(null) : null}
+        ticketReadyCount={ticketsEnabled ? ticketReadyCount : 0}
+      />
       <WorkspaceSearchDialog
         open={workspaceSearchOpen}
         onClose={() => setWorkspaceSearchOpen(false)}
@@ -7587,6 +8529,32 @@ export default function App() {
         onOpenDrawing={onOpenSearchDrawing}
         onResumeConversation={onResumeConversation}
         onOpenBuild={onOpenSearchBuild}
+      />
+      <DirtyLeavePrompt prompt={pendingLeave} onChoice={onLeaveChoice} />
+      <TicketInbox
+        key={tenant || 'none'}
+        ref={ticketInboxRef}
+        enabled={ticketsEnabled}
+        onReadyCountChange={setTicketReadyCount}
+      />
+      <StudioHelpHost
+        signedIn={signedIn && !signedOut}
+        mock={mock}
+        knownGuest={knownGuest}
+        tourOn={tourOn}
+        identityFailure={Boolean(identityFailure)}
+        investorDemo={investorDemo}
+        authoringProfile={demoEnv.demoProfile === 'authoring'}
+        accountScope={projectSolarAccountScope}
+        hasProject={Boolean(openProjectId)}
+        hasAskedAssistant={Boolean(agentTurns.length > 0 || route)}
+        hasDrawing={Boolean(drawingIntake)}
+        localCadStatus={localCadStatus}
+        localCadActive={localCadActive}
+        localCadEligible={localCadEligible}
+        onConnectLocalCad={connectLocalCad}
+        showToast={showToast}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
       <ProjectSourceCandidateReview controller={projectSource} />
 
@@ -7613,8 +8581,13 @@ export default function App() {
           Tenant deployments never see it and never re-probe.
           The demo has no operator grant, so the probe would only produce the 404 the campaign counted. */}
       {!mock && !knownGuest && signedIn && <OperatorEntry />}
+      {ENV_STUDIO_CONCEPT_C && signedIn && session.status === 'active' && !mock && !knownGuest
+        && !signedOut && !investorDemo && !serviceState().mode && (
+          <TermsAcceptance key={`${session.tokenRevision}:${org}`} onSignOut={sessionActions.signOut} />
+        )}
     </div>
     </SurfaceFrame>
     </DrawingObjectsProvider>
+    </LiveAnnouncerProvider>
   )
 }

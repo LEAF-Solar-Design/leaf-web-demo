@@ -1,5 +1,6 @@
 import { ensureSession, normalizeScope } from '../converse.js'
-import { readActiveScope } from '../auth/activeScope.js'
+import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
+import { subscribeBeforeLogout } from '../auth.js'
 
 const MAX_CACHED_SESSIONS = 100
 let cache = { scope: null, sessions: null }
@@ -26,6 +27,13 @@ export function getLoadedSessions(scope = readActiveScope()) {
 export function clearLoadedSessions() {
   cache = { scope: null, sessions: null }
 }
+
+subscribeBeforeLogout(() => {
+  clearLoadedSessions()
+})
+subscribeActiveScope(() => {
+  clearLoadedSessions()
+})
 
 // Shared resume handler used by both ConversationList clicks and workspace
 // search selection (click or Enter). Attaches idempotently via ensureSession

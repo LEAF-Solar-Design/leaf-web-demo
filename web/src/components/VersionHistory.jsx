@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import EscCap from './EscCap.jsx'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { config, getDrawingVersions, restoreDrawingVersion } from '../api.js'
+import { humanizeError } from '../errorHumanize.js'
 import VersionList, { VersionPreviewStrip } from './VersionList.jsx'
 import { relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
@@ -149,7 +150,7 @@ export default function VersionHistory({
           // rows, and this warning must outlive that refresh (see headWarning
           // above). role=alert so the state change is announced.
           <div className="field-err vh-restore-err" role="alert" data-testid="vh-head-warning">
-            {headWarning.message}
+            {humanizeError(headWarning.message)}
           </div>
         )}
         <VersionPreviewStrip
@@ -170,7 +171,7 @@ export default function VersionHistory({
         {error && !loading && (
           <div className="pane-fail" role="alert">
             <span className="pane-fail-title"><span className="dot red" />Couldn’t load versions</span>
-            <span className="pane-fail-reason">{error}</span>
+            <span className="pane-fail-reason">{humanizeError(error)}</span>
             {onRetry && (
               <span className="pane-fail-act">
                 <button className="chip-act" onClick={onRetry}>Retry</button>

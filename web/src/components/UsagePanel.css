@@ -1,0 +1,123 @@
+/* Read-only usage panel and per-turn usage line styles (BIL-03 and BIL-06). */
+
+.turn-usage-line {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  font-size: var(--leaf-size-caption, 12px);
+  line-height: 1.4;
+  color: var(--muted-2, var(--leaf-ink-muted));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cost-transparency { min-width: 0; }
+.cost-panel {
+  position: fixed;
+  inset: 5vh max(1rem, calc((100vw - 1100px) / 2));
+  z-index: calc(var(--leaf-layer-toast) + 30);
+  box-sizing: border-box;
+  overflow-y: auto;
+  padding: 1.25rem;
+  background: var(--card, var(--leaf-surface));
+  color: var(--foreground, var(--leaf-ink));
+  border: 1px solid var(--border, var(--leaf-line));
+  border-radius: var(--leaf-radius-card);
+  box-shadow: 0 1rem 3rem #0003;
+  text-align: left;
+}
+.cost-panel.usage-panel-inline {
+  position: static;
+  inset: auto;
+  z-index: auto;
+  box-shadow: none;
+  max-height: none;
+}
+.cost-panel p { line-height: 1.5; }
+.cost-panel h2 { margin-top: 0; }
+.cost-close { float: right; margin: 0 0 1rem 1rem; }
+.cost-use { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: .5rem 1rem; }
+.cost-use dd { margin: 0; overflow-wrap: anywhere; }
+.cost-table-scroll { max-width: 100%; overflow-x: auto; }
+.cost-panel table { border-collapse: collapse; min-width: 860px; width: 100%; font-variant-numeric: tabular-nums; }
+.cost-panel th, .cost-panel td { padding: .65rem; border-bottom: 1px solid var(--border, var(--leaf-line)); text-align: left; vertical-align: top; }
+.cost-panel small { display: block; margin-top: .3rem; font-size: var(--leaf-size-caption); font-weight: normal; }
+.cost-panel caption { text-align: left; margin-bottom: .5rem; }
+.cost-footnote { overflow-wrap: anywhere; font-size: var(--leaf-size-body); }
+
+.usage-totals-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .75rem;
+  margin: .85rem 0 1rem;
+}
+.usage-total-card {
+  padding: .75rem .9rem;
+  border: 1px solid var(--border, var(--leaf-line));
+  border-radius: var(--leaf-radius-card, 8px);
+  background: var(--background, var(--leaf-ground));
+  font-variant-numeric: tabular-nums;
+}
+.usage-total-label {
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted-2, var(--leaf-ink-muted));
+  margin-bottom: .25rem;
+}
+.usage-total-primary {
+  font-size: var(--leaf-size-body, 14px);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.usage-total-meta {
+  margin-top: .25rem;
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted-2, var(--leaf-ink-muted));
+}
+
+.usage-turns-section {
+  margin: 1rem 0 1.25rem;
+}
+.usage-turns-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.usage-turns-count {
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted-2, var(--leaf-ink-muted));
+  font-variant-numeric: tabular-nums;
+}
+.cost-panel table.usage-turns-table {
+  min-width: 520px;
+}
+.usage-session-badge {
+  display: inline-block;
+  margin-left: .4rem;
+  padding: 0 .4rem;
+  border: 1px solid var(--border, var(--leaf-line));
+  border-radius: 999px;
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted-2, var(--leaf-ink-muted));
+}
+.usage-turns-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem;
+  margin-top: .65rem;
+}
+.usage-turns-cap-note {
+  margin: 0;
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted-2, var(--leaf-ink-muted));
+}
+
+@media (max-width: 599px) {
+  .cost-panel { inset: 1rem; padding: 1rem; }
+  .cost-close { float: none; margin: 0 0 1rem; }
+  .cost-use { grid-template-columns: 1fr; }
+  .cost-use dd { margin-bottom: .5rem; }
+  .usage-totals-grid { grid-template-columns: 1fr; }
+}

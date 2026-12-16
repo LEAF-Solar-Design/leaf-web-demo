@@ -16,11 +16,11 @@
 import { track, flushNow } from './telemetry.js'
 import { clearComposerDrafts } from './lib/composerDraft.js'
 import { clearRecentProjects } from './lib/recentProjects.js'
-import { clearLoadedSessions } from './lib/conversationResume.js'
-import { clearAccountIdentity, setAccountEmail } from './auth/accountIdentity.js'
+import { clearAccountIdentity, readAccountIdentity, setAccountEmail, setAccountWorkspace } from './auth/accountIdentity.js'
+import { createSignOutBroadcast } from './auth/signOutBroadcast.js'
 import { clearInvestorWorkspace, INVESTOR_ORG_KEY, isInvestorSession } from './investorDemo.js'
 import { serviceSession, serviceState, serviceScope, serviceHeaders, authorityStorage } from './lib/serviceAuthSession.js'
-import { isHostAuthMode, hostAuthState, hostReauth, hostSignOut, subscribeHostAuth } from './lib/hostAuthSession.js'
+import { isHostAuthMode, hostAuthState, hostReauth, hostSignOut, hostScope, readAuthClaims, subscribeHostAuth } from './lib/hostAuthSession.js'
 import {
   stageCheckoutAuthReturn,
   clearCheckoutAuthReturn,
@@ -97,9 +97,66 @@ export async function probeLocalLogin(win = window) {
 const tokenStoredListeners = new Set()
 const beforeLogoutListeners = new Set()
 
+let lastObservedJwt = null
+let rememberedHumanPrincipal = null
+let lastSignInAt = 0
+
+function readHumanPrincipal(storage) {
+  if (storage === undefined && (isHostAuthMode() || serviceState().mode)) return null
+  const claims = readAuthClaims(storage)
+  if (!claims) return null
+  const sub = claims.sub.trim()
+  if (!sub) return null
+  const iss = typeof claims.iss === 'string' ? claims.iss.trim() : ''
+  return iss ? JSON.stringify([iss, sub]) : sub
+}
+
+function observeHumanToken({ storage, recordSignIn = false } = {}) {
+  if (storage === undefined && (isHostAuthMode() || serviceState().mode)) return null
+  let token = null
+  try {
+    const target = storage === undefined ? globalThis.localStorage : storage
+    token = target?.getItem(JWT_KEY) || null
+  } catch {
+    return null
+  }
+  if (!token) {
+    lastObservedJwt = null
+    return null
+  }
+  const changed = token !== lastObservedJwt
+  lastObservedJwt = token
+  if (changed || recordSignIn) {
+    rememberedHumanPrincipal = readHumanPrincipal(storage)
+    lastSignInAt = Date.now()
+  }
+  return token
+}
+
+function currentAuthScope() {
+  if (isHostAuthMode()) return 'host'
+  if (serviceState().mode) return 'service'
+  return 'human'
+}
+
+function currentPrincipal(scope) {
+  if (scope === 'host') return hostScope()
+  if (scope === 'service') return serviceScope()
+  return readHumanPrincipal() || rememberedHumanPrincipal
+}
+
+if (serviceState().mode && serviceState().identity) {
+  lastSignInAt = Date.now()
+} else {
+  observeHumanToken({ recordSignIn: true })
+}
+
 serviceSession().subscribe(() => {
   const state = serviceState()
   authConfigured = humanAuthConfigured || state.mode || isHostAuthMode() || localLoginAvailable
+  if (state.mode && state.identity) {
+    lastSignInAt = Date.now()
+  }
   for (const listener of tokenStoredListeners) {
     try { listener(state.identity ? `service:${state.selector}:${state.generation}` : null) } catch { /* observer */ }
   }
@@ -230,7 +287,11 @@ export function serviceRenew({
 
 export function subscribeBeforeLogout(listener) {
   beforeLogoutListeners.add(listener)
-  return () => beforeLogoutListeners.delete(listener)
+  ensureSignOutSubscription()
+  return () => {
+    beforeLogoutListeners.delete(listener)
+    teardownSignOutSubscriptionIfIdle()
+  }
 }
 
 export function subscribeTokenStored(listener) {
@@ -242,6 +303,7 @@ export function storeToken(token, win = window) {
   if (isHostAuthMode()) return false
   try { win.localStorage.setItem(JWT_KEY, token) } catch { return false }
   serviceSession().human()
+  observeHumanToken({ storage: win.localStorage, recordSignIn: true })
   for (const listener of tokenStoredListeners) {
     try { listener(token) } catch { /* observers cannot change the auth result */ }
   }
@@ -440,7 +502,105 @@ export function isSignedIn() {
   if (isHostAuthMode()) return hostAuthState().signedIn
   const service = serviceState()
   if (service.mode) return !!service.identity
-  try { return !!localStorage.getItem(JWT_KEY) } catch { return false }
+  return !!observeHumanToken()
+}
+
+const signOutBroadcast = createSignOutBroadcast()
+const signOutListeners = new Set()
+let unsubscribeSignOutBroadcast = null
+let tokenStorageBound = false
+
+function onTokenStorage(event) {
+  if (!event || event.key !== JWT_KEY) return
+  if (event.newValue) {
+    observeHumanToken({ recordSignIn: true })
+  } else {
+    lastObservedJwt = null
+  }
+}
+
+function handleRemoteSignOut(detail) {
+  const scope = currentAuthScope()
+  // Host tabs are driven by the WebView host; never cross scopes.
+  if (scope === 'host' || detail?.scope !== scope) return
+  // Refresh the sign-in clock first: a token written after the message was sent
+  // (for example a sign-in queued behind it in a frozen tab) makes it stale.
+  if (scope === 'human') observeHumanToken()
+  if (typeof detail?.at !== 'number' || !Number.isFinite(detail.at) || detail.at < lastSignInAt) return
+  const ownPrincipal = currentPrincipal(scope)
+  const senderPrincipal = typeof detail?.principal === 'string' && detail.principal.trim() ? detail.principal.trim() : null
+  if (ownPrincipal && senderPrincipal && ownPrincipal !== senderPrincipal) return
+  clearCheckoutAuthReturn()
+  if (scope === 'service') {
+    // Service storage is this tab's own principal partition, not shared: clear it
+    // like local sign-out does. Capture it before logout nulls the partition prefix.
+    const serviceStorage = authorityStorage()
+    serviceSession().logout()
+    try { serviceStorage?.removeItem(INFLIGHT_AUTHOR_KEY) } catch { /* storage unavailable */ }
+    clearComposerDrafts(serviceStorage)
+    clearRecentProjects(serviceStorage)
+  } else {
+    lastObservedJwt = null
+    rememberedHumanPrincipal = null
+  }
+  // The sender already cleared shared (human) storage before publishing; cancel
+  // live draft timers and tear down in-memory state.
+  clearComposerDrafts(null)
+  const pendingLogout = []
+  for (const listener of [...beforeLogoutListeners]) {
+    try {
+      const result = listener()
+      if (result && typeof result.then === 'function') pendingLogout.push(result)
+    } catch { /* an observer cannot prevent sign-out */ }
+  }
+  for (const listener of [...signOutListeners]) {
+    try { listener(detail) } catch { /* observer */ }
+  }
+  readAccountIdentity()
+  setAccountWorkspace(null)
+  if (typeof window !== 'undefined') {
+    try { window.dispatchEvent(new window.Event('leaf:active-scope')) } catch { /* observer */ }
+  }
+  if (pendingLogout.length) {
+    let timer
+    Promise.race([
+      Promise.allSettled(pendingLogout),
+      new Promise(resolve => { timer = setTimeout(resolve, 1500) }),
+    ]).finally(() => { clearTimeout(timer) })
+  }
+}
+
+function ensureSignOutSubscription() {
+  observeHumanToken()
+  if (!unsubscribeSignOutBroadcast && (beforeLogoutListeners.size > 0 || signOutListeners.size > 0)) {
+    unsubscribeSignOutBroadcast = signOutBroadcast.subscribe(handleRemoteSignOut)
+  }
+  if (!tokenStorageBound && (beforeLogoutListeners.size > 0 || signOutListeners.size > 0) && typeof window !== 'undefined') {
+    try {
+      window.addEventListener('storage', onTokenStorage)
+      tokenStorageBound = true
+    } catch { /* storage listener unavailable */ }
+  }
+}
+
+function teardownSignOutSubscriptionIfIdle() {
+  if (unsubscribeSignOutBroadcast && beforeLogoutListeners.size === 0 && signOutListeners.size === 0) {
+    unsubscribeSignOutBroadcast()
+    unsubscribeSignOutBroadcast = null
+  }
+  if (tokenStorageBound && beforeLogoutListeners.size === 0 && signOutListeners.size === 0 && typeof window !== 'undefined') {
+    try { window.removeEventListener('storage', onTokenStorage) } catch { /* best-effort */ }
+    tokenStorageBound = false
+  }
+}
+
+export function subscribeSignOut(listener) {
+  signOutListeners.add(listener)
+  ensureSignOutSubscription()
+  return () => {
+    signOutListeners.delete(listener)
+    teardownSignOutSubscriptionIfIdle()
+  }
 }
 
 // Clear the local token and (best-effort) end the Auth0 session, returning to
@@ -450,12 +610,13 @@ export async function logout(hint) {
     for (const listener of beforeLogoutListeners) { try { await listener() } catch { /* observer */ } }
     clearAccountIdentity()
     clearRecentProjects()
-    clearLoadedSessions()
     hostSignOut()
     return
   }
   clearCheckoutAuthReturn()
   const service = serviceState()
+  const scope = service.mode ? 'service' : 'human'
+  const principal = currentPrincipal(scope)
   let investor = !service.mode && (hint?.investor === true || isInvestorSession())
   if (!service.mode && !investor) {
     try { investor = !localStorage.getItem(JWT_KEY) && !!localStorage.getItem(INVESTOR_ORG_KEY) } catch { /* storage unavailable */ }
@@ -479,17 +640,18 @@ export async function logout(hint) {
     } finally { clearTimeout(timer) }
   }
   if (service.mode) {
-    clearAccountIdentity()
+    readAccountIdentity()
+    setAccountWorkspace(null)
     serviceSession().logout()
     try { serviceStorage?.removeItem(INFLIGHT_AUTHOR_KEY) } catch { /* storage unavailable */ }
     clearComposerDrafts(serviceStorage)
     clearRecentProjects(serviceStorage)
-    clearLoadedSessions()
     if (jointHeaders?.Authorization) {
       try {
         await fetch(`${API_BASE}/api/auth/agent/logout`, { method: 'POST', credentials: 'same-origin', headers: jointHeaders })
       } catch { /* local authority is already gone */ }
     }
+    signOutBroadcast.publish({ scope: 'service', principal })
     window.location.reload()
     return
   }
@@ -501,7 +663,9 @@ export async function logout(hint) {
   } catch { /* ignore */ }
   clearComposerDrafts()
   clearRecentProjects()
-  clearLoadedSessions()
+  lastObservedJwt = null
+  rememberedHumanPrincipal = null
+  signOutBroadcast.publish({ scope: 'human', principal })
   if (investor) {
     window.location.reload()
     return

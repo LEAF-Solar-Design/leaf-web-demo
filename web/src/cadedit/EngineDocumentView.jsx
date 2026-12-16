@@ -19,6 +19,7 @@ import { engineIntake, hexHandle } from './engineIntake.js'
 import { engineFidelitySupplement, fidelitySourceKey } from './engineFidelitySupplement.js'
 import { SESSION_ERROR } from './engineSession.js'
 import { useEngineSessionContext } from './EngineSessionProvider.jsx'
+import { registerIntakeSnapEntities } from '../lib/drawingUnits.js'
 
 export default function EngineDocumentView({ viewerRef = null, consoleIntake = null, fidelitySource = null, onShown = null, onHidden = null, selectedHandle = null, onSelectedHandleChange = null, registerCanvasPick = null, registerCanvasMarquee = null }) {
   const { session, highlightedIds } = useEngineSessionContext()
@@ -144,7 +145,8 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
       pendingCreationRef.current = null
     }
     const pendingStatusChanged = pendingCreationRef.current && previous.status !== session.status
-    if (lastRef.current !== entities || previous.documentId !== documentId || previous.entityCount !== session.entityCount) {
+    if (lastRef.current !== entities || previous.documentId !== documentId || previous.entityCount !== session.entityCount
+      || previous.insunits !== session.insunits || previous.measurement !== session.measurement) {
       if (previous.documentId === documentId && session.undoDepth > previous.undoDepth
         && lastRef.current) {
         const ids = new Set()
@@ -156,10 +158,15 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         if (addedIds.length) pendingCreationRef.current = { entities, documentId, undoDepth: session.undoDepth, addedIds }
       }
       lastRef.current = entities
+      const headerUnits = {}
+      if (Number.isInteger(session.insunits)) headerUnits.insunits = session.insunits
+      if (session.measurement === 0 || session.measurement === 1) headerUnits.measurement = session.measurement
       intakeRef.current = {
         ...engineIntake(entities, documentId, entities?.blocks, session.entityCount),
+        ...headerUnits,
         layers: Array.from(new Set(entities.map((entity) => entity.layer || '0'))),
       }
+      registerIntakeSnapEntities(intakeRef.current, entities)
     } else if (previous.undoDepth === session.undoDepth && previous.redoDepth === session.redoDepth && !pendingStatusChanged) {
       return undefined
     }
@@ -171,10 +178,10 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
       if (added) createdResult = { documentId, handle: hexHandle(added.id), kind: added.kind || added.type || 'entity' }
       pendingCreationRef.current = null
     }
-    historyRef.current = { documentId, entityCount: session.entityCount, undoDepth: session.undoDepth, redoDepth: session.redoDepth, status: session.status }
+    historyRef.current = { documentId, entityCount: session.entityCount, undoDepth: session.undoDepth, redoDepth: session.redoDepth, status: session.status, insunits: session.insunits, measurement: session.measurement }
     onShown?.(intakeRef.current, { undoDepth: session.undoDepth, redoDepth: session.redoDepth, createdResult })
     return undefined
-  }, [viewerRef, entities, documentId, onShown, highlightedIds, session.entityCount, session.undoDepth, session.redoDepth, session.selectedId, session.status])
+  }, [viewerRef, entities, documentId, onShown, highlightedIds, session.entityCount, session.undoDepth, session.redoDepth, session.selectedId, session.status, session.insunits, session.measurement])
   // Only the viewer receives the supplement. onShown and editing consumers
   // retain the original engine intake, including its selection geometry.
   useEffect(() => {

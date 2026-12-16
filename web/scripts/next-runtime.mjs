@@ -12,6 +12,7 @@ export const STUDIO_PATHS = Object.freeze([
 // These are browser configuration, never an open-ended VITE_* prefix copy.
 // Keep in sync with consumers in src, including the proof bridge's computed key.
 export const PUBLIC_ENV_KEYS = Object.freeze([
+  'NEXT_PUBLIC_STUDIO_CONCEPT_C',
   'VITE_API_BASE', 'VITE_AUTH0_AUDIENCE', 'VITE_AUTH0_CLIENT_ID', 'VITE_AUTH0_DOMAIN',
   'VITE_CAD_EDIT', 'VITE_FULL_STUDIO_DWG_FIDELITY', 'VITE_CAT_PROOF', 'VITE_INTEGRATIONS_API_ORIGIN',
   'VITE_IOS_SURFACE', 'VITE_LAB_HOST_ORIGINS', 'VITE_LAB_PREVIEW',
@@ -21,6 +22,7 @@ export const PUBLIC_ENV_KEYS = Object.freeze([
 ])
 
 export const FOLDED_FEATURE_FLAGS = Object.freeze([
+  'NEXT_PUBLIC_STUDIO_CONCEPT_C',
   'VITE_CAD_EDIT', 'VITE_LIFECYCLE_UI', 'VITE_SOLAR_SETTINGS_FORM', 'VITE_SOLAR_FLOW_RAIL',
 ])
 

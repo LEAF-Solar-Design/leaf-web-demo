@@ -102,6 +102,7 @@ export function engineFidelitySupplement(session, source, engineIntake) {
     faces3d: () => true,
     dimensions_display: () => true,
     leaders: () => true,
+    mleaders: () => true,
   }
   for (const [field, accepts] of Object.entries(collections)) {
     supplement[field] = []
@@ -109,10 +110,13 @@ export function engineFidelitySupplement(session, source, engineIntake) {
       const id = handle(row?.handle)
       const entity = live.get(id)
       const dimension = field === 'dimensions_display'
+      const mleader = field === 'mleaders'
       if (!entity || entity.modelSpace === false || row.space === 'paper'
         || (row.layout && String(row.layout).toLowerCase() !== 'model')
         || !accepts(row) || claimed.has(id)
-        || (dimension ? entity.type !== 'DIMENSION' : entity.type !== 'OTHER' || drawn.has(id))) continue
+        || (dimension ? entity.type !== 'DIMENSION'
+          : mleader ? (entity.type !== 'MLEADER' && entity.type !== 'OTHER') || drawn.has(id)
+          : entity.type !== 'OTHER' || drawn.has(id))) continue
       claimed.add(id)
       supplement[field].push({ ...row, handle: id })
       if (dimension) supplement.suppressHandles.push(id)
@@ -122,7 +126,7 @@ export function engineFidelitySupplement(session, source, engineIntake) {
   for (const field of ['layers', 'hidden_layers', 'layer_colors', 'layer_linetypes', 'layer_lineweights', 'linetypes', 'ltscale', 'celtscale', 'lwdisplay', 'text_styles']) {
     if (intake[field] !== undefined) supplement[field] = intake[field]
   }
-  // Copy only definitions reachable from admitted dimension displays.
+  // Copy only definitions reachable from admitted dimension displays and callout mleaders.
   const definitions = new Map()
   for (const catalog of [intake.blockdefs, intake.blocks]) {
     for (const [name, value] of Array.isArray(catalog)
@@ -131,7 +135,10 @@ export function engineFidelitySupplement(session, source, engineIntake) {
     }
   }
   supplement.blocks = Object.create(null)
-  const pending = supplement.dimensions_display.map((row) => row.block)
+  const pending = [
+    ...supplement.dimensions_display.map((row) => row.block),
+    ...supplement.mleaders.map((row) => row.block_content?.name),
+  ]
   while (pending.length) {
     const name = String(pending.pop() || '').toUpperCase()
     const definition = definitions.get(name)
