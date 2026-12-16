@@ -2667,7 +2667,7 @@ export default function ConversePanel({
             )}
           </div>
         </div>
-        <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError} text={input} onChangeText={(next) => { setInput(next); setSecretNotice(null) }} composerRef={composerRef} disabled={busy} />
+        <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError} text={input} onChangeText={(next) => { setInput(next); setSecretNotice(null) }} composerRef={composerRef} draftKey={`${projectContext?.project_id || ''}:${sessionId || ''}`} disabled={busy} />
       </div>
     </>
   )

@@ -1319,7 +1319,7 @@ export default function PromptBox({
           </div>
         )}
       </div>
-      <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError ? humanizeError(attachmentError) : null} text={value} onChangeText={changePrompt} composerRef={fieldRef} disabled={routing} />
+      <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError ? humanizeError(attachmentError) : null} text={value} onChangeText={changePrompt} composerRef={fieldRef} draftKey={`${projectName || ''}:${sessionId || ''}:${drawingId || ''}`} disabled={routing} />
       {ENV_STUDIO_CONCEPT_C && <ProviderLine lastTurnUsage={lastTurnUsage} />}
     </>
   )

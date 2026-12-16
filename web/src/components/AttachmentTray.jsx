@@ -6,6 +6,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { adaptComposerAttachments, formatAttachmentBytes } from '../lib/attachmentTrayAdapter.js'
 import {
+  ATTACHMENT_SCAN_ERROR_MESSAGE,
+  MAX_PASTED_TEXT_FILES,
+  MAX_REDACTION_SCAN_BYTES,
+  REDACTION_SCAN_ERROR_MESSAGE,
   formatRedactionCount,
   isTextAttachmentFile,
   readFileText,
@@ -14,6 +18,8 @@ import {
 } from '../lib/attachmentRedaction.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import './AttachmentTray.css'
+
+const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 function spliceText(current, start, end, insertion) {
   const base = String(current ?? '')
@@ -29,33 +35,32 @@ function byteSizeOfText(text) {
   return s.length
 }
 
-function extractPastedTextFiles(clipboardData) {
-  if (!clipboardData) return []
-  const files = []
+function partitionClipboardFiles(clipboardData) {
+  if (!clipboardData) return { textFiles: [], nonTextFiles: [] }
+  const textFiles = []
+  const nonTextFiles = []
   const seen = new Set()
-  const addIfText = (file) => {
+  const classify = (file) => {
     if (!file || seen.has(file)) return
-    const mime = String(file.type || '').toLowerCase()
-    if (mime.startsWith('image/')) return
-    if (!isTextAttachmentFile(file)) return
     seen.add(file)
-    files.push(file)
+    const mime = String(file.type || '').toLowerCase()
+    if (!mime.startsWith('image/') && isTextAttachmentFile(file)) {
+      textFiles.push(file)
+    } else {
+      nonTextFiles.push(file)
+    }
   }
   for (const item of Array.from(clipboardData.items || [])) {
-    if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
-      addIfText(item.getAsFile())
+    if (item && item.kind === 'file') {
+      const file = typeof item.getAsFile === 'function' ? item.getAsFile() : null
+      if (file) classify(file)
+      else nonTextFiles.push(item)
     }
   }
   for (const file of Array.from(clipboardData.files || [])) {
-    addIfText(file)
+    classify(file)
   }
-  return files
-}
-
-function hasAnyClipboardFile(clipboardData) {
-  if (!clipboardData) return false
-  if (clipboardData.files && clipboardData.files.length > 0) return true
-  return Array.from(clipboardData.items || []).some((item) => item && item.kind === 'file')
+  return { textFiles, nonTextFiles }
 }
 
 function formatPastedAttachmentBlock(name, redactedText) {
@@ -85,24 +90,37 @@ export default function AttachmentTray({
   text,
   onChangeText,
   composerRef,
+  draftKey = null,
   disabled = false,
   className = '',
 }) {
-  const [pastedRedactions, setPastedRedactions] = useState([])
-  const [pastedTextItems, setPastedTextItems] = useState([])
+  const resolvedDraftKey = draftKey != null ? String(draftKey) : '__default__'
+  const [pastedRedactionsByDraft, setPastedRedactionsByDraft] = useState({})
+  const [pastedTextItemsByDraft, setPastedTextItemsByDraft] = useState({})
   const [itemRedactions, setItemRedactions] = useState({})
+  const [localError, setLocalError] = useState(null)
   const [openDiffKey, setOpenDiffKey] = useState(null)
   const [previewId, setPreviewId] = useState(null)
 
+  const mountedRef = useRef(true)
   const scannedRawRef = useRef(new WeakSet())
   const ownedUrlsRef = useRef(new Map())
+  const previewDialogRef = useRef(null)
+  const previewTriggerRef = useRef(null)
   const textRef = useRef(text)
   textRef.current = text
   const onChangeTextRef = useRef(onChangeText)
   onChangeTextRef.current = onChangeText
   const disabledRef = useRef(disabled)
   disabledRef.current = disabled
+  const draftKeyRef = useRef(resolvedDraftKey)
+  draftKeyRef.current = resolvedDraftKey
   const prevTextRef = useRef(text)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const adaptedItems = useMemo(
     () => adaptComposerAttachments({ attachments, images, drawings, files }),
@@ -151,20 +169,56 @@ export default function AttachmentTray({
     ownedUrlsRef.current.clear()
   }, [])
 
-  // Clear pasted-text redaction state once the composer text clears (after send).
+  // Reset transient tray UI when switching drafts or composers.
+  useEffect(() => {
+    setOpenDiffKey(null)
+    setLocalError(null)
+    setPreviewId(null)
+  }, [resolvedDraftKey])
+
+  // Prune pasted-file chips and pasted-text notices whenever the active draft
+  // changes in a way that no longer contains their snippet or clears the draft.
+  const activeText = String(text ?? '')
   useEffect(() => {
     const prev = String(prevTextRef.current ?? '')
-    const next = String(text ?? '')
     prevTextRef.current = text
-    if (prev.trim() && !next.trim()) {
-      setPastedRedactions([])
-      setPastedTextItems([])
+
+    setPastedTextItemsByDraft((currentMap) => {
+      const current = currentMap[resolvedDraftKey]
+      if (!current || current.length === 0) return currentMap
+      const kept = current.filter((item) => item.snippet && activeText.includes(item.snippet))
+      if (kept.length === current.length) return currentMap
+      const next = { ...currentMap }
+      if (kept.length > 0) next[resolvedDraftKey] = kept
+      else delete next[resolvedDraftKey]
+      return next
+    })
+
+    setPastedRedactionsByDraft((currentMap) => {
+      const current = currentMap[resolvedDraftKey]
+      if (!current || current.length === 0) return currentMap
+      if (!activeText.trim()) {
+        const next = { ...currentMap }
+        delete next[resolvedDraftKey]
+        return next
+      }
+      const kept = current.filter((notice) => !notice.insertedText || activeText.includes(notice.insertedText))
+      if (kept.length === current.length) return currentMap
+      const next = { ...currentMap }
+      if (kept.length > 0) next[resolvedDraftKey] = kept
+      else delete next[resolvedDraftKey]
+      return next
+    })
+
+    if (prev.trim() && !activeText.trim()) {
       setOpenDiffKey(null)
+      setLocalError(null)
     }
-  }, [text])
+  }, [activeText, resolvedDraftKey, text])
 
   // Scan text attachments present in composer attachment state and replace them
-  // at source with redacted copies before they can be sent.
+  // at source with redacted copies before they can be sent. Fail closed on
+  // oversize files or scan errors by removing the unscanned attachment.
   useEffect(() => {
     let active = true
     const pending = adaptedItems.filter((item) => (
@@ -179,11 +233,28 @@ export default function AttachmentTray({
       if (item.raw.file) scannedRawRef.current.add(item.raw.file)
     }
 
+    const rejectUnscannedItem = (item, message) => {
+      setLocalError(message)
+      if (typeof onAttachmentsChange === 'function' && item.sourceKey === 'attachments') {
+        onAttachmentsChange((current) => (
+          Array.isArray(current)
+            ? current.filter((entry) => entry !== item.raw && !(entry?.id != null && String(entry.id) === item.id))
+            : current
+        ))
+      } else {
+        onRemove?.(item.raw?.id ?? item.id, item)
+      }
+    }
+
     ;(async () => {
       for (const item of pending) {
         try {
-          const { attachment: sanitized, redaction } = await redactTextAttachment(item.raw)
+          const { attachment: sanitized, redaction, blocked, error: scanError } = await redactTextAttachment(item.raw)
           if (!active) return
+          if (blocked) {
+            rejectUnscannedItem(item, scanError || ATTACHMENT_SCAN_ERROR_MESSAGE)
+            continue
+          }
           if (redaction && redaction.removedCount > 0) {
             if (sanitized && typeof sanitized === 'object') {
               scannedRawRef.current.add(sanitized)
@@ -203,13 +274,14 @@ export default function AttachmentTray({
             }
           }
         } catch {
-          // Non-fatal: leave the attachment visible so the user can inspect or remove it.
+          if (!active) return
+          rejectUnscannedItem(item, ATTACHMENT_SCAN_ERROR_MESSAGE)
         }
       }
     })()
 
     return () => { active = false }
-  }, [adaptedItems, onAttachmentsChange])
+  }, [adaptedItems, onAttachmentsChange, onRemove])
 
   // Intercept paste on the composer textarea so secret-shaped values in pasted
   // plain text and pasted text files are redacted at source before entering state.
@@ -222,25 +294,41 @@ export default function AttachmentTray({
       const clipboard = event.clipboardData
       if (!clipboard) return
 
-      const textFiles = extractPastedTextFiles(clipboard)
+      const { textFiles, nonTextFiles } = partitionClipboardFiles(clipboard)
+      const hasNonTextFiles = nonTextFiles.length > 0
+
       if (textFiles.length > 0) {
         event.preventDefault()
-        event.stopPropagation()
+        if (!hasNonTextFiles) event.stopPropagation()
+
+        if (textFiles.length > MAX_PASTED_TEXT_FILES) {
+          setLocalError(`You can paste up to ${MAX_PASTED_TEXT_FILES} text files at once.`)
+          return
+        }
+        if (textFiles.some((file) => Number(file?.size) > MAX_REDACTION_SCAN_BYTES)) {
+          setLocalError('Each pasted text file must be 1 MB or smaller.')
+          return
+        }
+
+        const pasteDraftKey = draftKeyRef.current
         ;(async () => {
+          const nextItems = []
+          const snippets = []
           for (const file of textFiles) {
             try {
               const rawText = await readFileText(file)
+              if (!mountedRef.current || draftKeyRef.current !== pasteDraftKey) return
               const redaction = redactTextAtSource(rawText)
+              if (redaction.blocked) {
+                setLocalError(redaction.error || REDACTION_SCAN_ERROR_MESSAGE)
+                return
+              }
               const name = (typeof file.name === 'string' && file.name.trim()) ? file.name.trim() : 'pasted.txt'
               const snippet = formatPastedAttachmentBlock(name, redaction.redactedText)
-              const currentText = String(textRef.current ?? '')
-              const nextText = currentText.trim()
-                ? `${currentText}${currentText.endsWith('\n') ? '\n' : '\n\n'}${snippet}`
-                : snippet
-              onChangeTextRef.current?.(nextText)
+              snippets.push(snippet)
               const bytes = byteSizeOfText(redaction.redactedText)
               const id = `pasted-file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-              setPastedTextItems((prev) => [...prev, {
+              nextItems.push({
                 id,
                 kind: 'text',
                 name,
@@ -250,36 +338,82 @@ export default function AttachmentTray({
                 thumbnailUrl: null,
                 redaction: redaction.removedCount > 0 ? redaction : null,
                 snippet,
+                draftKey: pasteDraftKey,
                 sourceKey: 'pasted-file',
                 raw: null,
-              }])
+              })
             } catch {
-              // Ignore unreadable clipboard file without leaking anything.
+              if (!mountedRef.current || draftKeyRef.current !== pasteDraftKey) return
+              setLocalError(REDACTION_SCAN_ERROR_MESSAGE)
+              return
             }
           }
+          if (!mountedRef.current || draftKeyRef.current !== pasteDraftKey || snippets.length === 0) return
+          let combined = String(textRef.current ?? '')
+          for (const snippet of snippets) {
+            combined = combined.trim()
+              ? `${combined}${combined.endsWith('\n') ? '\n' : '\n\n'}${snippet}`
+              : snippet
+          }
+          textRef.current = combined
+          onChangeTextRef.current?.(combined)
+          setLocalError(null)
+          setPastedTextItemsByDraft((prev) => ({
+            ...prev,
+            [pasteDraftKey]: [...(prev[pasteDraftKey] || []), ...nextItems],
+          }))
         })()
         return
       }
 
-      if (hasAnyClipboardFile(clipboard)) return
+      if (hasNonTextFiles) return
 
       const pasted = typeof clipboard.getData === 'function' ? clipboard.getData('text/plain') : ''
       if (!pasted) return
-      const redaction = redactTextAtSource(pasted)
-      if (!redaction.changed) return
+
+      let redaction
+      try {
+        redaction = redactTextAtSource(pasted)
+      } catch {
+        event.preventDefault()
+        event.stopPropagation()
+        setLocalError(REDACTION_SCAN_ERROR_MESSAGE)
+        return
+      }
+
+      if (redaction.blocked) {
+        event.preventDefault()
+        event.stopPropagation()
+        setLocalError(redaction.error || REDACTION_SCAN_ERROR_MESSAGE)
+        return
+      }
+
+      if (!redaction.changed) {
+        setLocalError(null)
+        return
+      }
 
       event.preventDefault()
       event.stopPropagation()
+      const pasteDraftKey = draftKeyRef.current
       const currentText = String(textRef.current ?? '')
       const { next, caret } = spliceText(currentText, node.selectionStart, node.selectionEnd, redaction.redactedText)
+      textRef.current = next
       onChangeTextRef.current?.(next)
+      setLocalError(null)
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
           try { node.setSelectionRange(caret, caret) } catch { /* detached */ }
         })
       }
       const id = `pasted-text-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-      setPastedRedactions((prev) => [...prev, { id, sourceLabel: 'Pasted text', redaction }])
+      setPastedRedactionsByDraft((prev) => ({
+        ...prev,
+        [pasteDraftKey]: [
+          ...(prev[pasteDraftKey] || []),
+          { id, sourceLabel: 'Pasted text', redaction, insertedText: redaction.redactedText },
+        ],
+      }))
     }
 
     node.addEventListener('paste', handlePaste, true)
@@ -298,6 +432,17 @@ export default function AttachmentTray({
     })
   }, [adaptedIdSet])
 
+  const pastedTextItems = useMemo(() => {
+    const items = pastedTextItemsByDraft[resolvedDraftKey] || []
+    return items.filter((item) => item.snippet && activeText.includes(item.snippet))
+  }, [pastedTextItemsByDraft, resolvedDraftKey, activeText])
+
+  const pastedRedactions = useMemo(() => {
+    const notices = pastedRedactionsByDraft[resolvedDraftKey] || []
+    if (!activeText.trim()) return []
+    return notices.filter((notice) => !notice.insertedText || activeText.includes(notice.insertedText))
+  }, [pastedRedactionsByDraft, resolvedDraftKey, activeText])
+
   const allItems = useMemo(() => [
     ...adaptedItems.map((item) => ({
       ...item,
@@ -311,10 +456,59 @@ export default function AttachmentTray({
     () => allItems.find((item) => item.id === previewId && item.kind === 'image' && item.thumbnailUrl) || null,
     [allItems, previewId],
   )
+  const previewOpenId = previewItem?.id || null
 
   useEffect(() => {
     if (previewId && !previewItem) setPreviewId(null)
   }, [previewId, previewItem])
+
+  useEffect(() => {
+    if (!previewOpenId) return undefined
+    const dialog = previewDialogRef.current
+    const focusables = dialog ? Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)) : []
+    focusables[0]?.focus?.()
+    return () => {
+      const prev = previewTriggerRef.current
+      previewTriggerRef.current = null
+      if (prev && prev.isConnected && typeof prev.focus === 'function') {
+        prev.focus()
+      } else {
+        composerRef?.current?.focus?.()
+      }
+    }
+  }, [previewOpenId, composerRef])
+
+  const openPreview = useCallback((id) => {
+    if (typeof document !== 'undefined' && typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      previewTriggerRef.current = document.activeElement
+    } else {
+      previewTriggerRef.current = null
+    }
+    setPreviewId(id)
+  }, [])
+
+  const handlePreviewKeyDown = useCallback((e) => {
+    if (e.key !== 'Tab') return
+    const dialog = previewDialogRef.current
+    if (!dialog) return
+    const focusables = Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR))
+    if (focusables.length === 0) {
+      e.preventDefault()
+      return
+    }
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    if (e.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        e.preventDefault()
+        last.focus()
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      e.preventDefault()
+      first.focus()
+    }
+  }, [])
 
   const diffEntries = useMemo(() => {
     const entries = []
@@ -345,9 +539,25 @@ export default function AttachmentTray({
 
   const handleRemove = useCallback((item) => {
     if (item.sourceKey === 'pasted-file') {
-      setPastedTextItems((prev) => prev.filter((entry) => entry.id !== item.id))
-      if (typeof onChangeTextRef.current === 'function' && item.snippet) {
-        onChangeTextRef.current(stripSnippetFromText(textRef.current, item.snippet))
+      const targetDraftKey = item.draftKey || draftKeyRef.current
+      setPastedTextItemsByDraft((prev) => {
+        const current = prev[targetDraftKey]
+        if (!current) return prev
+        const kept = current.filter((entry) => entry.id !== item.id)
+        const next = { ...prev }
+        if (kept.length > 0) next[targetDraftKey] = kept
+        else delete next[targetDraftKey]
+        return next
+      })
+      if (
+        targetDraftKey === draftKeyRef.current
+        && typeof onChangeTextRef.current === 'function'
+        && item.snippet
+        && String(textRef.current ?? '').includes(item.snippet)
+      ) {
+        const stripped = stripSnippetFromText(textRef.current, item.snippet)
+        textRef.current = stripped
+        onChangeTextRef.current(stripped)
       }
       if (openDiffKey === `item:${item.id}`) setOpenDiffKey(null)
       return
@@ -358,11 +568,23 @@ export default function AttachmentTray({
   }, [onRemove, openDiffKey, previewId])
 
   const dismissPastedRedaction = useCallback((id) => {
-    setPastedRedactions((prev) => prev.filter((entry) => entry.id !== id))
+    const key = draftKeyRef.current
+    setPastedRedactionsByDraft((prev) => {
+      const current = prev[key]
+      if (!current) return prev
+      const kept = current.filter((entry) => entry.id !== id)
+      const next = { ...prev }
+      if (kept.length > 0) next[key] = kept
+      else delete next[key]
+      return next
+    })
     if (openDiffKey === `paste:${id}`) setOpenDiffKey(null)
   }, [openDiffKey])
 
-  const hasContent = Boolean(error) || allItems.length > 0 || pastedRedactions.length > 0
+  const combinedError = error && localError && error !== localError
+    ? `${error} ${localError}`
+    : (error || localError)
+  const hasContent = Boolean(combinedError) || allItems.length > 0 || pastedRedactions.length > 0
   if (!hasContent) return null
 
   return (
@@ -372,9 +594,9 @@ export default function AttachmentTray({
       role="region"
       aria-label="Pending attachments"
     >
-      {error && (
+      {combinedError && (
         <div className="att-tray-error" role="alert" data-testid="attachment-error">
-          {error}
+          {combinedError}
         </div>
       )}
 
@@ -396,7 +618,7 @@ export default function AttachmentTray({
                   <button
                     type="button"
                     className="att-tray-thumb-btn"
-                    onClick={() => setPreviewId(item.id)}
+                    onClick={() => openPreview(item.id)}
                     aria-label={`Preview image ${item.name}`}
                     title={`Preview ${item.name}`}
                     data-testid="attachment-thumb-btn"
@@ -418,7 +640,7 @@ export default function AttachmentTray({
                   <button
                     type="button"
                     className="att-tray-btn"
-                    onClick={() => setPreviewId(item.id)}
+                    onClick={() => openPreview(item.id)}
                     aria-label={`Open preview for ${item.name}`}
                     data-testid="attachment-preview-btn"
                   >
@@ -522,6 +744,11 @@ export default function AttachmentTray({
               <pre className="att-tray-diff-line added">{`+ ${hunk.after}`}</pre>
             </div>
           ))}
+          {activeDiff.redaction.diffTruncated && (
+            <div className="att-tray-diff-meta">
+              Showing the first {activeDiff.redaction.diff.length} sections; all {activeDiff.redaction.removedCount} matches were removed.
+            </div>
+          )}
         </div>
       )}
 
@@ -529,12 +756,13 @@ export default function AttachmentTray({
         <div
           className="att-preview-backdrop"
           onClick={(e) => { if (e.target === e.currentTarget) setPreviewId(null) }}
+          onKeyDown={handlePreviewKeyDown}
           data-testid="attachment-image-preview"
           role="dialog"
           aria-modal="true"
           aria-label={`Image preview: ${previewItem.name}`}
         >
-          <div className="att-preview-dialog">
+          <div className="att-preview-dialog" ref={previewDialogRef}>
             <div className="att-preview-header">
               <div>
                 <div className="att-preview-title">{previewItem.name}</div>
