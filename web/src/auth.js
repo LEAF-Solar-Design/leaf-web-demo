@@ -347,7 +347,12 @@ export async function login() {
     stageCheckoutAuthReturn()
     try {
       const authorizationParams = { audience: await resolveAudience() }
-      if (landingIntent === 'signup') authorizationParams.screen_hint = 'signup'
+      if (landingIntent === 'signup') {
+        authorizationParams.screen_hint = 'signup'
+        if (window.location.origin === 'https://studio.leafautomation.ai') {
+          authorizationParams.signup_source = 'studio'
+        }
+      }
       await c.loginWithRedirect({ authorizationParams, appState: { returnTo }, openUrl: (url) => {
         if (isCurrent()) window.location.assign(url)
       } })
