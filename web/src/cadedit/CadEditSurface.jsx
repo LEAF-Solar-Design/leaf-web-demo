@@ -43,6 +43,11 @@ import { DEFAULT_EDIT_INPUTS, useEngineSessionOptional } from './EngineSessionPr
 import LiveRegion, { HIDE_WITH_STYLE } from '../components/LiveRegion.jsx'
 import DrawingObjectList, { objectGeometryDescription } from './DrawingObjectList.jsx'
 import { engineIntake, projectionSummary, projectionWarning } from './engineIntake.js'
+import {
+  buildEngineIntakeOffThread,
+  getCachedEngineIntake,
+  isWorkerAvailable,
+} from '../workers/drawingParseClient.js'
 import DrawingCameraControls from '../site/DrawingCameraControls.jsx'
 import { DrawingObjectsMount } from '../site/DrawingNavigationTools.jsx'
 import { profileHidesChrome } from '../site/studioAvailability.js'
@@ -87,9 +92,29 @@ export default function CadEditSurface({
     documentId = '', entities = [], entityCount = 0, selectedId = '', selectedIds = [], selected = null,
     status = '', savedBytes = null, busy = false,
   } = session ?? {}
-  const diagnostics = useMemo(() => session?.engineParsed
-    ? engineIntake(entities, documentId).diagnostics : null,
-  [session?.engineParsed, entities, documentId])
+  const [workerDiagnostics, setWorkerDiagnostics] = useState({ entities: null, documentId: '', diagnostics: null })
+  const syncDiagnostics = useMemo(() => {
+    if (!session?.engineParsed) return null
+    const cached = getCachedEngineIntake(entities, documentId, entityCount)
+    if (cached) return cached.diagnostics
+    if (!isWorkerAvailable()) return engineIntake(entities, documentId, entities?.blocks, entityCount).diagnostics
+    return null
+  }, [session?.engineParsed, entities, documentId, entityCount])
+  useEffect(() => {
+    if (!session?.engineParsed || syncDiagnostics || !isWorkerAvailable()) return undefined
+    const controller = new AbortController()
+    buildEngineIntakeOffThread(entities, documentId, entities?.blocks, entityCount, { signal: controller.signal }).then(
+      (intake) => {
+        if (!controller.signal.aborted) {
+          setWorkerDiagnostics({ entities, documentId, diagnostics: intake?.diagnostics ?? null })
+        }
+      },
+      () => {},
+    )
+    return () => controller.abort()
+  }, [session?.engineParsed, syncDiagnostics, entities, documentId, entityCount])
+  const diagnostics = syncDiagnostics
+    || (workerDiagnostics.entities === entities && workerDiagnostics.documentId === documentId ? workerDiagnostics.diagnostics : null)
   const summary = projectionSummary(diagnostics)
 
   const downloadUrl = useMemo(() => {

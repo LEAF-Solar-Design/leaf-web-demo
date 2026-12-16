@@ -18,6 +18,7 @@ import SolarRouteInspector from '../solar/SolarRouteInspector.jsx'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { attachDoubleMiddleFit, configureCadControls, readCadMousePreset } from '../lib/cadControls.js'
+import { disposeGroupChildren, disposeObjectResources, disposeResourceOnce } from './disposeThreeScene.js'
 
 // Edit-capable top-down CADViewport (CONTRACT §1/§3). Plain three.js with an
 // orthographic camera + OrbitControls locked to pan+zoom (no rotate). Renders:
@@ -253,7 +254,7 @@ const Viewer = forwardRef(function Viewer(
     if (s.focusOutline && bounds && ['minX', 'minY', 'maxX', 'maxY'].every((key) => bounds[key] === focusMarkerRef.current?.bounds[key])) return true
     if (s.focusOutline) {
       s.root.remove(s.focusOutline)
-      s.focusOutline.geometry.dispose(); s.focusOutline.material.dispose()
+      disposeObjectResources(s.focusOutline)
       s.focusOutline = null
     }
     focusMarkerRef.current = bounds ? { drawingKey: s.drawingKey, bounds: { ...bounds } } : null
@@ -1453,11 +1454,12 @@ const Viewer = forwardRef(function Viewer(
       detachDoubleMiddleFit()
       controls.dispose()
       labels?.dispose()
-      renderer.dispose()
-      if (renderer.domElement.parentNode) renderer.domElement.parentNode.removeChild(renderer.domElement)
       sceneState.solarLayer?.dispose()
       sceneState.solarLayer = null
-      scene.traverse((o) => { o.geometry?.dispose?.(); o.material?.dispose?.() })
+      disposeObjectResources(scene)
+      scene.clear()
+      renderer.dispose()
+      if (renderer.domElement.parentNode) renderer.domElement.parentNode.removeChild(renderer.domElement)
       delete mount.dataset.viewMode
       delete mount.dataset.depthSpan
       delete mount.dataset.cameraPosition
@@ -1615,8 +1617,7 @@ const Viewer = forwardRef(function Viewer(
       const s = stateRef.current
       if (!s) return false
       const g = s.rubberGroup
-      for (const child of g.children) { child.geometry?.dispose?.(); child.material?.dispose?.() }
-      g.clear()
+      disposeGroupChildren(g)
       if (!Array.isArray(pts) || pts.length < 2) return true
       if (!pts.every(finiteXY)) return true
       const pos = []
@@ -1653,8 +1654,7 @@ const Viewer = forwardRef(function Viewer(
       const s = stateRef.current
       if (!s) return false
       const g = s.snapGroup
-      for (const child of g.children) { child.geometry?.dispose?.(); child.material?.dispose?.() }
-      g.clear()
+      disposeGroupChildren(g)
       const segments = snapMarkerSegments(pt, size)
       if (!segments.length) return true
       const pos = []
@@ -1733,7 +1733,7 @@ const Viewer = forwardRef(function Viewer(
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduced) {
       for (const e of entries) e.geo.setDrawRange(0, e.n)
-      return () => { if (stateRef.current) stateRef.current.stringGroup.clear(); disposables.forEach((d) => d.dispose()) }
+      return () => { if (stateRef.current) stateRef.current.stringGroup.clear(); disposables.forEach(disposeResourceOnce) }
     }
 
     // glowing head sprite (one, repositioned onto the active string)
@@ -1799,7 +1799,7 @@ const Viewer = forwardRef(function Viewer(
         stateRef.current.stringAnim = null
         stateRef.current.stringGroup.clear()
       }
-      disposables.forEach((d) => d.dispose())
+      disposables.forEach(disposeResourceOnce)
     }
   }, [stringRoutes, buildTick])
 
@@ -1819,7 +1819,7 @@ const Viewer = forwardRef(function Viewer(
     const s = stateRef.current
     if (!s) return
     const g = s.highlightGroup
-    g.clear()
+    disposeGroupChildren(g)
     if (!highlightHandles || highlightHandles.length === 0) return
     const fillPos = [], linePos = []
     for (const h of highlightHandles) for (const d of s.pickIndex.get(h) || []) {
@@ -1852,11 +1852,7 @@ const Viewer = forwardRef(function Viewer(
     const s = stateRef.current
     if (!s) return
     const g = s.selectionGroup
-    for (const child of g.children) {
-      child.geometry.dispose()
-      child.material.dispose()
-    }
-    g.clear()
+    disposeGroupChildren(g)
     const committed = { version: s.observation.committed.version + 1,
       handles: [...new Set([selectedHandle, ...groupHighlight].filter(Boolean))], entries: [], ms: performance.now() }
     s.observation.committed = committed
@@ -1920,7 +1916,7 @@ const Viewer = forwardRef(function Viewer(
     const s = stateRef.current
     if (!s) return
     const g = s.markerGroup
-    g.clear()
+    disposeGroupChildren(g)
     if (!markers || markers.length === 0) return
     const r = s.dataSpan * 0.012
     const pos = []
@@ -1944,7 +1940,7 @@ const Viewer = forwardRef(function Viewer(
     const s = stateRef.current
     if (!s) return
     const g = s.overlayGroup
-    g.clear()
+    disposeGroupChildren(g)
     if (!overlayPolylines || overlayPolylines.length === 0) return
     for (const ov of overlayPolylines) {
       const pts = ov.pts || []
@@ -1964,7 +1960,7 @@ const Viewer = forwardRef(function Viewer(
     const s = stateRef.current
     if (!s) return
     const g = s.pendingGroup
-    g.clear()
+    disposeGroupChildren(g)
     if (!pendingEdit) return
     const addedCol = s.tokens.ghost
     const removeCol = s.tokens.ghostRemove
