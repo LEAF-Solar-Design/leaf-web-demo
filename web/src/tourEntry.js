@@ -12,6 +12,9 @@ const posts = [
   ['threads', 'evan_threads-tool'],
   ['seo', 'leaf_seo-block-count'],
   ['linkedin', 'evan_linkedin-enterprise'],
+  ['x', 'evan_x-nested'],
+  ['linkedin', 'evan_linkedin-finishes'],
+  ['threads', 'evan_threads-setback'],
 ]
 
 export function tourEntry(location, privacy) {
