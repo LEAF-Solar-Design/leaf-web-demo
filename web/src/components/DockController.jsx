@@ -34,13 +34,47 @@ export function useDockPanelReporter() {
   return useContext(DockPanelReporterContext)
 }
 
-const SCROLL_CANDIDATE_SELECTOR = '.converse-log, .rail-ledger, textarea, [data-dock-scroll]'
+const SCROLL_CANDIDATE_SELECTOR = '.converse-log, .rail-ledger, aside.rail, textarea, [data-dock-scroll]'
+const FOCUSABLE_SELECTOR = [
+  'button:not(:disabled)',
+  'a[href]',
+  'input:not(:disabled):not([type="hidden"])',
+  'select:not(:disabled)',
+  'textarea:not(:disabled)',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function isElementInert(el) {
+  return Boolean(el && el.nodeType === 1 && (el.hasAttribute('inert') || el.inert === true))
+}
+
+function setElementInert(el, active) {
+  if (!el || el.nodeType !== 1) return
+  if (active) {
+    el.setAttribute('inert', '')
+    if ('inert' in el) el.inert = true
+  } else {
+    el.removeAttribute('inert')
+    if ('inert' in el) el.inert = false
+  }
+}
+
+function getFocusableElements(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return []
+  const result = []
+  for (const el of container.querySelectorAll(FOCUSABLE_SELECTOR)) {
+    if (el.closest('[hidden], [inert], [aria-hidden="true"]')) continue
+    if (typeof window !== 'undefined' && window.getComputedStyle) {
+      const style = window.getComputedStyle(el)
+      if (style.display === 'none' || style.visibility === 'hidden') continue
+    }
+    result.push(el)
+  }
+  return result
+}
 
 export function captureScrollState(root, store = new Map()) {
   if (!root || typeof root.querySelectorAll !== 'function') return store
-  for (const el of Array.from(store.keys())) {
-    if (!el || !el.isConnected) store.delete(el)
-  }
   const consider = (el) => {
     if (!el || el.nodeType !== 1) return
     const top = Number(el.scrollTop) || 0
@@ -49,12 +83,16 @@ export function captureScrollState(root, store = new Map()) {
       store.set(el, { scrollTop: top, scrollLeft: left })
     }
   }
+  for (const el of Array.from(store.keys())) {
+    if (!el || !el.isConnected) {
+      store.delete(el)
+    } else if (root === el || root.contains(el)) {
+      consider(el)
+    }
+  }
   consider(root)
   for (const el of root.querySelectorAll(SCROLL_CANDIDATE_SELECTOR)) {
     consider(el)
-  }
-  for (const el of root.querySelectorAll('*')) {
-    if (el.scrollTop > 0 || el.scrollLeft > 0) consider(el)
   }
   return store
 }
@@ -121,11 +159,13 @@ export function DockController({ children, enabled = true, initialStates = null,
   const parkedHostsRef = useRef(new Map())
   const dockedHostsRef = useRef(new Map())
   const hostRefCallbacksRef = useRef(new Map())
+  const overlayRootRef = useRef(null)
   const trayRef = useRef(null)
   const stopHandlersRef = useRef(new Map())
   const [hostVersion, setHostVersion] = useState(0)
   const draggingRef = useRef(false)
   const pendingFocusRef = useRef(null)
+  const activeMaximizedHostRef = useRef(null)
 
   const bumpHosts = useCallback(() => setHostVersion((v) => v + 1), [])
 
@@ -361,6 +401,102 @@ export function DockController({ children, enabled = true, initialStates = null,
     return occluders
   }, [moveFloat])
 
+  const maximizedPanelId = useMemo(() => {
+    if (!enabled) return null
+    let activeId = null
+    for (const id of panelIds) {
+      const meta = panelMeta[id]
+      if (!meta || !meta.mounted) continue
+      if (panelStates[id]?.state === 'maximized') activeId = id
+    }
+    return activeId
+  }, [enabled, panelIds, panelMeta, panelStates])
+
+  const activeMaximizedHost = enabled && maximizedPanelId
+    ? (maximizedHostsRef.current.get(maximizedPanelId) || null)
+    : null
+  activeMaximizedHostRef.current = activeMaximizedHost
+
+  // While a panel is maximized, mark the background inert and trap Tab/Shift+Tab inside
+  // the maximized window so keyboard focus never lands behind it; restore everything on exit.
+  useLayoutEffect(() => {
+    if (!enabled || !activeMaximizedHost || typeof document === 'undefined') return undefined
+    const prevFocused = document.activeElement instanceof Element && !activeMaximizedHost.contains(document.activeElement)
+      ? document.activeElement
+      : null
+    const inertNodes = []
+    const overlayRoot = overlayRootRef.current
+    if (overlayRoot) {
+      let current = overlayRoot
+      while (current && current.parentElement && current !== document.body) {
+        const parent = current.parentElement
+        for (let sibling = parent.firstElementChild; sibling; sibling = sibling.nextElementSibling) {
+          if (sibling === current || isElementInert(sibling)) continue
+          setElementInert(sibling, true)
+          inertNodes.push(sibling)
+        }
+        current = parent
+      }
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return
+      if (!activeMaximizedHost.isConnected) return
+      const focusables = getFocusableElements(activeMaximizedHost)
+      if (focusables.length === 0) {
+        event.preventDefault()
+        activeMaximizedHost.focus?.()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      const active = document.activeElement
+      if (!activeMaximizedHost.contains(active)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first).focus?.()
+        return
+      }
+      if (event.shiftKey && (active === first || active === activeMaximizedHost)) {
+        event.preventDefault()
+        last.focus?.()
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault()
+        first.focus?.()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+
+    const currentActive = document.activeElement
+    if (
+      !activeMaximizedHost.contains(currentActive)
+      && !(trayRef.current && trayRef.current.contains(currentActive))
+    ) {
+      const first = getFocusableElements(activeMaximizedHost)[0] || activeMaximizedHost
+      first.focus?.()
+    }
+
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true)
+      for (const el of inertNodes) {
+        setElementInert(el, false)
+      }
+      if (
+        !pendingFocusRef.current
+        && prevFocused
+        && prevFocused.isConnected
+        && !isElementInert(prevFocused)
+        && (
+          !document.activeElement
+          || document.activeElement === document.body
+          || document.activeElement === document.documentElement
+          || activeMaximizedHost.contains(document.activeElement)
+        )
+      ) {
+        prevFocused.focus?.()
+      }
+    }
+  }, [enabled, activeMaximizedHost])
+
   // A11-03: never hide a focused element behind a floating panel or dock.
   useEffect(() => {
     if (!enabled || typeof document === 'undefined') return undefined
@@ -368,6 +504,17 @@ export function DockController({ children, enabled = true, initialStates = null,
       if (draggingRef.current) return
       const target = event.target
       if (!target || target.nodeType !== 1) return
+      const maxHost = activeMaximizedHostRef.current
+      if (
+        maxHost
+        && maxHost.isConnected
+        && !maxHost.contains(target)
+        && !(trayRef.current && trayRef.current.contains(target))
+      ) {
+        const first = getFocusableElements(maxHost)[0] || maxHost
+        first.focus?.()
+        return
+      }
       ensureFocusNotOccluded(target, collectOccluders())
     }
     document.addEventListener('focusin', onFocusIn, true)
@@ -379,22 +526,30 @@ export function DockController({ children, enabled = true, initialStates = null,
     if (!enabled || typeof document === 'undefined') return
     const pending = pendingFocusRef.current
     if (pending) {
-      pendingFocusRef.current = null
       if (pending.kind === 'chip') {
+        pendingFocusRef.current = null
         const restoreBtn = trayRef.current?.querySelector(`[data-testid="dock-chip-restore-${pending.panelId}"]`)
         restoreBtn?.focus?.()
       } else if (pending.kind === 'panel') {
+        const pendingState = panelStates[pending.panelId]?.state || 'docked'
+        if ((pendingState === 'floating' || pendingState === 'maximized') && !getHostForState(pending.panelId, pendingState)) {
+          return
+        }
+        pendingFocusRef.current = null
         const panelRoot = document.querySelector(`.dock-panel-surface[data-dock-panel="${pending.panelId}"]`)
-        const focusBtn = panelRoot?.querySelector('.dock-chrome-bar button:not(:disabled)')
-        focusBtn?.focus?.()
+        if (panelRoot && !panelRoot.closest('[inert]')) {
+          const focusBtn = panelRoot.querySelector('.dock-chrome-bar button:not(:disabled)')
+          focusBtn?.focus?.()
+        }
       }
       return
     }
+    if (draggingRef.current) return
     const active = document.activeElement
     if (active && active !== document.body && active !== document.documentElement) {
       ensureFocusNotOccluded(active, collectOccluders())
     }
-  }, [enabled, panelStates, hostVersion, collectOccluders])
+  }, [enabled, panelStates, hostVersion, collectOccluders, getHostForState])
 
   const trayItems = useMemo(() => {
     const items = []
@@ -459,7 +614,7 @@ export function DockController({ children, enabled = true, initialStates = null,
     <DockControllerContext.Provider value={enabled ? contextValue : null}>
       {children}
       {enabled && (
-      <div className="dock-overlay-root" data-testid="dock-overlay-root">
+      <div ref={overlayRootRef} className="dock-overlay-root" data-testid="dock-overlay-root">
         {panelIds.map((id) => {
           const entry = panelStates[id] || defaultPanelEntry(id)
           const meta = panelMeta[id]
@@ -491,6 +646,7 @@ export function DockController({ children, enabled = true, initialStates = null,
               data-dock-state="floating"
               role="region"
               aria-label={`Floating ${meta.title || id}`}
+              inert={maximizedPanelId ? INERT_VALUE : undefined}
               style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
               ref={getHostRef('float', floatingHostsRef, id)}
             />
@@ -510,6 +666,8 @@ export function DockController({ children, enabled = true, initialStates = null,
               data-dock-state="maximized"
               role="region"
               aria-label={`Maximized ${meta.title || id}`}
+              tabIndex={-1}
+              inert={id !== maximizedPanelId ? INERT_VALUE : undefined}
               ref={getHostRef('max', maximizedHostsRef, id)}
             />
           )
@@ -608,7 +766,7 @@ export function DockController({ children, enabled = true, initialStates = null,
 export function DockPanel({
   panelId,
   title,
-  dockTarget = null,
+  dockTarget,
   hostHidden = false,
   detectStop = false,
   detectEmpty = false,
@@ -879,46 +1037,67 @@ export function DockPanel({
     return () => portalContainer.removeEventListener('scroll', onScroll, { capture: true })
   }, [portalContainer])
 
-  // Reparent the ONE portal container DOM node across dock/float/maximize/minimize hosts.
-  const effectiveDockTarget = dockTarget || inlineSlot
-  const hostVersion = controller ? controller.hostVersion : 0
+  // Reparent the ONE portal container DOM node only when its resolved host target or dock mode changes.
+  // When dockTarget is passed explicitly as null while docked, keep the portal detached and hidden
+  // (matching PersistentSeat) rather than falling back to an inline .dock-slot.
+  const usesInlineSlot = dockTarget === undefined
+  const effectiveDockTarget = usesInlineSlot ? inlineSlot : dockTarget
+  const setDockedHostRef = controller?.setDockedHostRef
+  const resolvedOverlayHost = controller ? controller.getHostForState(panelId, state) : null
+  const resolvedParkedHost = controller ? controller.getParkedHost(panelId) : null
+  const resolvedDestination = !controller
+    ? null
+    : state === 'docked'
+      ? (effectiveDockTarget || null)
+      : state === 'minimized'
+        ? resolvedParkedHost
+        : (resolvedOverlayHost || resolvedParkedHost)
+  const isDestinationVisible = Boolean(
+    controller
+    && resolvedDestination
+    && resolvedDestination !== resolvedParkedHost
+    && state !== 'minimized'
+  )
 
   useLayoutEffect(() => {
-    if (!controller) return undefined
-    const liveOverlayHost = controller.getHostForState(panelId, state)
-    const liveParkedHost = controller.getParkedHost(panelId)
-    const liveDestination = state === 'docked'
-      ? (effectiveDockTarget || liveParkedHost)
-      : (liveOverlayHost || liveParkedHost || effectiveDockTarget)
-    const isNowVisible = Boolean(liveDestination && liveDestination !== liveParkedHost && state !== 'minimized')
+    if (!setDockedHostRef) {
+      if (portalContainer.parentNode) portalContainer.remove()
+      prevVisibleRef.current = false
+      return undefined
+    }
+    setDockedHostRef(panelId, state === 'docked' ? effectiveDockTarget : null)
+    const needsMove = resolvedDestination
+      ? portalContainer.parentNode !== resolvedDestination
+      : Boolean(portalContainer.parentNode)
+    if (needsMove) {
+      if (prevVisibleRef.current) {
+        captureScrollState(portalContainer, scrollMapRef.current)
+      }
+      reparentingRef.current = true
+      if (resolvedDestination) {
+        resolvedDestination.appendChild(portalContainer)
+      } else if (portalContainer.parentNode) {
+        portalContainer.remove()
+      }
+      restoreScrollState(scrollMapRef.current)
+      reparentingRef.current = false
 
-    controller.setDockedHostRef(panelId, state === 'docked' ? effectiveDockTarget : null)
-    if (prevVisibleRef.current) {
-      captureScrollState(portalContainer, scrollMapRef.current)
-    }
-    reparentingRef.current = true
-    if (liveDestination && portalContainer.parentNode !== liveDestination) {
-      liveDestination.appendChild(portalContainer)
-    } else if (!liveDestination && portalContainer.parentNode) {
-      portalContainer.remove()
-    }
-    restoreScrollState(scrollMapRef.current)
-    reparentingRef.current = false
-    prevVisibleRef.current = isNowVisible
-
-    if (rafRestoreRef.current != null) {
-      cancelAnimationFrame(rafRestoreRef.current)
-      rafRestoreRef.current = null
-    }
-    if (isNowVisible && typeof requestAnimationFrame === 'function') {
-      rafRestoreRef.current = requestAnimationFrame(() => {
+      if (rafRestoreRef.current != null) {
+        cancelAnimationFrame(rafRestoreRef.current)
         rafRestoreRef.current = null
-        reparentingRef.current = true
-        restoreScrollState(scrollMapRef.current)
-        reparentingRef.current = false
-      })
+      }
+      if (isDestinationVisible && typeof requestAnimationFrame === 'function') {
+        rafRestoreRef.current = requestAnimationFrame(() => {
+          rafRestoreRef.current = null
+          reparentingRef.current = true
+          restoreScrollState(scrollMapRef.current)
+          reparentingRef.current = false
+        })
+      }
     }
-  }, [controller, panelId, state, effectiveDockTarget, portalContainer, hostVersion])
+    prevVisibleRef.current = isDestinationVisible
+    return undefined
+  }, [setDockedHostRef, panelId, state, effectiveDockTarget, resolvedDestination, isDestinationVisible, portalContainer])
 
   useLayoutEffect(() => () => {
     if (rafRestoreRef.current != null) {
@@ -931,10 +1110,11 @@ export function DockPanel({
   }, [portalContainer])
 
   const onFloatDragStart = useCallback((event) => {
-    if (!controller || stateRef.current !== 'floating') return
+    const activeController = controllerRef.current
+    if (!activeController || stateRef.current !== 'floating') return
     if (event.button != null && event.button !== 0) return
     if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea')) return
-    const host = controller.getHostForState(panelId, 'floating')
+    const host = activeController.getHostForState(panelId, 'floating')
     if (!host) return
     event.preventDefault()
     dragCleanupRef.current?.()
@@ -945,7 +1125,7 @@ export function DockPanel({
     const originY = rect.top
     const width = rect.width || 440
     const height = rect.height || 520
-    controller.setDragging(true)
+    activeController.setDragging(true)
 
     const onMove = (moveEvent) => {
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
@@ -959,23 +1139,24 @@ export function DockPanel({
         vh,
         12,
       )
-      controller.moveFloat(panelId, next)
+      controllerRef.current?.moveFloat(panelId, next)
     }
     const finish = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', finish)
       window.removeEventListener('pointercancel', finish)
       dragCleanupRef.current = null
-      controller.setDragging(false)
+      controllerRef.current?.setDragging(false)
     }
     dragCleanupRef.current = finish
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', finish)
     window.addEventListener('pointercancel', finish)
-  }, [controller, panelId])
+  }, [panelId])
 
   if (!controller) {
-    return dockTarget ? createPortal(children, dockTarget) : children
+    if (usesInlineSlot) return children
+    return createPortal(children, dockTarget || portalContainer)
   }
 
   const surface = (
@@ -1070,7 +1251,7 @@ export function DockPanel({
 
   return (
     <>
-      {!dockTarget && <div className="dock-slot" data-dock-slot={panelId} ref={setInlineSlot} />}
+      {usesInlineSlot && <div className="dock-slot" data-dock-slot={panelId} ref={setInlineSlot} />}
       {createPortal(surface, portalContainer)}
     </>
   )

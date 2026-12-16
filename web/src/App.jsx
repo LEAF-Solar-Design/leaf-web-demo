@@ -8148,8 +8148,8 @@ export default function App() {
               panelId="chat"
               title="Assistant"
               detectStop
-              dockTarget={chatTarget}
-              hostHidden={transcriptDestination !== 'dock' && !boardConversation && browserPanel !== 'studio'}
+              dockTarget={chatTarget ?? null}
+              hostHidden={!chatTarget || (transcriptDestination !== 'dock' && !boardConversation && browserPanel !== 'studio')}
               id="conversation"
               role="region"
               ariaLabel="Conversation"
