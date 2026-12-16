@@ -8,30 +8,33 @@
    32px rows on #1c1c20 hairlines (== the --keycap ground), 12.5px sentence-case
    event text behind the status dot, mono 11px time/cost columns right,
    hover tint white .03, 26px day-boundary rows. */
-.rail-ledger { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.rail-ledger { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
 .rail-day {
   display: flex; align-items: center; height: 26px;
-  border-top: 1px solid var(--border);
+  border-block-start: 1px solid var(--border);
   font-size: var(--leaf-size-caption); color: var(--muted-2);
 }
 .rail-row {
   display: flex; align-items: center; gap: 8px;
-  height: 32px; padding: 0 2px; width: 100%;
-  border: 0; border-top: 1px solid var(--border);
-  background: none; text-align: left; color: inherit; font: inherit;
+  height: 32px; padding-block: 0; padding-inline: 2px; width: 100%; min-width: 0;
+  border: 0; border-block-start: 1px solid var(--border);
+  background: none; text-align: start; color: inherit; font: inherit;
 }
 button.rail-row { cursor: pointer; border-top-color: var(--leaf-line-control, var(--border)); }
 .rail-row:hover { background: var(--hover-tint, rgba(25, 29, 26, .04)); }
-/* SL1 selected/current row: 2px accent left bar + accent tint */
+/* SL1 selected/current row: 2px accent inline-start bar + accent tint */
 .rail-row.current {
   background: var(--accent-tint);
-  box-shadow: inset 2px 0 0 var(--primary);
+  border-inline-start: 2px solid var(--primary);
 }
 .rail-ev {
   flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px;
   font-size: var(--leaf-size-dense); color: var(--muted); white-space: nowrap; overflow: hidden;
 }
-.rail-tool { font-family: var(--font-mono); font-size: var(--leaf-size-caption); font-weight: 500; color: var(--foreground); }
+.rail-tool {
+  font-family: var(--font-mono); font-size: var(--leaf-size-caption); font-weight: 500; color: var(--foreground);
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: anywhere;
+}
 .rail-detail { color: var(--muted-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* status word tinted the state color (hollow states keep neutral words) */
 .rail-word { font-size: var(--leaf-size-caption); white-space: nowrap; }
@@ -47,15 +50,15 @@ button.rail-row { cursor: pointer; border-top-color: var(--leaf-line-control, va
    a date fallback ("Jul 16"). Without a floor, each re-render at a new
    width nudges .rail-ev's ellipsis point, so the row visibly jitters on
    every tick. */
-.rail-when { min-width: 8ch; text-align: right; }
+.rail-when { min-width: 8ch; text-align: end; }
 
-/* --- E2 empty state (content-shaped, top-left) + L1 skeleton spacing --- */
+/* --- E2 empty state (content-shaped, inline-start) + L1 skeleton spacing --- */
 .rail-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 /* .chip-act's default text (--primary on --accent-tint) is tuned against
    --card/--background; composited over the rail's own --rail ground (#e4e2da)
    the tint reads as #d2d7cd and the pairing drops to 4.42:1, under WCAG AA's
    4.5:1 (axe color-contrast, /app job rail empty state). --primary-hover is
-   already the darker shade of the same green — reuse it here (6.08:1 on the
+   already the darker shade of the same green; reuse it here (6.08:1 on the
    rail's tint) instead of inventing a new color. */
 .rail .chip-act { color: var(--primary-hover); }
 /* --skeleton-h matches the real 32px .rail-row so the rail doesn't jump
@@ -66,52 +69,64 @@ button.rail-row { cursor: pointer; border-top-color: var(--leaf-line-control, va
    The Approvals chip's waiting dot (a dot, never a visible count; the count is
    in the chip's aria-label) and the drawing line's hollow-dot "Loading drawing",
    both on styles.css's 6px dot grammar. */
-.approvals-dot { margin-left: 6px; vertical-align: middle; }
+.approvals-dot { margin-inline-start: 6px; vertical-align: middle; }
 .meta-loading { display: inline-flex; align-items: center; gap: 5px; }
 
 /* --- workspace summary: ONE big number, demoted sibling stats --- */
+.workspace-summary { min-width: 0; text-align: start; }
+.workspace-summary .ws-head { min-width: 0; }
+.workspace-summary .ws-title { flex: 1 1 auto; min-width: 0; }
+.workspace-summary .ws-title b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.workspace-summary .ws-note { min-width: 0; overflow-wrap: anywhere; }
 .ws-stats {
-  align-self: flex-end; padding-bottom: 5px;
+  align-self: flex-end; padding-block-end: 5px;
   font-size: var(--leaf-size-dense); color: var(--muted); font-variant-numeric: tabular-nums;
 }
 
 /* --- JobInbox (slice 13a): the right spine's "what you missed" card. Reuses
-   .rail's own box treatment (border, background, padding, overflow — styles.css)
+   .rail's own box treatment (border, background, padding, overflow; styles.css)
    and .rail-row/.rail-ledger/.rail-day/.rail-when's ledger grammar (above) for
    its list; adds only what a notice row needs beyond a job row: a retry
    action and, when that action is absent, an honest reason line (.lock-note,
-   styles.css — the same class ToolsPanel already uses for a disabled
+   styles.css, the same class ToolsPanel already uses for a disabled
    control's reason). --- */
 aside.job-inbox {
-  border-left: 1px solid var(--border);
-  border-top: 1px solid var(--border);
+  border-inline-start: 1px solid var(--border);
+  border-block-start: 1px solid var(--border);
   background: var(--rail);
   overflow-y: auto;
-  padding: 16px 16px;
-  margin-top: 12px;
+  padding-block: 16px;
+  padding-inline: 16px;
+  margin-block-start: 12px;
   min-height: 0;
 }
-.job-inbox h2 .n { margin-left: 6px; }
-.activity-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.job-inbox h2 .n { margin-inline-start: 6px; }
+.activity-section { margin-block-start: 12px; padding-block-start: 10px; border-block-start: 1px solid var(--border); }
 .activity-head {
   display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
-  margin: 0 0 8px;
+  margin-block: 0 8px; margin-inline: 0;
   font-family: var(--font-mono); font-size: var(--leaf-size-caption);
   letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted-2);
 }
-.activity-head .activity-refresh { margin-left: auto; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.activity-head .activity-refresh { margin-inline-start: auto; font-weight: 400; text-transform: none; letter-spacing: 0; }
 .activity-list { list-style: none; margin: 0; padding: 0; }
-.activity-row { min-height: 32px; height: auto; padding: 5px 2px; }
-.activity-summary { color: var(--foreground); font-size: var(--leaf-size-dense); overflow: hidden; text-overflow: ellipsis; }
+.activity-row { min-height: 32px; height: auto; padding-block: 5px; padding-inline: 2px; }
+.activity-summary { color: var(--foreground); font-size: var(--leaf-size-dense); min-width: 0; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
 .activity-divider { justify-content: space-between; gap: 8px; }
-.activity-foot { display: flex; justify-content: flex-start; padding-top: 8px; }
-.inbox-row { border-top: 1px solid var(--border); padding: 8px 2px; display: flex; flex-direction: column; gap: 4px; }
-.inbox-row:first-child { border-top: 0; }
-.inbox-row-top { display: flex; align-items: center; gap: 8px; }
+.activity-foot { display: flex; justify-content: flex-start; padding-block-start: 8px; }
+.inbox-row { border-block-start: 1px solid var(--border); padding-block: 8px; padding-inline: 2px; display: flex; flex-direction: column; gap: 4px; }
+.inbox-row:first-child { border-block-start: 0; }
+.inbox-row-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .inbox-row-actions { display: flex; justify-content: flex-end; }
 
 .banner-rest { color: var(--muted); min-width: 0; }
-.banner-tail { margin-left: auto; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.banner-tail { margin-inline-start: auto; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .banner-since { font-size: var(--leaf-size-caption); color: var(--muted-2); }
 .banner-reason {
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); color: var(--muted-2);
@@ -123,8 +138,8 @@ aside.job-inbox {
    action chips can sit under it without nesting a button in a button. A
    broker row with nothing to add renders the row alone, so the ledger is
    unchanged for today's jobs. */
-.bq-card { display: flex; flex-direction: column; }
-.bq-stages { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
+.bq-card { display: flex; flex-direction: column; min-width: 0; }
+.bq-stages { display: inline-flex; align-items: center; gap: 2px; margin-inline-start: 4px; }
 .bq-mark {
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); line-height: 1;
   color: var(--muted-2); font-variant-numeric: tabular-nums;
@@ -133,18 +148,24 @@ aside.job-inbox {
 .bq-mark.verified.on { color: var(--primary); }
 .bq-mark.promoted.on { color: var(--primary-hover); }
 .bq-meta {
-  display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px;
-  padding: 0 2px 6px 18px; font-size: var(--leaf-size-caption); color: var(--muted-2);
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; min-width: 0;
+  padding-block: 0 6px; padding-inline: 18px 2px; font-size: var(--leaf-size-caption); color: var(--muted-2);
   font-family: var(--font-mono); font-variant-numeric: tabular-nums;
 }
 .bq-meta b { font-weight: 500; color: var(--muted); }
-.bq-actions { display: flex; gap: 6px; padding: 0 2px 8px 18px; }
-.rail-builds-group { margin-top: 8px; }
+.bq-requested { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.bq-requested b {
+  display: inline-block; min-width: 0; max-width: min(28ch, 100%);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+  overflow-wrap: anywhere;
+}
+.bq-actions { display: flex; gap: 6px; padding-block: 0 8px; padding-inline: 18px 2px; }
+.rail-builds-group { margin-block-start: 8px; }
 
 /* --- slice 11a: the running-count badge in the console toolbar --- */
 .builds-badge {
   display: inline-flex; align-items: center; gap: 6px;
-  height: 22px; padding: 0 8px; border-radius: 999px;
+  height: 22px; padding-block: 0; padding-inline: 8px; border-radius: 999px;
   font-family: var(--font-mono); font-size: var(--leaf-size-caption); font-variant-numeric: tabular-nums;
   color: var(--primary-hover); background: var(--accent-tint); white-space: nowrap;
 }

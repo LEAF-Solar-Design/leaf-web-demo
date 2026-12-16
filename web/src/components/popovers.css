@@ -45,53 +45,64 @@ button.key:disabled { opacity: .6; cursor: default; }
 .skeleton-stack { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; }
 
 .ops-account-controls {
-  display: flex; flex-direction: column; gap: 10px; padding: 0 0 14px;
-  margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 10px; padding-block: 0 14px; padding-inline: 0;
+  margin-block-end: 14px; border-block-end: 1px solid var(--border);
 }
 .ops-section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .ops-section-title { color: var(--foreground); font-size: var(--leaf-size-caption); font-weight: 600; }
-.ops-section-copy { color: var(--muted); font-size: var(--leaf-size-caption); margin-top: 2px; }
+.ops-section-copy { color: var(--muted); font-size: var(--leaf-size-caption); margin-block-start: 2px; }
 .ops-control-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .ops-control-main { min-width: 0; display: flex; flex: 1; flex-direction: column; gap: 4px; }
 .ops-control-label { color: var(--foreground); font-size: var(--leaf-size-caption); line-height: 1.4; }
 .ops-control-help { color: var(--muted); font-size: var(--leaf-size-caption); line-height: 1.45; }
-.ops-control-confirm { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 180px; text-align: right; }
+.ops-control-confirm { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 180px; text-align: end; }
 
-/* V1 validation — the failed field's border turns danger; the message below is
+/* V1 validation: the failed field's border turns danger; the message below is
    a red dot + sentence (never amber, never a toast). */
 .ca-field.field-invalid input { border-color: var(--status-danger); }
 .field-err { display: flex; align-items: center; gap: 7px; font-size: var(--leaf-size-caption); color: var(--status-danger); line-height: 1.4; }
 
-.ca-account-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.ca-account-list { display: flex; flex-direction: column; gap: 8px; margin-block: 10px; margin-inline: 0; }
 .ca-account { border: 1px solid var(--border); padding: 9px; display: flex; flex-direction: column; gap: 7px; }
-.ca-account-main { display: flex; align-items: center; gap: 7px; font-size: var(--leaf-size-caption); }
-.ca-account-main b { flex: 1; color: var(--foreground); }
+.ca-account-main { display: flex; align-items: center; gap: 7px; font-size: var(--leaf-size-caption); min-width: 0; }
+.ca-account-main b { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--foreground); }
 .ca-route { color: var(--primary); }
 .ca-account-meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: var(--leaf-size-caption); }
 .ca-account-actions { display: flex; gap: 6px; align-items: center; }
 
-/* VersionHistory rows — O2 resolver anatomy (2px accent left bar + tint on the
+/* VersionHistory rows: O2 resolver anatomy (2px accent inline-start bar + tint on the
    active/previewed row, transparent at rest, hairline separators). Overrides
    the legacy filled-button .vh-row in styles.css by specificity. */
-.drawer .vh-list { gap: 0; margin-top: 4px; }
+.drawer .vh-list { gap: 0; margin-block-start: 4px; }
 .vh-list .vh-row {
-  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
-  font: inherit; background: none; border: 0; border-top: 1px solid var(--border);
-  border-radius: 0; padding: 8px 8px 8px 0; cursor: pointer;
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: start;
+  font: inherit; background: none; border: 0; border-block-start: 1px solid var(--border);
+  border-radius: 0; padding-block: 8px; padding-inline: 0 8px; cursor: pointer;
 }
 .vh-list .vh-row:hover { background: var(--hover-tint, rgba(25, 29, 26, .04)); }
 .vh-list .vh-row.active { background: var(--accent-tint); }
 .vh-list .vh-row .lbar { width: 2px; align-self: stretch; flex: 0 0 auto; }
 .vh-list .vh-row.active .lbar { background: var(--primary); border-radius: 1px; }
 .vh-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.vh-row .vh-row-top { min-width: 0; max-width: 100%; }
+.vh-row .vh-tool {
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; overflow-wrap: anywhere;
+}
+.tc-version-row { min-width: 0; }
+.tc-version-row > button { min-width: 0; max-width: 100%; text-align: start; }
+.tc-version-tool {
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; overflow-wrap: anywhere;
+}
 
 /* ruling-4 (lane S5): per-row delta chip + Restore action. The row button and
    the restore control sit as SIBLINGS (never a button inside a button). */
-.vh-row-line { display: flex; align-items: stretch; gap: 6px; }
+.vh-row-line { display: flex; align-items: stretch; gap: 6px; min-width: 0; }
 .vh-row-line .vh-row { flex: 1; min-width: 0; }
-.vh-restore { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; padding-right: 4px; white-space: nowrap; }
-.vh-restore .chip-act, .vh-restore .chip-neutral { font-size: var(--leaf-size-caption); padding: 3px 7px; }
-.vh-restore-err { padding: 4px 8px 6px 12px; }
+.vh-restore { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; padding-inline-end: 4px; white-space: nowrap; }
+.vh-restore .chip-act, .vh-restore .chip-neutral { font-size: var(--leaf-size-caption); padding-block: 3px; padding-inline: 7px; }
+.vh-restore-err { padding-block: 4px 6px; padding-inline: 12px 8px; }
 
 .vh-delta { display: inline-flex; align-items: center; gap: 5px; font-size: var(--leaf-size-caption); font-variant-numeric: tabular-nums; }
 .vh-delta-add { color: var(--primary); }
@@ -105,28 +116,28 @@ button.key:disabled { opacity: .6; cursor: default; }
 
 /* customize drawer (R7 admin self-edit): edit rows + mono fragments. Field
    visuals come from the shared .param rules in styles.css. */
-.cst-edit { display: flex; flex-direction: column; gap: 7px; padding: 9px 0; border-top: 1px solid var(--border); }
+.cst-edit { display: flex; flex-direction: column; gap: 7px; padding-block: 9px; padding-inline: 0; border-block-start: 1px solid var(--border); }
 .cst-check { display: flex; align-items: center; gap: 7px; font-size: var(--leaf-size-caption); color: var(--muted); }
-.cst-actions { display: flex; align-items: center; gap: 9px; margin-top: 9px; flex-wrap: wrap; }
-.cst-meta { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; margin: 7px 0; }
+.cst-actions { display: flex; align-items: center; gap: 9px; margin-block-start: 9px; flex-wrap: wrap; }
+.cst-meta { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; margin-block: 7px; margin-inline: 0; }
 .cst-mono { font-family: var(--font-mono); font-size: var(--leaf-size-caption); color: var(--muted); }
 .cst-recent { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
 
-/* Ops usage scoreboard — two scopes (picked profile, whole platform) sharing
+/* Ops usage scoreboard: two scopes (picked profile, whole platform) sharing
    one metric grammar, so the two are comparable at a glance. The original this
    was derived from widened the drawer to 480px and set the scopes side by side;
    this drawer is 300px (.drawer in styles.css), so the SCOPES stack and only
    the two metrics inside a scope sit side by side. Nothing here is nowrap: a
    long tenant id ellipsises, everything else is allowed to wrap rather than
    overflow a narrow drawer. */
-.ops-scoreboard { display: grid; grid-template-columns: 1fr; gap: 6px; margin-bottom: 4px; }
+.ops-scoreboard { display: grid; grid-template-columns: 1fr; gap: 6px; margin-block-end: 4px; }
 .ops-score-scope {
   min-width: 0; padding: 9px; border: 1px solid var(--border);
   border-radius: var(--leaf-radius-control); background: var(--accent-tint);
 }
 .ops-score-head {
   display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
-  padding-bottom: 7px; border-bottom: 1px solid var(--hairline);
+  padding-block-end: 7px; border-block-end: 1px solid var(--hairline);
 }
 .ops-score-head > span { font-size: var(--leaf-size-caption); color: var(--muted-2); }
 .ops-score-head > strong {
@@ -135,7 +146,7 @@ button.key:disabled { opacity: .6; cursor: default; }
 }
 .ops-score-metrics {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px; padding-top: 8px;
+  gap: 8px; padding-block-start: 8px;
 }
 .ops-score-metric { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .ops-score-metric > span { font-size: var(--leaf-size-caption); color: var(--muted-2); line-height: 1.3; }
@@ -149,10 +160,10 @@ button.key:disabled { opacity: .6; cursor: default; }
    so it carries no chip styling that would read as an action next to Disable. */
 .ops-profile-pick {
   width: 100%; padding: 0; border: 0; background: none; color: inherit;
-  font: inherit; text-align: left; cursor: pointer;
+  font: inherit; text-align: start; cursor: pointer;
 }
 .ops-profile-pick:hover { color: var(--primary); }
-.ops-table tbody tr.ops-row-selected { background: var(--accent-tint); box-shadow: inset 2px 0 var(--primary); }
+.ops-table tbody tr.ops-row-selected { background: var(--accent-tint); border-inline-start: 2px solid var(--primary); }
 @media (pointer: coarse) {
   .ca-field :is(input, select, textarea),
   .cst-edit :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {

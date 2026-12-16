@@ -13,7 +13,9 @@
  * truth, because they describe this one in-flight request.
  */
 import { useLayoutEffect, useRef, useState } from 'react'
+import '../components/panels.css'
 import { humanizeError } from '../errorHumanize.js'
+import { format, formatParts } from '../lib/messages.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 
 function errorMessage(e, fallback) {
@@ -79,7 +81,7 @@ export default function CloneDialog({
       setReceipt(result)
       setStatus('done')
     } catch (e) {
-      setError(errorMessage(e, 'The clone did not go through. Nothing changed.'))
+      setError(errorMessage(e, format('clone.failedFallback')))
       setStatus('failed')
     }
   }
@@ -96,30 +98,38 @@ export default function CloneDialog({
 
   if (!open || !project) return null
 
+  const bdiName = (key, value) => (
+    <bdi key={key} className="i18n-name" title={value}>{value}</bdi>
+  )
+  const clonedName = receipt?.name || project.name
+  const ownerLabel = receipt?.owner_name || receipt?.owner_id || format('clone.ownerFallback')
+
   return (
     <div className="clone-dialog-backdrop" role="presentation">
-      <section ref={dialogRef} tabIndex={-1} className="clone-dialog" role="dialog" aria-modal="true" aria-label={`Clone ${project.name}`}>
+      <section ref={dialogRef} tabIndex={-1} className="clone-dialog" role="dialog" aria-modal="true" aria-label={format('clone.ariaLabel', { name: project.name })}>
         <div className="clone-dialog-head">
-          <span className="clone-dialog-title">Clone "{project.name}"</span>
+          <span className="clone-dialog-title" title={format('clone.title', { name: project.name })}>
+            {formatParts('clone.title', { name: bdiName('name', project.name) })}
+          </span>
           <button
             type="button"
             className="chip-act clone-dialog-close"
             onClick={closeAndReset}
             disabled={status === 'cloning'}
           >
-            Close
+            {format('clone.close')}
           </button>
         </div>
 
         {status === 'idle' && (
           <p className="clone-dialog-body">
-            This creates a new project you own, copied from "{project.name}".
+            {formatParts('clone.copyBody', { name: bdiName('name', project.name) })}
           </p>
         )}
 
         {status === 'cloning' && (
           <p className="clone-dialog-progress" role="status">
-            Cloning "{project.name}"…
+            {formatParts('clone.cloningStatus', { name: bdiName('name', project.name) })}
           </p>
         )}
 
@@ -130,18 +140,22 @@ export default function CloneDialog({
         {status === 'done' && receipt && (
           <div className="clone-dialog-done" role="status">
             <p className="clone-dialog-success">
-              Clone complete: "{receipt.name || project.name}", owned by{' '}
-              {receipt.owner_name || receipt.owner_id || 'you'}.
+              {formatParts('clone.complete', {
+                name: bdiName('name', clonedName),
+                owner: bdiName('owner', ownerLabel),
+              })}
             </p>
             <p className="clone-dialog-receipt">
-              Receipt: <span className="clone-dialog-receipt-id">{receipt.receipt_id}</span>
+              {formatParts('clone.receiptLabel', {
+                id: <span key="id" className="clone-dialog-receipt-id">{receipt.receipt_id}</span>,
+              })}
             </p>
           </div>
         )}
 
         {(status === 'idle' || status === 'failed') && (
           <button type="button" className="chip-act clone-dialog-start" onClick={startClone}>
-            {status === 'failed' ? 'Retry clone' : 'Clone project'}
+            {format(status === 'failed' ? 'clone.retry' : 'clone.start')}
           </button>
         )}
       </section>

@@ -30,6 +30,7 @@ import EscCap from './EscCap.jsx'
 import ProviderLine from './ProviderLine.jsx'
 import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 import PlanToggle from './converse/PlanToggle.jsx'
+import AttachmentTray from './AttachmentTray.jsx'
 import useExit from '../useExit.js'
 import { digest, trackUsage } from '../telemetry.js'
 import { byId } from '../lib/actionRegistry.js'
@@ -1195,37 +1196,6 @@ export default function PromptBox({
             )}
           </div>
         )}
-        {(attachmentError || attachments.length > 0) && (
-          <div className="converse-note" role={attachmentError ? 'alert' : undefined}>
-            {attachmentError && <span className="dim">{humanizeError(attachmentError)}</span>}
-            {attachments.map((image) => {
-              const name = attachmentName(image)
-              const size = formatAttachmentSize(image.bytes)
-              return (
-                <span
-                  key={image.id}
-                  className="chip-neutral attachment-chip"
-                  data-testid="attachment-chip"
-                  title={`${name}, ${size}`}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 6, cursor: 'default', maxWidth: 260 }}
-                >
-                  <img src={image.thumbnailUrl} alt="Pending image attachment" width="18" height="18" style={{ objectFit: 'cover', borderRadius: 2 }} />
-                  <span data-testid="attachment-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>{name}</span>
-                  <span className="dim" data-testid="attachment-size">{size}</span>
-                  <button
-                    type="button"
-                    onClick={() => removeAttachment(image.id)}
-                    aria-label={`Remove image attachment ${name}`}
-                    title="Remove"
-                    style={{ appearance: 'none', background: 'none', border: 0, padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer', lineHeight: 1 }}
-                  >
-                    ×
-                  </button>
-                </span>
-              )
-            })}
-          </div>
-        )}
         <div className="bar-controls">
           {onTogglePlanMode && <PlanToggle pressed={planMode} onToggle={onTogglePlanMode} />}
           <button
@@ -1349,6 +1319,7 @@ export default function PromptBox({
           </div>
         )}
       </div>
+      <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError ? humanizeError(attachmentError) : null} text={value} onChangeText={changePrompt} composerRef={fieldRef} draftKey={`${projectName || ''}:${sessionId || ''}:${drawingId || ''}`} disabled={routing} />
       {ENV_STUDIO_CONCEPT_C && <ProviderLine lastTurnUsage={lastTurnUsage} />}
     </>
   )

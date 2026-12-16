@@ -293,6 +293,7 @@
       "0142_studio_free_grant_waitlist.sql",
       "0143_studio_free_grant_email.sql",
       "0144_link_devices.sql",
+      "0144_studio_checkout_reservation.sql",
       "0148_drawing_comment_pins.sql",
       "0149_service_browser_session_activity.sql"
     ],
