@@ -21,6 +21,7 @@ import {
   runTool,
 } from '../api.js'
 import { classifyAgentError } from '../converse.js'
+import { describeListState } from '../fetchBudget.js'
 import { resumeHref } from '../components/ConversationList.jsx'
 import LiveRegion, { HIDE_WITH_CLASS } from '../components/LiveRegion.jsx'
 import ConversePanel from '../components/ConversePanel.jsx'
@@ -407,7 +408,7 @@ export default function ToolCast({
   const [authorSeedSignal, setAuthorSeedSignal] = useState(0)
   const [authorTargetTool, setAuthorTargetTool] = useState(null)
   const [claudeOpen, setClaudeOpen] = useState(false)
-  const mcpRegistry = useTenantMcpRegistry({ mock: transportMock })
+  const mcpRegistry = useTenantMcpRegistry({ mock: transportMock, scopeKey: platformSession.generation })
   const [linkServiceOpen, setLinkServiceOpen] = useState(false)
   // The command bar's @ mounts list gains connected registry servers by
   // LABEL, mirroring App.jsx's identical memo.
@@ -767,7 +768,7 @@ export default function ToolCast({
   // undeclared divergence from the console's (productSurfaces.js `builds.card`
   // says 'job-rail' on every surface this contract declares; the stage was
   // silently mounting the rail with no `builds` prop at all).
-  const buildQueue = useBuildQueue({ mock: transportMock })
+  const buildQueue = useBuildQueue({ mock: transportMock, scopeKey: platformSession.generation })
 
   // Turn-authority provider for the author panel's stage POST: the server
   // fail-closes (409 stage_authority_invalid) without X-Authority-Session-Id/
@@ -1732,6 +1733,7 @@ export default function ToolCast({
       projects={workspace.projects}
       openProjectId={workspace.openProjectId}
       unavailable={workspace.projectsError}
+      unavailableStatus={workspace.projectsErrorStatus}
       loading={workspace.projectsLoading}
       orgBusy={workspace.orgBusy}
       projectBusy={workspace.projectBusy}
@@ -1739,6 +1741,7 @@ export default function ToolCast({
       onCreateOrg={createWorkspaceOrg}
       onCreateProject={createWorkspaceProject}
       onOpenProject={openWorkspaceProject}
+      onLoadProjects={workspace.loadProjects}
     />
   )
 
@@ -2067,7 +2070,8 @@ export default function ToolCast({
         reattaching,
         onSelectJob: inspectHistoricalJob,
         builds: buildQueue.builds,
-        buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, onRetry: buildQueue.resume },
+        loading: buildQueue.loading && !buildQueue.loaded,
+        buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, errorStatus: buildQueue.errorStatus, onRetry: buildQueue.resume },
       } : null}
       toast={{ toast, onDone: onToastDone }}
       // Slice 6b. Same two facts the console supplies, spelled in the stage's
@@ -2511,8 +2515,60 @@ export default function ToolCast({
               version={drawing.previewing?.version ?? null}
               onBackToHead={drawing.actions.backToHead}
             />
-            {drawing.historyLoading && <div className="tc-panel-note">Loading versions</div>}
-            {drawing.historyError && <div className="tc-panel-error">{panelErrorText(drawing.historyError)}</div>}
+            {(() => {
+              const rows = Array.isArray(drawing.history?.versions) ? drawing.history.versions : []
+              const versionState = describeListState({
+                noun: 'versions',
+                loading: drawing.historyLoading,
+                loaded: !drawing.historyLoading && !drawing.historyError,
+                error: drawing.historyError ? panelErrorText(drawing.historyError) : null,
+                errorStatus: drawing.historyErrorStatus,
+                totalCount: rows.length,
+                visibleCount: rows.length,
+                sentences: {
+                  loading: 'Loading versions...',
+                  noAccess: 'You do not have access to version history for this drawing.',
+                  failed: drawing.historyError ? panelErrorText(drawing.historyError) : 'Could not load versions. Try again.',
+                  filtered: 'No versions match your filter.',
+                  empty: 'No versions yet.',
+                },
+                actions: {
+                  loading: 'Retry',
+                  noAccess: 'Retry',
+                  failed: 'Retry',
+                  filtered: 'Clear filter',
+                  empty: 'Refresh',
+                },
+              })
+              if (versionState?.kind === 'loading') {
+                return <div className="tc-panel-note" role="status" data-list-state="loading">{versionState.sentence}</div>
+              }
+              if (versionState?.kind === 'no-access') {
+                return (
+                  <div className="tc-panel-error" role="alert" data-list-state="no-access">
+                    <span>{versionState.sentence}</span>{' '}
+                    <button type="button" className="chip-act" onClick={drawing.actions.loadHistory}>{versionState.actionLabel}</button>
+                  </div>
+                )
+              }
+              if (versionState?.kind === 'failed') {
+                return (
+                  <div className="tc-panel-error" role="alert" data-list-state="failed">
+                    <span>{versionState.sentence}</span>{' '}
+                    <button type="button" className="chip-act" onClick={drawing.actions.loadHistory}>{versionState.actionLabel}</button>
+                  </div>
+                )
+              }
+              if (versionState?.kind === 'empty') {
+                return (
+                  <div className="tc-panel-note" data-list-state="empty">
+                    <span>{versionState.sentence}</span>{' '}
+                    <button type="button" className="chip-act" onClick={drawing.actions.loadHistory}>{versionState.actionLabel}</button>
+                  </div>
+                )
+              }
+              return null
+            })()}
             <VersionList
               variant="tab"
               versions={drawing.history?.versions}

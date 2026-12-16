@@ -5,6 +5,7 @@ import useExit from '../useExit.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { isCompositionKey } from '../lib/keyComposition.js'
 import { humanizeError } from '../errorHumanize.js'
+import { describeListState } from '../fetchBudget.js'
 
 // Standardization slice 8c. Reuses ClaudeAccountPanel.jsx's isolated-field
 // discipline verbatim: single-purpose fields (a URL and a label, nothing
@@ -73,6 +74,7 @@ export default function LinkServiceDrawer({
   const triggerRef = useRef(null)
   const dialogRef = useRef(null)
   const closeRef = useRef(null)
+  const labelInputRef = useRef(null)
   const wasOpen = useRef(false)
   const healthGeneration = useRef({})
   const automaticallyCheckedIds = useRef(new Set())
@@ -392,14 +394,75 @@ export default function LinkServiceDrawer({
           </div>
 
           <div className="ca-linked">
-            {listFailed && (
-              <div className="field-err" role="alert">
-                <p>Linked services could not be loaded.</p>
-                <p>{humanizeError(error)}</p>
-                <button className="chip-act" onClick={error.retry} disabled={loading} title={loading ? 'Checking linked services.' : undefined}>Retry</button>
-              </div>
-            )}
-            {list.length === 0 && !loading && !listFailed && <p className="ca-copy">No services linked yet.</p>}
+            {(() => {
+              const listState = describeListState({
+                noun: 'linked services',
+                loading,
+                loaded: !loading && !listFailed,
+                error: listFailed ? error : null,
+                errorStatus: listFailed ? error.status : null,
+                totalCount: list.length,
+                visibleCount: list.length,
+                sentences: {
+                  loading: 'Loading linked services...',
+                  noAccess: 'You do not have access to linked services in this workspace.',
+                  failed: 'Linked services could not be loaded.',
+                  filtered: 'No linked services match your filter.',
+                  empty: 'No services linked yet.',
+                },
+                actions: {
+                  loading: 'Retry',
+                  noAccess: 'Retry',
+                  failed: 'Retry',
+                  filtered: 'Clear filter',
+                  empty: 'Link service',
+                },
+              })
+              if (listState?.kind === 'loading') {
+                return <p className="ca-copy" role="status" data-list-state="loading">{listState.sentence}</p>
+              }
+              if (listState?.kind === 'no-access') {
+                return (
+                  <div className="field-err" role="alert" data-list-state="no-access">
+                    <p>{listState.sentence}</p>
+                    <button type="button" className="chip-act" onClick={error.retry} disabled={loading} title={loading ? 'Checking linked services.' : undefined}>
+                      {listState.actionLabel}
+                    </button>
+                  </div>
+                )
+              }
+              if (listState?.kind === 'failed') {
+                return (
+                  <div className="field-err" role="alert" data-list-state="failed">
+                    <p>{listState.sentence}</p>
+                    <p>{humanizeError(error)}</p>
+                    <button type="button" className="chip-act" onClick={error.retry} disabled={loading} title={loading ? 'Checking linked services.' : undefined}>
+                      {listState.actionLabel}
+                    </button>
+                  </div>
+                )
+              }
+              if (listState?.kind === 'empty') {
+                return (
+                  <div data-list-state="empty">
+                    <p className="ca-copy">{listState.sentence}</p>
+                    <button type="button" className="chip-act" onClick={() => labelInputRef.current?.focus()}>
+                      {listState.actionLabel}
+                    </button>
+                  </div>
+                )
+              }
+              if (listFailed) {
+                return (
+                  <div className="field-err" role="alert" data-list-state="failed">
+                    <p>Linked services could not be loaded.</p>
+                    <p>{humanizeError(error)}</p>
+                    <button type="button" className="chip-act" onClick={error.retry} disabled={loading} title={loading ? 'Checking linked services.' : undefined}>Retry</button>
+                  </div>
+                )
+              }
+              return null
+            })()}
             <div className="ca-account-list">
               {list.map((server) => {
                 const connectErr = connectErrors[server.id]
@@ -445,6 +508,7 @@ export default function LinkServiceDrawer({
             <label className="ca-field">
               <span className="ca-field-k">Service label</span>
               <input
+                ref={labelInputRef}
                 type="text"
                 value={label}
                 onChange={(event) => setLabel(event.target.value)}

@@ -24,6 +24,7 @@ import { useDockController, useDockPanelReporter } from './DockController.jsx'
 import { currentJobCountsAsRunning, fromBrokerJob, runningBuildCount, toEpochMs } from '../lib/buildQueue.js'
 import { dayLabel, fmtWhen } from '../lib/railTime.js'
 import { useLoadingPhase } from '../lib/loadingTiming.js'
+import { describeListState, isNoAccessError } from '../fetchBudget.js'
 import { useStoppedJobIds } from '../lib/stopOwner.js'
 
 // TM1 time helpers moved to lib/railTime.js (slice 11a); re-exported so
@@ -111,11 +112,12 @@ function extraBuilds(builds, knownJobIds) {
 const FEED_NOTE = {
   stale: { text: 'Build list may be out of date: the last refresh failed.', action: 'Retry' },
   auth: { text: 'Build updates are paused until you sign in again.', action: 'Resume' },
+  forbidden: { text: 'You do not have access to builds in this workspace.', action: 'Retry' },
 }
 
-function BuildFeedNotes({ buildFeed }) {
+function BuildFeedNotes({ buildFeed, showFeedNote = true }) {
   if (!buildFeed || typeof buildFeed !== 'object') return null
-  const note = FEED_NOTE[buildFeed.status]
+  const note = showFeedNote ? FEED_NOTE[buildFeed.status] : null
   const dropped = Number.isInteger(buildFeed.dropped) && buildFeed.dropped > 0 ? buildFeed.dropped : 0
   if (!note && dropped === 0) return null
   return (
@@ -166,7 +168,7 @@ function PendingRunNote({ pendingRun, onResumePendingRun, onDiscardPendingRun })
 // count and one expand button); `onCollapse` adds the collapse control to the
 // expanded rail's header. Both undefined = the rail exactly as before (rail
 // OFF is byte-identical by construction).
-export default function JobRail({ mock, jobs, currentJob, inflight, reattaching, onSelectJob, onRetryJob, loading, builds, buildFeed, spine = false, onExpand, onCollapse, staleResults, onDismissStale, pendingRun, onResumePendingRun, onDiscardPendingRun, hideWhenEmpty = false }) {
+export default function JobRail({ mock, jobs, currentJob, inflight, reattaching, onSelectJob, onRetryJob, loading, builds, buildFeed, filterQuery = '', onClearFilter = null, totalCount = null, spine = false, onExpand, onCollapse, staleResults, onDismissStale, pendingRun, onResumePendingRun, onDiscardPendingRun, hideWhenEmpty = false }) {
   const inDock = Boolean(useDockController())
   const dockReporter = useDockPanelReporter()
   const toggleRef = useRef(null)
@@ -222,12 +224,41 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
     return () => clearTimeout(t)
   }, [mock])
   const hasRows = !!showCurrent || list.length > 0 || extra.length > 0
-  const loaded = typeof loading === 'boolean' ? !loading : mock || settled || hasRows
+  const feedStatus = buildFeed?.status || null
+  const feedNoAccess = feedStatus === 'auth' || feedStatus === 'forbidden' || isNoAccessError(buildFeed?.errorStatus)
+  const feedFailed = !feedNoAccess && (feedStatus === 'stale' || feedStatus === 'error')
+  const loaded = typeof loading === 'boolean' ? !loading : mock || settled || hasRows || feedFailed || feedNoAccess
   const phase = useLoadingPhase(!loaded)
-  const showSkeleton = !hasRows && (phase === 'shown' || phase === 'long')
+  const showSkeleton = !hasRows && !feedFailed && !feedNoAccess && (phase === 'shown' || phase === 'long')
+  const emptyListState = !hasRows ? describeListState({
+    noun: 'builds',
+    loading: !loaded,
+    loaded,
+    error: feedFailed ? FEED_NOTE.stale.text : null,
+    errorStatus: buildFeed?.errorStatus ?? (feedStatus === 'auth' ? 401 : feedStatus === 'forbidden' ? 403 : null),
+    noAccess: feedNoAccess,
+    totalCount: totalCount != null ? totalCount : 0,
+    visibleCount: 0,
+    filtered: Boolean(filterQuery),
+    sentences: {
+      loading: 'Loading jobs and builds...',
+      noAccess: feedStatus === 'auth' ? FEED_NOTE.auth.text : FEED_NOTE.forbidden.text,
+      failed: 'Could not load builds. Try again.',
+      filtered: 'No jobs or builds match your filter.',
+      empty: 'Jobs you dispatch will appear here.',
+    },
+    actions: {
+      loading: 'Retry',
+      noAccess: feedStatus === 'auth' ? 'Resume' : 'Retry',
+      failed: 'Retry',
+      filtered: 'Clear filter',
+      empty: 'Dispatch a prompt',
+    },
+  }) : null
   // hideWhenEmpty (the authoring demo profile): no live job, no row and no
-  // pending or stale note means the monitor would only say "nothing yet".
-  if (hideWhenEmpty && !hasRows && liveCount === 0 && !(reattaching && inflight)
+  // pending, stale, or failure note means the monitor would only say "nothing yet".
+  if (hideWhenEmpty && !hasRows && liveCount === 0 && !feedFailed && !feedNoAccess
+    && !(reattaching && inflight)
     && !(pendingRun && typeof pendingRun.tool === 'string')
     && !(Array.isArray(staleResults) && staleResults.length > 0)) return null
 
@@ -319,7 +350,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
         </div>
       )}
 
-      <BuildFeedNotes buildFeed={buildFeed} />
+      <BuildFeedNotes buildFeed={buildFeed} showFeedNote={hasRows} />
 
       <PendingRunNote
         pendingRun={pendingRun}
@@ -350,17 +381,49 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
         {rows}
       </div>
 
-      {showSkeleton && (
-        <div className="rail-ske">
-          <div className="skeleton-row" />
-          <div className="skeleton-row" />
+      {emptyListState?.kind === 'loading' && (
+        <div data-list-state="loading">
+          <div className="rail-note" role="status">{emptyListState.sentence}</div>
+          {showSkeleton && (
+            <div className="rail-ske">
+              <div className="skeleton-row" />
+              <div className="skeleton-row" />
+            </div>
+          )}
         </div>
       )}
 
-      {loaded && !showSkeleton && !hasRows && (
-        <div className="rail-empty">
-          <div className="rail-note">Jobs you dispatch will appear here.</div>
-          <button className="chip-act" onClick={focusComposer}>Dispatch a prompt</button>
+      {emptyListState?.kind === 'no-access' && (
+        <div className="rail-note rail-feed" role="alert" data-feed={feedStatus || 'no-access'} data-list-state="no-access">
+          {emptyListState.sentence}{' '}
+          {buildFeed?.onRetry && (
+            <button type="button" className="chip-act" onClick={buildFeed.onRetry}>{emptyListState.actionLabel}</button>
+          )}
+        </div>
+      )}
+
+      {emptyListState?.kind === 'failed' && (
+        <div className="rail-note rail-feed" role="alert" data-feed={feedStatus || 'stale'} data-list-state="failed">
+          {emptyListState.sentence}{' '}
+          {buildFeed?.onRetry && (
+            <button type="button" className="chip-act" onClick={buildFeed.onRetry}>{emptyListState.actionLabel}</button>
+          )}
+        </div>
+      )}
+
+      {emptyListState?.kind === 'filtered' && (
+        <div className="rail-empty" data-list-state="filtered">
+          <div className="rail-note" role="status">{emptyListState.sentence}</div>
+          {onClearFilter && (
+            <button type="button" className="chip-act" onClick={onClearFilter}>{emptyListState.actionLabel}</button>
+          )}
+        </div>
+      )}
+
+      {emptyListState?.kind === 'empty' && (
+        <div className="rail-empty" data-list-state="empty">
+          <div className="rail-note">{emptyListState.sentence}</div>
+          <button type="button" className="chip-act" onClick={focusComposer}>{emptyListState.actionLabel}</button>
         </div>
       )}
     </>

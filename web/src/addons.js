@@ -1,4 +1,5 @@
 import { authHeaders, config, noteUnauthorized } from './api.js'
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithBudget } from './fetchBudget.js'
 
 export const ADDON_LABELS = {
   aps_solve: { label: 'Autodesk processing', description: 'Process drawings with Leaf Automation, or your own Autodesk integration.' },
@@ -49,9 +50,16 @@ export function readAddonCatalog(payload, readerVersion = ADDON_READER_VERSION) 
 
 async function request(orgId, suffix, options = {}) {
   if (!orgId) throw new Error('Choose a workspace to manage add-ons.')
+  const { timeoutMs, ...init } = options
   const path = `/api/orgs/${encodeURIComponent(orgId)}/${suffix}`
-  const headers = { ...options.headers, 'X-Org-Id': orgId, ...authHeaders() }
-  const response = noteUnauthorized(await fetch(`${config.apiBase}${path}`, { ...options, headers }), path, headers.Authorization)
+  const headers = { ...init.headers, 'X-Org-Id': orgId, ...authHeaders() }
+  const response = noteUnauthorized(
+    timeoutMs == null
+      ? await fetch(`${config.apiBase}${path}`, { ...init, headers })
+      : await fetchWithBudget(fetch, `${config.apiBase}${path}`, { ...init, headers }, timeoutMs),
+    path,
+    headers.Authorization,
+  )
   if (!response.ok) {
     const error = new Error(`${options.method || 'GET'} ${path} -> ${response.status}`)
     error.status = response.status
@@ -68,8 +76,8 @@ async function request(orgId, suffix, options = {}) {
   return response.json()
 }
 
-export async function getAddons(orgId) {
-  return readAddonCatalog(await request(orgId, 'addons'))
+export async function getAddons(orgId, { signal } = {}) {
+  return readAddonCatalog(await request(orgId, 'addons', { signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS }))
 }
 
 export async function setAddonMode(orgId, addon, mode, byoRef) {
@@ -87,6 +95,6 @@ export async function setAddonMode(orgId, addon, mode, byoRef) {
   })
 }
 
-export async function getStatement(orgId, period) {
-  return (await request(orgId, `billing/statement?period=${encodeURIComponent(period)}`)).statement
+export async function getStatement(orgId, period, { signal } = {}) {
+  return (await request(orgId, `billing/statement?period=${encodeURIComponent(period)}`, { signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })).statement
 }
