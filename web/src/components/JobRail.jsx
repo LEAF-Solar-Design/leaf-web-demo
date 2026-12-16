@@ -17,6 +17,7 @@
 // broker rows and adds records that the recent-jobs list does not carry.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import './rails.css'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 
 import QueueCard from './BuildQueueCard.jsx'
 import { currentJobCountsAsRunning, fromBrokerJob, runningBuildCount, toEpochMs } from '../lib/buildQueue.js'
@@ -233,7 +234,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
 
   if (spine) {
     return (
-      <aside className="rail" data-spine="true">
+      <aside className="rail" data-spine="true" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}>
         <div className="rail-spine" role="toolbar" aria-label="Job monitor" aria-orientation="vertical">
           <button
             type="button"
@@ -251,7 +252,7 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
     )
   }
   return (
-    <aside className="rail" style={{ minWidth: 240 }}>
+    <aside className="rail" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined} style={{ minWidth: 240 }}>
       <h2>
         Job monitor
         <span className="n">{mock ? 'session' : `${liveCount} live`}</span>

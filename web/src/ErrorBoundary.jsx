@@ -14,9 +14,9 @@ const WRAP = {
   alignItems: 'center',
   justifyContent: 'center',
   padding: '24px',
-  background: ENV_STUDIO_CONCEPT_C ? 'var(--background, #0a0a0a)' : '#e9e7e0',
-  color: ENV_STUDIO_CONCEPT_C ? 'var(--foreground, #fff)' : '#191d1a',
-  fontFamily: ENV_STUDIO_CONCEPT_C ? "'Inter', system-ui, sans-serif" : "'Barlow', system-ui, -apple-system, sans-serif",
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--background)' : '#e9e7e0',
+  color: ENV_STUDIO_CONCEPT_C ? 'var(--foreground)' : '#191d1a',
+  fontFamily: ENV_STUDIO_CONCEPT_C ? 'var(--font-label)' : "'Barlow', system-ui, -apple-system, sans-serif",
 }
 
 const CARD = {
@@ -24,9 +24,9 @@ const CARD = {
   width: '100%',
   padding: '28px',
   borderRadius: '6px',
-  background: ENV_STUDIO_CONCEPT_C ? 'var(--card, #18181b)' : '#ffffff',
-  border: ENV_STUDIO_CONCEPT_C ? '1px solid var(--border, #27272a)' : '1px solid #d6d4cb',
-  boxShadow: '0 12px 32px rgba(25,29,26,0.16)',
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--card)' : '#ffffff',
+  border: ENV_STUDIO_CONCEPT_C ? '1px solid var(--border)' : '1px solid #d6d4cb',
+  boxShadow: ENV_STUDIO_CONCEPT_C ? 'none' : '0 12px 32px rgba(25,29,26,0.16)',
   textAlign: 'center',
 }
 
@@ -34,24 +34,61 @@ const DIAMOND = {
   width: '18px',
   height: '18px',
   margin: '0 auto 18px',
-  background: ENV_STUDIO_CONCEPT_C ? 'var(--primary, #22c55e)' : '#1e6b45',
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--primary)' : '#1e6b45',
   transform: 'rotate(45deg)',
   borderRadius: '4px',
 }
 
-const TITLE = { margin: '0 0 8px', fontSize: '18px', fontWeight: 600, letterSpacing: '-0.01em', fontFamily: ENV_STUDIO_CONCEPT_C ? "'Inter Tight', system-ui, sans-serif" : undefined }
-const BODY = { margin: '0 0 20px', fontSize: '14px', lineHeight: 1.55, color: ENV_STUDIO_CONCEPT_C ? 'var(--muted, #a1a1aa)' : '#4f5851' }
+const TITLE = { margin: '0 0 8px', fontSize: '18px', fontWeight: 600, letterSpacing: '-0.01em', fontFamily: ENV_STUDIO_CONCEPT_C ? 'var(--font-sans)' : undefined }
+const BODY = { margin: '0 0 20px', fontSize: '14px', lineHeight: 1.55, color: ENV_STUDIO_CONCEPT_C ? 'var(--muted)' : '#4f5851' }
 
 const BUTTON = {
   appearance: 'none',
-  border: ENV_STUDIO_CONCEPT_C ? '1px solid var(--primary, #22c55e)' : '1px solid #1e6b45',
-  background: ENV_STUDIO_CONCEPT_C ? 'var(--primary, #22c55e)' : '#1e6b45',
-  color: ENV_STUDIO_CONCEPT_C ? 'var(--on-primary, #04140a)' : '#f5faf6',
+  border: ENV_STUDIO_CONCEPT_C ? '1px solid var(--primary)' : '1px solid #1e6b45',
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--primary)' : '#1e6b45',
+  color: ENV_STUDIO_CONCEPT_C ? 'var(--on-primary)' : '#f5faf6',
   fontSize: '14px',
   fontWeight: 600,
   padding: '10px 22px',
   borderRadius: '4px',
   cursor: 'pointer',
+}
+
+export function StudioErrorScreen({ error, loading = false }) {
+  const [status, setStatus] = React.useState('')
+  const [time] = React.useState(() => new Date().toISOString())
+
+  // A failed main bundle can skip the shell's normal token import.
+  React.useEffect(() => {
+    if (ENV_STUDIO_CONCEPT_C) import('./tokens.css').catch(() => {})
+  }, [])
+
+  async function copyDetails() {
+    try {
+      const type = error?.name
+      const name = ['TypeError', 'ReferenceError', 'RangeError', 'SyntaxError', 'ChunkLoadError'].includes(type)
+        ? type : 'Error'
+      await navigator.clipboard.writeText(`Leaf Automation Studio\nWorkspace ${loading ? 'load' : 'render'} failed\n${name}\n${time}`)
+      setStatus('Details copied.')
+    } catch {
+      setStatus('Could not copy details.')
+    }
+  }
+
+  return (
+    <div className="leaf-dark" style={WRAP} role="alert">
+      <div style={CARD}>
+        <div style={DIAMOND} />
+        <h1 style={TITLE}>{loading ? 'The workspace did not load' : 'Something went wrong'}</h1>
+        <p style={BODY}>Reload the workspace to try again.</p>
+        <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" style={BUTTON} onClick={() => window.location.reload()}>Reload</button>
+          <button type="button" style={{ ...BUTTON, background: 'var(--bar-chip)', borderColor: 'var(--border)', color: 'var(--foreground)' }} onClick={copyDetails}>Copy details</button>
+        </div>
+        <div role="status">{status}</div>
+      </div>
+    </div>
+  )
 }
 
 export default class ErrorBoundary extends React.Component {
@@ -61,8 +98,8 @@ export default class ErrorBoundary extends React.Component {
     this.onReload = this.onReload.bind(this)
   }
 
-  static getDerivedStateFromError() {
-    return { hasError: true }
+  static getDerivedStateFromError(error) {
+    return ENV_STUDIO_CONCEPT_C ? { hasError: true, error } : { hasError: true }
   }
 
   componentDidCatch(error, info) {
@@ -106,6 +143,7 @@ export default class ErrorBoundary extends React.Component {
 
   render() {
     if (!this.state.hasError) return this.props.children
+    if (ENV_STUDIO_CONCEPT_C) return <StudioErrorScreen error={this.state.error} />
     return (
       <div style={WRAP} role="alert">
         <div style={CARD}>

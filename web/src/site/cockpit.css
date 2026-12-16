@@ -59,6 +59,24 @@
    between these elements and the shell carries a filter or transform).
    ========================================================================= */
 
+html[data-studio-concept="c"] .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) {
+  --ck-glass-blur: none;
+  --ck-glass-band: var(--leaf-surface);
+  --ck-glass-panel: var(--leaf-raised);
+  --ck-glass-dock: var(--leaf-surface);
+  --ck-spine: 40px;
+}
+
+html[data-studio-concept="c"] .studio-shell .app[data-surface] .dock-close {
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  height: auto;
+  gap: 6px;
+  font: 500 var(--label-size) var(--font-label);
+  cursor: pointer;
+}
+
 .studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) {
   --ck-font: var(--leaf-font-text);
   --ck-chrome: var(--leaf-surface);
