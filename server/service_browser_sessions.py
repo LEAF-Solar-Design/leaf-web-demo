@@ -120,6 +120,21 @@ def database():
         raise HTTPException(503, "service browser login unavailable") from None
 
 
+# Coarse, non-secret label only. The raw User-Agent is never stored or echoed.
+_BROWSERS = (("Edg/", "Edge"), ("Firefox/", "Firefox"), ("Chrome/", "Chrome"),
+             ("Safari/", "Safari"))
+_SYSTEMS = (("iPhone", "iOS"), ("iPad", "iOS"), ("Android", "Android"),
+            ("Windows", "Windows"), ("Mac OS X", "macOS"), ("Linux", "Linux"))
+
+
+def client_label(user_agent):
+    """Map a User-Agent to "<browser> on <system>" from fixed literals; bounded input."""
+    ua = (user_agent or "")[:512]
+    browser = next((name for marker, name in _BROWSERS if marker in ua), "Browser")
+    system = next((name for marker, name in _SYSTEMS if marker in ua), None)
+    return browser + " on " + system if system else browser
+
+
 def machine_claims(payload):
     sub = payload.get("sub")
     exp = payload.get("exp")
@@ -192,7 +207,7 @@ class Store:
             if not cur.fetchone():
                 deny(409)
 
-    def consume(self, cfg, challenge, nonce):
+    def consume(self, cfg, challenge, nonce, label=None):
         secret, binding = secrets.token_urlsafe(32), str(uuid4())
         with database() as cur:
             cur.execute("UPDATE service_login_challenges SET consumed_at=clock_timestamp() "
@@ -206,20 +221,30 @@ class Store:
                 return None
             unseal(cfg, row["sealed_token"])
             cur.execute("INSERT INTO service_browser_sessions "
-                        "(binding_id,secret_hash,sealed_token,subject,environment,origin,expires_at) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,LEAST(clock_timestamp()+interval '900 seconds',%s))",
+                        "(binding_id,secret_hash,sealed_token,subject,environment,origin,expires_at,"
+                        "client_label,last_seen_at) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,LEAST(clock_timestamp()+interval '900 seconds',%s),"
+                        "%s,clock_timestamp())",
                         (binding, digest(secret), row["sealed_token"], row["subject"],
-                         cfg.environment, cfg.origin, row["token_expires_at"]))
+                         cfg.environment, cfg.origin, row["token_expires_at"],
+                         (label or "Browser")[:64]))
         return binding, secret
 
     def resolve(self, cfg, binding, secret):
         with database() as cur:
-            cur.execute("SELECT binding_id,sealed_token,subject,expires_at "
+            cur.execute("SELECT binding_id,sealed_token,subject,expires_at,"
+                        "(last_seen_at IS NULL OR last_seen_at<=clock_timestamp()-interval '300 seconds') "
+                        "AS seen_stale "
                         "FROM service_browser_sessions WHERE binding_id=%s AND secret_hash=%s "
                         "AND environment=%s AND origin=%s AND revoked_at IS NULL "
                         "AND expires_at>clock_timestamp()",
                         (public_id(binding), digest(secret), cfg.environment, cfg.origin))
             row = cur.fetchone()
+            if row is not None and row.get("seen_stale"):
+                # Last-active is throttled to one write per binding per 5 minutes.
+                cur.execute("UPDATE service_browser_sessions SET last_seen_at=clock_timestamp() "
+                            "WHERE binding_id=%s AND revoked_at IS NULL",
+                            (row["binding_id"],))
         if row is None:
             deny()
         return row, unseal(cfg, row["sealed_token"])
@@ -232,6 +257,29 @@ class Store:
                         (public_id(binding), digest(secret), cfg.environment, cfg.origin))
             if not cur.fetchone():
                 deny()
+
+
+    # Own-session list/revoke. Every predicate pins the caller's subject and this
+    # deployment's environment/origin; selected columns never include secrets.
+    def list_owned(self, cfg, subject):
+        with database() as cur:
+            cur.execute("SELECT binding_id,client_label,created_at,last_seen_at,expires_at "
+                        "FROM service_browser_sessions WHERE subject=%s AND environment=%s "
+                        "AND origin=%s AND revoked_at IS NULL AND expires_at>clock_timestamp() "
+                        "ORDER BY created_at DESC LIMIT 50",
+                        (subject, cfg.environment, cfg.origin))
+            return cur.fetchall()
+
+    def revoke_owned(self, cfg, binding, subject):
+        with database() as cur:
+            cur.execute("UPDATE service_browser_sessions SET revoked_at=clock_timestamp() "
+                        "WHERE binding_id=%s AND subject=%s AND environment=%s AND origin=%s "
+                        "AND revoked_at IS NULL AND expires_at>clock_timestamp() "
+                        "RETURNING binding_id",
+                        (public_id(binding), subject, cfg.environment, cfg.origin))
+            if not cur.fetchone():
+                # Unknown, foreign, expired and already revoked are one answer.
+                deny(404)
 
 
 def unseal(cfg, sealed):

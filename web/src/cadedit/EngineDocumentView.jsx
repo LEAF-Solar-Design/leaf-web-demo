@@ -28,6 +28,7 @@ import {
   countEngineEntities,
   shouldUseParseWorker,
 } from '../workers/drawingPrepareCodec.js'
+import { registerIntakeSnapEntities } from '../lib/drawingUnits.js'
 
 export default function EngineDocumentView({ viewerRef = null, consoleIntake = null, fidelitySource = null, onShown = null, onHidden = null, selectedHandle = null, onSelectedHandleChange = null, registerCanvasPick = null, registerCanvasMarquee = null }) {
   const { session, highlightedIds } = useEngineSessionContext()
@@ -160,14 +161,18 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
       pendingCreationRef.current = null
     }
     const pendingStatusChanged = pendingCreationRef.current && previous.status !== session.status
-
     const finishCommit = (computed, committedEntities = null) => {
       if (computed) {
         const layers = Object.keys(computed.sourceSummary?.countsByLayer || {})
+        const headerUnits = {}
+        if (Number.isInteger(session.insunits)) headerUnits.insunits = session.insunits
+        if (session.measurement === 0 || session.measurement === 1) headerUnits.measurement = session.measurement
         intakeRef.current = {
           ...computed,
+          ...headerUnits,
           layers,
         }
+        registerIntakeSnapEntities(intakeRef.current, committedEntities || entities)
         if (committedEntities !== null) lastRef.current = committedEntities
       }
       if (!intakeRef.current) return
@@ -180,11 +185,20 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         if (added) createdResult = { documentId, handle: hexHandle(added.id), kind: added.kind || added.type || 'entity' }
         pendingCreationRef.current = null
       }
-      historyRef.current = { documentId, entityCount: session.entityCount, undoDepth: session.undoDepth, redoDepth: session.redoDepth, status: session.status }
+      historyRef.current = {
+        documentId,
+        entityCount: session.entityCount,
+        undoDepth: session.undoDepth,
+        redoDepth: session.redoDepth,
+        status: session.status,
+        insunits: session.insunits,
+        measurement: session.measurement,
+      }
       onShownRef.current?.(intakeRef.current, { undoDepth: session.undoDepth, redoDepth: session.redoDepth, createdResult })
     }
 
-    if (lastRef.current !== entities || previous.documentId !== documentId || previous.entityCount !== session.entityCount) {
+    if (lastRef.current !== entities || previous.documentId !== documentId || previous.entityCount !== session.entityCount
+      || previous.insunits !== session.insunits || previous.measurement !== session.measurement) {
       if (previous.documentId === documentId && session.undoDepth > previous.undoDepth
         && lastRef.current && !pendingCreationRef.current) {
         const ids = new Set()
@@ -195,7 +209,6 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         }
         if (addedIds.length) pendingCreationRef.current = { entities, documentId, undoDepth: session.undoDepth, addedIds }
       }
-
       const useWorker = isWorkerAvailable()
         && shouldUseParseWorker(countEngineEntities(entities, session.entityCount))
       if (!useWorker) {
@@ -245,7 +258,7 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
     }
     finishCommit(null)
     return undefined
-  }, [viewerRef, entities, documentId, onShown, highlightedIds, session.entityCount, session.undoDepth, session.redoDepth, session.selectedId, session.status])
+  }, [viewerRef, entities, documentId, onShown, highlightedIds, session.entityCount, session.undoDepth, session.redoDepth, session.selectedId, session.status, session.insunits, session.measurement])
   // Only the viewer receives the supplement. onShown and editing consumers
   // retain the original engine intake, including its selection geometry.
   useEffect(() => {

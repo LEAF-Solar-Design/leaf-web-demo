@@ -51,7 +51,7 @@ function LabLoadState({ active, studioShell, occluders, failed = false, retry })
   const route = typeof window === 'undefined' ? null : parseLabRoute(window.location.pathname, window.location.search)
   const embedded = isLabEmbedded(route)
   const win = useGroundWindow(active && !embedded, true, boardRef, occluders)
-  return <section ref={boardRef} data-ground="lab" data-leaf-theme="dark" data-leaf-profile="studio"
+  return <section id="lab" role="region" tabIndex={-1} ref={boardRef} data-ground="lab" data-leaf-theme="dark" data-leaf-profile="studio"
     hidden={!active} aria-label="Lab workspace"
     data-studio-shell={studioShell ? 'cockpit' : undefined}
     style={{ position: embedded ? 'fixed' : 'absolute', inset: 0, minWidth: 0, overflow: 'hidden' }}>
@@ -90,7 +90,7 @@ function LazyLabGround(props) {
 function EstimatorLoadState({ active, occluders, failed = false, retry }) {
   const boardRef = useRef(null)
   const win = useGroundWindow(active, true, boardRef, occluders)
-  return <section ref={boardRef} data-ground="estimator" hidden={!active} aria-label="Estimator workspace"
+  return <section ref={boardRef} data-ground="estimator" role="region" hidden={!active} aria-label="Estimator workspace"
     style={{ position: 'absolute', inset: 0 }}>
     <div data-measured={Boolean(win)} style={{ position: 'absolute', ...(win ? windowStyle(win) : { inset: 0 }) }}>
       {failed ? <GroundFailure label="Estimator" retry={retry} /> : <GroundSkeleton label="Estimator" />}
@@ -121,7 +121,7 @@ function OpsLoadState({ active, leavingGround, studioShell, occluders, failed = 
   const boardRef = useRef(null)
   const leaving = leavingGround === 'integrations'
   const win = useGroundWindow(active || leaving, studioShell, boardRef, occluders)
-  return <section ref={boardRef} className="studio-ground-ops" data-ground="ops" hidden={!active && !leaving}
+  return <section ref={boardRef} className="studio-ground-ops" data-ground="ops" role="region" hidden={!active && !leaving}
     data-studio-shell={studioShell ? 'cockpit' : undefined} aria-label="Ops workspace"
     aria-hidden={leaving ? 'true' : undefined} inert={leaving ? '' : undefined}
     data-ground-phase={leaving ? 'leaving' : active && leavingGround ? 'entering' : undefined}>

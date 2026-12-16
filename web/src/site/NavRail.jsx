@@ -118,7 +118,7 @@ export default function NavRail({
   return (
     <ToolHistoryProvider enabled={catalogSource === 'endpoint' || catalogSource === 'flat-fallback'}>
     {(controls) => (
-    <aside className="nav" data-spine={navSpine ? 'hidden' : undefined} aria-hidden={navSpine || undefined}>
+    <aside id="tool-catalog" className="nav" role="complementary" aria-label="Tool catalog" tabIndex={-1} data-spine={navSpine ? 'hidden' : undefined} aria-hidden={navSpine || undefined}>
       {/* W4c-V1 spine, re-seated in W4d Slice D: on drafting surfaces under
           the studio the rail HIDES behind the band (the reference cockpit
           has no left rail; the band carries the whole catalog and the

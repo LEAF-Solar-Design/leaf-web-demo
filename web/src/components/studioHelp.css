@@ -1,0 +1,199 @@
+/* HLP-04 & HLP-05: Full Studio Help launcher, Help panel, setup checklist,
+   and feature announcement entries. Uses only existing CSS custom properties. */
+
+.studio-help-trigger {
+  position: fixed;
+  right: 14px;
+  bottom: 44px;
+  z-index: calc(var(--leaf-layer-toast, 80) + 2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--leaf-radius-control, 6px);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: var(--leaf-size-caption, 12px);
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+.studio-help-trigger:hover {
+  border-color: var(--primary);
+}
+
+.studio-help-badge {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-help-panel {
+  position: fixed;
+  right: 14px;
+  bottom: 82px;
+  z-index: calc(var(--leaf-layer-toast, 80) + 12);
+  width: 340px;
+  max-width: calc(100vw - 28px);
+  max-height: calc(100dvh - 120px);
+  overflow-y: auto;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--leaf-radius-card, 8px);
+  padding: 14px 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  font-family: var(--font-sans);
+  color: var(--foreground);
+  box-sizing: border-box;
+}
+
+.studio-help-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.studio-help-title {
+  margin: 0;
+  font-size: var(--leaf-size-body, 14px);
+  font-weight: 600;
+}
+
+.studio-help-section {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+
+.studio-help-section:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
+
+.studio-help-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.studio-help-heading {
+  margin: 0;
+  font-size: var(--leaf-size-dense, 12px);
+  font-weight: 600;
+}
+
+.studio-help-count {
+  font-size: var(--leaf-size-caption, 11px);
+  color: var(--muted);
+}
+
+.studio-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.studio-checklist-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--leaf-size-caption, 12px);
+  padding: 4px 0;
+}
+
+.studio-checklist-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.studio-checklist-row.is-done .studio-checklist-mark {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.studio-checklist-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.studio-checklist-row.is-done .studio-checklist-label {
+  color: var(--muted);
+}
+
+.studio-checklist-note {
+  color: var(--muted);
+}
+
+.studio-checklist-status {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.studio-checklist-action {
+  flex-shrink: 0;
+}
+
+.studio-help-features {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio-help-feature {
+  padding: 8px 10px;
+  border-radius: var(--leaf-radius-control, 6px);
+  border: 1px solid var(--border);
+}
+
+.studio-help-feature.is-focused {
+  border-color: var(--primary);
+}
+
+.studio-help-feature-title {
+  font-size: var(--leaf-size-dense, 12px);
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.studio-help-feature-summary {
+  margin: 0;
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.studio-help-empty {
+  margin: 0;
+  font-size: var(--leaf-size-caption, 12px);
+  color: var(--muted);
+}
+
+.studio-help-foot {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+}

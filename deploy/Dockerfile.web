@@ -75,6 +75,7 @@ ARG VITE_AUTH0_DOMAIN=leafautomation.us.auth0.com
 ARG VITE_AUTH0_CLIENT_ID=zkJjr0ZFtcyQjyJ8e4zdkdgzoMaVWt5O
 ARG VITE_AUTH0_AUDIENCE=https://api.leafdesign.ai
 ARG VITE_LIFECYCLE_UI=1
+ARG NEXT_PUBLIC_STUDIO_CONCEPT_C=0
 # ios_surface flip: ON (1), operator-directed 2026-08-30 (#823) -- the
 # consume-only iOS readiness surface renders; its live status still needs the
 # paired config-rail LEAF_IOS_SURFACE_ENABLED=1 on the app. Rollback = 0 here
@@ -105,6 +106,7 @@ ENV VITE_API_BASE=${VITE_API_BASE} \
     VITE_AUTH0_CLIENT_ID=${VITE_AUTH0_CLIENT_ID} \
     VITE_AUTH0_AUDIENCE=${VITE_AUTH0_AUDIENCE} \
     VITE_LIFECYCLE_UI=${VITE_LIFECYCLE_UI} \
+    NEXT_PUBLIC_STUDIO_CONCEPT_C=${NEXT_PUBLIC_STUDIO_CONCEPT_C} \
     VITE_IOS_SURFACE=${VITE_IOS_SURFACE} \
     VITE_CAD_EDIT=${VITE_CAD_EDIT} \
     VITE_SOLAR_FLOW_RAIL=${VITE_SOLAR_FLOW_RAIL} \

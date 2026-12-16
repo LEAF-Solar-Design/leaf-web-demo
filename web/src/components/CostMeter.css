@@ -69,6 +69,13 @@
   cursor: pointer;
 }
 
+html[data-studio-concept="c"] .cost-meter-close {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 var(--label-size) var(--font-label);
+}
+
 .cost-meter-disclaimer,
 .cost-meter-note,
 .cost-meter-footer {

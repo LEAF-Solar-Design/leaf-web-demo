@@ -70,7 +70,8 @@ export class ProviderSpend {
     const price = this.rate.reservePrice;
     const input = Math.ceil((price?.prompt ?? this.rate.input) * 1000 * this.rate.window);
     const output = (price?.completion ?? this.rate.output) * 1000;
-    const max = Math.min(16384, this.rate.maxOutput ?? 16384, Math.floor((this.cap - this.spent - input) / output));
+    // 65536 is the absolute ceiling; rate.maxOutput (chat clamp or a build's reviewed output) governs below it.
+    const max = Math.min(65536, this.rate.maxOutput ?? 16384, Math.floor((this.cap - this.spent - input) / output));
     if (max < 1) throw new Error("converse_turn_budget_exhausted");
     this.started = new Date();
     this.reserved = input + Math.ceil(max * output);

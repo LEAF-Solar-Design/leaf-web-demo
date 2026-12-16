@@ -12,6 +12,7 @@ export function PricingContact({ compact = false }) {
       <div>
         {pricing}
         <a href={email('Studio quote request')}>Request an enterprise quote</a>
+        <a href={email('Studio quote or invoice help')}>Get help with a quote or invoice</a>
       </div>
       <span>{address}</span>
     </div>

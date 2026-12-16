@@ -9,6 +9,7 @@ import {
 } from './catalogRouting.js'
 import { track } from '../../telemetry.js'
 import { isSecretRefused } from '../../lib/secretGuardTransport.js'
+import { OFFLINE_SEND_REFUSAL, isBrowserOffline } from '../../lib/streamResume.js'
 import {
   composerDraftAccountScope,
   composerDraftKey,
@@ -610,7 +611,6 @@ export function createCatalogController({ services, adapters: baseAdapters = {},
     const generation = ++dispatchGeneration
     const scope = projectFingerprint()
     const requestIsCurrent = () => generation === dispatchGeneration && scope === projectFingerprint()
-    activeDraft.clear()
     if (text !== lastRefusedText) {
       lastRefusedText = null
       refusedCount = 0
@@ -621,12 +621,21 @@ export function createCatalogController({ services, adapters: baseAdapters = {},
     // returns true only when the whole text is exactly one known word and
     // the surface can take it; then the bar clears and nothing routes.
     if (adapters.drawingCommand?.(text)) {
+      activeDraft.clear()
       track('prompt.submitted', { input_kind: 'command', text_len: text.length })
       if (state.route) noteRouteResolved('invalidated', state.route)
       adapters.dismissDecision?.()
       publish({ prompt: '', route: null, routeError: null })
       return undefined
     }
+    // NET-03: while offline, refuse clearly and keep both the composer input
+    // and saved draft; never queue or auto-replay sends.
+    if (!current.mock && isBrowserOffline()) {
+      activeDraft.flush()
+      publish({ route: null, routeError: OFFLINE_SEND_REFUSAL, agentBanner: null })
+      return undefined
+    }
+    activeDraft.clear()
     // P2 funnel top: THE active dispatch path (the legacy App.jsx inline
     // handler is disabled). text_len only, never text. slash vs typed only:
     // a string override is NOT a reliable canned signal (ToolCast passes

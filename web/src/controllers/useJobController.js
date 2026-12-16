@@ -11,6 +11,7 @@ import {
 import { track } from '../telemetry.js'
 import { subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
+import { createJobDoneNotice } from '../lib/jobDoneNotice.js'
 
 export const INFLIGHT_JOB_KEY = 'leaf.inflightJob'
 
@@ -149,6 +150,16 @@ const isUnauthenticatedEnvelope = (envelope) => envelope?.ok === false
   && envelope?.error?.error_code === 'UNAUTHENTICATED'
 const isTerminal = (status) => status === 'complete' || status === 'failed'
 
+function envelopeOutcome(envelope) {
+  if (envelope?.ok) return 'succeeded'
+  const status = typeof envelope?.status === 'string' ? envelope.status.toLowerCase() : ''
+  const code = typeof envelope?.error?.error_code === 'string' ? envelope.error.error_code.toLowerCase() : ''
+  if (status === 'cancelled' || status === 'canceled' || code === 'cancelled' || code === 'canceled') {
+    return 'cancelled'
+  }
+  return 'failed'
+}
+
 function formatLifecycleError(error, formatter) {
   try { return formatter(error) } catch { return defaultError(error) }
 }
@@ -269,6 +280,15 @@ export default function useJobController({
   // nothing else started since.
   const resumeSequenceRef = useRef(null)
   const [reattachGeneration, setReattachGeneration] = useState(0)
+  const doneNoticeRef = useRef(null)
+  useEffect(() => {
+    const notice = createJobDoneNotice()
+    doneNoticeRef.current = notice
+    return () => {
+      notice.dispose()
+      if (doneNoticeRef.current === notice) doneNoticeRef.current = null
+    }
+  }, [])
   callbacksRef.current = { formatError, onCompleteVersion, onNotice, onAuthRequired }
   servicesRef.current = { ...defaultServices, ...services }
 
@@ -366,6 +386,7 @@ export default function useJobController({
       const next = await servicesRef.current.listJobs()
       if (readsPausedRef.current || pauseGenerationRef.current !== pauseGeneration) return null
       setJobs(next)
+      doneNoticeRef.current?.observeJobs(next)
       setAuth(false)
       return next
     } catch (cause) {
@@ -397,9 +418,17 @@ export default function useJobController({
     setStaleResults((current) => current.filter((row) => row.job_id !== jobId))
   }, [])
 
-  const finishEnvelope = useCallback(async (envelope, sequence, toolName, stale = null, attempt = null) => {
+  const finishEnvelope = useCallback(async (envelope, sequence, toolName, stale = null, attempt = null, { skipDoneNotice = false } = {}) => {
+    const resolvedName = toolName || envelope?.tool || 'job'
+    const resolvedId = stale?.jobId || (mock ? 'this-session' : null)
+    const outcome = envelopeOutcome(envelope)
     if (sequenceRef.current !== sequence) {
-      if (stale) recordStale(envelope, { ...stale, toolName })
+      if (stale) {
+        recordStale(envelope, { ...stale, toolName })
+        if (!skipDoneNotice && epochRef.current === stale.epoch) {
+          doneNoticeRef.current?.recordCompletion({ id: resolvedId, name: resolvedName, status: outcome })
+        }
+      }
       return false
     }
     if (!envelope?.ok && attempt?.retained && validResultRef.current === attempt.retained) {
@@ -409,19 +438,26 @@ export default function useJobController({
       setError(`Latest attempt failed: ${formatLifecycleError(envelope?.error || 'The run did not complete.', callbacksRef.current.formatError)}`)
     } else {
       validResultRef.current = envelope?.ok ? {
-        tool: toolName || envelope.tool || 'job',
+        tool: resolvedName,
         drawingKey: attempt ? attempt.drawingKey : (envelope.origin?.drawingKey ?? drawingKeyRef.current),
       } : null
       setResult(envelope)
     }
+    const deferredNotice = !skipDoneNotice && !!doneNoticeRef.current?.recordCompletion({
+      id: resolvedId,
+      name: resolvedName,
+      status: outcome,
+    })
     if (envelope?.ok) {
-      try {
-        callbacksRef.current.onNotice?.({
-          kind: 'job_complete',
-          text: `${toolName || envelope.tool || 'job'} complete`,
-          envelope,
-        })
-      } catch { /* a presentation callback cannot change the job result */ }
+      if (!deferredNotice) {
+        try {
+          callbacksRef.current.onNotice?.({
+            kind: 'job_complete',
+            text: `${resolvedName} complete`,
+            envelope,
+          })
+        } catch { /* a presentation callback cannot change the job result */ }
+      }
       if (envelope.result?.new_version) {
         try {
           await callbacksRef.current.onCompleteVersion?.(envelope.result.new_version, envelope)
@@ -429,7 +465,7 @@ export default function useJobController({
       }
     }
     return sequenceRef.current === sequence
-  }, [recordStale])
+  }, [mock, recordStale])
 
   const attachJob = useCallback(async (jobId, {
     toolName = 'job',
@@ -467,9 +503,10 @@ export default function useJobController({
       if (record && isTerminal(record.status)) {
         const envelope = servicesRef.current.recordToEnvelope(record)
         terminal = true
-        await finishEnvelope(envelope, sequence, toolName || record.tool, stale)
+        await finishEnvelope(envelope, sequence, toolName || record.tool, stale, null, { skipDoneNotice: true })
         return sequenceRef.current === sequence ? envelope : null
       }
+      doneNoticeRef.current?.trackJob(jobId)
       if (record?.status === 'running') markRunning(record.started_at)
       else if (record?.status) setStatus(record.status)
       const envelope = await servicesRef.current.attachToJob(jobId, {
@@ -489,6 +526,12 @@ export default function useJobController({
         keepPointer = true
         // Once reads resume, a sign-in failure from an attach a pause superseded is stale: it publishes nothing.
         if (pauseGenerationRef.current === pauseGeneration || readsPausedRef.current) setAuth(true)
+      } else if (!readsPausedRef.current && pauseGenerationRef.current === pauseGeneration) {
+        doneNoticeRef.current?.recordCompletion({
+          id: jobId,
+          name: toolName || 'job',
+          status: cause?.name === 'AbortError' ? 'cancelled' : 'failed',
+        })
       }
       return null
     } finally {
@@ -567,6 +610,7 @@ export default function useJobController({
         onSubmit: (jobId) => {
           if (sequenceRef.current === sequence) {
             submittedJobId = jobId
+            doneNoticeRef.current?.trackJob(jobId)
             setJobId(jobId)
             const pointer = saveInflightJob(jobId, toolName, storageRef.current)
             pointerOwnerRef.current = { sequence, jobId }
@@ -593,10 +637,11 @@ export default function useJobController({
       })
       terminal = true
       const envelope = origin && output ? { ...output, origin } : output
-      if (!submittedJobId && isUnauthenticatedEnvelope(envelope)) signInExpired()
+      const authExpiredBeforeSubmit = !submittedJobId && isUnauthenticatedEnvelope(envelope)
+      if (authExpiredBeforeSubmit) signInExpired()
       await finishEnvelope(envelope, sequence, toolName, { jobId: submittedJobId, epoch }, {
         retained, drawingKey: capturedDrawingKey,
-      })
+      }, { skipDoneNotice: authExpiredBeforeSubmit })
       return sequenceRef.current === sequence ? envelope : null
     } catch (cause) {
       if (sequenceRef.current === sequence) {
@@ -605,7 +650,15 @@ export default function useJobController({
         if (keepingResult) setAttemptFailure({ ok: false, error: { message } })
         setError(keepingResult ? `Latest attempt failed: ${message}` : message)
       }
-      if (isUnauthorized(cause)) signInExpired()
+      if (isUnauthorized(cause)) {
+        signInExpired()
+      } else if (!readsPausedRef.current && pauseGenerationRef.current === pauseGeneration) {
+        doneNoticeRef.current?.recordCompletion({
+          id: submittedJobId || (mock ? 'this-session' : null),
+          name: toolName || 'job',
+          status: cause?.name === 'AbortError' ? 'cancelled' : 'failed',
+        })
+      }
       return null
     } finally {
       activeControllersRef.current.delete(controller)
@@ -694,6 +747,7 @@ export default function useJobController({
     pauseGenerationRef.current += 1
     for (const controller of activeControllersRef.current) controller.abort()
     activeControllersRef.current.clear()
+    doneNoticeRef.current?.clear()
     setJobs([])
     setStaleResults([])
     reset()
@@ -735,6 +789,7 @@ export default function useJobController({
         const next = await servicesRef.current.listJobs()
         if (alive && !readsPausedRef.current) {
           setJobs(next)
+          doneNoticeRef.current?.observeJobs(next)
           setAuth(false)
         }
       } catch (cause) {

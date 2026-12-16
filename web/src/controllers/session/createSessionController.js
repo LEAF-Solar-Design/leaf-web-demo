@@ -29,11 +29,13 @@ export function createSessionController({
   storage,
   subscribeUnauthorized,
   subscribeTokenStored,
+  subscribeSignOut,
   endSession,
 } = {}) {
   let state = initialState
   let unsubscribeUnauthorized = null
   let unsubscribeTokenStored = null
+  let unsubscribeSignOut = null
   // The token in play when the latest refusal landed. Null when the refusal
   // arrived with no token stored at all, which is exactly the race window.
   let latchedToken = null
@@ -179,6 +181,11 @@ export function createSessionController({
         publish({ ...state, tokenRevision: state.tokenRevision + 1 })
       })
     }
+    if (!unsubscribeSignOut && subscribeSignOut) {
+      unsubscribeSignOut = subscribeSignOut(
+        () => requireAuth('signout', { tokenInvalidated: true }),
+      )
+    }
   }
 
   const destroy = () => {
@@ -186,6 +193,8 @@ export function createSessionController({
     unsubscribeUnauthorized = null
     unsubscribeTokenStored?.()
     unsubscribeTokenStored = null
+    unsubscribeSignOut?.()
+    unsubscribeSignOut = null
   }
 
   return {

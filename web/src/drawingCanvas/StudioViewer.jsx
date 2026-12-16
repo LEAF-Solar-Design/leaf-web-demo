@@ -135,6 +135,7 @@ export default forwardRef(function StudioViewer(
     frame: (bounds, share) => innerRef.current?.frame(bounds, share) ?? false,
     project: (wx, wy) => innerRef.current?.project(wx, wy) ?? null,
     unproject: (clientX, clientY) => innerRef.current?.unproject(clientX, clientY) ?? null,
+    getViewMode: () => innerRef.current?.getViewMode?.() ?? '2d',
     setView: (pose) => innerRef.current?.setView(pose) ?? false,
     rollDrawing: (direction) => innerRef.current?.rollDrawing(direction) ?? false,
     getPose: () => innerRef.current?.getPose() ?? null,

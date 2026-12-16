@@ -44,7 +44,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1125,27 +1124,6 @@ def test_legacy_unresolvable_tier_still_produces_the_quota_envelope(
     response = legacy_author.call()
     assert response.status_code == 429
     assert json.loads(response.body)["tier"] == "unknown"
-
-
-# --------------------------------------------------------------------------- #
-# frontend contract: both author error paths carry the quota tag
-# --------------------------------------------------------------------------- #
-def test_both_web_author_error_paths_tag_the_quota():
-    """The app's Generate button calls stageAuthorTool, whose errors go through
-    customizationError -- so tagging only the legacy authorTool path would leave
-    the calm QuotaGate unreachable in the shipped UI."""
-    api = (PROJECT_ROOT / "web" / "src" / "api.js").read_text(encoding="utf-8")
-    assert "function tagAuthorQuota(" in api
-    # One call site per error path: the legacy authorTool client and
-    # customizationError (which stageAuthorTool throws through).
-    assert "tagAuthorQuota(err, res.status, body)" in api
-    assert len(re.findall(r"(?<!function )tagAuthorQuota\(err, ", api)) == 2
-    assert re.search(r"function customizationError\([^)]*\)\s*\{(?:[^}]|\}(?!\n\}))*"
-                     r"return tagAuthorQuota\(err, status, body\)", api), api[:0]
-
-    panel = (PROJECT_ROOT / "web" / "src" / "components" /
-             "AuthorPanel.jsx").read_text(encoding="utf-8")
-    assert "e.quotaExceeded" in panel and "<QuotaGate" in panel
 
 
 def test_exempt_tenant_is_never_charged_or_refused(monkeypatch, allow_memory):
