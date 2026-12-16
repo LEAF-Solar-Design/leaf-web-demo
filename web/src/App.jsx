@@ -97,6 +97,7 @@ import { requiresReconciliation } from './errorPresentation.js'
 import DrawingDependencyReport from './components/DrawingDependencyReport.jsx'
 import SelectionReadout from './components/SelectionReadout.jsx'
 import PromptBox, { shouldSkipPromptFocus } from './components/PromptBox.jsx'
+import TermsAcceptance from './legal/TermsAcceptance.jsx'
 import { BUILD_TOOL_STARTER } from './lib/starterPrompts.js'
 import RoutePanel from './components/RoutePanel.jsx'
 import DegradedBanner from './components/DegradedBanner.jsx'
@@ -7676,6 +7677,10 @@ export default function App() {
           Tenant deployments never see it and never re-probe.
           The demo has no operator grant, so the probe would only produce the 404 the campaign counted. */}
       {!mock && !knownGuest && signedIn && <OperatorEntry />}
+      {ENV_STUDIO_CONCEPT_C && signedIn && session.status === 'active' && !mock && !knownGuest
+        && !signedOut && !investorDemo && !serviceState().mode && (
+          <TermsAcceptance key={`${session.tokenRevision}:${org}`} onSignOut={sessionActions.signOut} />
+        )}
     </div>
     </SurfaceFrame>
     </DrawingObjectsProvider>
