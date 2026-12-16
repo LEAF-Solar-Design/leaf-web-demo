@@ -720,6 +720,15 @@ def test_checkout_webhooks_settle_the_reservation(org):
     org.stripe.subscriptions[done["subscription"]] = "canceled"
     assert settle("checkout.session.async_payment_succeeded", done) == ("inactive", True)
     assert org.account()["status"] == "inactive"
+    # Inactive too: a deletion before its completion binds, so it never activates.
+    done = reserve()
+    assert cancel(done) == ("canceled", False)
+    assert settle("checkout.session.completed", done) == (
+        "checkout subscription already canceled", True)
+    # Paid on a subscription that is neither live nor ended keeps the reservation.
+    done = reserve()
+    org.stripe.subscriptions[done["subscription"]] = "past_due"
+    assert settle("checkout.session.completed", done) == ("inactive", False)
 
 
 def test_checkout_validation_release_requires_all_requests_rejected(org):
@@ -977,11 +986,39 @@ def test_new_subscription_deleted_before_completion_never_activates(org):
     assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.SUBSCRIPTION_INACTIVE
 
 
+def test_liveness_read_failure_answers_503_and_redelivery_activates(org):
+    org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
+          (org.id, org.customer))
+    paid = {"customer": org.customer, "subscription": org.subscription,
+            "billing_reason": "subscription_create"}
+    evt = f"evt_{uuid.uuid4().hex}"
+
+    def down(method, url, **kwargs):
+        raise TimeoutError()
+
+    for http in (down, lambda *a, **k: _Response(500, {"error": {"type": "api_error"}})):
+        assert org.webhook("invoice.paid", paid, event_id=evt, http=http)[0] == 503
+        assert org.q("SELECT 1 FROM stripe_events WHERE event_id = %s", (evt,)) == []
+        assert org.account()["status"] == "inactive"
+    assert org.webhook("invoice.paid", paid, event_id=evt)[1]["status"] == "active"
+    # invoice.paid recorded the subscription, so its deletion is never ignored.
+    assert org.account()["stripe_subscription_id"] == org.subscription
+    deleted = {"id": org.subscription, "customer": org.customer, "status": "canceled"}
+    assert org.webhook("customer.subscription.deleted", deleted)[1]["status"] == "canceled"
+
+
 def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_invoice(org):
+    # A pre-reservation session on an inactive account binds its subscription.
+    org.q("INSERT INTO studio_accounts (org_id, stripe_customer, stripe_subscription_id) "
+          "VALUES (%s, %s, %s)", (org.id, org.customer, f"sub_{uuid.uuid4().hex}"))
     session = {"mode": "subscription", "customer": org.customer, "subscription": org.subscription,
                "payment_status": "unpaid", "metadata": {"org_id": str(org.id),
                                                         "plan": "studio_usage"}}
     assert org.webhook("checkout.session.completed", session)[1]["status"] == "inactive"
+    assert org.account()["stripe_subscription_id"] == org.subscription
+    # Stripe reports ACH active while the first payment processes: never activates.
+    updated = {"id": org.subscription, "customer": org.customer, "status": "active"}
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "inactive"
     assert billing.check_usage_turn_allowed(org.conn, org.id).reason == billing.SUBSCRIPTION_INACTIVE
 
     invoice = {"customer": org.customer, "subscription": org.subscription,
