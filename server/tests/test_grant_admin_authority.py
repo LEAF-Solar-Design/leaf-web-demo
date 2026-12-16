@@ -328,6 +328,9 @@ def test_staging_free_grant_load_needs_staging_and_platform_admin_and_audits_in_
     with pytest.raises(HTTPException) as owner_only:
         tenant_router.load_studio_free_grant(org, req, _tenant())
     assert owner_only.value.status_code == 403
+    # The rail-only allowlist admits an owner-bound subject without admin tier.
+    monkeypatch.setenv("LEAF_STUDIO_GRANT_ADMIN_SUBJECTS", "auth0|owner")
+    rail_tenant = _tenant()
 
     executed = []
     conn = SimpleNamespace(execute=lambda sql, params: executed.append((sql, params)))
@@ -350,7 +353,7 @@ def test_staging_free_grant_load_needs_staging_and_platform_admin_and_audits_in_
 
     monkeypatch.setattr(platform_link, "platform_db", lambda: _Db())
     monkeypatch.setattr(studio_credits, "set_granted", fake_set_granted)
-    out = tenant_router.load_studio_free_grant(org, req, _admin_tenant())
+    out = tenant_router.load_studio_free_grant(org, req, rail_tenant)
     assert out["granted_usd"] == "10.000000" and out["remaining_usd"] == "9.000000"
     assert len(executed) == 1 and "agent_gate_audit_events" in executed[0][0]
     event = executed[0][1][2].obj
