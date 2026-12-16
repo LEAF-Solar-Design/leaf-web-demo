@@ -96,6 +96,7 @@ import ResultPanel from './components/ResultPanel.jsx'
 import { requiresReconciliation } from './errorPresentation.js'
 import DrawingDependencyReport from './components/DrawingDependencyReport.jsx'
 import SelectionReadout from './components/SelectionReadout.jsx'
+import ObjectProperties from './components/ObjectProperties.jsx'
 import PromptBox, { shouldSkipPromptFocus } from './components/PromptBox.jsx'
 import TermsAcceptance from './legal/TermsAcceptance.jsx'
 import { BUILD_TOOL_STARTER } from './lib/starterPrompts.js'
@@ -132,7 +133,7 @@ import { useIosShipController } from './ios/useIosShipController.js'
 import { shipLaunchReason, shipErrorSentence } from './lib/ribbonClusters.js'
 import { ENV_IOS_SURFACE } from './ios/flag.js'
 import CadEditSurface from './cadedit/CadEditSurface.jsx'
-import EngineSessionProvider, { useEngineSessionContext, REACH_STATE } from './cadedit/EngineSessionProvider.jsx'
+import EngineSessionProvider, { useEngineSessionContext, useEngineSessionOptional, REACH_STATE } from './cadedit/EngineSessionProvider.jsx'
 import EngineRibbonClusters from './cadedit/EngineRibbonClusters.jsx'
 // W4g-7b-03c-d: the dock's Color/Linetype/Lineweight rows portal into the
 // slot below from a consumer INSIDE the provider (App itself sits outside
@@ -153,6 +154,7 @@ import { parsePointExpression } from './cadedit/pointExpression.js'
 import { markInstant } from './lib/instant.js'
 import { agentBannerFor } from './lib/agentBanner.js'
 import { selectEntity } from './lib/selectEntity.js'
+import { useSelectedObjectProperties } from './lib/useSelectedObjectProperties.js'
 import { countEntitiesByLayer } from './lib/layerCounts.js'
 import { ENV_CAD_EDIT } from './cadedit/flag.js'
 import {
@@ -885,6 +887,29 @@ function LocalCadEngineHold({ active }) {
     return () => setReach(reach)
   }, [active, setReach, setArmed])
   return null
+}
+
+function EngineObjectPropertiesMount({ intake, selectedHandle, selection }) {
+  const engine = useEngineSessionOptional()
+  const objectProps = useSelectedObjectProperties({
+    intake,
+    selectedHandle,
+    selection,
+    engine,
+    editable: true,
+  })
+  return <ObjectProperties {...objectProps} />
+}
+
+function ReadOnlyObjectPropertiesMount({ intake, selectedHandle, selection }) {
+  const objectProps = useSelectedObjectProperties({
+    intake,
+    selectedHandle,
+    selection,
+    engine: null,
+    editable: false,
+  })
+  return <ObjectProperties {...objectProps} />
 }
 
 // A Lab deep link selects Lab unless the authoring demo profile hides it: the
@@ -7463,9 +7488,13 @@ export default function App() {
               const propertyRowsEl = ENV_CAD_EDIT && !projectMode
                 ? <div id="cockpit-dock-properties-slot" className="dock-properties-slot" />
                 : null
+              const objectPropsEl = ENV_CAD_EDIT
+                ? <EngineObjectPropertiesMount intake={drawingIntake} selectedHandle={selectedHandle} selection={selection} />
+                : <ReadOnlyObjectPropertiesMount intake={drawingIntake} selectedHandle={selectedHandle} selection={selection} />
               const readoutEl = (projectMode ? projectDrawing.mode === 'ready' : intake) ? (
                 <>
                   <SelectionReadout selection={selection} onDeselect={() => setSelectedHandle(null)} />
+                  {objectPropsEl}
                   {propertyRowsEl}
                 </>
               ) : null
