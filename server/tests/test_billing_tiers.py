@@ -609,6 +609,11 @@ def test_free_grant_failures_refuse_uncharged_and_never_402(grant_ledger, start_
     ({"total_cost_usd": 0, "author_cost_usd": 0, "reported_cost_usd": 0.0,
       "author_spend_unknown": False}, "provider_temporarily_unavailable", False, "no_model", 0),
     ({}, None, True, "no_model", 0),
+    # 12-16: a cap_hit before any provider request settled the whole hold.
+    ({"input_tokens": 0, "output_tokens": 0, "cost_tokens": 0, "cost_source": "unknown",
+      "usage_incomplete": True}, "cap_hit", False, "no_model", 0),
+    ({"input_tokens": 900, "output_tokens": 0, "cost_source": "unknown",
+      "usage_incomplete": True}, "cap_hit", False, "unknown", None),
 ])
 def test_grant_turn_finish_settles_by_outcome(grant_ledger, start_grant, caplog,
                                               usage, error_code, no_model, outcome, cost):
