@@ -204,7 +204,7 @@ import useExit from './useExit.js'
 import WorkspaceUsage from './components/WorkspaceUsage.jsx'
 import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
-import TicketInbox from './components/TicketInbox.jsx'
+import TicketInbox, { openTicketInbox, openReportProblem } from './components/TicketInbox.jsx'
 import StudioHelpHost from './components/StudioHelpHost.jsx'
 import {
   config, authHeaders, getSessionIdentity, getSession, getTools, getCapabilities, runTool, runToolAsync, attachToJob,
@@ -6483,6 +6483,11 @@ export default function App() {
       !addonsLocked && !mock && !knownGuest && !signedOut && signedIn && {
         id: 'addons', label: 'Add-ons', onOpen: () => setAddonsOpen(true),
       },
+      ticketsEnabled && { id: 'my-tickets', label: 'My tickets', onOpen: () => openTicketInbox() },
+    ].filter(Boolean)
+    const helpItems = [
+      { id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) },
+      ticketsEnabled && { id: 'report-problem', label: 'Report a problem', onOpen: openReportProblem },
     ].filter(Boolean)
 
     const projectAction = !mock && !profileHidesChrome('header.projects', demoEnv) && {
@@ -6523,7 +6528,7 @@ export default function App() {
           tone={partial || !Number.isFinite(usd) ? 'low' : 'ok'} expanded={meterOpen}
           onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
         profile={<ProfileMenu initials={initials} accountName={account} compact={drawerViewport}
-          sections={sections} help={[{ id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) }]}
+          sections={sections} help={helpItems}
           footer={<>{mockSwitch}<AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} /></>} />}
       />
     )
