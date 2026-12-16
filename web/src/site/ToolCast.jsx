@@ -2094,8 +2094,14 @@ export default function ToolCast({
       <div className="tc-topcluster tc-topcluster-product" data-cast="tool" style={{ '--rank': 3 }}>
         {projectSlot}
         <span className="tc-solve" data-testid="operator-phase">
-          <span className={`dot ${statusClass}${phase === 'running' ? ' pulse' : ''}`} />
-          {phaseLabel(phase)}
+          {sessionAuthRequired && authConfigured && phase === 'signed-out' ? (
+            <button type="button" className="tc-back tc-sign-in" onClick={signInWithCheckoutRelease}>Sign in</button>
+          ) : (
+            <>
+              <span className={`dot ${statusClass}${phase === 'running' ? ' pulse' : ''}`} />
+              {phaseLabel(phase)}
+            </>
+          )}
         </span>
         <span className="tc-version" data-testid="version-head">{version == null ? 'No version' : `Version ${version}`}</span>
         {sculpture && (
