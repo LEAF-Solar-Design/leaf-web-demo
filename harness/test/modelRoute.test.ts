@@ -23,7 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/agentSdkRunner.js";
 import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
 import { execFileSync } from "node:child_process";
-import { AuthorLoop } from "../src/vendor/mushy-author/agent/authorLoop.js";
+import { AuthorLoop, GATEWAY_TARGET_UNSUPPORTED } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import * as compilePort from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { branchCompileCheck, setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
@@ -343,6 +343,41 @@ describe("model route & offline fallback", () => {
       expect(acquireGrant).not.toHaveBeenCalled();
     } finally {
       request.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(dirname((await tenantRepo.bare("acme")).dir), { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it("refuses a non-Branch build on a Lite gateway route instead of requiring a Claude grant", async () => {
+    // Staging 12-16: a plan-bound Studio build on the free-credit OpenRouter route failed
+    // with "no eligible Claude grant"; only Branch tools build on a gateway route.
+    const env: NodeJS.ProcessEnv = { LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1",
+      LEAF_STUDIO_GATEWAY_AUTHOR: "1", LEAF_STUDIO_PROVIDER_MAX_USD: "1" };
+    writeFileSync(join(dir, "acme.provider.json"), JSON.stringify({ provider: "gateway", preset: "openrouter",
+      model: "qwen/qwen3-coder", updated_at: new Date().toISOString() }));
+    vi.stubEnv("LEAF_AUTHORED_EXECUTION", "1");
+    const tenantRepo = new FakeTenantRepoProvider(FIXTURE);
+    const agentRunner = new FakeAgentRunner();
+    const run = vi.spyOn(agentRunner, "run");
+    const oauth = Object.assign(new FakeOAuthGrantProvider(), {
+      getGrant: async (tenant: string) => { throw new GrantRequiredError(tenant); } });
+    const harness = createHarness({ tenantRepo, agentRunner, broker: new FakeBrokerApsClient(), oauth,
+      customizationCoordination: { recordStaged: vi.fn(), authorizePublish: vi.fn() },
+      branchRoute: createBranchRoute(dir, env) });
+    const server = harness.listen(0);
+    servers.push(server);
+    try {
+      const { base_commit } = await harness.loop.ensureRepository("acme");
+      const response = await fetch("http://127.0.0.1:" + (server.address() as AddressInfo).port + "/author/stage", {
+        method: "POST", body: JSON.stringify({ tenant_id: "acme", description: "a slider that sets a circle radius",
+          changeSetId: "12345678-1234-4123-8123-123456789abc", expectedBaseSha: base_commit,
+          platformRelease: "r1", workspaceContractDigest: "d".repeat(64), idempotencyKey: "lite-studio" }) });
+      expect(response.status).toBe(422);
+      const body = await response.json() as { error?: unknown };
+      expect(body.error).toMatchObject({ message: GATEWAY_TARGET_UNSUPPORTED, reason: { code: "gateway_target_unsupported" } });
+      expect(JSON.stringify(body)).not.toContain("Claude");
+      expect(run).not.toHaveBeenCalled();
+    } finally {
       vi.unstubAllEnvs();
       rmSync(dirname((await tenantRepo.bare("acme")).dir), { recursive: true, force: true });
     }

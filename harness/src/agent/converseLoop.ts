@@ -157,6 +157,8 @@ export class ConfirmationInvalidError extends Error {
 // Wiring
 // --------------------------------------------------------------------------- //
 
+const GATEWAY_PLAN_TARGET = "This workspace's OpenRouter model builds AutoCAD (Branch) tools only: use target \"branch\".";
+
 export interface ConversePorts {
   runner: SpineConverseRunner & {
     readonly bindsStudioRecipes?: boolean;
@@ -167,6 +169,13 @@ export interface ConversePorts {
   store: SessionStore;
   /** Optional until an operator wires the direct executor transport. */
   instantExecutor?: InstantExecutorClient;
+  /**
+   * This turn runs on a gateway model route with no Claude seat (Studio Lite:
+   * the free-credit OpenRouter gateway or the user's OpenRouter key). Only
+   * Branch tools build on that route, so a plan or build for another target is
+   * refused before approval instead of failing on a Claude grant after it.
+   */
+  branchOnlyAuthoring?: boolean;
   /**
    * Optional per-turn surface classifier (drawing vs the product itself).
    * Absent = no signal, which is exactly the pre-existing behaviour.
@@ -1622,6 +1631,7 @@ export class ConverseLoop {
           if ("confirmation_id" in args) throw new Error("propose_plan never takes a confirmation_id");
           const parsed = z.strictObject({ plan: BuildPlan }).safeParse(args);
           if (!parsed.success) throw new Error("invalid build plan: " + parsed.error.issues[0]?.message);
+          if (this.ports.branchOnlyAuthoring && parsed.data.plan.target !== "branch") throw new Error(GATEWAY_PLAN_TARGET);
           return { action: "propose_build_plan", args: parsed.data };
         }
         case "author_tool":
@@ -1636,6 +1646,7 @@ export class ConverseLoop {
             const binding = PlanBuildRequest.parse(raw);
             return { action: "author_tool", args: binding };
           }
+          if (this.ports.branchOnlyAuthoring && args.target !== "branch") throw new Error(GATEWAY_PLAN_TARGET);
           return {
             action: "author_tool",
             args: {
