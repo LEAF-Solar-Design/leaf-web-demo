@@ -1597,3 +1597,83 @@
   text-overflow: ellipsis;
   min-width: 0;
 }
+
+.studio-shell .app:is([data-surface="cad"], [data-surface="solar"]) .cockpit-view button[aria-pressed="true"] {
+  background: var(--leaf-raised);
+  box-shadow: inset 0 0 0 1px var(--ck-active);
+}
+
+.studio-shell:has(.workspace-card[data-cockpit-measuring="1"]) .studio-ground .viewer-canvas {
+  cursor: crosshair;
+}
+
+.viewer-measure-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.viewer-measure-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.viewer-measure-line {
+  stroke: var(--ck-sel);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+}
+
+.viewer-measure-line[data-locked="true"] {
+  stroke-dasharray: none;
+}
+
+.viewer-measure-dot {
+  fill: var(--ck-sel);
+}
+
+.viewer-measure-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: var(--leaf-radius-key);
+  border: 1px solid var(--ck-sel);
+  background: var(--ck-glass-panel);
+  color: var(--leaf-ink);
+  font: 500 var(--leaf-size-caption)/1.25 var(--ck-font);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.viewer-measure-label[hidden] {
+  display: none;
+}
+
+.viewer-measure-delta {
+  color: var(--leaf-ink-muted);
+  font-weight: 400;
+}
+
+.viewer-measure-hint {
+  position: absolute;
+  left: 50%;
+  top: calc(var(--ck-canvas-top-live, 0px) + 12px);
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border-radius: var(--leaf-radius-key);
+  border: 1px solid var(--leaf-line);
+  background: var(--ck-glass-panel);
+  color: var(--ck-ink);
+  font: 400 var(--leaf-size-caption)/1.25 var(--ck-font);
+  white-space: nowrap;
+}

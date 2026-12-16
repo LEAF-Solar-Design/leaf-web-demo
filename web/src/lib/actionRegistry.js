@@ -605,12 +605,23 @@ export function ladderDecision(event, ctx = {}) {
     return rung ? { id: 'bar:escape', rung, route: 'kbd', preventDefault: rung === 'start' || rung === 'owner', instant: true } : null
   }
 
-  // S25: with single-key shortcuts switched off, bare R and Shift+? are no
-  // longer the ladder's at all (null, no fall-through). Read only for these
-  // two keys, so every other key costs nothing.
+  // S25: with single-key shortcuts switched off, bare R, Shift+?, and bare M
+  // (when measuring is available) are no longer the ladder's at all (null, no
+  // fall-through). Read only for these keys, so every other key costs nothing.
+  const topOwner = topEscapeOwnerId(event)
+  const measureKey = ctx.canMeasure === true
+    && !typing && !isInteractiveTarget(event.target)
+    && !ctx.drawer && !ctx.historyOpen && !ctx.startOpen
+    && !event.metaKey && !event.ctrlKey && !event.altKey
+    && (event.key === 'm' || event.key === 'M')
+    && (topOwner === '' || topOwner === 'measure')
   const singleKey = !typing && !event.metaKey && !event.ctrlKey && !event.altKey
-    && (event.key === 'r' || event.key === 'R' || event.key === '?')
+    && (event.key === 'r' || event.key === 'R' || event.key === '?' || measureKey)
   if (singleKey && !singleKeyShortcutsOn(ctx)) return null
+
+  if (measureKey) {
+    return { id: 'measure', rung: '', route: 'kbd', preventDefault: true, instant: true }
+  }
 
   if (!typing && (event.key === 'r' || event.key === 'R')
       && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -772,6 +783,10 @@ const ACTION_LIST = [
     (ctx) => (ctx.hasDrawing ? '' : REASONS.noDrawing), (ctx) => ctx.onZoomIn?.(), { cluster: 'view' }),
   ribbon('zoom-out', 'zoom-out', 'Zoom out', 'zoom-out', 'Zoom out',
     (ctx) => (ctx.hasDrawing ? '' : REASONS.noDrawing), (ctx) => ctx.onZoomOut?.(), { cluster: 'view' }),
+  ribbon('measure', 'Measure', 'Measure', 'dimension',
+    (ctx) => (ctx.measureActive ? 'Exit Measure mode (Esc)' : 'Measure distance between two points (M)'),
+    (ctx) => (ctx.hasDrawing ? '' : REASONS.noDrawing), (ctx) => ctx.onToggleMeasure?.(),
+    { cluster: 'view', kbd: 'M', kbdContext: KBD_CONTEXTS.canvas, singleKey: true, triggers: Object.freeze({ mouse: 'click', keyboard: 'kbd', touch: 'tap' }) }),
   // The pane toggle is never taken away where it exists: the caller only seats
   // it when it owns a pane, so there is no state in which it owes a sentence.
   ribbon('properties-pane', 'properties', 'Properties', 'sidebar',

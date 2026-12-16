@@ -11,13 +11,16 @@
 // legend's material, never paper. The cursor readout is a rAF-throttled DOM
 // write, never React state: pointer-rate re-renders were risk R11 in the
 // convergence plan.
-import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 
 import CockpitIcon from './CockpitIcon.jsx'
 import ObjectSnapMenu, { SNAP_LIMITED_SENTENCE } from '../cadedit/ObjectSnapMenu.jsx'
+import { buildSnapIndex, snapPoint } from '../cadedit/pointPicking.js'
 import { ALL_SNAP_MODES, DEFAULT_SNAP_MODES, isSnapModeMask } from '../cadedit/snapModes.js'
 import LiveRegion, { HIDE_WITH_STYLE } from '../components/LiveRegion.jsx'
+import { formatDrawingUnits, formatMeasureReadout, intakeToSnapEntities } from '../lib/drawingUnits.js'
+import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { layerBounds } from '../lib/viewHistory.js'
 import { findLayerName, VIEW_CONTROL_EVENT } from '../lib/viewControl.js'
 import { humanizeError } from '../errorHumanize.js'
@@ -33,10 +36,10 @@ export function formatCoordinate(value) {
   return fixed === '-0.00' ? '0.00' : fixed
 }
 
-// "1px = 0.42u": drawing units per screen pixel, three significant digits.
-export function formatScale(worldPerPixel) {
+// "1px = 0.42in" (or "u" when drawing units are not set): drawing units per screen pixel.
+export function formatScale(worldPerPixel, unitAbbr = 'u') {
   if (!Number.isFinite(worldPerPixel) || worldPerPixel <= 0) return '·'
-  return `1px = ${Number(worldPerPixel.toPrecision(3))}u`
+  return `1px = ${Number(worldPerPixel.toPrecision(3))}${unitAbbr || 'u'}`
 }
 
 // Zoom by a factor around the current pose; a missing viewer or pose is a
@@ -225,12 +228,12 @@ export function useViewNavigation({
   return { pushView, fit, back, up, jump, syncScope, announcement }
 }
 
-export function ViewCluster({ viewerRef, onFit = null, canBack = false, onBack = null, onUp = null, announcement = '' }) {
+export function ViewCluster({ viewerRef, onFit = null, canBack = false, onBack = null, onUp = null, measureActive = false, onToggleMeasure = null, announcement = '' }) {
   const backReasonId = useId()
   const fit = typeof onFit === 'function' ? onFit : () => viewerRef.current?.setView?.('home')
   return (
     <>
-      {/* The viewport strip: fit / back / up / zoom, then the view mode the
+      {/* The viewport strip: fit / back / up / zoom / measure, then the view mode the
           Viewer actually renders (2D wireframe; there is no other mode, so
           it is a readout, never a fake dropdown). */}
       <div className="cockpit-view" role="toolbar" aria-label="View" data-testid="cockpit-view">
@@ -265,6 +268,19 @@ export function ViewCluster({ viewerRef, onFit = null, canBack = false, onBack =
         <button type="button" onClick={() => zoomViewer(viewerRef.current, ZOOM_OUT)} aria-label="Zoom out" title="Zoom out">
           <CockpitIcon id="zoom-out" fallback="−" size="strip" />
         </button>
+        {typeof onToggleMeasure === 'function' ? (
+          <button
+            type="button"
+            className="cockpit-view-word"
+            data-view="measure"
+            aria-label="Measure distance"
+            aria-pressed={measureActive}
+            title={measureActive ? 'Exit Measure (Esc)' : 'Measure distance between two points (M)'}
+            onClick={() => onToggleMeasure()}
+          >
+            <span className="ci-word" aria-hidden="true">Measure</span>
+          </button>
+        ) : null}
         <span className="cockpit-view-mode" aria-label="View mode">
           <CockpitIcon id="wireframe" fallback="WF" size="strip" />
           Wireframe 2D
@@ -291,7 +307,9 @@ export function ViewCluster({ viewerRef, onFit = null, canBack = false, onBack =
 // node (the portal target) so only pointer traffic that actually reaches the
 // drawing through the console's punch-through counts; over a painted pane
 // the readout simply holds, and leaving the ground clears it.
-export function useCursorReadout(ground, viewerRef, refs, canvasSelector = null) {
+export function useCursorReadout(ground, viewerRef, refs, canvasSelector = null, unitAbbr = 'u') {
+  const unitAbbrRef = useRef(unitAbbr)
+  unitAbbrRef.current = unitAbbr
   useEffect(() => {
     if (!ground || typeof window === 'undefined') return undefined
     let frame = 0
@@ -305,7 +323,7 @@ export function useCursorReadout(ground, viewerRef, refs, canvasSelector = null)
       if (refs.x.current) refs.x.current.textContent = point && Number.isFinite(point.x) ? formatCoordinate(point.x) : '·'
       if (refs.y.current) refs.y.current.textContent = point && Number.isFinite(point.y) ? formatCoordinate(point.y) : '·'
       const pose = typeof viewer.getPose === 'function' ? viewer.getPose() : null
-      const scale = formatScale(pose?.worldPerPixel)
+      const scale = formatScale(pose?.worldPerPixel, unitAbbrRef.current)
       if (refs.scale.current) refs.scale.current.textContent = scale === '·' ? '·' : scale
     }
     const onMove = (event) => {
@@ -647,9 +665,350 @@ export function drawingLayerNames(drawing) {
     : Object.keys(drawing?.sourceSummary?.countsByLayer || {})
 }
 
+const MEASURE_CLICK_MOVE_PX = 5
+const MEASURE_CLICK_MAX_MS = 500
+const MEASURE_SNAP_PX = 10
+
+// Read-only Measure tool mode (CAD-12). Uses the viewer's own unproject/project
+// raycast surface and pointPicking's snap index/marker, renders a screen-space
+// overlay line plus midpoint label (distance, delta X, delta Y) locked to camera
+// pan/zoom, clears on Esc, and never writes to the drawing or engine history.
+export function ViewerMeasure({
+  active = false,
+  onActiveChange = null,
+  ground = null,
+  viewerRef = null,
+  intake = null,
+  visibleLayers = null,
+  canvasSelector = null,
+}) {
+  const units = useMemo(() => formatDrawingUnits(intake), [intake])
+  const unitsRef = useRef(units)
+  unitsRef.current = units
+
+  const onActiveChangeRef = useRef(onActiveChange)
+  onActiveChangeRef.current = onActiveChange
+  const canvasSelectorRef = useRef(canvasSelector)
+  canvasSelectorRef.current = canvasSelector
+
+  const osnapRef = useRef(true)
+  const snapModesRef = useRef(DEFAULT_SNAP_MODES)
+  const snapIndexRef = useRef(null)
+  const pointsRef = useRef({ p1: null, p2: null, preview: null })
+  const layerRef = useRef(null)
+  const lineRef = useRef(null)
+  const dot1Ref = useRef(null)
+  const dot2Ref = useRef(null)
+  const labelRef = useRef(null)
+  const distRef = useRef(null)
+  const deltaRef = useRef(null)
+
+  const [hint, setHint] = useState('Measure: pick first point (Esc to cancel)')
+  const [announcement, setAnnouncement] = useState('')
+
+  const paintOverlay = useCallback((viewer) => {
+    const layer = layerRef.current
+    const line = lineRef.current
+    const dot1 = dot1Ref.current
+    const dot2 = dot2Ref.current
+    const label = labelRef.current
+    if (!layer || !line || !dot1 || !dot2 || !label) return
+    const { p1, p2, preview } = pointsRef.current
+    const end = p2 || preview
+    if (!p1 || !end || !viewer || typeof viewer.project !== 'function') {
+      line.setAttribute('visibility', 'hidden')
+      dot1.setAttribute('visibility', 'hidden')
+      dot2.setAttribute('visibility', 'hidden')
+      label.hidden = true
+      return
+    }
+    const rect = layer.getBoundingClientRect()
+    if (!rect || rect.width <= 0 || rect.height <= 0) return
+    const a = viewer.project(p1[0], p1[1])
+    const b = viewer.project(end[0], end[1])
+    if (!a || !b || ![a.x, a.y, b.x, b.y].every(Number.isFinite)) {
+      line.setAttribute('visibility', 'hidden')
+      dot1.setAttribute('visibility', 'hidden')
+      dot2.setAttribute('visibility', 'hidden')
+      label.hidden = true
+      return
+    }
+    const x1 = a.x - rect.left
+    const y1 = a.y - rect.top
+    const x2 = b.x - rect.left
+    const y2 = b.y - rect.top
+    line.setAttribute('x1', String(x1))
+    line.setAttribute('y1', String(y1))
+    line.setAttribute('x2', String(x2))
+    line.setAttribute('y2', String(y2))
+    line.setAttribute('data-locked', p2 ? 'true' : 'false')
+    line.setAttribute('visibility', 'visible')
+    dot1.setAttribute('cx', String(x1))
+    dot1.setAttribute('cy', String(y1))
+    dot1.setAttribute('visibility', 'visible')
+    dot2.setAttribute('cx', String(x2))
+    dot2.setAttribute('cy', String(y2))
+    dot2.setAttribute('visibility', 'visible')
+
+    const readout = formatMeasureReadout(p1, end, unitsRef.current)
+    if (!readout) {
+      label.hidden = true
+      return
+    }
+    if (distRef.current) distRef.current.textContent = readout.distanceText
+    if (deltaRef.current) deltaRef.current.textContent = readout.deltaText
+    label.dataset.distance = String(readout.distance)
+    label.dataset.dx = String(readout.dx)
+    label.dataset.dy = String(readout.dy)
+    label.dataset.units = readout.suffix
+    label.dataset.locked = p2 ? 'true' : 'false'
+    label.hidden = false
+    const midX = Math.max(84, Math.min(rect.width - 84, (x1 + x2) / 2))
+    const midY = Math.max(42, Math.min(rect.height - 42, (y1 + y2) / 2))
+    label.style.transform = `translate(${midX}px, ${midY}px) translate(-50%, -120%)`
+  }, [])
+
+  const clearMeasure = useCallback(() => {
+    pointsRef.current = { p1: null, p2: null, preview: null }
+    viewerRef?.current?.setSnapMarker?.(null)
+    paintOverlay(viewerRef?.current)
+    setHint('Measure: pick first point (Esc to cancel)')
+    setAnnouncement('')
+    onActiveChangeRef.current?.(false)
+  }, [paintOverlay, viewerRef])
+
+  useEscapeOwner('measure', active, clearMeasure, { layer: 'command' })
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onModes = ({ detail }) => {
+      if (!detail || typeof detail !== 'object' || typeof detail.live !== 'boolean') return
+      if (!validSnapFields(detail)) return
+      if (detail.live) {
+        if (typeof detail.osnap === 'boolean') osnapRef.current = detail.osnap
+        snapModesRef.current = hasOwn(detail, 'snapModes') ? detail.snapModes : DEFAULT_SNAP_MODES
+      } else {
+        osnapRef.current = true
+        snapModesRef.current = DEFAULT_SNAP_MODES
+      }
+    }
+    window.addEventListener('cockpit:modes', onModes)
+    window.dispatchEvent(new CustomEvent('cockpit:modes-request'))
+    return () => window.removeEventListener('cockpit:modes', onModes)
+  }, [])
+
+  useEffect(() => {
+    if (!active) {
+      snapIndexRef.current = null
+      pointsRef.current = { p1: null, p2: null, preview: null }
+      viewerRef?.current?.setSnapMarker?.(null)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cockpit:measure-active', { detail: { active: false } }))
+      }
+      return undefined
+    }
+    snapIndexRef.current = buildSnapIndex(intakeToSnapEntities(intake, visibleLayers))
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cockpit:measure-active', { detail: { active: true } }))
+      window.dispatchEvent(new CustomEvent('cockpit:modes-request'))
+    }
+    return undefined
+  }, [active, intake, visibleLayers, viewerRef])
+
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') return undefined
+    const onArmed = ({ detail }) => {
+      if (detail !== null && detail !== undefined) clearMeasure()
+    }
+    window.addEventListener('cockpit:armed', onArmed)
+    return () => window.removeEventListener('cockpit:armed', onArmed)
+  }, [active, clearMeasure])
+
+  useEffect(() => {
+    if (active) paintOverlay(viewerRef?.current)
+  }, [active, units, paintOverlay, viewerRef])
+
+  const attached = active && typeof Element !== 'undefined' && ground instanceof Element
+  useEffect(() => {
+    if (!attached || typeof window === 'undefined') return undefined
+    let api = null
+    let off = null
+    let attachFrame = 0
+    let stopped = false
+    const onCamera = () => { paintOverlay(api) }
+    const attach = () => {
+      attachFrame = 0
+      if (stopped) return
+      const next = viewerRef?.current ?? null
+      if (next !== api) {
+        off?.()
+        off = null
+        api = next
+        if (typeof api?.subscribeCamera === 'function') off = api.subscribeCamera(onCamera)
+        else paintOverlay(api)
+      }
+      if (!off) attachFrame = window.requestAnimationFrame(attach)
+    }
+    attach()
+
+    let down = null
+    let moveFrame = 0
+    let last = null
+    let offCanvas = false
+    let markerShown = false
+    let markerX = NaN
+    let markerY = NaN
+    let markerKind = ''
+    let markerSize = NaN
+
+    const onCanvas = (event) => {
+      const selector = canvasSelectorRef.current
+      if (selector == null) return true
+      const target = event.target
+      return target instanceof Element && ground.contains(target) && ground.contains(target.closest(selector))
+    }
+
+    const showMarker = (v, hit) => {
+      if (hit) {
+        if (!markerShown || hit.x !== markerX || hit.y !== markerY || hit.kind !== markerKind || hit.tol !== markerSize) {
+          v.setSnapMarker?.({ x: hit.x, y: hit.y, kind: hit.kind }, hit.tol)
+          markerShown = true; markerX = hit.x; markerY = hit.y; markerKind = hit.kind; markerSize = hit.tol
+        }
+      } else if (markerShown) {
+        v.setSnapMarker?.(null)
+        markerShown = false; markerX = NaN; markerY = NaN; markerKind = ''; markerSize = NaN
+      }
+    }
+
+    const snapAt = (v, cx, cy, p, anchor) => {
+      const index = snapIndexRef.current
+      if (!osnapRef.current || !p || !index) return null
+      const q = v.unproject(cx + MEASURE_SNAP_PX, cy)
+      const tol = q ? Math.hypot(q.x - p.x, q.y - p.y) : 0
+      const hit = snapPoint(index, p.x, p.y, tol, { modes: snapModesRef.current, anchor })
+      if (!hit) return null
+      return { ...hit, tol }
+    }
+
+    const drawMove = () => {
+      moveFrame = 0
+      const v = viewerRef?.current
+      if (!v || !last || typeof v.unproject !== 'function') return
+      const p = v.unproject(last.x, last.y)
+      if (!p) { showMarker(v, null); return }
+      const { p1, p2 } = pointsRef.current
+      const anchor = p1 && !p2 ? p1 : null
+      const hit = snapAt(v, last.x, last.y, p, anchor)
+      showMarker(v, hit)
+      if (p1 && !p2) {
+        pointsRef.current.preview = hit ? [hit.x, hit.y] : [p.x, p.y]
+        paintOverlay(v)
+      }
+    }
+
+    const onMove = (event) => {
+      if (!onCanvas(event)) {
+        if (!offCanvas) {
+          offCanvas = true
+          last = null
+          const v = viewerRef?.current
+          if (v) showMarker(v, null)
+        }
+        return
+      }
+      offCanvas = false
+      last = { x: event.clientX, y: event.clientY }
+      if (!moveFrame) moveFrame = window.requestAnimationFrame(drawMove)
+    }
+
+    const onDown = (event) => {
+      if (!onCanvas(event) || event.button !== 0) { down = null; return }
+      down = { x: event.clientX, y: event.clientY, t: performance.now() }
+    }
+
+    const onUp = (event) => {
+      if (!onCanvas(event) || !down) { down = null; return }
+      const moved = Math.hypot(event.clientX - down.x, event.clientY - down.y)
+      const dt = performance.now() - down.t
+      down = null
+      if (moved >= MEASURE_CLICK_MOVE_PX || dt >= MEASURE_CLICK_MAX_MS) return
+      const v = viewerRef?.current
+      if (!v || typeof v.unproject !== 'function') return
+      event.stopPropagation()
+      const p = v.unproject(event.clientX, event.clientY)
+      if (!p) return
+      const { p1, p2 } = pointsRef.current
+      const anchor = p1 && !p2 ? p1 : null
+      const hit = snapAt(v, event.clientX, event.clientY, p, anchor)
+      const pt = hit ? [hit.x, hit.y] : [p.x, p.y]
+      if (!p1 || p2) {
+        pointsRef.current = { p1: pt, p2: null, preview: pt }
+        setHint('Measure: pick second point (Esc to cancel)')
+        paintOverlay(v)
+      } else {
+        pointsRef.current = { p1, p2: pt, preview: null }
+        showMarker(v, null)
+        setHint('Click to measure again · Esc to clear')
+        paintOverlay(v)
+        const readout = formatMeasureReadout(p1, pt, unitsRef.current)
+        if (readout) setAnnouncement(readout.summary)
+      }
+    }
+
+    const onLeave = () => {
+      last = null
+      const v = viewerRef?.current
+      if (v) showMarker(v, null)
+    }
+
+    const onCancel = () => {
+      down = null
+      onLeave()
+    }
+
+    ground.addEventListener('pointermove', onMove, { passive: true })
+    ground.addEventListener('pointerdown', onDown, true)
+    ground.addEventListener('pointerup', onUp, true)
+    ground.addEventListener('pointerleave', onLeave)
+    ground.addEventListener('pointercancel', onCancel)
+    return () => {
+      stopped = true
+      if (attachFrame) window.cancelAnimationFrame(attachFrame)
+      if (moveFrame) window.cancelAnimationFrame(moveFrame)
+      off?.()
+      ground.removeEventListener('pointermove', onMove)
+      ground.removeEventListener('pointerdown', onDown, true)
+      ground.removeEventListener('pointerup', onUp, true)
+      ground.removeEventListener('pointerleave', onLeave)
+      ground.removeEventListener('pointercancel', onCancel)
+      const v = viewerRef?.current
+      if (v) showMarker(v, null)
+    }
+  }, [attached, ground, viewerRef, paintOverlay])
+
+  if (!attached) return null
+  return createPortal(
+    <div ref={layerRef} className="viewer-measure-layer" data-testid="viewer-measure-overlay">
+      <svg className="viewer-measure-svg" aria-hidden="true">
+        <line ref={lineRef} className="viewer-measure-line" visibility="hidden" />
+        <circle ref={dot1Ref} className="viewer-measure-dot" r="4" visibility="hidden" />
+        <circle ref={dot2Ref} className="viewer-measure-dot" r="4" visibility="hidden" />
+      </svg>
+      <div ref={labelRef} className="viewer-measure-label" data-testid="viewer-measure-label" hidden>
+        <span ref={distRef} className="viewer-measure-dist" />
+        <span ref={deltaRef} className="viewer-measure-delta" />
+      </div>
+      <div className="viewer-measure-hint" data-testid="viewer-measure-hint">{hint}</div>
+      <LiveRegion role="status" visuallyHidden={HIDE_WITH_STYLE} data-testid="viewer-measure-live">{announcement}</LiveRegion>
+    </div>,
+    ground,
+  )
+}
+
 export function CockpitStatus({ ground, viewerRef, shown = null, canvasIntake = undefined, selectedHandle = null, canvasSelector = null }) {
+  const units = formatDrawingUnits(shown)
   const refs = useRef({ x: { current: null }, y: { current: null }, scale: { current: null } }).current
-  useCursorReadout(ground, viewerRef, refs, canvasSelector)
+  useCursorReadout(ground, viewerRef, refs, canvasSelector, units.unitAbbr || 'u')
   // App repaints when the lazy Viewer reports scene readiness. Read that
   // built scene instead of expanding blocks again or counting source rows.
   // GAPS 47 (film take 4): the scene is judged against the intake the Viewer
@@ -671,6 +1030,10 @@ export function CockpitStatus({ ground, viewerRef, shown = null, canvasIntake = 
       <span className="cockpit-coord">Y <b ref={(el) => { refs.y.current = el }}>·</b></span>
       {' · '}
       <span className="cockpit-scale">Scale <b ref={(el) => { refs.scale.current = el }}>·</b></span>
+      {' · '}
+      <span className="cockpit-units" data-testid="cockpit-units" data-units-known={units.known ? 'true' : 'false'}>
+        {units.label}
+      </span>
       {shown && (
         <span className="cockpit-count" title={stats ? `${stats.paths} rendered paths · ${layers}${markers}` : undefined}>
           {stats ? <>{layers}
