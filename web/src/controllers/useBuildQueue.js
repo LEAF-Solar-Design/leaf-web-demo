@@ -16,16 +16,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { listBuilds as defaultListBuilds } from '../api.js'
+import { createRequestGuard } from '../fetchBudget.js'
 import { isInvestorSession } from '../investorDemo.js'
 import { serviceState } from '../lib/serviceAuthSession.js'
 import { parseBuildRecords, runningBuildCount } from '../lib/buildQueue.js'
 
 const isUnauthorized = (error) => error?.status === 401 || / -> 401$/.test(String(error?.message || ''))
+const isForbidden = (error) => error?.status === 403 || / -> 403$/.test(String(error?.message || ''))
 
 export default function useBuildQueue({
   mock = false,
   pollIntervalMs = 5000,
   limit = 20,
+  scopeKey = null,
   services = null,
 } = {}) {
   const [builds, setBuilds] = useState([])
@@ -33,6 +36,9 @@ export default function useBuildQueue({
   const [dropped, setDropped] = useState(0)
   const [generation, setGeneration] = useState(0)
   const [status, setStatus] = useState(mock ? 'idle' : 'live')
+  const [loading, setLoading] = useState(!mock)
+  const [loaded, setLoaded] = useState(mock)
+  const [errorStatus, setErrorStatus] = useState(null)
   const listRef = useRef((services && services.listBuilds) || defaultListBuilds)
   listRef.current = (services && services.listBuilds) || defaultListBuilds
 
@@ -42,27 +48,39 @@ export default function useBuildQueue({
       setWarnings([])
       setDropped(0)
       setStatus('idle')
+      setLoading(false)
+      setLoaded(true)
+      setErrorStatus(null)
       return undefined
     }
-    // Leaving mock mode: an empty list with no failure yet is live, not idle.
-    setStatus((s) => (s === 'idle' ? 'live' : s))
+    // Scope or mode changed: clear prior scope's rows and start fresh so a late
+    // response from another project cannot populate this view.
+    setBuilds([])
+    setWarnings([])
+    setDropped(0)
+    setStatus('live')
+    setLoading(true)
+    setLoaded(false)
+    setErrorStatus(null)
     let alive = true
     let timer = null
-    // Out-of-order guard: each request is numbered, and a result applies only
-    // when it is newer than the last applied one. After a 401 applies, nothing
-    // else from this generation applies; `resume()` starts a fresh generation.
+    const guard = createRequestGuard()
+    // Out-of-order guard: each request is numbered and scoped, and a result
+    // applies only when it is newer than the last applied one for this scope.
     let seq = 0
     let applied = 0
     let paused = false
     const tick = async () => {
       const mine = ++seq
-      const mayApply = () => alive && !paused && mine > applied
+      const req = guard.begin(scopeKey)
+      const mayApply = () => alive && !paused && req.isCurrent() && mine > applied
       let body
       try {
-        body = await listRef.current(undefined, limit)
+        body = await listRef.current(undefined, limit, { signal: req.signal })
       } catch (cause) {
         if (!mayApply()) return
         applied = mine
+        setLoading(false)
         if (isUnauthorized(cause)) {
           paused = true
           if (timer) {
@@ -70,10 +88,23 @@ export default function useBuildQueue({
             timer = null
           }
           setStatus('auth')
+          setErrorStatus(401)
           setWarnings(['builds: sign-in required'])
           return
         }
+        if (isForbidden(cause)) {
+          paused = true
+          if (timer) {
+            clearInterval(timer)
+            timer = null
+          }
+          setStatus('forbidden')
+          setErrorStatus(403)
+          setWarnings(['builds: access denied'])
+          return
+        }
         setStatus('stale')
+        setErrorStatus(typeof cause?.status === 'number' ? cause.status : null)
         setWarnings(['builds: poll failed'])
         return
       }
@@ -86,17 +117,21 @@ export default function useBuildQueue({
       setBuilds(records)
       setDropped(bad.length)
       setStatus('live')
+      setLoaded(true)
+      setLoading(false)
+      setErrorStatus(null)
       setWarnings(bad.length ? [...serverWarnings, `builds: ${bad.length} malformed record(s) dropped`] : serverWarnings)
     }
     tick()
     timer = setInterval(tick, pollIntervalMs)
     return () => {
       alive = false
+      guard.abort()
       if (timer) clearInterval(timer)
     }
-  }, [generation, limit, mock, pollIntervalMs])
+  }, [generation, limit, mock, pollIntervalMs, scopeKey])
 
   const resume = useCallback(() => setGeneration((g) => g + 1), [])
 
-  return { builds, warnings, dropped, status, runningCount: runningBuildCount(builds), resume }
+  return { builds, warnings, dropped, status, loading, loaded, errorStatus, runningCount: runningBuildCount(builds), resume }
 }

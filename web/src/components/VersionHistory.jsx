@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import EscCap from './EscCap.jsx'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
 import { config, getDrawingVersions, restoreDrawingVersion } from '../api.js'
+import { createRequestGuard, describeListState } from '../fetchBudget.js'
 import VersionList, { VersionPreviewStrip } from './VersionList.jsx'
 import { relativeTime } from '../lib/railTime.js'
 import useRelativeNow from '../lib/useRelativeNow.js'
@@ -66,22 +67,27 @@ function fmtAbs(iso) {
 // (the keycap only renders while R genuinely fires it). `exiting`: the parent
 // holds the mount through the 180 ms M1 exit fade (useExit).
 export default function VersionHistory({
-  data, error, loading, previewingVersion, onPreview, onBackToHead, onClose, onRetry,
+  data, error, errorStatus = null, loading, previewingVersion, onPreview, onBackToHead, onClose, onRetry,
   retryKey, exiting, mock, capability, onRestored, headWarning, mutationBlocked = false,
   onBeforeRestore = null, onUndo = null, undoDisabled = false,
+  filterQuery = '', onClearFilter = null,
 }) {
   const now = useRelativeNow()
   // Self-contained restore state (see the integration note above for why).
   // The CONFIRM/PENDING/ERROR machine lives in VersionList; what stays here is
   // the drawer's own best-effort refresh of the chain after a commit.
   const [overrideData, setOverrideData] = useState(null)
+  const refreshGuardRef = useRef(null)
+  if (!refreshGuardRef.current) refreshGuardRef.current = createRequestGuard()
   // The controller owns committed-head warnings because this drawer can close.
 
   // A fresh `data` prop (a real reload) always wins over our own best-effort
   // local refresh.
   useEffect(() => {
+    refreshGuardRef.current.invalidate(data?.drawing_id)
     setOverrideData(null)
   }, [data])
+  useEffect(() => () => refreshGuardRef.current.abort(), [])
 
   const effective = overrideData || data
   const head = effective?.head
@@ -127,9 +133,12 @@ export default function VersionHistory({
       // and `data` (a fresh prop) will clear `overrideData` above.
       await onRetry()
     } else {
-      // No parent refresh wired — refetch ourselves so the new head shows up.
-      try { setOverrideData(await getDrawingVersions(useMock, drawingId, { includeDeltas: true })) }
-      catch { /* the restore itself already succeeded; the list just won't advance */ }
+      // No parent refresh wired: refetch ourselves with a scoped abort guard.
+      const req = refreshGuardRef.current.begin(drawingId)
+      try {
+        const refreshed = await getDrawingVersions(useMock, drawingId, { includeDeltas: true, signal: req.signal })
+        if (req.isCurrent()) setOverrideData(refreshed)
+      } catch { /* the restore itself already succeeded; the list just won't advance */ }
     }
   }
 
@@ -159,33 +168,88 @@ export default function VersionHistory({
           onBackToHead={onBackToHead}
         />
 
-        {loading && (
-          <div className="skeleton-stack vh-skeleton" aria-label="Loading history">
-            <div className="skeleton-row" />
-            <div className="skeleton-row" />
-            <div className="skeleton-row" />
-          </div>
-        )}
-
-        {error && !loading && (
-          <div className="pane-fail" role="alert">
-            <span className="pane-fail-title"><span className="dot red" />Couldn’t load versions</span>
-            <span className="pane-fail-reason">{error}</span>
-            {onRetry && (
-              <span className="pane-fail-act">
-                <button className="chip-act" onClick={onRetry}>Retry</button>
-                {retryKey && <span className="key" aria-hidden="true">R</span>}
-              </span>
-            )}
-          </div>
-        )}
-
-        {!loading && !error && rows.length === 0 && (
-          <div className="rail-empty">
-            <div className="vh-note">Versions land here after your first edit runs.</div>
-            <button className="chip-act" onClick={() => { onClose(); focusComposer() }}>Run an edit</button>
-          </div>
-        )}
+        {(() => {
+          const listState = describeListState({
+            noun: 'versions',
+            loading,
+            loaded: !loading && !error,
+            error,
+            errorStatus,
+            totalCount: rows.length,
+            visibleCount: rows.length,
+            filtered: Boolean(filterQuery) && rows.length === 0,
+            sentences: {
+              loading: 'Loading versions...',
+              noAccess: 'You do not have access to version history for this drawing.',
+              failed: error || 'Could not load versions. Try again.',
+              filtered: 'No versions match your filter.',
+              empty: 'Versions land here after your first edit runs.',
+            },
+            actions: {
+              loading: 'Close',
+              noAccess: 'Close',
+              failed: 'Retry',
+              filtered: 'Clear filter',
+              empty: 'Run an edit',
+            },
+          })
+          if (listState?.kind === 'loading') {
+            return (
+              <div data-list-state="loading">
+                <div className="vh-note" role="status">{listState.sentence}</div>
+                <div className="skeleton-stack vh-skeleton" aria-hidden="true">
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row" />
+                </div>
+              </div>
+            )
+          }
+          if (listState?.kind === 'no-access') {
+            return (
+              <div className="pane-fail" role="alert" data-list-state="no-access">
+                <span className="pane-fail-title"><span className="dot square" />Version history restricted</span>
+                <span className="pane-fail-reason">{listState.sentence}</span>
+                <span className="pane-fail-act">
+                  <button type="button" className="chip-act" onClick={dismiss}>{listState.actionLabel}</button>
+                </span>
+              </div>
+            )
+          }
+          if (listState?.kind === 'failed') {
+            return (
+              <div className="pane-fail" role="alert" data-list-state="failed">
+                <span className="pane-fail-title"><span className="dot red" />Could not load versions</span>
+                <span className="pane-fail-reason">{listState.sentence}</span>
+                {onRetry && (
+                  <span className="pane-fail-act">
+                    <button type="button" className="chip-act" onClick={onRetry}>{listState.actionLabel}</button>
+                    {retryKey && <span className="key" aria-hidden="true">R</span>}
+                  </span>
+                )}
+              </div>
+            )
+          }
+          if (listState?.kind === 'filtered') {
+            return (
+              <div className="rail-empty" data-list-state="filtered">
+                <div className="vh-note" role="status">{listState.sentence}</div>
+                {onClearFilter && (
+                  <button type="button" className="chip-act" onClick={onClearFilter}>{listState.actionLabel}</button>
+                )}
+              </div>
+            )
+          }
+          if (listState?.kind === 'empty') {
+            return (
+              <div className="rail-empty" data-list-state="empty">
+                <div className="vh-note">{listState.sentence}</div>
+                <button type="button" className="chip-act" onClick={() => { onClose(); focusComposer() }}>{listState.actionLabel}</button>
+              </div>
+            )
+          }
+          return null
+        })()}
 
         {!loading && !error && rows.length > 0 && (
           <VersionList

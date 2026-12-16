@@ -1285,7 +1285,7 @@ export default function App() {
   const [addonsOpen, setAddonsOpen] = useState(false)
 
   // --- Tenant MCP server registry (standardization slice 8c) ---
-  const mcpRegistry = useTenantMcpRegistry({ mock: mock || knownGuest })
+  const mcpRegistry = useTenantMcpRegistry({ mock: mock || knownGuest, scopeKey: session.generation })
   const [linkServiceOpen, setLinkServiceOpen] = useState(false)
   // The command bar's @ mounts list gains connected registry servers by
   // LABEL, never by host or any upstream tool name — mergePickerEntries'
@@ -1488,6 +1488,7 @@ export default function App() {
     historyOpen,
     history,
     historyError: historyErr,
+    historyErrorStatus,
     historyLoading,
     previewing,
     refreshFailure: refreshFail,
@@ -4623,7 +4624,7 @@ export default function App() {
   // Slice 11a: the builds poll (GET /api/builds, validated records from
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
-  const buildQueue = useBuildQueue({ mock: mock || knownGuest })
+  const buildQueue = useBuildQueue({ mock: mock || knownGuest, scopeKey: `${orgId || ''}:${openProjectId || ''}` })
   // W4e: the ribbon shows ONE tab's panels at a time (the reference's
   // Draw / Insert / Annotate / View / Manage); the top band switches it.
   // Slice 2: the opening tab is the contract's declared home tab, not a
@@ -5841,7 +5842,8 @@ export default function App() {
         onSelectJob,
         onRetryJob,
         builds: buildQueue.builds,
-        buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, onRetry: buildQueue.resume },
+        loading: buildQueue.loading && !buildQueue.loaded,
+        buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, errorStatus: buildQueue.errorStatus, onRetry: buildQueue.resume },
         staleResults,
         onDismissStale: dismissStaleResult,
         pendingRun,
@@ -5929,6 +5931,7 @@ export default function App() {
             openProjectId={openProjectId}
             workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
             unavailable={projectsErr}
+            unavailableStatus={workspaceController.projectsErrorStatus}
             loading={projectsLoading}
             orgBusy={orgBusy}
             projectBusy={projectBusy}
@@ -5937,6 +5940,7 @@ export default function App() {
             onCreateOrg={onCreateOrg}
             onCreateProject={onCreateProject}
             onOpenProject={onOpenProject}
+            onLoadProjects={workspaceController.loadProjects}
           />}
           <span className="meta">
             {drawingMetadata
@@ -6159,6 +6163,7 @@ export default function App() {
             workspace={workspace}
             loading={wsLoading}
             error={wsError}
+            errorStatus={workspaceController.workspaceErrorStatus}
             onRetry={() => onOpenProject(openProjectId)}
             selectedVersionId={canonicalVersionId}
             onSelectVersion={selectCanonicalVersion}
@@ -6256,6 +6261,7 @@ export default function App() {
                 projectsLoading={projectsLoading}
                 openProjectId={openProjectId}
                 projectsError={projectsErr}
+                projectsErrorStatus={workspaceController.projectsErrorStatus}
                 orgBusy={orgBusy}
                 projectBusy={projectBusy}
                 orgDraftError={workspaceController.orgDraftError}
@@ -6270,6 +6276,10 @@ export default function App() {
               <ProjectWorkspacePanels
                 project={workspace?.project}
                 workspace={workspace}
+                workspaceLoading={wsLoading}
+                workspaceError={wsError}
+                workspaceErrorStatus={workspaceController.workspaceErrorStatus}
+                onRetryWorkspace={() => onOpenProject(openProjectId)}
                 pane={standaloneMounted && projectPane === 'material' ? null : projectPane}
                 onSelectPane={setProjectPane}
                 onBack={() => setProjectPane(null)}
@@ -6319,6 +6329,7 @@ export default function App() {
                   workspace={workspace}
                   loading={wsLoading}
                   error={wsError}
+                  errorStatus={workspaceController.workspaceErrorStatus}
                   onRetry={() => onOpenProject(openProjectId)}
                   selectedVersionId={canonicalVersionId}
                   onSelectVersion={selectCanonicalVersion}
@@ -6825,6 +6836,7 @@ export default function App() {
                       <VersionHistory
                         data={history}
                         error={historyErr}
+                        errorStatus={historyErrorStatus}
                         loading={historyLoading}
                         previewingVersion={previewing?.version ?? null}
                         onPreview={onPreviewVersionTracked}

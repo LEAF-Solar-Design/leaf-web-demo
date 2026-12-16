@@ -1,10 +1,11 @@
 import { useRef, useState } from 'react'
 import { isCompositionKey } from '../lib/keyComposition.js'
+import { describeListState } from '../fetchBudget.js'
 
 // First-run project entry for the board. The workspace controller owns all IO.
 export function ProjectStartPanel({
   bootstrapState = 'unknown', projects = [], projectsLoaded = false,
-  projectsLoading = false, openProjectId, projectsError,
+  projectsLoading = false, openProjectId, projectsError, projectsErrorStatus = null,
   orgBusy = false, projectBusy = false, orgDraftError, projectDraftError,
   orgConflict = false, drawingMounted = false,
   onCreateOrg, onCreateProject, onOpenProject, onLoadProjects, onAttachDrawing,
@@ -46,12 +47,28 @@ export function ProjectStartPanel({
   }
 
   if (openProjectId) return null
-  if (bootstrapState === 'unavailable') return (
-    <section aria-label="Workspace projects">
-      <p role="alert">{error || projectsError || 'Workspace projects are unavailable. Please retry.'}</p>
-      <button type="button" onClick={retry}>Retry</button>
-    </section>
-  )
+  if (bootstrapState === 'unavailable') {
+    const failedState = describeListState({
+      noun: 'projects',
+      loading: false,
+      loaded: false,
+      error: error || projectsError || 'Workspace projects are unavailable. Please retry.',
+      errorStatus: projectsErrorStatus,
+      totalCount: 0,
+      visibleCount: 0,
+      sentences: {
+        noAccess: 'You do not have access to projects in this workspace.',
+        failed: error || projectsError || 'Workspace projects are unavailable. Please retry.',
+      },
+      actions: { noAccess: 'Retry', failed: 'Retry' },
+    })
+    return (
+      <section aria-label="Workspace projects" data-list-state={failedState.kind}>
+        <p role={failedState.role}>{failedState.sentence}</p>
+        <button type="button" onClick={retry}>{failedState.actionLabel}</button>
+      </section>
+    )
+  }
   if (bootstrapState === 'unknown') return <p role="status">Loading workspace projects…</p>
   if (bootstrapState === 'unbound') return (
     <section aria-label="Create your workspace">
@@ -69,8 +86,8 @@ export function ProjectStartPanel({
   return (
     <section aria-label="Workspace projects">
       <h2>Open a project</h2>
-      {projectsLoading && <p role="status">Loading projects…</p>}
-      {!projectsLoading && projectsLoaded && projects.length === 0 && <p>No projects yet.</p>}
+      {projectsLoading && <p role="status">Loading projects...</p>}
+      {!projectsLoading && !projectsError && projectsLoaded && projects.length === 0 && <p>No projects yet.</p>}
       <ul aria-label="Projects">
         {projects.map((project, index) => (
           <li key={project.project_id || project.id}>

@@ -1,4 +1,5 @@
 import { humanizeError } from '../../errorHumanize.js'
+import { createRequestGuard } from '../../fetchBudget.js'
 import { authorityStorage, authorityKey, serviceState } from '../../lib/serviceAuthSession.js'
 
 export const WORKSPACE_ORG_KEY = 'leaf.org_id'
@@ -177,6 +178,8 @@ export function createWorkspaceController({
   let disposed = false
   let readsPaused = false // a known guest: loadProjects publishes the empty, error-free snapshot and reads nothing
   const generations = { projects: 0, workspace: 0, org: 0, project: 0 }
+  const projectsGuard = createRequestGuard()
+  const workspaceGuard = createRequestGuard()
   const authorities = {}
   let inFlightOpen = null
   let resumeAttempted = false
@@ -191,12 +194,14 @@ export function createWorkspaceController({
     projectDraftError: null,
     projects: [],
     projectsError: null,
+    projectsErrorStatus: null,
     projectsLoading: false,
     openProjectId: null,
     workspace: null,
     canonicalVersionId: null,
     workspaceLoading: false,
     workspaceError: null,
+    workspaceErrorStatus: null,
     orgBusy: false,
     projectBusy: false,
     orgErrorStatus: null,
@@ -215,12 +220,17 @@ export function createWorkspaceController({
     if (disposed) return
     if (patch.workspaceLoading === true || patch.workspace || patch.openProjectId === null) {
       patch.workspaceError = null
+      patch.workspaceErrorStatus = null
     }
     state = { ...state, ...patch }
     listeners.forEach((listener) => listener())
   }
   const nextGeneration = (lane) => {
-    if (lane === 'workspace') inFlightOpen = null
+    if (lane === 'projects') projectsGuard.invalidate(state.orgId)
+    if (lane === 'workspace') {
+      inFlightOpen = null
+      workspaceGuard.invalidate(state.openProjectId)
+    }
     authorities[lane] = authorityKey()
     return ++generations[lane]
   }
@@ -248,18 +258,19 @@ export function createWorkspaceController({
     const orgId = state.orgId
     const workspaceRequest = generations.workspace
     if (state.mock || readsPaused || (!authLive && !orgId)) {
-      publish({ projects: [], projectsError: null, projectsLoading: false, projectsLoaded: false, bootstrapState: orgId ? 'bound' : 'unbound', bootstrapMessage: null })
+      publish({ projects: [], projectsError: null, projectsErrorStatus: null, projectsLoading: false, projectsLoaded: false, bootstrapState: orgId ? 'bound' : 'unbound', bootstrapMessage: null })
       return []
     }
-    publish({ projectsLoading: true, projectsError: null })
+    const guard = projectsGuard.begin(orgId)
+    publish({ projectsLoading: true, projectsError: null, projectsErrorStatus: null })
     try {
-      const response = await services.listProjects(orgId)
-      if (!isCurrent('projects', request) || state.orgId !== orgId) return null
+      const response = await services.listProjects(orgId, { signal: guard.signal })
+      if (!guard.isCurrent() || !isCurrent('projects', request) || state.orgId !== orgId) return null
       const projects = Array.isArray(response) ? response : response?.projects || []
-      publish({ projects, projectsLoading: false, projectsLoaded: true, bootstrapState: 'bound',
+      publish({ projects, projectsError: null, projectsErrorStatus: null, projectsLoading: false, projectsLoaded: true, bootstrapState: 'bound',
         bootstrapMessage: null, orgConflict: false, orgDraftError: null })
       // Publication can synchronously trigger a manual selection or another list.
-      if (isCurrent('projects', request) && state.orgId === orgId
+      if (guard.isCurrent() && isCurrent('projects', request) && state.orgId === orgId
         && generations.workspace === workspaceRequest && !state.mock
         && !state.openProjectId && !state.projectBusy && !resumeAttempted) {
         const projectId = readStoredProjectId(orgId, storage, tabStorage)
@@ -270,18 +281,19 @@ export function createWorkspaceController({
       }
       return projects || []
     } catch (error) {
-      if (!isCurrent('projects', request) || state.orgId !== orgId) return null
+      if (!guard.isCurrent() || !isCurrent('projects', request) || state.orgId !== orgId) return null
       const message = explain(error)
+      const status = typeof error?.status === 'number' ? error.status : null
       const unbound = isBootstrapRequired(error)
       if (unbound) {
         invalidateAll()
         writeStoredOrgId(null, storage)
-        publish({ projects: [], projectsError: null, projectsLoading: false, projectsLoaded: false,
+        publish({ projects: [], projectsError: null, projectsErrorStatus: null, projectsLoading: false, projectsLoaded: false,
           bootstrapState: 'unbound', bootstrapMessage: message, orgId: null,
           openProjectId: null, workspace: null, canonicalVersionId: null,
           workspaceLoading: false, projectBusy: false, orgBusy: false })
       } else {
-        publish({ projects: [], projectsError: message, projectsLoading: false, projectsLoaded: false,
+        publish({ projects: [], projectsError: message, projectsErrorStatus: status, projectsLoading: false, projectsLoaded: false,
           bootstrapState: 'unavailable', bootstrapMessage: null })
       }
       return null
@@ -313,6 +325,7 @@ export function createWorkspaceController({
     return promise
 
     async function performOpen() {
+      const guard = workspaceGuard.begin(projectId)
       publish({
         openProjectId: projectId,
         workspace: null,
@@ -321,8 +334,8 @@ export function createWorkspaceController({
         projectsError: null,
       })
       try {
-        const workspace = await services.openProject(projectId, orgId)
-        if (!isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
+        const workspace = await services.openProject(projectId, orgId, { signal: guard.signal })
+        if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
         const settledOrgId = state.orgId
         if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage, tabStorage)
         const selected = revision && workspace?.project?.project_id === projectId &&
@@ -341,9 +354,14 @@ export function createWorkspaceController({
         if (versionId) invoke(callbacks.onCanonicalVersionSelected, versionId)
         if (defaultVersionId) invoke(callbacks.onCanonicalVersionSelected, defaultVersionId)
         return revision && !selected ? null : workspace
-      } catch {
-        if (!isCurrentWorkspace(request, projectId, orgId)) return null
-        publish({ workspace: null, workspaceError: humanizeError(null), workspaceLoading: false })
+      } catch (error) {
+        if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId)) return null
+        publish({
+          workspace: null,
+          workspaceError: humanizeError(error),
+          workspaceErrorStatus: typeof error?.status === 'number' ? error.status : null,
+          workspaceLoading: false,
+        })
         return null
       }
     }
@@ -357,19 +375,26 @@ export function createWorkspaceController({
     }
     const request = nextGeneration('workspace')
     const orgId = state.orgId
+    const guard = workspaceGuard.begin(projectId)
     publish({ workspaceLoading: true })
     try {
-      const workspace = await services.openProject(projectId, orgId)
-      if (!isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
+      const workspace = await services.openProject(projectId, orgId, { signal: guard.signal })
+      if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId) || !acceptWorkspaceOrg(workspace, orgId)) return null
       const settledOrgId = state.orgId
       if (!state.mock) writeStoredProjectId(settledOrgId, projectId, storage, tabStorage)
       publish({ workspace, workspaceLoading: false })
       invoke(callbacks.onWorkspaceRehydrated, { projectId, orgId: settledOrgId, workspace })
       return workspace
-    } catch {
-      if (!isCurrentWorkspace(request, projectId, orgId)) return null
+    } catch (error) {
+      if (!guard.isCurrent() || !isCurrentWorkspace(request, projectId, orgId)) return null
       // A transient refresh failure must retain the last good hydration.
-      publish({ workspaceLoading: false, ...(!state.workspace ? { workspaceError: humanizeError(null) } : {}) })
+      publish({
+        workspaceLoading: false,
+        ...(!state.workspace ? {
+          workspaceError: humanizeError(error),
+          workspaceErrorStatus: typeof error?.status === 'number' ? error.status : null,
+        } : {}),
+      })
       return null
     }
   }
@@ -567,6 +592,7 @@ export function createWorkspaceController({
       }
 
       const openRequest = nextGeneration('workspace')
+      const openGuard = workspaceGuard.begin(projectId)
       resumeAttempted = true
       publish({
         openProjectId: projectId,
@@ -576,14 +602,19 @@ export function createWorkspaceController({
         projectsError: null,
       })
       try {
-        const workspace = await services.openProject(projectId, orgId)
-        if (!isCurrent('workspace', openRequest) || state.openProjectId !== projectId || state.orgId !== orgId) return project
+        const workspace = await services.openProject(projectId, orgId, { signal: openGuard.signal })
+        if (!openGuard.isCurrent() || !isCurrent('workspace', openRequest) || state.openProjectId !== projectId || state.orgId !== orgId) return project
         if (!state.mock) writeStoredProjectId(orgId, projectId, storage, tabStorage)
         publish({ workspace, workspaceLoading: false })
         invoke(callbacks.onWorkspaceOpened, { projectId, orgId, workspace })
-      } catch {
-        if (isCurrent('workspace', openRequest) && state.openProjectId === projectId && state.orgId === orgId) {
-          publish({ workspace: null, workspaceError: humanizeError(null), workspaceLoading: false })
+      } catch (error) {
+        if (openGuard.isCurrent() && isCurrent('workspace', openRequest) && state.openProjectId === projectId && state.orgId === orgId) {
+          publish({
+            workspace: null,
+            workspaceError: humanizeError(error),
+            workspaceErrorStatus: typeof error?.status === 'number' ? error.status : null,
+            workspaceLoading: false,
+          })
         }
       } finally {
         if (isCurrent('project', request)) publish({ projectBusy: false })

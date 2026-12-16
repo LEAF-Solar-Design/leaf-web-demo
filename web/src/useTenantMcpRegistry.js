@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { humanizeError } from './errorHumanize.js'
+import { createRequestGuard } from './fetchBudget.js'
 import {
   connectTenantMcpServer,
   healthTenantMcpServer,
@@ -18,41 +19,66 @@ import {
 // `mock` renders the drawer inert (no network at all): the registry has no
 // mock backend, the same posture ClaudeAccountPanel takes for the Claude
 // grant (`if (mock) return null`).
-export default function useTenantMcpRegistry({ mock = false } = {}) {
+export default function useTenantMcpRegistry({ mock = false, scopeKey = null } = {}) {
   const [servers, setServers] = useState([])
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [listError, setListError] = useState(null)
+  const [listErrorStatus, setListErrorStatus] = useState(null)
   const generation = useRef(0)
+  const guardRef = useRef(null)
+  if (!guardRef.current) guardRef.current = createRequestGuard()
+  const scope = `${mock ? 'mock' : 'live'}:${scopeKey || ''}`
   // Read after an await: a mutation that settles after the switch to mock acts on the current mode.
   const mockRef = useRef(mock)
   mockRef.current = mock
 
   const refresh = useCallback(async () => {
-    if (mock) { generation.current += 1; setServers([]); setLoading(false); setError(null); setListError(null); return [] }
+    if (mock) {
+      generation.current += 1
+      guardRef.current.invalidate(scope)
+      setServers([])
+      setLoading(false)
+      setError(null)
+      setListError(null)
+      setListErrorStatus(null)
+      return []
+    }
     const gen = ++generation.current
+    const req = guardRef.current.begin(scope)
     setLoading(true)
     setError(null)
     try {
-      const list = await listTenantMcpServers()
-      if (gen !== generation.current) return list
+      const list = await listTenantMcpServers({ signal: req.signal })
+      if (!req.isCurrent() || gen !== generation.current) return list
       setServers(list)
       setListError(null)
+      setListErrorStatus(null)
       return list
     } catch (e) {
-      if (gen === generation.current) setListError(humanizeError(e))
+      if (req.isCurrent() && gen === generation.current) {
+        setListError(humanizeError(e))
+        setListErrorStatus(typeof e?.status === 'number' ? e.status : null)
+      }
       return null
     } finally {
-      if (gen === generation.current) setLoading(false)
+      if (req.isCurrent() && gen === generation.current) setLoading(false)
     }
-  }, [mock])
+  }, [mock, scope])
   const refreshRef = useRef(refresh)
   refreshRef.current = refresh
 
   useEffect(() => {
+    setServers([])
+    setListError(null)
+    setListErrorStatus(null)
     refresh()
-  }, [mock, refresh])
+    return () => {
+      generation.current += 1
+      guardRef.current.abort()
+    }
+  }, [mock, scope, refresh])
 
   const register = useCallback(async (url, label) => {
     if (mock) return null
@@ -106,7 +132,9 @@ export default function useTenantMcpRegistry({ mock = false } = {}) {
     }
   }, [mock])
 
-  // SurfaceFrame forwards error unchanged; carry retry here without changing scene wiring.
-  const visibleError = listError ? { kind: 'list', message: listError, retry: refresh, mutationError: error } : error
+  // SurfaceFrame forwards error unchanged; carry retry and status here without changing scene wiring.
+  const visibleError = listError
+    ? { kind: 'list', message: listError, status: listErrorStatus, retry: refresh, mutationError: error }
+    : error
   return { servers, loading, busy, error: visibleError, refresh, register, connect, health, unlink }
 }

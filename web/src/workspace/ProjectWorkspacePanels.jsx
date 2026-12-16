@@ -7,6 +7,7 @@ import { savedReportBinding, UNVERIFIED_REPORT_VERSION } from '../lib/savedRepor
 import ReceiptPanel, { deepRedact } from '../projects/ReceiptPanel.jsx'
 import ShipReceipts from '../ios/ShipReceipts.jsx'
 import ProjectMaterialIntake from './ProjectMaterialIntake.jsx'
+import { describeListState } from '../fetchBudget.js'
 import '../site/projectBoard.css'
 
 export const BOARD_PANE_REASONS = Object.freeze({
@@ -219,7 +220,8 @@ function JobDetail({ job, projectId }) {
 }
 
 export default function ProjectWorkspacePanels({
-  project, workspace, pane, onSelectPane, onBack, receipts, shipReceipts, slots,
+  project, workspace, workspaceLoading = false, workspaceError = null, workspaceErrorStatus = null, onRetryWorkspace = null,
+  pane, onSelectPane, onBack, receipts, shipReceipts, slots,
   onOpenVersion, onSelectJob, currentJob, mock,
 }) {
   const heading = useRef(null)
@@ -247,14 +249,55 @@ export default function ProjectWorkspacePanels({
       content = slots?.material ?? <ProjectMaterialIntake project={project || workspace?.project}
         artifacts={workspace?.drawing_artifacts || []} mock={mock} />
       break
-    case 'versions':
+    case 'versions': {
+      const versionState = !versions.length ? describeListState({
+        noun: 'versions',
+        loading: !workspace && workspaceLoading,
+        loaded: Boolean(workspace) && !workspaceLoading,
+        error: !workspace ? workspaceError : null,
+        errorStatus: !workspace ? workspaceErrorStatus : null,
+        totalCount: versions.length,
+        visibleCount: versions.length,
+        sentences: {
+          loading: 'Loading versions...',
+          noAccess: 'You do not have access to versions in this project.',
+          failed: workspaceError || 'Could not load versions. Try again.',
+          filtered: 'No versions match your filter.',
+          empty: 'No versions yet.',
+        },
+        actions: {
+          loading: 'Back to board',
+          noAccess: 'Back to board',
+          failed: 'Retry',
+          filtered: 'Clear filter',
+          empty: 'Add material',
+        },
+      }) : null
       content = versions.length ? <ul>{versions.map((version) => (
         <li key={version.version_id}>
           {onOpenVersion ? <button type="button" className="ground-row-action" onClick={() => onOpenVersion(version)}>v{version.seq} · {version.version_id}</button>
             : <>v{version.seq} · {version.version_id}</>}
         </li>
-      ))}</ul> : <p>No versions yet.</p>
+      ))}</ul> : versionState?.kind === 'failed' ? (
+        <div role="alert" data-list-state="failed">
+          <p>{versionState.sentence}</p>
+          {onRetryWorkspace && <button type="button" onClick={onRetryWorkspace}>{versionState.actionLabel}</button>}
+        </div>
+      ) : versionState?.kind === 'no-access' ? (
+        <div role="alert" data-list-state="no-access">
+          <p>{versionState.sentence}</p>
+          {onBack && <button type="button" onClick={onBack}>{versionState.actionLabel}</button>}
+        </div>
+      ) : versionState?.kind === 'loading' ? (
+        <p role="status" data-list-state="loading">{versionState.sentence}</p>
+      ) : (
+        <div data-list-state="empty">
+          <p>{versionState?.sentence || 'No versions yet.'}</p>
+          {onSelectPane && <button type="button" onClick={() => onSelectPane('material')}>Add material</button>}
+        </div>
+      )
       break
+    }
     case 'tools':
       content = tools.length ? <ul>{tools.map((tool, index) => (
         <li key={tool.tool_id || tool.name || index}>
@@ -265,8 +308,21 @@ export default function ProjectWorkspacePanels({
       break
     case 'jobs': {
       const projectId = (project || workspace?.project)?.project_id
+      const jobsFeed = !workspace && workspaceError ? {
+        status: workspaceErrorStatus === 401 ? 'auth' : workspaceErrorStatus === 403 ? 'forbidden' : 'stale',
+        errorStatus: workspaceErrorStatus,
+        dropped: 0,
+        onRetry: onRetryWorkspace,
+      } : undefined
       content = <>
-        <JobRail jobs={[...(workspace?.jobs || [])].reverse()} currentJob={currentJob} onSelectJob={onSelectJob} mock={mock} />
+        <JobRail
+          jobs={[...(workspace?.jobs || [])].reverse()}
+          currentJob={currentJob}
+          onSelectJob={onSelectJob}
+          mock={mock}
+          loading={!workspace && workspaceLoading}
+          buildFeed={jobsFeed}
+        />
         {currentJob && <JobDetail job={currentJob} projectId={projectId} />}
         <ReportComparison key={projectId} jobs={workspace?.jobs || []} projectId={projectId} />
       </>
