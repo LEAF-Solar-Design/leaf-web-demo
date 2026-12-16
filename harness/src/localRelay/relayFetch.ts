@@ -7,7 +7,9 @@ import { localRelayBroker, LocalRelayError, type LocalRelayBroker, type RelayPai
 const MAX_BODY_BYTES = 2_000_000;
 type Item = Record<string, unknown>;
 
-function requestUrl(input: RequestInfo | URL): URL | null {
+type FetchInput = Parameters<typeof fetch>[0];
+
+function requestUrl(input: FetchInput): URL | null {
   try {
     return new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   } catch {
@@ -21,7 +23,7 @@ function relayError(error: unknown): LocalRelayError {
 
 export function createRelayFetch(pair: RelayPair, opts: { firstTokenMs: number; signal?: AbortSignal },
   broker: Pick<LocalRelayBroker, "enqueue"> = localRelayBroker): typeof fetch {
-  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  return (async (input: FetchInput, init?: RequestInit): Promise<Response> => {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const url = requestUrl(input);
     if (method !== "POST" || !url?.pathname.endsWith("/v1/chat/completions")) throw new LocalRelayError("refused");
@@ -112,7 +114,7 @@ function chatMessages(instructions: unknown, input: unknown[]): Item[] {
  * Relay failures are reported to onRelayError with the broker code before they propagate.
  */
 export function responsesOverChat(chatFetch: typeof fetch, onRelayError?: (code: string) => void): typeof fetch {
-  return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  return (async (input: FetchInput, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
     if (!url?.pathname.endsWith("/responses") || typeof init?.body !== "string") return chatFetch(input, init);
     let request: Item;
