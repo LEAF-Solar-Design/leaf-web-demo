@@ -3,6 +3,7 @@ import { readActiveScope, subscribeActiveScope } from '../auth/activeScope.js'
 import { subscribeBeforeLogout } from '../auth.js'
 import { listProjectReferences, readProjectReferenceOriginal, registerProjectArloInput, readProjectArloInput, activateProjectArloInput, reviseProjectArloInput, restoreProjectArloInput, uploadProjectReference } from '../projects/api.js'
 import { humanizeError } from '../errorHumanize.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 const message = error => humanizeError(error?.message || 'Reference files could not be loaded. Try again.')
 const merge = (rows, added) => [...new Map([...rows, ...added].map(row => [row.material_id, row])).values()]
@@ -32,6 +33,11 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
   const [constraintError, setConstraintError] = useState('')
   const constraintErrorId = useId()
   const constraintForm = useRef(null)
+  const constraintValidation = useFieldValidation()
+  const { reset: resetConstraintValidation, setFieldError: setConstraintFieldError } = constraintValidation
+  useEffect(() => {
+    resetConstraintValidation()
+  }, [editor?.materialId, editor?.inputId, resetConstraintValidation])
   useEffect(() => {
     const form = constraintForm.current
     if (!form) return
@@ -41,7 +47,8 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
       const text = event.type === 'paste' ? event.clipboardData?.getData('text') : event.data
       if (path && typeof text === 'string' && text.includes(',')) {
         event.preventDefault()
-        setConstraintError(`${path} uses a period for decimals. Commas are not accepted; enter the value again.`)
+        setConstraintError('')
+        setConstraintFieldError(path, `${path} uses a period for decimals. Commas are not accepted; enter the value again.`)
       }
     }
     form.addEventListener('beforeinput', rejectComma)
@@ -50,7 +57,7 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
       form.removeEventListener('beforeinput', rejectComma)
       form.removeEventListener('paste', rejectComma)
     }
-  }, [editor?.materialId, editor?.inputId])
+  }, [editor?.materialId, editor?.inputId, setConstraintFieldError])
   const rejectedSaveFocus = useRef(null)
   useLayoutEffect(() => {
     if (arlo?.running) return
@@ -431,16 +438,43 @@ function ReferenceSession({ projectId, orgId, scope, onRunArlo }) {
           <button type="button" disabled={Boolean(arlo?.running) || !activeInputs[row.material_id].parent_id}
             onClick={() => void saveConstraints(row, true)}>Restore original</button>
         </>}
-        {editor?.materialId === row.material_id && <form ref={constraintForm} aria-label="ARLO constraints" onSubmit={event => { event.preventDefault(); void saveConstraints(row) }}>
-          {Object.entries(editor.fields).map(([path, value]) => <label key={path}>{path}
-            <input type="number" step="any" data-constraint-path={path} value={value} disabled={Boolean(arlo?.running)}
-              aria-describedby={constraintError ? constraintErrorId : undefined}
-              aria-invalid={constraintError && (constraintError.startsWith(`${path} `)
-                || !value.trim() || !Number.isFinite(Number(value))) ? true : undefined}
-              onChange={event => { setConstraintError(''); setEditor(previous => ({ ...previous, fields: { ...previous.fields, [path]: event.target.value } })) }} />
-          </label>)}
+        {editor?.materialId === row.material_id && <form ref={constraintForm} aria-label="ARLO constraints" noValidate onSubmit={event => {
+          event.preventDefault()
+          if (!constraintValidation.validateAll()) {
+            constraintValidation.focusFirstInvalid()
+            return
+          }
+          void saveConstraints(row)
+        }}>
+          {constraintValidation.summaryText && (Object.keys(editor.fields).length >= 3 || constraintValidation.errorCount > 1) && (
+            <p role="alert">{constraintValidation.summaryText}</p>
+          )}
+          {Object.entries(editor.fields).map(([path, value]) => {
+            const fieldProps = constraintValidation.register(path, (val) => {
+              const text = String(val ?? '').trim()
+              if (text.includes(',')) return `${path} uses a period for decimals. Commas are not accepted; enter the value again.`
+              if (!text || !Number.isFinite(Number(text))) return 'Enter a finite number.'
+              return null
+            }, {
+              value,
+              describedBy: constraintError ? constraintErrorId : undefined,
+              onChange: event => {
+                setConstraintError('')
+                setEditor(previous => ({ ...previous, fields: { ...previous.fields, [path]: event.target.value } }))
+              },
+            })
+            const serverInvalid = Boolean(constraintError && constraintError.startsWith(`${path} `))
+            return <div key={path}>
+              <label>{path}
+                <input type="number" step="any" data-constraint-path={path} value={value} disabled={Boolean(arlo?.running)}
+                  {...fieldProps}
+                  aria-invalid={fieldProps['aria-invalid'] || (serverInvalid ? true : undefined)} />
+              </label>
+              {constraintValidation.errors[path] && <p id={constraintValidation.errorId(path)} role="alert">{constraintValidation.errors[path]}</p>}
+            </div>
+          })}
           <button type="submit" disabled={Boolean(arlo?.running)}>Save revision</button>
-          <button type="button" disabled={Boolean(arlo?.running)} onClick={() => { setEditor(null); setConstraintError('') }}>Cancel editing</button>
+          <button type="button" disabled={Boolean(arlo?.running)} onClick={() => { setEditor(null); setConstraintError(''); resetConstraintValidation() }}>Cancel editing</button>
         </form>}
         {arlo?.materialId === row.material_id && constraintError && <p id={constraintErrorId} role="alert">{constraintError}</p>}
         {arlo?.materialId === row.material_id && (arlo.error

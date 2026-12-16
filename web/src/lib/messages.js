@@ -6,6 +6,7 @@ export const messages = Object.freeze({
   // WorkspaceSummary
   'workspace.openingLabel': 'Project opening',
   'workspace.openingStatus': 'Opening project...',
+  'workspace.openNoAccess': 'You do not have access to this project.',
   'workspace.openFailed': 'Could not open this project. {reason}',
   'workspace.openRetryHint': 'Retry to open the project, or close it and choose another.',
   'workspace.retry': 'Retry',

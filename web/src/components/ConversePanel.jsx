@@ -51,6 +51,7 @@ import QuestionsCard from './converse/QuestionsCard.jsx'
 import QuestionCard from './converse/QuestionCard.jsx'
 import PlanCard, { MAX_CONFIRM_SENDS, WAITING_FOR_TURN } from './converse/PlanCard.jsx'
 import AuthoringCard from './converse/AuthoringCard.jsx'
+import AttachmentTray from './AttachmentTray.jsx'
 import useChatPanelSize from './converse/useChatPanelSize.js'
 import LiveRegion from './LiveRegion.jsx'
 import { fmtDetail, modelBadge, orDash, usageCostLabel } from '../usage.js'
@@ -68,6 +69,7 @@ import { subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import { deliverProjectPageProposal } from '../site/projectPageProposalDelivery.js'
 import { getStoredOrgId } from '../api.js'
 import { getStoredActorBindingId } from '../projects/api.js'
+import { useDockPanelReporter } from './DockController.jsx'
 import ChatAction from './ChatAction.jsx'
 import { CONDITION_PRIORITY, useCondition } from '../lib/conditions.js'
 import { useSurfaceFrame } from '../site/SurfaceFrame.jsx'
@@ -1480,6 +1482,25 @@ export default function ConversePanel({
     })
   }
 
+  const dockReporter = useDockPanelReporter()
+  const stopRef = useRef(stop)
+  stopRef.current = stop
+  const canDockStop = Boolean(busy && stoppableTurnId)
+  useEffect(() => {
+    if (!dockReporter) return undefined
+    dockReporter.reportStopState({
+      canStop: canDockStop,
+      stopping,
+      label: 'Stop',
+      onStop: () => stopRef.current?.(),
+    })
+    return undefined
+  }, [dockReporter, canDockStop, stopping])
+  useEffect(() => {
+    if (!dockReporter) return undefined
+    return () => dockReporter.reportStopState(null)
+  }, [dockReporter])
+
   // Esc interrupts, matching the terminal client, wherever focus is in the page.
   // S27: through the one owner stack at the run layer. Every menu, sheet,
   // drawer, open card or proposal above it closes first, the stack consumes
@@ -2619,17 +2640,6 @@ export default function ConversePanel({
               })}
             </div>
           )}
-          {(attachmentError || attachments.length > 0) && (
-            <div className="converse-composer-attachments" role={attachmentError ? 'alert' : undefined}>
-              {attachmentError && <span className="converse-composer-att-err">{attachmentError}</span>}
-              {attachments.map((image) => (
-                <span key={image.id} className="converse-att-chip">
-                  <img src={image.thumbnailUrl} alt="Pending image attachment" width="24" height="24" />
-                  <button type="button" className="converse-att-remove" onClick={() => removeAttachment(image.id)} aria-label="Remove image attachment">Remove</button>
-                </span>
-              ))}
-            </div>
-          )}
           <div className="converse-composer-row">
             <textarea
               ref={composerRef}
@@ -2677,6 +2687,7 @@ export default function ConversePanel({
             )}
           </div>
         </div>
+        <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError} text={input} onChangeText={(next) => { setInput(next); setSecretNotice(null) }} composerRef={composerRef} draftKey={`${projectContext?.project_id || ''}:${sessionId || ''}`} disabled={busy} />
       </div>
     </>
   )

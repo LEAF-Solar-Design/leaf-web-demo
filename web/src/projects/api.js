@@ -29,6 +29,7 @@
 // not be laundered into "temporary problem, try again", which is a lie the
 // caller will retry forever.
 import { config, noteUnauthorized } from '../api.js'
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithBudget } from '../fetchBudget.js'
 import { WORKSPACE_ORG_KEY } from '../controllers/workspace/createWorkspaceController.js'
 import { readActiveScope } from '../auth/activeScope.js'
 import { serviceState, serviceHeaders, serviceRequestAuthority } from '../lib/serviceAuthSession.js'
@@ -125,14 +126,16 @@ function detailOf(body) {
 }
 
 async function request(path, opts = {}) {
-  const { responseType, expectedScope, ...options } = opts
+  const { responseType, expectedScope, timeoutMs, ...options } = opts
   if (expectedScope !== undefined && readActiveScope() !== expectedScope) {
     throw new Error('Your account changed. Open the project again.')
   }
   const headers = { ...(options.headers || {}), ...identityHeaders(options.orgId) }
   const { orgId: _ignored, ...init } = options
   const serviceAuthority = serviceRequestAuthority()
-  const res = await fetch(`${config.apiBase}${path}`, { ...init, headers })
+  const res = timeoutMs == null
+    ? await fetch(`${config.apiBase}${path}`, { ...init, headers })
+    : await fetchWithBudget(fetch, `${config.apiBase}${path}`, { ...init, headers }, timeoutMs)
   if (res.status === 401) noteUnauthorized(res, path, headers.Authorization, { serviceAuthority })
   if (!res.ok) {
     let body = null
@@ -303,9 +306,9 @@ export async function createBlankProject(name, orgId) {
 }
 
 // GET /api/orgs/{id}/identities returns existing organization bindings.
-export async function getOrgIdentities(orgId) {
+export async function getOrgIdentities(orgId, { signal } = {}) {
   const id = requireUuid(orgId, 'organization')
-  return request(`/api/orgs/${id}/identities`, { orgId: id })
+  return request(`/api/orgs/${id}/identities`, { orgId: id, signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })
 }
 
 export function createOrgInvitation(orgId, label) {
@@ -315,9 +318,9 @@ export function createOrgInvitation(orgId, label) {
   })
 }
 
-export function listOrgInvitations(orgId) {
+export function listOrgInvitations(orgId, { signal } = {}) {
   const id = requireUuid(orgId, 'organization')
-  return request(`/api/orgs/${id}/invitations`, { orgId: id })
+  return request(`/api/orgs/${id}/invitations`, { orgId: id, signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })
 }
 
 export function revokeOrgInvitation(orgId, invitationId) {
@@ -347,9 +350,9 @@ export async function setIdentityDisplayName(orgId, bindingId, displayName) {
 // GET /api/projects/{id}/lifecycle -> {project, members, files, receipts}.
 // The single read every lifecycle component is fed from; see
 // useProjectLifecycle.js for the one-fetch/refetch-after-mutation contract.
-export async function getProjectLifecycle(projectId) {
+export async function getProjectLifecycle(projectId, { signal } = {}) {
   const id = requireUuid(projectId, 'project')
-  return request(`/api/projects/${id}/lifecycle`)
+  return request(`/api/projects/${id}/lifecycle`, { signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })
 }
 
 // POST /api/projects/{id}/members {binding_id, role} -> {member, receipt}.

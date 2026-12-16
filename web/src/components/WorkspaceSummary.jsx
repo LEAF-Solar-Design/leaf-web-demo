@@ -16,6 +16,7 @@ import EscCap from './EscCap.jsx'
 import ArloProjectJob from './ArloProjectJob.jsx'
 import { humanizeError } from '../errorHumanize.js'
 import { format } from '../lib/messages.js'
+import { describeListState } from '../fetchBudget.js'
 
 const JOB_STATE = {
   succeeded: { dot: 'dot', tint: 'ok', labelKey: 'workspace.jobStateSucceeded' },
@@ -26,18 +27,42 @@ const JOB_STATE = {
 }
 
 export default function WorkspaceSummary({
-  workspace, loading, error, onRetry, selectedVersionId, onSelectVersion, onClose,
+  workspace, loading, error, errorStatus = null, onRetry, selectedVersionId, onSelectVersion, onClose,
 }) {
-  if (!workspace && (loading || error)) return (
-    <section className="card workspace-summary" aria-label={format('workspace.openingLabel')}>
-      {loading ? <p role="status">{format('workspace.openingStatus')}</p> : <>
-        <p role="alert">{format('workspace.openFailed', { reason: humanizeError(null) })}</p>
-        <p>{format('workspace.openRetryHint')}</p>
-        <button type="button" onClick={onRetry}>{format('workspace.retry')}</button>
-      </>}
-      <EscCap type="button" onClick={onClose} label={format('workspace.close')} />
-    </section>
-  )
+  if (!workspace && (loading || error)) {
+    const state = describeListState({
+      noun: 'project',
+      loading,
+      loaded: false,
+      error,
+      errorStatus,
+      totalCount: 0,
+      visibleCount: 0,
+      sentences: {
+        loading: format('workspace.openingStatus'),
+        noAccess: format('workspace.openNoAccess'),
+        failed: format('workspace.openFailed', { reason: error || humanizeError(null) }),
+      },
+      actions: {
+        loading: format('workspace.close'),
+        noAccess: format('workspace.close'),
+        failed: format('workspace.retry'),
+      },
+    })
+    return (
+      <section className="card workspace-summary" aria-label={format('workspace.openingLabel')} data-list-state={state?.kind}>
+        {state?.kind === 'loading' ? <p role="status">{state.sentence}</p> : state?.kind === 'no-access' ? <>
+          <p role="alert">{state.sentence}</p>
+          <button type="button" onClick={onClose}>{state.actionLabel}</button>
+        </> : <>
+          <p role="alert">{state?.sentence || format('workspace.openFailed', { reason: humanizeError(null) })}</p>
+          <p>{format('workspace.openRetryHint')}</p>
+          <button type="button" onClick={onRetry}>{state?.actionLabel || format('workspace.retry')}</button>
+        </>}
+        <EscCap type="button" onClick={onClose} label={format('workspace.close')} />
+      </section>
+    )
+  }
   if (!workspace) return null
   const project = workspace.project || {}
   const projectName = project.name || format('workspace.fallbackProject')

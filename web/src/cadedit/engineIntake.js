@@ -8,9 +8,17 @@
 // a huge document is truncated at MAX_POINTS with the truncation reported.
 import { blockDefinitions, MAX_GLYPH_CHARS, textGlyphPolylines } from '../components/viewerIntake.js'
 import { MAX_CLIP_EDGE_CHECKS, prepareBlockClip } from './clipBlockPolyline.js'
+import { evaluateLargeDrawing } from '../workers/drawingPrepareCodec.js'
 
 export const MAX_POINTS = 200_000
 export const CIRCLE_SEGMENTS = 48
+
+export function isFullStudioDwgFidelityEnabled() {
+  if (typeof import.meta !== 'undefined' && import.meta.env) {
+    return import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1'
+  }
+  return false
+}
 export const ARC_STEP_DEG = 7.5
 export const MIN_ARC_POINTS = 8
 /** A TEXT's bounds/preview proxy is this many heights wide per character. */
@@ -65,10 +73,10 @@ export function hexHandle(id) {
   return BigInt(raw).toString(16).toUpperCase()
 }
 
-function circlePoints(cx, cy, z, r) {
-  const pts = new Array(CIRCLE_SEGMENTS)
-  for (let i = 0; i < CIRCLE_SEGMENTS; i += 1) {
-    const a = (i / CIRCLE_SEGMENTS) * Math.PI * 2
+function circlePoints(cx, cy, z, r, segments = CIRCLE_SEGMENTS) {
+  const pts = new Array(segments)
+  for (let i = 0; i < segments; i += 1) {
+    const a = (i / segments) * Math.PI * 2
     pts[i] = [cx + r * Math.cos(a), cy + r * Math.sin(a), z]
   }
   return pts
@@ -118,12 +126,12 @@ export function arcSweepDeg(startDeg, endDeg) {
   return hi
 }
 
-function arcPoints(cx, cy, z, r, startDeg, endDeg) {
+function arcPoints(cx, cy, z, r, startDeg, endDeg, stepDeg = ARC_STEP_DEG, minPts = MIN_ARC_POINTS) {
   // DXF arcs sweep counter-clockwise from start to end (arcSweepDeg), and the samples start
   // from the start's exact residue past four turns, so a huge start cannot absorb the sweep.
   const sweep = arcSweepDeg(startDeg, endDeg)
   const s0 = Math.abs(startDeg) <= 1440 ? startDeg : startDeg % 360
-  const n = Math.max(MIN_ARC_POINTS, Math.ceil(sweep / ARC_STEP_DEG) + 1)
+  const n = Math.max(minPts, Math.ceil(sweep / stepDeg) + 1)
   const pts = new Array(n)
   for (let i = 0; i < n; i += 1) {
     const a = ((s0 + (sweep * i) / (n - 1)) * Math.PI) / 180
@@ -414,7 +422,7 @@ export function mleaderSchematic(entity) {
 }
 
 /** One entity -> one intake polyline, or null when it has nothing drawable. `markSize` is a POINT marker's half-size. */
-export function entityToPolyline(entity, markSize = POINT_MARK) {
+export function entityToPolyline(entity, markSize = POINT_MARK, simplify = false) {
   if (!entity || typeof entity !== 'object') return null
   const handle = hexHandle(entity.id ?? entity.handle ?? '')
   const layer = typeof entity.layer === 'string' && entity.layer ? entity.layer : '0'
@@ -463,9 +471,10 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
     const axis = Array.isArray(entity.majorAxis) ? entity.majorAxis : null
     const ratio = entity.ratio
     if (!c || !axis || !finite(axis[0]) || !finite(axis[1]) || (axis[0] === 0 && axis[1] === 0) || !finite(ratio) || ratio <= 0 || ratio > 1) return null
-    const pts = new Array(ELLIPSE_SEGMENTS)
-    for (let i = 0; i < ELLIPSE_SEGMENTS; i += 1) {
-      const t = (i / ELLIPSE_SEGMENTS) * Math.PI * 2
+    const segs = simplify ? 16 : ELLIPSE_SEGMENTS
+    const pts = new Array(segs)
+    for (let i = 0; i < segs; i += 1) {
+      const t = (i / segs) * Math.PI * 2
       const cs = Math.cos(t)
       const sn = Math.sin(t) * ratio
       pts[i] = [c[0] + axis[0] * cs - axis[1] * sn, c[1] + axis[1] * cs + axis[0] * sn, c[2]]
@@ -476,10 +485,10 @@ export function entityToPolyline(entity, markSize = POINT_MARK) {
     const c = point(verts[0])
     const r = entity.radius
     if (!c || !finite(r) || r <= 0) return null
-    if (type === 'CIRCLE') return addColor({ handle, layer, pts: circlePoints(c[0], c[1], c[2], r), closed: true })
+    if (type === 'CIRCLE') return addColor({ handle, layer, pts: circlePoints(c[0], c[1], c[2], r, simplify ? 12 : CIRCLE_SEGMENTS), closed: true })
     const { startDeg, endDeg } = entity
     if (!finite(startDeg) || !finite(endDeg)) return null
-    return addColor({ handle, layer, pts: arcPoints(c[0], c[1], c[2], r, startDeg, endDeg), closed: false })
+    return addColor({ handle, layer, pts: arcPoints(c[0], c[1], c[2], r, startDeg, endDeg, simplify ? 30 : ARC_STEP_DEG, simplify ? 4 : MIN_ARC_POINTS), closed: false })
   }
   if (!['LINE', 'LWPOLYLINE', 'POLYLINE'].includes(type)) return null
   const pts = []
@@ -762,7 +771,7 @@ export function projectServerBlocks(intake) {
     incompleteInserts: inserts.filter((insert) => insert.incomplete).length }
 }
 
-export function engineIntake(entities, documentId = '', catalogue = entities?.blocks, sourceEntityCount = null) {
+export function engineIntake(entities, documentId = '', catalogue = entities?.blocks, sourceEntityCount = null, options = null) {
   const polylines = []
   const inserts = []
   let points = 0
@@ -800,6 +809,12 @@ export function engineIntake(entities, documentId = '', catalogue = entities?.bl
     }
   }
   const markSize = pointMarkSize(minX <= maxX ? { w: maxX - minX, h: maxY - minY } : null)
+  const effectiveEntityCount = Number.isSafeInteger(sourceEntityCount) && sourceEntityCount >= 0
+    ? Math.max(sourceEntityCount, sourceCount)
+    : sourceCount
+  const largeDrawingNoticeAllowed = isFullStudioDwgFidelityEnabled() && options?.largeDrawingNoticeShown !== false
+  const largeDrawing = largeDrawingNoticeAllowed ? evaluateLargeDrawing(effectiveEntityCount) : null
+  const simplify = Boolean(largeDrawing?.simplified && largeDrawing.message)
   for (const entity of list) {
     if (entity?.modelSpace === false) continue
     if (entity?.type === 'INSERT') {
@@ -859,7 +874,7 @@ export function engineIntake(entities, documentId = '', catalogue = entities?.bl
       polylines.push(...batch)
       continue
     }
-    const pl = entityToPolyline(entity, markSize)
+    const pl = entityToPolyline(entity, markSize, simplify)
     if (!pl) continue
     if (points + pl.pts.length > MAX_POINTS) { truncated += 1; continue }
     points += pl.pts.length
@@ -870,13 +885,31 @@ export function engineIntake(entities, documentId = '', catalogue = entities?.bl
     selectable: group.selectable, description: group.description,
     members: (group.memberIds || []).map(hexHandle),
   }))
-  const diagnostics = { truncated, omittedDimensions, incompleteInserts: inserts.filter((insert) => insert.incomplete).length }
+  const diagnostics = {
+    truncated,
+    omittedDimensions,
+    incompleteInserts: inserts.filter((insert) => insert.incomplete).length,
+    ...(largeDrawing ? { largeDrawing: true } : {}),
+  }
   const sourceSummary = {
     entityCount: Number.isSafeInteger(sourceEntityCount) && sourceEntityCount >= 0 ? sourceEntityCount : sourceCount,
     countsByType: Object.fromEntries(countsByType),
     countsByLayer: Object.fromEntries(countsByLayer),
   }
-  return { source: 'engine', documentId: String(documentId || ''), sourceSummary, polylines, inserts, blocks, groups, faces3d: [], points, truncated, diagnostics }
+  return {
+    source: 'engine',
+    documentId: String(documentId || ''),
+    sourceSummary,
+    polylines,
+    inserts,
+    blocks,
+    groups,
+    faces3d: [],
+    points,
+    truncated,
+    diagnostics,
+    ...(largeDrawing ? { largeDrawing } : {}),
+  }
 }
 
 export function projectionSummary(diagnostics) {

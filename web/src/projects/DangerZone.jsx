@@ -4,6 +4,7 @@
  */
 import { useLayoutEffect, useRef, useState } from 'react'
 import { humanizeError } from '../errorHumanize.js'
+import useFieldValidation from '../lib/useFieldValidation.js'
 
 function errorMessage(e, fallback) {
   return humanizeError(typeof e?.body?.detail === 'string' ? e.body.detail : e || fallback)
@@ -28,6 +29,7 @@ function DangerAction({
   const inputRef = useRef(null)
   const confirmRef = useRef(null)
   const openedRef = useRef(false)
+  const { register, errors, errorId, validateAll, focusFirstInvalid, reset } = useFieldValidation()
 
   useLayoutEffect(() => {
     if (open) {
@@ -39,22 +41,35 @@ function DangerAction({
     }
   }, [open])
 
-  const matches = !requiresName || (kind === 'delete' ? typed === projectName : typed.trim() === projectName)
+  const validateConfirmName = (value) => {
+    const raw = String(value || '')
+    if (!raw.trim()) return `Type ${projectName} to confirm.`
+    const ok = kind === 'delete' ? raw === projectName : raw.trim() === projectName
+    if (!ok) return `Enter the exact project name (${projectName}) to confirm.`
+    return null
+  }
 
   const start = () => {
     setOpen(true)
     setTyped('')
     setError(null)
+    reset()
   }
 
   const cancel = () => {
     setOpen(false)
     setTyped('')
     setError(null)
+    reset()
   }
 
-  const run = async () => {
-    if (!matches || busy) return
+  const run = async (event) => {
+    event?.preventDefault?.()
+    if (busy) return
+    if (requiresName && !validateAll()) {
+      focusFirstInvalid()
+      return
+    }
     setBusy(true)
     setError(null)
     try {
@@ -62,6 +77,7 @@ function DangerAction({
       setReceipt(result?.receipt || null)
       setOpen(false)
       setTyped('')
+      reset()
     } catch (e) {
       setError(errorMessage(e, `${heading} did not go through. Nothing changed.`))
     } finally {
@@ -83,7 +99,7 @@ function DangerAction({
       )}
 
       {open && (
-        <div className="danger-action-confirm">
+        <form className="danger-action-confirm" noValidate onSubmit={run}>
           {undo ? (
             <p className="danger-action-undo">{undo.description}</p>
           ) : (
@@ -92,25 +108,30 @@ function DangerAction({
             </p>
           )}
 
-          {requiresName && <label className="danger-action-typed">
-            Type <strong>{projectName}</strong> to confirm
-            <input
-              ref={inputRef}
-              type="text"
-              value={typed}
-              onChange={(event) => setTyped(event.target.value)}
-              disabled={busy}
-              aria-label={`Type the project name to confirm ${kind}`}
-            />
-          </label>}
+          {requiresName && <>
+            <label className="danger-action-typed">
+              Type <strong>{projectName}</strong> to confirm
+              <input
+                type="text"
+                value={typed}
+                disabled={busy}
+                aria-label={`Type the project name to confirm ${kind}`}
+                {...register('confirmName', validateConfirmName, {
+                  ref: inputRef,
+                  value: typed,
+                  onChange: (event) => setTyped(event.target.value),
+                })}
+              />
+            </label>
+            {errors.confirmName && <p id={errorId('confirmName')} className="danger-action-error" role="alert">{errors.confirmName}</p>}
+          </>}
 
           <div className="danger-action-buttons">
             <button
               ref={confirmRef}
-              type="button"
+              type="submit"
               className="chip-danger-confirm"
-              disabled={!matches || busy}
-              onClick={run}
+              disabled={busy}
             >
               {busy ? `${confirmLabel}…` : confirmLabel}
             </button>
@@ -120,7 +141,7 @@ function DangerAction({
           </div>
 
           {error && <p className="danger-action-error" role="alert">{error}</p>}
-        </div>
+        </form>
       )}
 
       {receipt && (
