@@ -247,6 +247,8 @@ class _ServiceCursor:
     def fetchone(self):
         return next(self.rows)
 
+    fetchall = fetchone
+
 
 def _service_database(monkeypatch, rows):
     from contextlib import contextmanager
@@ -448,6 +450,16 @@ def test_service_browser_sql_session_revocation_and_cookie_validation(service_co
     service.store.revoke(service_config, binding, "secret")
     with pytest.raises(HTTPException):
         service.store.revoke(service_config, binding, "secret")
+    # ACC-08 SQL: own-session list/revoke pin subject + deployment, never read secrets.
+    cur = _service_database(monkeypatch, [[], None])
+    assert service.store.list_owned(service_config, SERVICE_SUBJECT) == []
+    with pytest.raises(HTTPException) as error:
+        service.store.revoke_owned(service_config, binding, SERVICE_SUBJECT)
+    assert error.value.status_code == 404
+    for sql, params in cur.calls:
+        assert "subject=%s" in sql and "environment=%s" in sql and "origin=%s" in sql
+        assert "revoked_at IS NULL" in sql and SERVICE_SUBJECT in params
+        assert "sealed_token" not in sql and "secret_hash" not in sql
     for raw in ("", service.SESSION_COOKIE + "=bad",
                 (service.SESSION_COOKIE + "=" + "a" * 43 + "; ") * 2):
         with pytest.raises(HTTPException):
@@ -500,6 +512,9 @@ def test_service_browser_http_unit_flow(service_config, monkeypatch):
     challenge = "10000000-0000-4000-8000-000000000001"
     binding = "10000000-0000-4000-8000-000000000002"
     memory = {"approved": False, "consumed": False, "revoked": False}
+    own_other = "10000000-0000-4000-8000-000000000003"
+    foreign = "10000000-0000-4000-8000-000000000004"
+    live = {own_other: SERVICE_SUBJECT, foreign: "ForeignClient1@clients"}
     token = mint(iss="https://leafautomation.us.auth0.com/", extra_claims=_service_admin_claims())
     class UnitStore:
         def create(self, cfg, nonce):
@@ -516,7 +531,8 @@ def test_service_browser_http_unit_flow(service_config, monkeypatch):
             return {"exists": True, "pending": not memory["consumed"], "expired": False,
                     "environment": cfg.environment, "origin": cfg.origin}
 
-        def consume(self, cfg, selected, nonce):
+        def consume(self, cfg, selected, nonce, label=None):
+            memory["label"] = label
             if (selected != challenge or nonce != memory["nonce"]
                     or not memory["approved"] or memory["consumed"]):
                 return None
@@ -533,6 +549,19 @@ def test_service_browser_http_unit_flow(service_config, monkeypatch):
         def revoke(self, cfg, selected, secret):
             assert selected == binding and secret == "s" * 43
             memory["revoked"] = True
+
+        # Filters by subject exactly as the SQL predicate does (pinned below).
+        def list_owned(self, cfg, subject):
+            now = datetime.now(timezone.utc)
+            rows = [{"binding_id": binding, "subject": SERVICE_SUBJECT}] + [
+                {"binding_id": k, "subject": v} for k, v in live.items()]
+            return [{**r, "client_label": None, "created_at": now, "last_seen_at": None,
+                     "expires_at": now} for r in rows if r["subject"] == subject]
+
+        def revoke_owned(self, cfg, selected, subject):
+            if live.get(selected) != subject:
+                service.deny(404)
+            del live[selected]
     monkeypatch.setattr(service, "store", UnitStore())
     app = FastAPI()
     app.include_router(routes.router)
@@ -572,11 +601,38 @@ def test_service_browser_http_unit_flow(service_config, monkeypatch):
     assert client.get("/api/auth/agent/session", headers=service_headers).status_code == 409
     monkeypatch.setattr(deps, "resolve_active_platform_tenant_authority",
                         lambda sub: ("org_acme_solar", "hosted_pro"))
+    # ACC-08: own sessions only, foreign ids are an opaque 404, no token or secret echoed.
+    assert memory["label"] == "Browser"
+    listed = client.get("/api/auth/agent/sessions", headers=service_headers)
+    assert listed.status_code == 200 and listed.json()["current_session_id"] == binding
+    by_id = {item["session_id"]: item for item in listed.json()["sessions"]}
+    assert set(by_id) == {binding, own_other} and by_id[binding]["current"]
+    assert not by_id[own_other]["current"] and foreign not in listed.text
+    for text in (token, "s" * 43, "sealed_token", "secret_hash"):
+        assert text not in listed.text
+    sessions_url = "/api/auth/agent/sessions/"
+    assert client.get("/api/auth/agent/sessions").status_code == 401
+    assert client.delete(sessions_url + foreign, headers={**service_headers, **origin}).status_code == 404
+    assert client.delete(sessions_url + own_other, headers={**service_headers, "Origin": "https://evil.invalid"}).status_code == 403
+    assert set(live) == {own_other, foreign}
+    revoked = client.delete(sessions_url + own_other, headers={**service_headers, **origin})
+    assert revoked.status_code == 200 and revoked.json() == {
+        "revoked": True, "session_id": own_other, "current": False}
+    assert set(live) == {foreign} and not memory["revoked"]
+    assert client.delete(sessions_url + own_other, headers={**service_headers, **origin}).status_code == 404
     assert client.post("/api/auth/agent/logout", headers={**service_headers, "Origin": "https://evil.invalid"}).status_code == 403
     assert not memory["revoked"]
     signed_out = client.post("/api/auth/agent/logout", headers={**service_headers, **origin})
     assert signed_out.status_code == 200 and memory["revoked"]
     assert "Max-Age=0" in signed_out.headers["set-cookie"]
+    assert client.get("/api/auth/agent/session", headers=service_headers).status_code == 401
+    # Revoking the current session by id behaves like sign-out.
+    memory["revoked"] = False
+    client.cookies.set(service.SESSION_COOKIE, "s" * 43)
+    current = client.delete(sessions_url + binding, headers={**service_headers, **origin})
+    assert current.status_code == 200 and current.json()["current"] is True
+    assert current.json()["authenticated"] is False and memory["revoked"]
+    assert "Max-Age=0" in current.headers["set-cookie"] and token not in current.text
     assert client.get("/api/auth/agent/session", headers=service_headers).status_code == 401
 
 

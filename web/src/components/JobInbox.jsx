@@ -435,7 +435,7 @@ export default function JobInbox({
         : 'No project activity recorded yet.'
 
   return (
-    <aside className="job-inbox">
+    <aside className="job-inbox" role="complementary" aria-label="Notifications">
       <h2>
         Notifications
         <span className="n">{visible.length}</span>

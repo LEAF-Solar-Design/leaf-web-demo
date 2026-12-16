@@ -94,8 +94,15 @@ export function labelOverlay(mount, drawing, fallback) {
   const resolveFont = fontResolver(ctx, drawing.styles)
   mount.appendChild(canvas)
   let lastKey, lastLayers
+  let disposed = false
   return {
-    dispose: () => canvas.remove(),
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      canvas.width = 0
+      canvas.height = 0
+      canvas.remove()
+    },
     invalidate() { lastKey = undefined },
     paint(camera, layers, width, height, ratio) {
       const { left, right, top, bottom, zoom, position, matrixWorld } = camera

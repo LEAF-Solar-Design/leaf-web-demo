@@ -23,7 +23,7 @@ import { CAD_SYNC_SUFFIX, cadSyncForm, hasSyncablePlan, storeRefusalSentence } f
 import { PLAN_REQUIRED_MESSAGE } from './errorPresentation.js'
 import { groupToolsByFamily } from './mock/mockCapabilities.js'
 import { listMockCatalogTools, registerMockCatalogTool } from './mock/mockCatalog.js'
-import { fetchWithBudget } from './fetchBudget.js'
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithBudget } from './fetchBudget.js'
 import * as mockVersions from './mock/mockVersions.js'
 import { track, trackErrorShown } from './telemetry.js'
 // The credential guard rides the WIRE, not the composers (slice 8a round 3).
@@ -405,11 +405,14 @@ export function noteUnauthorized(response, source = 'api', sentAuth = undefined,
   return response
 }
 
-async function apiFetch(input, init, source = 'api') {
+async function apiFetch(input, init, source = 'api', timeoutMs = null) {
   // Every api.js call site passes plain-object headers, so the sent bearer is
   // readable directly; a Headers instance would read as undefined -> no wipe.
   const serviceAuthority = serviceRequestAuthority()
-  return noteUnauthorized(await fetch(input, init), source, init?.headers?.Authorization, { serviceAuthority })
+  const res = timeoutMs == null
+    ? await fetch(input, init)
+    : await fetchWithBudget(fetch, input, init || {}, timeoutMs)
+  return noteUnauthorized(res, source, init?.headers?.Authorization, { serviceAuthority })
 }
 
 export class BindingGrantError extends Error {
@@ -943,8 +946,8 @@ export async function getOrg(orgId) {
 }
 
 // GET /api/projects -> {projects:[{project_id,name,status,created_at,...}]}. X-Org-Id scoped.
-export async function listProjects(orgId) {
-  const data = await http('/api/projects', { headers: { ...orgHeaders(orgId) } })
+export async function listProjects(orgId, { signal } = {}) {
+  const data = await http('/api/projects', { headers: { ...orgHeaders(orgId) }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   return data.projects || []
 }
 
@@ -1024,8 +1027,8 @@ export async function importUploadedDrawingVersion(projectId, { drawingId, versi
   } finally { clearTimeout(timer) }
 }
 
-export async function openProject(projectId, orgId) {
-  return http(`/api/projects/${encodeURIComponent(projectId)}`, { headers: { ...orgHeaders(orgId) } })
+export async function openProject(projectId, orgId, { signal } = {}) {
+  return http(`/api/projects/${encodeURIComponent(projectId)}`, { headers: { ...orgHeaders(orgId) }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
 }
 
 // --- Operator tenant controls (?ops=1 only) -------------------------------
@@ -1260,6 +1263,38 @@ export async function saveByokSettings(changes) {
   })
 }
 
+// LocalLink devices (owner-bound; the server lists only the caller's own).
+//   GET  /api/link/devices -> {devices:[{device_id,label,platform,link_version,modules,online,
+//        last_seen,revoked,endpoints,tool_call_probe}]}
+//   POST /api/link/devices/{id}/detect -> {detect_requested:true}; the result arrives on the
+//        device's next heartbeat, so callers poll listLinkDevices.
+//   PUT  /api/tenant/model-route {provider:"local_device",device_id,model,label,offline_policy}
+//        Errors carry the server `code` in error.body.code.
+export async function listLinkDevices() {
+  return http('/api/link/devices', { headers: { 'X-Tenant-Id': TENANT }, cache: 'no-store' })
+}
+
+export async function requestLinkDetect(deviceId) {
+  return http(`/api/link/devices/${encodeURIComponent(deviceId)}/detect`, {
+    method: 'POST',
+    headers: { 'X-Tenant-Id': TENANT },
+  })
+}
+
+export async function setLocalDeviceRoute({ deviceId, model, label, offlinePolicy }) {
+  return http('/api/tenant/model-route', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
+    body: JSON.stringify({
+      choice: 'local_device',
+      device_id: deviceId,
+      model,
+      label,
+      offline_policy: offlinePolicy,
+    }),
+  })
+}
+
 // POST the token ONCE. Callers must clear their field immediately after; this
 // layer keeps no reference to it beyond the request body and logs nothing.
 // `kind` ("api_key" = an Anthropic API key billed at API rates) is sent explicitly
@@ -1308,8 +1343,8 @@ export async function unlinkClaudeGrant(accountId) {
 //   GET    /api/tenant/mcp-servers/{id}/health    bounded ping
 //   DELETE /api/tenant/mcp-servers/{id}           unlink
 // List failures must remain distinguishable from a successful empty list.
-export async function listTenantMcpServers() {
-  const body = await http('/api/tenant/mcp-servers', { headers: { 'X-Tenant-Id': TENANT } })
+export async function listTenantMcpServers({ signal } = {}) {
+  const body = await http('/api/tenant/mcp-servers', { headers: { 'X-Tenant-Id': TENANT }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   if (!Array.isArray(body?.servers)) throw new Error('Linked services could not be loaded. Try again.')
   return body.servers
 }
@@ -1380,9 +1415,16 @@ function integrationRow(row) {
     }) }
 }
 
-async function integrationRequest(path, method = 'GET', payload, expected = 200) {
+async function integrationRequest(path, method = 'GET', payload, expected = 200, { signal } = {}) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 30000)
+  let timedOut = false
+  const abortFromUpstream = () => controller.abort(signal?.reason)
+  if (signal?.aborted) abortFromUpstream()
+  else signal?.addEventListener('abort', abortFromUpstream, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 30000)
   let status = 0
   let response
   try {
@@ -1424,22 +1466,23 @@ async function integrationRequest(path, method = 'GET', payload, expected = 200)
       reader.releaseLock()
     }
   } catch {
-    throw Object.assign(new Error('Integration request failed.'), { status })
+    throw Object.assign(new Error('Integration request failed.'), { status: timedOut ? 504 : status })
   } finally {
     clearTimeout(timer)
+    signal?.removeEventListener('abort', abortFromUpstream)
     if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {})
   }
 }
 
 // Reuse the same live _require_grant_owner check as integration writes.
 // The entitlement roles alone do not prove membership in this workspace.
-export async function isIntegrationOwner(workspace) {
-  const result = await integrationRequest('/api/tenant/mcp-servers')
+export async function isIntegrationOwner(workspace, { signal } = {}) {
+  const result = await integrationRequest('/api/tenant/mcp-servers', 'GET', undefined, 200, { signal })
   return !!workspace && result?.tenant_id === workspace && Array.isArray(result.servers)
 }
 
-export async function listIntegrations() {
-  const body = await integrationRequest(integrationsPath)
+export async function listIntegrations({ signal } = {}) {
+  const body = await integrationRequest(integrationsPath, 'GET', undefined, 200, { signal })
   const rows = body?.integrations
   requireIntegration(body?.limit === 25 && Array.isArray(rows) && rows.length <= 25
     && new Set(rows.map(row => row?.id)).size === rows.length)
@@ -1591,9 +1634,9 @@ export async function getJob(jobId, { approvalOnly = false } = {}) {
 
 
 // GET recent jobs for a tenant (reconnect-after-tab-close list).
-export async function listJobs(tenantId = TENANT, limit = 20) {
+export async function listJobs(tenantId = TENANT, limit = 20, { signal } = {}) {
   // tenant scope is enforced from the header server-side; the query param is legacy/ignored
-  const data = await http(`/api/jobs?limit=${limit}&summary=1`, { headers: { 'X-Tenant-Id': tenantId } })
+  const data = await http(`/api/jobs?limit=${limit}&summary=1`, { headers: { 'X-Tenant-Id': tenantId }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   return data.jobs || []
 }
 
@@ -1603,9 +1646,9 @@ export async function listJobs(tenantId = TENANT, limit = 20) {
 // ONE record shape (lib/buildQueue.js). Bounded by a timeout so a slow lane
 // upstream never holds the poll; the caller validates every record.
 export const BUILDS_FETCH_TIMEOUT_MS = 8000
-export async function listBuilds(tenantId = TENANT, limit = 20) {
+export async function listBuilds(tenantId = TENANT, limit = 20, { signal } = {}) {
   const bounded = Math.max(1, Math.min(Number(limit) || 20, 200))
-  return http(`/api/builds?limit=${bounded}`, { headers: { 'X-Tenant-Id': tenantId } }, BUILDS_FETCH_TIMEOUT_MS)
+  return http(`/api/builds?limit=${bounded}`, { headers: { 'X-Tenant-Id': tenantId }, signal }, BUILDS_FETCH_TIMEOUT_MS)
 }
 
 // Turn a terminal job record into a §3 result envelope (the shape the UI
@@ -2256,12 +2299,15 @@ export async function getUploadedDrawingIntake(drawingId, guestSession = null, t
 // `includeDeltas`: opt-in per-row `delta` chips (?include_deltas=1). The
 // server computes them by loading EVERY version payload, so only the history
 // drawer asks; checkout-state reads keep the cheap default shape.
-export async function getDrawingVersions(mock, drawingId, { includeDeltas = false } = {}) {
+export const DRAWING_VERSIONS_DELTAS_TIMEOUT_MS = 60_000
+export async function getDrawingVersions(mock, drawingId, { includeDeltas = false, signal } = {}) {
   if (mock) { await nap(120); return mockVersions.list({ includeDeltas }) }
   const query = includeDeltas ? '?include_deltas=1' : ''
+  const timeoutMs = includeDeltas ? DRAWING_VERSIONS_DELTAS_TIMEOUT_MS : DEFAULT_FETCH_TIMEOUT_MS
   return http(`/api/drawings/${encodeURIComponent(drawingId)}/versions${query}`, {
     headers: { 'X-Tenant-Id': TENANT, ...guestDrawingHeaders(drawingId) },
-  })
+    signal,
+  }, timeoutMs)
 }
 
 export async function getDrawingVersionPlan(drawingId, version) {

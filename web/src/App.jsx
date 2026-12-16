@@ -9,6 +9,7 @@ import { solarOverlayCanvasIntake } from './solar/solarGraphOverlay.js'
 import { withHiddenLayerDefaults } from './lib/hiddenLayers.js'
 import './site/studioShell.css'
 import './site/cadReview.css'
+import './site/cadStatusBar.css'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, Suspense } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { tourEntry } from './tourEntry.js'
@@ -28,9 +29,10 @@ import SurfaceGrounds, { groundShowsDrawing } from './site/SurfaceGrounds.jsx'
 import { useLabSurfaceStatus } from './lab/useLabSurfaceStatus.js'
 import { useEstimatorSurfaceStatus } from './estimator/useEstimatorSurfaceStatus.js'
 import { parseLabRoute } from './lab/labRoute.js'
-import { useRoute } from './site/router.js'
+import { cleanDrawingTitle, useRoute, useRouteTitle } from './site/router.js'
+import { LiveAnnouncerProvider, useJobPhaseAnnouncements, usePoliteAnnouncer } from './lib/liveAnnouncements.js'
 import { START_BOARD_COPY } from './site/startBoardCopy.js'
-import { CockpitStatus, FootRegion, StatusTabs, ViewCluster, ViewerMeasure, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
+import { CockpitStatus, DraftingStatus, FootRegion, StatusTabs, ViewCluster, ViewerMeasure, drawingLayerNames, useViewNavigation } from './site/DrawingCockpit.jsx'
 import { createViewHistory } from './lib/viewHistory.js'
 // Slice 4a: the ONE shell wrapper both scenes mount, and the console nav
 // rail it used to spell inline. Every shared chrome gate lives there now.
@@ -55,6 +57,7 @@ import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
 import { parse, pushOnOpen, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParamSeat } from './lib/urlState.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
+import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from './lib/preferences.js'
 import { useLoadingPhase } from './lib/loadingTiming.js'
 import SolarToolForm from './solar/SolarToolForm.jsx'
 import SolarSettingsForm from './solar/SolarSettingsForm.jsx'
@@ -159,6 +162,7 @@ import { agentBannerFor } from './lib/agentBanner.js'
 import { selectEntity } from './lib/selectEntity.js'
 import { useSelectedObjectProperties } from './lib/useSelectedObjectProperties.js'
 import { countEntitiesByLayer } from './lib/layerCounts.js'
+import { countDrawingEntities, evaluateLargeDrawing } from './workers/drawingPrepareCodec.js'
 import { ENV_CAD_EDIT } from './cadedit/flag.js'
 import {
   DEFAULT_PRODUCT_SURFACE,
@@ -201,7 +205,7 @@ import useExit from './useExit.js'
 import WorkspaceUsage from './components/WorkspaceUsage.jsx'
 import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
-import TicketInbox from './components/TicketInbox.jsx'
+import TicketInbox, { openTicketInbox, openReportProblem } from './components/TicketInbox.jsx'
 import StudioHelpHost from './components/StudioHelpHost.jsx'
 import {
   config, authHeaders, getSessionIdentity, getSession, getTools, getCapabilities, runTool, runToolAsync, attachToJob,
@@ -222,6 +226,7 @@ import { editFixture, pendingEditDemo, editFixtureV2 } from './mock/editFixture.
 import { resumeHref } from './components/ConversationList.jsx'
 import LiveRegion, { HIDE_WITH_STYLE } from './components/LiveRegion.jsx'
 import ConversePanel from './components/ConversePanel.jsx'
+import DockController, { DockPanel } from './components/DockController.jsx'
 import { conversationDestination as resolveConversationDestination } from './site/conversationDestination.js'
 import AuthorPanel from './components/AuthorPanel.jsx'
 import useProjectSourceController from './site/useProjectSourceController.js'
@@ -1187,13 +1192,13 @@ export default function App() {
     setLocalCadActive(false)
     localCadStartedRef.current = false
     if (forget) {
-      try { localStorage.removeItem('leaf.localCad.connect') } catch { /* storage may be unavailable */ }
+      setPreference('localCadConnect', false)
     }
   }, [])
   const connectLocalCad = useCallback(() => {
     localCadStartedRef.current = true
     localCadLoadGenerationRef.current = requestedDrawingIdRef.loadGeneration ?? 0
-    try { localStorage.setItem('leaf.localCad.connect', '1') } catch { /* connection still works */ }
+    setPreference('localCadConnect', true)
     localCadBridgeRef.current?.start()
   }, [])
   // The drawing loader's existing selection fence also hands ownership back
@@ -1246,6 +1251,7 @@ export default function App() {
   const onViewerIntakeOverride = useCallback((override, base) => {
     setViewerOverride(override == null ? null : { base, intake: override })
   }, [])
+  const [studioLargeWarning, setStudioLargeWarning] = useState('')
   const [engineHistory, setEngineHistory] = useState(null)
   const [resultCandidate, setResultCandidate] = useState(null)
   const [offscreenResult, setOffscreenResult] = useState(null)
@@ -1458,7 +1464,7 @@ export default function App() {
   const [addonsOpen, setAddonsOpen] = useState(false)
 
   // --- Tenant MCP server registry (standardization slice 8c) ---
-  const mcpRegistry = useTenantMcpRegistry({ mock: mock || knownGuest })
+  const mcpRegistry = useTenantMcpRegistry({ mock: mock || knownGuest, scopeKey: session.generation })
   const [linkServiceOpen, setLinkServiceOpen] = useState(false)
   // The command bar's @ mounts list gains connected registry servers by
   // LABEL, never by host or any upstream tool name — mergePickerEntries'
@@ -1661,6 +1667,7 @@ export default function App() {
     historyOpen,
     history,
     historyError: historyErr,
+    historyErrorStatus,
     historyLoading,
     previewing,
     refreshFailure: refreshFail,
@@ -1809,6 +1816,7 @@ export default function App() {
   const [projectPane, setProjectPane] = useState(null)
   const [conversationSource, setConversationSource] = useState(null)
   const [commandTranscriptHost, setCommandTranscriptHost] = useState(null)
+  const [cadCommandHost, setCadCommandHost] = useState(null)
   const [conversationDestination, setConversationDestination] = useState(null)
   const [annotationSource, setAnnotationSource] = useState(null)
   const [annotationDestination, setAnnotationDestination] = useState(null)
@@ -3051,6 +3059,12 @@ export default function App() {
   }), [projectMode, projectEditorEngine?.scopeKey, projectEditorKey, projectEngineIntake,
     engineDocument, engineDirty, canonicalVersionId, projectDrawing.drawingKey])
   const drawingIntake = projectMode ? projectEngineIntake || projectDrawing.intake : activeIntake || shown
+  const largeDrawingWarning = useMemo(() => {
+    if (!drawingFidelity) return ''
+    if (studioLargeWarning) return studioLargeWarning
+    if (drawingIntake?.largeDrawing?.message) return drawingIntake.largeDrawing.message
+    return evaluateLargeDrawing(countDrawingEntities(drawingIntake))?.message || ''
+  }, [drawingFidelity, studioLargeWarning, drawingIntake])
   const projectDrawingName = projectDrawing.intake?.dwg || projectSolar.scope.binding?.drawing_id || ''
   const projectHiddenLayers = projectMode ? projectDrawing.intake?.hidden_layers : undefined
   const visibleLayers = projectMode ? projectSolarRuntime.visibleLayers : standaloneVisibleLayers
@@ -4852,6 +4866,7 @@ export default function App() {
   // exactly the duplication ACCEPTANCE deferred the ribbon to avoid.
   const [studioDrawer, setStudioDrawer] = useState('none')
   const [navExpanded, setNavExpandedState] = useState(() => readNavExpanded())
+  useEffect(() => subscribePreferences('navExpanded', () => setNavExpandedState(readNavExpanded())), [])
   const setNavExpanded = useCallback((open) => {
     setNavExpandedState(open)
     writeNavExpanded(!!open)
@@ -4942,7 +4957,7 @@ export default function App() {
   // Slice 11a: the builds poll (GET /api/builds, validated records from
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
-  const buildQueue = useBuildQueue({ mock: mock || knownGuest })
+  const buildQueue = useBuildQueue({ mock: mock || knownGuest, scopeKey: `${orgId || ''}:${openProjectId || ''}` })
   const onTurnStopped = useCallback(({ stoppedJobIds: ids } = {}) => {
     if (!ids?.length) return
     if (currentJobId && ids.includes(currentJobId)) interruptRun()
@@ -5403,7 +5418,7 @@ export default function App() {
     Promise.resolve().then(() => {
       if (cancelled || localCadStartedRef.current) return
       try {
-        if (localStorage.getItem('leaf.localCad.connect') === '1' && notYetAvailable('cad.connect-autocad') === null) connectLocalCad()
+        if (getPreference('localCadConnect') && notYetAvailable('cad.connect-autocad') === null) connectLocalCad()
       } catch { /* reconnect is optional when storage is unavailable */ }
     })
     return () => { cancelled = true }
@@ -6391,6 +6406,7 @@ export default function App() {
           openProjectId={openProjectId}
           workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
           unavailable={projectsErr}
+          unavailableStatus={workspaceController.projectsErrorStatus}
           loading={projectsLoading}
           orgBusy={orgBusy}
           projectBusy={projectBusy}
@@ -6399,6 +6415,7 @@ export default function App() {
           onCreateOrg={onCreateOrg}
           onCreateProject={onCreateProject}
           onOpenProject={onOpenProject}
+          onLoadProjects={workspaceController.loadProjects}
         />}
         <span className="meta">
           {drawingMetadata
@@ -6478,6 +6495,11 @@ export default function App() {
       !addonsLocked && !mock && !knownGuest && !signedOut && signedIn && {
         id: 'addons', label: 'Add-ons', onOpen: () => setAddonsOpen(true),
       },
+      ticketsEnabled && { id: 'my-tickets', label: 'My tickets', onOpen: () => openTicketInbox() },
+    ].filter(Boolean)
+    const helpItems = [
+      { id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) },
+      ticketsEnabled && { id: 'report-problem', label: 'Report a problem', onOpen: openReportProblem },
     ].filter(Boolean)
 
     const projectAction = !mock && !profileHidesChrome('header.projects', demoEnv) && {
@@ -6518,7 +6540,7 @@ export default function App() {
           tone={partial || !Number.isFinite(usd) ? 'low' : 'ok'} expanded={meterOpen}
           onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
         profile={<ProfileMenu initials={initials} accountName={account} compact={drawerViewport}
-          sections={sections} help={[{ id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) }]}
+          sections={sections} help={helpItems}
           footer={<>{mockSwitch}<AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} /></>} />}
       />
     )
@@ -6565,6 +6587,33 @@ export default function App() {
       ]} />
     )
   }
+  useRouteTitle({
+    scene: 'app',
+    surface: activeSurface,
+    project: currentProjectName,
+    drawing: activeDrawingName,
+    boardVisible,
+    path: surfacePath,
+  }, { merge: true })
+
+  const politeAnnouncer = usePoliteAnnouncer()
+  useJobPhaseAnnouncements({
+    running,
+    status: runStatus,
+    progress: runProgress,
+    result,
+    error: runErr,
+    toolName: selectedTool?.name || currentJob?.tool || result?.tool || null,
+    currentJob,
+    announce: politeAnnouncer.announce,
+  })
+  const drawingTitleForRegion = cleanDrawingTitle(activeDrawingName)
+  const drawingCanvasLabel = drawingTitleForRegion
+    ? `Drawing canvas: ${drawingTitleForRegion}`
+    : 'Drawing canvas'
+  const viewerPortaled = Boolean(
+    studioGround && (projectMode ? projectDrawing.mode === 'ready' : (intake || solarStarter === 'open')),
+  )
 
   return (
     // Slice 4a: THE SURFACE FRAME (site/SurfaceFrame.jsx). One wrapper both
@@ -6572,6 +6621,7 @@ export default function App() {
     // render each shared element exactly where it already stood, so this adds
     // no DOM. Local names are aliased HERE, at the call boundary, so the frame
     // never learns App's private vocabulary.
+    <LiveAnnouncerProvider announce={politeAnnouncer.announce}>
     <DrawingObjectsProvider viewerRef={viewerRef}>
     <DrawingOriginBridge onChange={setResultDrawingKey} />
     <ConsoleDrawingObjects index={consoleObjectIndex} selectedHandle={selectedHandle} />
@@ -6712,7 +6762,8 @@ export default function App() {
         onSelectJob,
         onRetryJob,
         builds: buildQueue.builds,
-        buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, onRetry: buildQueue.resume },
+        loading: buildQueue.loading && !buildQueue.loaded,
+        buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, errorStatus: buildQueue.errorStatus, onRetry: buildQueue.resume },
         staleResults,
         onDismissStale: dismissStaleResult,
         pendingRun,
@@ -6782,6 +6833,7 @@ export default function App() {
         if (event.target instanceof Element && event.target.closest('.drafting-ribbon, .cockpit-quick, #cockpit-import-pane input[type="file"]')) returnToDrawing()
       }}
     >
+      <DockController enabled={studioShell} projectKey={`${orgId || ''}:${openProjectId || ''}`}>
       <InviteAccept signedIn={signedIn} onAccepted={async ({ org_id }) => { adoptOrgId(org_id); await workspaceController.loadProjects() }} />
       <header className="top">
         {ENV_STUDIO_CONCEPT_C ? conceptBar : (
@@ -6900,7 +6952,7 @@ export default function App() {
 
       <div className="center-col">
         <ConditionBanner />
-        <main className="center-scroll">
+        <main id="workspace" className="center-scroll" aria-label="Workspace" tabIndex={-1}>
         {/* Guided demo condition routes through ConditionBanner (NOT-02). */}
         {/* There is a way back IN: leaving the tour (Skip / Exit) used to be
             one-way, with a hard reload the only re-entry — forbidden on stage. */}
@@ -6976,6 +7028,7 @@ export default function App() {
             workspace={workspace}
             loading={wsLoading}
             error={wsError}
+            errorStatus={workspaceController.workspaceErrorStatus}
             onRetry={() => onOpenProject(openProjectId)}
             selectedVersionId={canonicalVersionId}
             onSelectVersion={selectCanonicalVersion}
@@ -7073,6 +7126,7 @@ export default function App() {
                 projectsLoading={projectsLoading}
                 openProjectId={openProjectId}
                 projectsError={projectsErr}
+                projectsErrorStatus={workspaceController.projectsErrorStatus}
                 orgBusy={orgBusy}
                 projectBusy={projectBusy}
                 orgDraftError={workspaceController.orgDraftError}
@@ -7087,6 +7141,10 @@ export default function App() {
               <ProjectWorkspacePanels
                 project={workspace?.project}
                 workspace={workspace}
+                workspaceLoading={wsLoading}
+                workspaceError={wsError}
+                workspaceErrorStatus={workspaceController.workspaceErrorStatus}
+                onRetryWorkspace={() => onOpenProject(openProjectId)}
                 pane={standaloneMounted && projectPane === 'material' ? null : projectPane}
                 onSelectPane={setProjectPane}
                 onBack={() => setProjectPane(null)}
@@ -7138,6 +7196,7 @@ export default function App() {
                   workspace={workspace}
                   loading={wsLoading}
                   error={wsError}
+                  errorStatus={workspaceController.workspaceErrorStatus}
                   onRetry={() => onOpenProject(openProjectId)}
                   selectedVersionId={canonicalVersionId}
                   onSelectVersion={selectCanonicalVersion}
@@ -7692,6 +7751,7 @@ export default function App() {
                       <VersionHistory
                         data={history}
                         error={historyErr}
+                        errorStatus={historyErrorStatus}
                         loading={historyLoading}
                         previewingVersion={previewing?.version ?? null}
                         onPreview={onPreviewVersionTracked}
@@ -7761,7 +7821,13 @@ export default function App() {
               is. Portals into the cockpit-dock-properties-slot div rendered
               further down, wherever propertyRowsEl sits. */}
           {ENV_CAD_EDIT && !projectMode && !cadReview && <EngineDockProperties />}
-          <div className="viewer-wrap">
+          <div
+            className="viewer-wrap"
+            id={!viewerPortaled ? 'drawing-canvas' : undefined}
+            role={!viewerPortaled ? 'region' : undefined}
+            aria-label={!viewerPortaled ? drawingCanvasLabel : undefined}
+            tabIndex={!viewerPortaled ? -1 : undefined}
+          >
             {projectMode ? null : <>
             {!mock && drawingLoad.drawingId === REQUESTED_DRAWING_ID && drawingLoad.state === 'absent' && surfaceSlots.toolbar.profile === 'solar' && solarStarter === 'failed' && (
               <div className="loading-line dim" role="status">
@@ -7810,6 +7876,7 @@ export default function App() {
                 <Viewer
                   key={projectMode ? projectDrawing.drawingKey : 'standalone'}
                   drawingFidelity={drawingFidelity}
+                  onLargeDrawingWarning={drawingFidelity ? setStudioLargeWarning : undefined}
                   ref={projectMode ? viewerRef : intake ? viewerRef : solarStarterViewerRef}
                   intake={projectMode ? projectDrawing.intake : intake ?? SOLAR_STARTER_EMPTY_INTAKE}
                   drawingKey={projectMode ? projectDrawing.drawingKey : consoleDrawingKey}
@@ -7817,6 +7884,7 @@ export default function App() {
                   solarOverlay={projectMode ? projectStringFocusView.overlay : solarOverlay}
                   onIntakeOverride={onViewerIntakeOverride}
                   onSceneReady={onDrawingSceneReady}
+                  reportCadCursor={reviewFirst}
                   colorForLayer={studioGround ? studioColorForLayer : surfaceColorForLayer}
                   paletteRevision={studioGround ? (surfaceSlots.groundMaterial.layerAccent === 'solar' ? 'solar' : 'base') : undefined}
                   stringRoutes={projectMode ? undefined : solarStringRoutes}
@@ -7864,12 +7932,25 @@ export default function App() {
               // on Browser/iOS it stays mounted (WebGL, lock, job state
               // survive) but hidden while that surface's own ground shows.
               return studioGround
-                ? createPortal(<div className="studio-ground-viewer"
+                ? createPortal(<div
+                    id="drawing-canvas"
+                    className="studio-ground-viewer"
+                    role="region"
+                    aria-label={drawingCanvasLabel}
+                    tabIndex={-1}
                     hidden={effectiveGround !== 'drawing' && leavingGround !== 'drawing'}
                     data-ground-phase={leavingGround === 'drawing' ? 'leaving' : effectiveGround === 'drawing' && leavingGround ? 'entering' : undefined}
                     aria-hidden={leavingGround === 'drawing' ? 'true' : undefined}
                     inert={leavingGround === 'drawing' ? '' : undefined}
-                  >{viewerEl}</div>, studioGround)
+                  >{viewerEl}{largeDrawingWarning && (
+                    <div role="status" data-testid="large-drawing-warning" style={{
+                      position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)',
+                      zIndex: 12, maxWidth: 'min(520px, calc(100% - 24px))', padding: '6px 12px',
+                      borderRadius: 6, background: 'var(--leaf-raised)',
+                      border: '1px solid var(--leaf-line)', color: 'var(--leaf-ink)',
+                      fontSize: 12, lineHeight: 1.4, pointerEvents: 'auto',
+                    }}>{largeDrawingWarning}</div>
+                  )}</div>, studioGround)
                 : null
             })()}
             {/* W4c-V2: under the studio the Legend and the readout live in
@@ -8060,37 +8141,63 @@ export default function App() {
 
         <PersistentSeat destination={studioShell ? studioActivityHost : activityFallback}>
         <div ref={setConversationSource} />
-        {paneSeats.conversationMounted && (
-          <PersistentSeat destination={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}>
-          <ConversePanel
-            costMeterEnabled={meter.enabled}
-            onTurnSettled={meter.onTurnSettled}
-            onTurnStopped={onTurnStopped}
-            sessionId={agentSessionId}
-            ticketsEnabled={ticketsEnabled}
-            onReportTicket={ticketsEnabled ? openTickets : null}
-            projectContext={conversationProjectContext}
-            userTurns={agentTurns}
-            onCatalogChanged={refreshCatalog}
-            consumeCatalogPublication={catalogController.consumeCatalogPublication}
-            onHostTestResult={onHostTestResult}
-            drawingFidelity={drawingFidelity}
-            authorDrawing={authorDrawing}
-            selectedHandle={drawingFidelity ? selectedHandle : null}
-            onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
-            onNewConversation={startNewConversation}
-            onLinkClaude={() => setClaudeOpen(true)}
-            onAttachJob={onAttachAgentJob}
-            onJobLinked={refreshJobs}
-            onBeforeWriteApproval={closeStartForChange}
-            prepareApprovedProjectRun={prepareApprovedProjectRun}
-            canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
-            engineDirty={engineDirty}
-            onUploadDrawing={startComposerDrawingUpload}
-            drawingUpload={composerDrawingUpload}
-          />
-          </PersistentSeat>
-        )}
+        {paneSeats.conversationMounted && (() => {
+          const chatTarget = transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget
+          const converseEl = (
+            <ConversePanel
+              costMeterEnabled={meter.enabled}
+              onTurnSettled={meter.onTurnSettled}
+              onTurnStopped={onTurnStopped}
+              sessionId={agentSessionId}
+              ticketsEnabled={ticketsEnabled}
+              onReportTicket={ticketsEnabled ? openTickets : null}
+              projectContext={conversationProjectContext}
+              userTurns={agentTurns}
+              onCatalogChanged={refreshCatalog}
+              consumeCatalogPublication={catalogController.consumeCatalogPublication}
+              onHostTestResult={onHostTestResult}
+              drawingFidelity={drawingFidelity}
+              authorDrawing={authorDrawing}
+              selectedHandle={drawingFidelity ? selectedHandle : null}
+              onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
+              onNewConversation={startNewConversation}
+              onLinkClaude={() => setClaudeOpen(true)}
+              onAttachJob={onAttachAgentJob}
+              onJobLinked={refreshJobs}
+              onBeforeWriteApproval={closeStartForChange}
+              prepareApprovedProjectRun={prepareApprovedProjectRun}
+              canonicalProjectWriteTools={PROJECT_SOLAR_SUPPORTED_TOOLS}
+              engineDirty={engineDirty}
+              onUploadDrawing={startComposerDrawingUpload}
+              drawingUpload={composerDrawingUpload}
+            />
+          )
+          return studioShell ? (
+            <DockPanel
+              panelId="chat"
+              title="Assistant"
+              detectStop
+              dockTarget={chatTarget ?? null}
+              hostHidden={!chatTarget || (transcriptDestination !== 'dock' && !boardConversation && browserPanel !== 'studio')}
+              id="conversation"
+              role="region"
+              ariaLabel="Conversation"
+              tabIndex={-1}
+            >
+              {converseEl}
+            </DockPanel>
+          ) : (
+            <PersistentSeat
+              destination={chatTarget}
+              id="conversation"
+              role="region"
+              ariaLabel="Conversation"
+              tabIndex={-1}
+            >
+              {converseEl}
+            </PersistentSeat>
+          )
+        })()}
 
         <div ref={setAuthorFallback} />
         {labEnabled && (
@@ -8139,7 +8246,13 @@ export default function App() {
         {(!studioShell || drafting) && <SurfaceFrame.Entitlement at="inline" />}
         </main>
 
-        <div className="bar-dock">
+        <div
+          className="bar-dock"
+          id={!paneSeats.conversationMounted ? 'conversation' : undefined}
+          role="region"
+          aria-label={paneSeats.conversationMounted ? 'Command bar' : 'Conversation'}
+          tabIndex={!paneSeats.conversationMounted ? -1 : undefined}
+        >
           <div className="command-transcript-host" data-testid="command-transcript-host" ref={setCommandTranscriptHost} />
           {boardVisible && <p className="start-board-gloss">{START_BOARD_COPY.gloss}{mock && <> {START_BOARD_COPY.mockGloss}</>}</p>}
           {/* W4e slice H: the engine's command prompt ("LINE  Specify first
@@ -8191,7 +8304,9 @@ export default function App() {
               seat to unify. The element and its props are unchanged. Slice 8a
               round 3 wires secretRefusal at that same declaration (the bar has
               no guard of its own; the transport raises the refusal), not here. */}
-          <SurfaceFrame.CommandBar />
+          {reviewFirst
+            ? <div className="cad-command-host" ref={setCadCommandHost} />
+            : <SurfaceFrame.CommandBar />}
           {ENV_CAD_EDIT && studioGround && drafting && <div id="cockpit-engine-status-slot" />}
         </div>
 
@@ -8199,12 +8314,8 @@ export default function App() {
             both silent to a screen reader. One PERMANENTLY-mounted polite region
             announces the mutation; styles inline because no .sr-only utility
             exists in the sheet. */}
-        <LiveRegion role="status" visuallyHidden={HIDE_WITH_STYLE}>
-          {running
-            ? `Running ${selectedTool?.name || 'tool'}`
-            : result?.ok
-              ? `${result.tool} complete${result.result?.total != null ? `, total ${Number(result.result.total).toLocaleString()}` : ''}`
-              : ''}
+        <LiveRegion role="status" atomic visuallyHidden={HIDE_WITH_STYLE}>
+          {politeAnnouncer.announcement}
         </LiveRegion>
 
         <SurfaceFrame.Toast />
@@ -8281,7 +8392,18 @@ export default function App() {
           <SurfaceFrame.Frame />
         </>}
         {!mock && !knownGuest && <SurfaceFrame.Conversations />}
-        <SurfaceFrame.JobRail />
+        {studioShell ? (
+          <DockPanel
+            panelId="builds"
+            title="Builds"
+            detectEmpty
+            hostHidden={browserPanel !== 'studio'}
+          >
+            <SurfaceFrame.JobRail />
+          </DockPanel>
+        ) : (
+          <SurfaceFrame.JobRail />
+        )}
         <SurfaceFrame.Inbox />
         {/* Standardization slice 8c: the Link-a-service drawer sits in the
             rail column beside the job monitor, never inside <main>'s
@@ -8296,6 +8418,19 @@ export default function App() {
           jobId={currentJobId} workspace={tenant} account={integrationAccount} />}
 
       <footer className="foot-bar" data-checkout-instance={checkout.instanceId} data-controller-instance={workspaceInstanceId}>
+        {reviewFirst ? (
+          <DraftingStatus
+            ground={studioGround}
+            viewerRef={viewerRef}
+            review={cadReview}
+            commandLine={cadCommandHost && createPortal(<SurfaceFrame.CommandBar />, cadCommandHost)}
+            modes={<SurfaceFrame.Cockpit />}
+            localCad={localCadStatus}
+            eligible={localCadEligible}
+            onConnect={connectLocalCad}
+            onDisconnect={() => stopLocalCad({ forget: true })}
+          />
+        ) : <>
         {/* P1: on the studio's drafting surfaces the bar is three REGIONS —
             documents, our honesty band, the drawing instruments — each a real
             element, so the boundary between a coordinate readout and a build
@@ -8367,6 +8502,7 @@ export default function App() {
         {/* W4e: ORTHO and OSNAP real through StatusModesBridge; the rest honestly off, plus fullscreen. */}
         <SurfaceFrame.Cockpit />
         </FootRegion>
+        </>}
       </footer>
 
       {opsExit.shown && <OpsDrawer onDismiss={() => setOpsDismissed(true)} exiting={opsExit.exiting} />}
@@ -8437,8 +8573,10 @@ export default function App() {
         && !signedOut && !investorDemo && !serviceState().mode && (
           <TermsAcceptance key={`${session.tokenRevision}:${org}`} onSignOut={sessionActions.signOut} />
         )}
+      </DockController>
     </div>
     </SurfaceFrame>
     </DrawingObjectsProvider>
+    </LiveAnnouncerProvider>
   )
 }
