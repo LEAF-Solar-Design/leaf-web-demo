@@ -1080,17 +1080,31 @@ def _has_failed_usage_invoice(cur: Any, org: uuid.UUID) -> bool:
                        "AND status = 'failed' LIMIT 1", (org,)).fetchone() is not None
 
 
-def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
-    """-> (invoice item ids, invoice_window_id metadata) on ``invoice``'s own
-    lines, bounded by MAX_INVOICE_LINES. Reads both Stripe line shapes
-    (``invoice_item`` and ``parent.invoice_item_details.invoice_item``).
-    Malformed or missing fields contribute nothing, so they bind no window."""
+def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str], bool]:
+    """-> (invoice item ids, invoice_window_id metadata, complete) on
+    ``invoice``'s own lines, bounded by MAX_INVOICE_LINES. Reads both Stripe
+    line shapes (``invoice_item`` and ``parent.invoice_item_details.invoice_item``).
+    Malformed or missing fields contribute nothing, so they bind no window.
+    ``complete`` is False when the lines are missing or malformed, Stripe
+    reports more lines than the payload carries (``lines.has_more``), or the
+    cap truncated them; no Stripe call is made here (it runs in the event's
+    transaction), so a caller that must not miss a line fails safe instead."""
     items: List[str] = []
     windows: List[str] = []
     lines = invoice.get("lines")
     data = lines.get("data") if isinstance(lines, dict) else None
-    for line in data[:MAX_INVOICE_LINES] if isinstance(data, list) else ():
+    if not isinstance(data, list):
+        _logger.warning("studio stripe invoice lines unreadable: invoice %s",
+                        _stripe_id(invoice.get("id")))
+        return items, windows, False
+    truncated = lines.get("has_more") is True or len(data) > MAX_INVOICE_LINES
+    if truncated:
+        _logger.warning("studio stripe invoice lines truncated: invoice %s has_more=%s lines=%d",
+                        _stripe_id(invoice.get("id")), lines.get("has_more") is True, len(data))
+    complete = not truncated
+    for line in data[:MAX_INVOICE_LINES]:
         if not isinstance(line, dict):
+            complete = False
             continue
         parent = line.get("parent")
         details = parent.get("invoice_item_details") if isinstance(parent, dict) else None
@@ -1102,38 +1116,49 @@ def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str]
         window = _own_meta(line, "invoice_window_id")
         if window is not None:
             windows.append(window)
-    return items, windows
+    return items, windows, complete
 
 
 def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str,
-                         invoice: Optional[Mapping[str, Any]] = None) -> None:
-    """Settle attached renewal windows when the subscription cycle invoice settles.
+                         invoice: Mapping[str, Any]) -> None:
+    """Settle this org's renewal windows that sit on a subscription cycle
+    ``invoice``'s own lines (matched by invoice item id or invoice_window_id
+    line metadata).
 
-    Failure moves this org's pending attached windows to failed. Payment moves
-    them to paid, and also settles any of this org's renewal windows, pending
-    or failed, whose invoice item or window id is on the paid ``invoice``'s
-    own lines: a declined renewal Stripe later collects clears its window, so
-    the failed-usage check stops forcing past_due. A failed window whose item
-    sits on another invoice is untouched. A paid window is never billed
-    again: _pending_renewal_attach and _claim_unbilled take only pending
-    windows and unstamped usage.
+    Payment moves those windows, pending or failed, to paid: a declined
+    renewal Stripe later collects clears its window, so the failed-usage check
+    stops forcing past_due. A window whose item sits on another invoice is
+    never settled by this one, so its usage is collected (or fails) on its own
+    invoice. Failure moves those windows, pending only, to failed. When the
+    failed invoice's lines are unreadable or truncated, failure falls back to
+    every pending attached renewal window of the org, so a decline is never
+    silently passed. A paid window is never billed again: _pending_renewal_attach
+    and _claim_unbilled take only pending windows and unstamped usage.
     """
     if status not in ("paid", "failed"):
         raise ValueError("renewal window status must be paid or failed")
+    items, windows, complete = _invoice_line_refs(invoice)
     if status == "failed":
-        cur.execute(
-            "UPDATE studio_usage_invoices SET status = 'failed' "
-            "WHERE org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NOT NULL "
-            "AND strpos(invoice_window_id, ':renewal:') > 0",
-            (org,))
+        if complete:
+            cur.execute(
+                "UPDATE studio_usage_invoices SET status = 'failed' "
+                "WHERE org_id = %s AND status = 'pending' "
+                "AND strpos(invoice_window_id, ':renewal:') > 0 "
+                "AND (stripe_invoice_item_id = ANY(%s::text[]) "
+                "OR invoice_window_id = ANY(%s::text[]))",
+                (org, items, windows))
+        else:
+            cur.execute(
+                "UPDATE studio_usage_invoices SET status = 'failed' "
+                "WHERE org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NOT NULL "
+                "AND strpos(invoice_window_id, ':renewal:') > 0",
+                (org,))
         return
-    items, windows = _invoice_line_refs(invoice or {})
     cur.execute(
         "UPDATE studio_usage_invoices SET status = 'paid', paid_at = now() "
         "WHERE org_id = %s AND strpos(invoice_window_id, ':renewal:') > 0 "
-        "AND ((status = 'pending' AND stripe_invoice_item_id IS NOT NULL) "
-        "OR (status IN ('pending', 'failed') AND (stripe_invoice_item_id = ANY(%s::text[]) "
-        "OR invoice_window_id = ANY(%s::text[]))))",
+        "AND status IN ('pending', 'failed') AND (stripe_invoice_item_id = ANY(%s::text[]) "
+        "OR invoice_window_id = ANY(%s::text[]))",
         (org, items, windows))
 
 
@@ -1341,7 +1366,7 @@ def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
             "WHERE invoice_window_id = %s AND org_id = %s AND status = 'pending'",
             (_stripe_id(obj.get("id")), window, org))
     elif obj.get("billing_reason") == "subscription_cycle":
-        _set_renewal_windows(cur, org, "failed")
+        _set_renewal_windows(cur, org, "failed", obj)
     status = "canceled" if account["status"] == "canceled" else "past_due"
     cur.execute("UPDATE studio_accounts SET status = %s, updated_at = now() WHERE org_id = %s",
                 (status, org))
