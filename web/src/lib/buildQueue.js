@@ -631,9 +631,22 @@ export function runningBuildCount(records) {
       identified.push(normalized)
       continue
     }
-    if (r.id == null && r.job_id == null && r.change_set_id == null && r.task_id == null && r.run_id == null) {
-      const status = normalizeBuildStatus(typeof r.state === 'string' ? r.state : r.status)
-      if (status && isOpenBuildStatus(status)) anonOpen += 1
+    if (r.lane != null) continue
+    const status = normalizeBuildStatus(typeof r.state === 'string' ? r.state : r.status)
+    if (!status) continue
+    const rawId = typeof r.id === 'string' && r.id.length > 0 ? r.id : null
+    if (rawId) {
+      identified.push({
+        id: rawId,
+        kind: 'broker',
+        toolName: null,
+        status,
+        startedAt: null,
+        finishedAt: null,
+        links: {},
+      })
+    } else if (isOpenBuildStatus(status)) {
+      anonOpen += 1
     }
   }
   let n = anonOpen
@@ -663,13 +676,15 @@ export function currentJobCountsAsRunning(currentJob, jobs) {
   if (!currentJob || typeof currentJob !== 'object') return false
   const current = toBuildRecord(currentJob, { fallbackId: 'this-session' })
   if (!current || !isOpenBuildStatus(current.status)) return false
-  const hasId = currentJob.job_id != null || currentJob.id != null || currentJob.change_set_id != null
+  const hasId = Boolean(currentJob.job_id || currentJob.id || currentJob.change_set_id)
   if (!hasId) return true
   const list = Array.isArray(jobs) ? jobs : []
   return !list.some((j) => {
     if (!j || typeof j !== 'object') return false
-    if (currentJob.job_id != null && j.job_id === currentJob.job_id) return true
+    if (currentJob.job_id && j.job_id === currentJob.job_id) return true
     const rec = toBuildRecord(j)
-    return !!rec && rec.id === current.id
+    if (!rec) return false
+    if (rec.id === current.id) return true
+    return Boolean(current.links?.changeSetId && rec.links?.changeSetId === current.links.changeSetId)
   })
 }

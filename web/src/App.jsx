@@ -48,7 +48,8 @@ import { drawingHeaderName, drawingHeaderSource, editedDrawingFileName } from '.
 import { familiesForSurface, familyMonogram } from './lib/surfaceRails.js'
 import { byId, ladderListener, slashCommandHandlers } from './lib/actionRegistry.js'
 import useEscapeOwner, { closeTopEscapeOwner, topEscapeOwnerId } from './lib/useEscapeOwner.js'
-import { stopOwner } from './lib/stopOwner.js'
+import { stopOwner, useStoppedBuildIds, useStoppedJobIds } from './lib/stopOwner.js'
+import { reconcileBuildsFeed } from './lib/buildRecord.js'
 import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
@@ -4958,6 +4959,19 @@ export default function App() {
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
   const buildQueue = useBuildQueue({ mock: mock || knownGuest, scopeKey: `${orgId || ''}:${openProjectId || ''}` })
+  const stoppedJobIds = useStoppedJobIds()
+  const stoppedBuildIds = useStoppedBuildIds()
+  const buildsFeed = useMemo(
+    () => reconcileBuildsFeed({
+      jobs,
+      currentJob,
+      builds: buildQueue.builds,
+      authorStages: [authorStage],
+      stoppedJobIds,
+      stoppedBuildIds,
+    }),
+    [jobs, currentJob, buildQueue.builds, authorStage, stoppedJobIds, stoppedBuildIds],
+  )
   const onTurnStopped = useCallback(({ stoppedJobIds: ids } = {}) => {
     if (!ids?.length) return
     if (currentJobId && ids.includes(currentJobId)) interruptRun()
@@ -6755,13 +6769,13 @@ export default function App() {
       )}
       jobRail={{
         mock,
-        jobs,
-        currentJob,
+        jobs: buildsFeed.jobs,
+        currentJob: buildsFeed.currentJob,
         inflight: inflightPtr,
         reattaching,
         onSelectJob,
         onRetryJob,
-        builds: buildQueue.builds,
+        builds: buildsFeed.builds,
         loading: buildQueue.loading && !buildQueue.loaded,
         buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, errorStatus: buildQueue.errorStatus, onRetry: buildQueue.resume },
         staleResults,

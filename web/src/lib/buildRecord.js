@@ -106,6 +106,8 @@ export const BUILD_STATUS_MAP = Object.freeze({
 
   // withdrawn: cancelled, withdrawn, deleted, stopped, abandoned, superseded, or rolled back
   withdrawn: 'withdrawn',
+  stage_grant_withdrawn: 'withdrawn',
+  tool_deleted: 'withdrawn',
   deleted: 'withdrawn',
   cancelled: 'withdrawn',
   canceled: 'withdrawn',
@@ -123,7 +125,8 @@ const PREWARM_RELAY_SCHEMA = 'leaf.staging-prewarm-relay.v1'
 const ASC_OK_STATUSES = new Set(['succeeded', 'processed', 'valid', 'accepted'])
 const JANITOR_PROMOTED_STATUSES = new Set(['promoted', 'done', 'complete'])
 const RECEIPT_KINDS = new Set(['terminal', 'verification', 'promotion', 'artifact', 'gate-proof'])
-const MERGE_OPTION_KEYS = new Set(['stoppedIds', 'stoppedJobIds', 'stoppedBuildIds', 'fallbackId'])
+const MERGE_OPTION_KEYS = new Set(['stoppedIds', 'stoppedJobIds', 'stoppedBuildIds', 'fallbackId', 'kind'])
+const FORBIDDEN_LINK_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 // --- pure guards -----------------------------------------------------------
 
@@ -134,6 +137,12 @@ function isPlainObject(value) {
 function boundedId(value, max = BUILD_RECORD_LIMITS.id) {
   if (typeof value !== 'string' || value.length === 0 || value.length > max) return null
   return value
+}
+
+function normalizeRawId(value, max = BUILD_RECORD_LIMITS.id) {
+  if (typeof value === 'string') return boundedId(value, max)
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return boundedId(String(value), max)
+  return null
 }
 
 function clipText(value, max = BUILD_RECORD_LIMITS.text) {
@@ -203,13 +212,13 @@ function hasPromotionArtifact(source) {
   const relay = source.prewarm_relay
   if (isPlainObject(relay) && relay.schema === PREWARM_RELAY_SCHEMA) {
     const dispatched = Array.isArray(relay.dispatched) ? relay.dispatched.length : 0
-    const runId = boundedId(String(relay.relay_run_id ?? ''), BUILD_RECORD_LIMITS.ref)
+    const runId = normalizeRawId(relay.relay_run_id, BUILD_RECORD_LIMITS.ref)
     if (dispatched > 0 && runId) return true
   }
   const asc = source.app_store_connect_result
   if (isPlainObject(asc)) {
     const status = typeof asc.status === 'string' ? asc.status.trim().toLowerCase() : ''
-    const buildId = boundedId(String(asc.build_id ?? ''), BUILD_RECORD_LIMITS.ref)
+    const buildId = normalizeRawId(asc.build_id, BUILD_RECORD_LIMITS.ref)
     if (ASC_OK_STATUSES.has(status) && buildId) return true
   }
   const stage = source.promotion_stage
@@ -246,9 +255,18 @@ function collectStoppedIds(opts) {
   return ids.size > 0 ? ids : null
 }
 
+function matchesStopped(stoppedIds, candidates) {
+  if (!stoppedIds || stoppedIds.size === 0) return false
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate && stoppedIds.has(candidate)) return true
+  }
+  return false
+}
+
 function freezeLinks(rawLinks) {
   const clean = {}
   for (const [key, value] of Object.entries(rawLinks)) {
+    if (FORBIDDEN_LINK_KEYS.has(key)) continue
     if (value === undefined || value === null || value === '') continue
     if (key === 'receipts') {
       const normalized = normalizeReceipts(value)
@@ -349,7 +367,10 @@ function resolveAuthorStatus(source, id, stoppedIds) {
     return decisionStatus
   }
   if (source.withdrawn === true) return 'withdrawn'
-  if (normalizeBuildStatus(source.review?.decision) === 'failed') return 'failed'
+  if (normalizeBuildStatus(source.review?.decision) === 'failed'
+    || normalizeBuildStatus(source.decision?.decision) === 'failed') {
+    return 'failed'
+  }
 
   let status = null
   if (typeof source.status === 'string') {
@@ -370,7 +391,17 @@ function resolveAuthorStatus(source, id, stoppedIds) {
   if (!status && pubStatus) status = pubStatus
   if (!status) return null
 
-  if ((source.stopped === true || (stoppedIds && stoppedIds.has(id))) && isOpenBuildStatus(status)) {
+  // Server withdraw_stage writes ChangeState.FAILED with reason_code
+  // 'stage_grant_withdrawn' (and soft delete uses 'tool_deleted').
+  if (status === 'failed') {
+    const reasonStatus = normalizeBuildStatus(
+      source.error?.reason_code ?? source.failure?.reason_code ?? source.reason_code,
+    )
+    if (reasonStatus === 'withdrawn') return 'withdrawn'
+  }
+
+  const stopKeys = [id, source.change_set_id, source.job_id, source.idempotency_key]
+  if ((source.stopped === true || matchesStopped(stoppedIds, stopKeys)) && isOpenBuildStatus(status)) {
     return 'withdrawn'
   }
   return status
@@ -381,13 +412,15 @@ function fromAuthorSource(raw, opts, stoppedIds) {
   if (isAuthorControllerSnapshot(raw)) {
     const pointer = isPlainObject(raw.pointer) ? raw.pointer : null
     const recoveredJob = isPlainObject(raw.recoveredRequest?.job) ? raw.recoveredRequest.job : null
-    if (raw.phase === 'idle' || raw.phase === 'draft' || pointer?.draft_only === true) return null
+    if (pointer?.draft_only === true && !recoveredJob) return null
     if (!pointer && !recoveredJob) return null
+    if (!recoveredJob && (raw.phase === 'idle' || raw.phase === 'draft')) return null
+    const phaseOverride = raw.phase !== 'idle' && raw.phase !== 'draft' ? { phase: raw.phase } : {}
     source = {
       ...(recoveredJob || {}),
-      ...(pointer || {}),
+      ...(pointer && !pointer.draft_only ? pointer : {}),
       ...(isPlainObject(raw.result) ? { result: raw.result } : {}),
-      phase: raw.phase,
+      ...phaseOverride,
     }
   }
   if (source.draft_only === true) return null
@@ -441,6 +474,8 @@ function fromAuthorSource(raw, opts, stoppedIds) {
     } else if (status === 'failed') {
       finishedAt = toEpochMs(
         source.failed_at
+          ?? source.stage_finished_at
+          ?? source.finished_at
           ?? source.review?.decided_at
           ?? source.updated_at
           ?? source.receipt?.updated_at,
@@ -449,12 +484,16 @@ function fromAuthorSource(raw, opts, stoppedIds) {
       finishedAt = toEpochMs(
         source.withdrawn_at
           ?? source.deleted_at
+          ?? source.stage_finished_at
+          ?? source.finished_at
           ?? source.updated_at
           ?? source.receipt?.updated_at,
       )
     } else {
       finishedAt = toEpochMs(
         source.staged_at
+          ?? source.stage_finished_at
+          ?? source.finished_at
           ?? source.receipt?.staged_at
           ?? source.updated_at
           ?? source.receipt?.updated_at,
@@ -589,12 +628,14 @@ function fromFoldStateRow(source, stoppedIds) {
   const promoted = hasPromotionReceipt(receipts) || hasPromotionArtifact(source)
 
   let status
-  if (escalated || unverified) status = 'failed'
-  else if (complete && verifiedAt !== null) status = promoted ? 'published' : 'staged'
-  else if (complete || vacuous || inRound || rounds > 0) status = 'running'
+  if (escalated) status = 'failed'
+  else if (complete) status = verifiedAt !== null ? (promoted ? 'published' : 'staged') : 'running'
+  else if (vacuous) status = 'running'
+  else if (unverified) status = 'failed'
+  else if (inRound || rounds > 0) status = 'running'
   else status = 'queued'
 
-  if (stoppedIds && stoppedIds.has(id) && isOpenBuildStatus(status)) {
+  if (matchesStopped(stoppedIds, [id]) && isOpenBuildStatus(status)) {
     status = 'withdrawn'
   }
   const startedAt = toEpochMs(source.started_at ?? source.created_at)
@@ -625,7 +666,7 @@ function brokerToolName(source) {
 }
 
 function fromBrokerSource(source, opts, stoppedIds) {
-  const rawJobId = source.job_id != null ? boundedId(String(source.job_id)) : null
+  const rawJobId = normalizeRawId(source.job_id)
   const hasExplicitFallback = typeof opts.fallbackId === 'string' && opts.fallbackId.length > 0
   const sessionFallback = !rawJobId && source.job_id === null && typeof source.tool === 'string'
     ? 'this-session'
@@ -648,10 +689,12 @@ function fromBrokerSource(source, opts, stoppedIds) {
   if (status === 'staged' && (hasPromotionReceipt(receipts) || hasPromotionArtifact(source))) {
     status = 'published'
   }
-  if (isOpenBuildStatus(status)
-    && (normalizeBuildStatus(source.progress) === 'withdrawn'
-      || source.stopped === true
-      || (stoppedIds && stoppedIds.has(id)))) {
+  const progressStatus = normalizeBuildStatus(source.progress)
+  const brokerStopKeys = [id, rawJobId, source.change_set_id, source.spine_ref]
+  if (progressStatus === 'withdrawn' && (isOpenBuildStatus(status) || status === 'failed')) {
+    status = 'withdrawn'
+  } else if (isOpenBuildStatus(status)
+    && (source.stopped === true || matchesStopped(stoppedIds, brokerStopKeys))) {
     status = 'withdrawn'
   }
 
@@ -697,7 +740,15 @@ export function toBuildRecord(source, opts = {}) {
   if (isAlreadyBuildRecord(source)) {
     let status = normalizeBuildStatus(source.status)
     if (!status) return null
-    if (stoppedIds && stoppedIds.has(source.id) && isOpenBuildStatus(status)) {
+    const stopKeys = [
+      source.id,
+      source.links?.changeSetId,
+      source.links?.jobId,
+      source.links?.spineRef,
+      source.links?.runId,
+      source.links?.taskId,
+    ]
+    if (matchesStopped(stoppedIds, stopKeys) && isOpenBuildStatus(status)) {
       status = 'withdrawn'
     }
     return makeBuildRecord({
@@ -720,8 +771,15 @@ export function toBuildRecord(source, opts = {}) {
 // --- merging & deduplication -----------------------------------------------
 
 function lookupKeysFor(record) {
-  const keys = [`id:${record.id}`]
   const links = record.links || {}
+  const keys = []
+  if (record.kind === 'fold') {
+    keys.push(`fold:${record.id}`)
+  } else if (record.kind === 'fleet') {
+    keys.push(`fleet:${record.id}`)
+  } else {
+    keys.push(`id:${record.id}`)
+  }
   if (links.changeSetId) keys.push(`cs:${links.changeSetId}`, `id:${links.changeSetId}`)
   if (links.jobId) keys.push(`job:${links.jobId}`, `id:${links.jobId}`)
   if (links.spineRef) keys.push(`job:${links.spineRef}`, `id:${links.spineRef}`)
@@ -748,8 +806,8 @@ function mergeTwoRecords(a, b) {
   let id = winner.id
   if (isSyntheticId(winner) && !isSyntheticId(loser)) {
     id = loser.id
-  } else if (a.links?.changeSetId || b.links?.changeSetId) {
-    id = a.links?.changeSetId || b.links?.changeSetId
+  } else if (winner.links?.changeSetId || loser.links?.changeSetId) {
+    id = winner.links?.changeSetId || loser.links?.changeSetId
   }
 
   let kind = winner.kind
@@ -828,30 +886,48 @@ export function mergeBuildRecords(...args) {
     const normalized = toBuildRecord(item, opts)
     if (!normalized) return
     const keys = lookupKeysFor(normalized)
-    let matchedIndex = -1
+    const matchedIndices = new Set()
     for (const key of keys) {
       if (keyToIndex.has(key)) {
-        matchedIndex = keyToIndex.get(key)
-        break
+        const idx = keyToIndex.get(key)
+        if (records[idx]) matchedIndices.add(idx)
       }
     }
-    if (matchedIndex === -1) {
+    if (matchedIndices.size === 0) {
       const idx = records.length
       records.push(normalized)
       for (const key of keys) keyToIndex.set(key, idx)
       return
     }
-    const merged = mergeTwoRecords(records[matchedIndex], normalized)
+    const sortedMatches = [...matchedIndices].sort((x, y) => x - y)
+    const targetIdx = sortedMatches[0]
+    let merged = records[targetIdx]
+    const retired = new Set()
+    for (let i = 1; i < sortedMatches.length; i += 1) {
+      const otherIdx = sortedMatches[i]
+      const other = records[otherIdx]
+      if (!other) continue
+      const nextMerged = mergeTwoRecords(merged, other)
+      if (nextMerged) merged = nextMerged
+      records[otherIdx] = null
+      retired.add(otherIdx)
+    }
+    merged = mergeTwoRecords(merged, normalized)
     if (!merged) return
-    records[matchedIndex] = merged
+    records[targetIdx] = merged
+    if (retired.size > 0) {
+      for (const [k, idx] of keyToIndex.entries()) {
+        if (retired.has(idx)) keyToIndex.set(k, targetIdx)
+      }
+    }
     for (const key of lookupKeysFor(merged)) {
-      keyToIndex.set(key, matchedIndex)
+      keyToIndex.set(key, targetIdx)
     }
   }
 
   for (const input of inputs) ingest(input)
 
-  return records.sort((a, b) => {
+  return records.filter(Boolean).sort((a, b) => {
     const aHas = a.startedAt !== null
     const bHas = b.startedAt !== null
     if (aHas !== bHas) return aHas ? -1 : 1
@@ -892,14 +968,14 @@ export function countRunningBuilds(input, opts = {}) {
     }
     if (Array.isArray(input.builds)) items.push(...input.builds)
     if (Array.isArray(input.authorStages)) items.push(...input.authorStages)
-    const merged = mergeBuildRecords(items, stoppedIds ? { stoppedIds } : {})
+    const merged = stoppedIds ? mergeBuildRecords(items, { stoppedIds }) : mergeBuildRecords(items)
     let n = 0
     for (const rec of merged) {
       if (isOpenBuildStatus(rec.status)) n += 1
     }
     return n
   }
-  const merged = mergeBuildRecords(input, opts)
+  const merged = isMergeOptions(opts) ? mergeBuildRecords(input, opts) : mergeBuildRecords(input)
   let n = 0
   for (const rec of merged) {
     if (isOpenBuildStatus(rec.status)) n += 1
@@ -912,10 +988,12 @@ function advanceBrokerJobRow(job, merged) {
   if (merged.status === 'staged' || merged.status === 'published') return { ...job, status: 'complete' }
   if (merged.status === 'failed') return { ...job, status: 'failed' }
   if (merged.status === 'withdrawn') {
-    const keepOpenForStoppedMarker = job.status === 'running' || job.status === 'submitted' || job.status === 'queued'
+    const nextStatus = job.status === 'running' || job.status === 'submitted'
+      ? job.status
+      : (job.status === 'queued' ? 'submitted' : 'failed')
     return {
       ...job,
-      status: keepOpenForStoppedMarker ? job.status : 'failed',
+      status: nextStatus,
       progress: 'closed',
     }
   }
@@ -925,9 +1003,11 @@ function advanceBrokerJobRow(job, merged) {
 function advanceBuildQueueRow(row, merged) {
   const existingReceipts = Array.isArray(row.receipts) ? row.receipts : []
   const mergedReceipts = Array.isArray(merged.links?.receipts) ? merged.links.receipts : []
-  const receipts = existingReceipts.length >= mergedReceipts.length ? existingReceipts : mergedReceipts
+  const receipts = normalizeReceipts([...existingReceipts, ...mergedReceipts])
   const hasPromo = hasPromotionReceipt(receipts)
   const hasTerm = receipts.some((r) => r.kind === 'terminal' || r.kind === 'verification' || r.kind === 'gate-proof')
+  const wasOpen = row.state === 'queued' || row.state === 'running' || row.state === 'verifying'
+  const terminalDetail = wasOpen ? null : (row.status?.detail ?? null)
 
   if (merged.status === 'running') {
     return Object.freeze({
@@ -938,7 +1018,7 @@ function advanceBuildQueueRow(row, merged) {
     })
   }
   if (merged.status === 'staged' || merged.status === 'published') {
-    const verified = row.terminal?.verified === true && hasTerm
+    const verified = hasTerm
     const promoted = hasPromo
     return Object.freeze({
       ...row,
@@ -949,7 +1029,7 @@ function advanceBuildQueueRow(row, merged) {
       status: Object.freeze({
         word: merged.status === 'published' ? 'published' : 'complete',
         tint: 'ok',
-        detail: row.status?.detail ?? null,
+        detail: terminalDetail,
       }),
     })
   }
@@ -966,7 +1046,7 @@ function advanceBuildQueueRow(row, merged) {
       ...row,
       state: 'failed',
       actions: Object.freeze(['retry']),
-      status: Object.freeze({ word: 'failed', tint: 'err', detail: row.status?.detail ?? null }),
+      status: Object.freeze({ word: 'failed', tint: 'err', detail: terminalDetail }),
     })
   }
   return row
@@ -1000,7 +1080,7 @@ export function reconcileBuildsFeed({
     const currentRec = toBuildRecord(currentJob, { fallbackId: 'this-session', ...opts })
     if (currentRec) mergeInputs.push(currentRec)
   }
-  const records = mergeBuildRecords(mergeInputs, opts)
+  const records = stoppedIds ? mergeBuildRecords(mergeInputs, opts) : mergeBuildRecords(mergeInputs)
 
   const byKey = new Map()
   for (const rec of records) {
@@ -1018,11 +1098,12 @@ export function reconcileBuildsFeed({
   }
 
   // Reconcile and dedupe jobs while preserving first-seen order and keeping
-  // the most advanced row's metadata when duplicates exist.
+  // the most advanced row's metadata when duplicates exist. Compare against
+  // the unstopped raw status so stoppedIds advances the row in nextJobs too.
   const bestJobById = new Map()
   for (const job of jobList) {
     if (!isPlainObject(job)) continue
-    const raw = toBuildRecord(job, opts)
+    const raw = toBuildRecord(job)
     if (!raw) continue
     const prev = bestJobById.get(raw.id)
     if (!prev || BUILD_STATUS_RANK[raw.status] > BUILD_STATUS_RANK[prev.raw.status]) {
@@ -1033,7 +1114,7 @@ export function reconcileBuildsFeed({
   const nextJobs = []
   for (const job of jobList) {
     if (!isPlainObject(job)) continue
-    const raw = toBuildRecord(job, opts)
+    const raw = toBuildRecord(job)
     if (raw) {
       if (seenJobIds.has(raw.id)) continue
       seenJobIds.add(raw.id)
@@ -1051,7 +1132,7 @@ export function reconcileBuildsFeed({
 
   let nextCurrentJob = currentJob
   if (isPlainObject(currentJob)) {
-    const rawCurrent = toBuildRecord(currentJob, { fallbackId: 'this-session', ...opts })
+    const rawCurrent = toBuildRecord(currentJob, { fallbackId: 'this-session' })
     const mergedCurrent = lookupMerged(rawCurrent)
     if (rawCurrent && mergedCurrent && BUILD_STATUS_RANK[mergedCurrent.status] > BUILD_STATUS_RANK[rawCurrent.status]) {
       nextCurrentJob = advanceBrokerJobRow(currentJob, mergedCurrent)
@@ -1063,7 +1144,7 @@ export function reconcileBuildsFeed({
   const bestBuildByKey = new Map()
   for (const row of buildList) {
     if (!isPlainObject(row)) continue
-    const raw = toBuildRecord(row, opts)
+    const raw = toBuildRecord(row)
     if (!raw) continue
     const dedupeKey = `${row.lane || raw.kind}:${raw.id}`
     const prev = bestBuildByKey.get(dedupeKey)
@@ -1075,7 +1156,7 @@ export function reconcileBuildsFeed({
   const nextBuilds = []
   for (const row of buildList) {
     if (!isPlainObject(row)) continue
-    const raw = toBuildRecord(row, opts)
+    const raw = toBuildRecord(row)
     if (raw) {
       const dedupeKey = `${row.lane || raw.kind}:${raw.id}`
       if (seenBuildKeys.has(dedupeKey)) continue
