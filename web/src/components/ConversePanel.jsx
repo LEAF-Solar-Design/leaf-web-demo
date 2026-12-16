@@ -1,4 +1,6 @@
 import ProviderLimit, { isProviderLimit, providerFailure } from './ProviderLimit.jsx'
+import { ChatActions } from '../tickets/ChatAction.jsx'
+import { chatActionsForTurn } from '../tickets/chatActions.js'
 // The tier-2 conversational surface (agent spine, wire contract §3/§7/§11):
 // renders the active drawing's converse session over the durable event stream
 // (converse.js openStream — SSE + after_seq replay + transcript poll). The
@@ -343,6 +345,7 @@ function notifyCatalogPublication(env, openedSession, active, sessionRef, callba
 
 export default function ConversePanel({
   sessionId,
+  ticketsEnabled = false,
   projectContext = null,
   userTurns = [],            // [{turnId, text}] — turns App dispatched into this session
   onDismiss,                 // hide the panel (the server-side turn is never cancelled)
@@ -2149,6 +2152,15 @@ export default function ConversePanel({
                   }
                   return <ul key={i} className="converse-tool-row" aria-label="Tools used" data-converse-role="tool">{chips}</ul>
                 })}
+                {ticketsEnabled && model.completed.has(t.turnId) && (() => {
+                  const turn = {
+                    turnId: t.turnId,
+                    userText: userTextByTurn.get(t.turnId),
+                    assistantText: t.feed.filter(item => item.kind === 'text').map(item => item.text).join(' '),
+                    completed: true,
+                  }
+                  return <ChatActions turn={turn} offers={chatActionsForTurn(turn, { ticketsEnabled })} />
+                })()}
                 {stoppedTurns.has(t.turnId) && !t.stopReason && (
                   <div className="converse-note"><span className="dim">Reply stopped.</span></div>
                 )}

@@ -212,6 +212,8 @@ import { editFixture, pendingEditDemo, editFixtureV2 } from './mock/editFixture.
 import { resumeHref } from './components/ConversationList.jsx'
 import LiveRegion, { HIDE_WITH_STYLE } from './components/LiveRegion.jsx'
 import ConversePanel from './components/ConversePanel.jsx'
+import { TicketInbox } from './tickets/TicketInbox.jsx'
+import { openMyTickets, openTicketDraft } from './tickets/myTickets.js'
 import { conversationDestination as resolveConversationDestination } from './site/conversationDestination.js'
 import AuthorPanel from './components/AuthorPanel.jsx'
 import useProjectSourceController from './site/useProjectSourceController.js'
@@ -4938,6 +4940,9 @@ export default function App() {
   }, [drafting, surfaceSlots.toolbar.profile])
   const studioShell = !!studioGround && surfaceSlots.chrome.shell === 'cockpit'
   const integrationAccount = React.useSyncExternalStore(subscribeActiveScope, readActiveScope, () => null)
+  const ticketsEnabled = ENV_STUDIO_CONCEPT_C && signedIn && !mock && !knownGuest && !signedOut
+    && !investorDemo && !demoEnv.demoProfile && !serviceState().mode && !!integrationAccount
+    && !!tenant && session.status === 'active'
   const workspaceIntegrationsEnabled = catalogState.catalog?.workspace_integrations_enabled === true
   const integrationsVisible = !!(workspaceIntegrationsEnabled && studioShell && signedIn && !mock && !knownGuest && !signedOut && !investorDemo && !serviceState().mode
     && integrationAccount && tenant && session.status === 'active')
@@ -7329,6 +7334,7 @@ export default function App() {
         {paneSeats.conversationMounted && (
           <PersistentSeat destination={transcriptDestination === 'dock' ? commandTranscriptHost : paneSeats.conversationTarget}>
           <ConversePanel
+            ticketsEnabled={ticketsEnabled}
             costMeterEnabled={meter.enabled}
             onTurnSettled={meter.onTurnSettled}
             sessionId={agentSessionId}
@@ -7563,6 +7569,7 @@ export default function App() {
             list note above already states for this column. */}
         <SurfaceFrame.Integrations />
       </div>
+      {ticketsEnabled && <TicketInbox key={JSON.stringify([integrationAccount, tenant])} notify={showToast} />}
       {integrationsOpen && <IntegrationsPanel enabled account={integrationAccount} workspace={tenant}
         entitled={entitlements?.entitlements?.link_service === true} onClose={() => setStudioDrawer('none')} />}
       {integrationsVisible && currentJobId && currentJob?.status === 'approval_required'
