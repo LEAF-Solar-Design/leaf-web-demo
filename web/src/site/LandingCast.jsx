@@ -113,8 +113,12 @@ export default function LandingCast({ onTryTool = enterWorkspace, onTryDemo = en
         </div>
         {!signedIn && (
           <div className="lp-account-row">
-            <button type="button" className="lp-cta lp-account" onClick={() => onAccount('signup')}>Create your Studio account</button>
-            <span className="lp-price">Sign in with Google or email. Your workspace is set up for you.</span>
+            <button type="button" className="lp-cta lp-account" aria-describedby="studio-signup-help" onClick={() => onAccount('signup')}>Create your Studio account</button>
+            <span className="lp-price" id="studio-signup-help">
+              {typeof window !== 'undefined' && window.location.origin === 'https://studio.leafautomation.ai' && canStartLandingLogin()
+                ? 'Studio uses Leaf Web Platform for sign-in. Continue with Google or email.'
+                : 'Sign in with Google or email. Your workspace is set up for you.'}
+            </span>
           </div>
         )}
         <PricingContact />
