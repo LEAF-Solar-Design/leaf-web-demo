@@ -61,14 +61,40 @@ class ModelRouteRequest(BaseModel):
     """Workspace model switch. Only server-defined providers and model IDs."""
     model_config = ConfigDict(extra="forbid")
 
-    choice: Literal["claude", "local_mini", "openai", "gateway"]
+    choice: Literal["claude", "local_mini", "openai", "gateway", "local_device"]
     preset: Optional[Literal["openrouter"]] = None
     model: Optional[str] = None
     effort: Optional[Literal["low", "medium", "high"]] = None
+    # local_device only: the caller's own LocalLink device (ownership is
+    # checked server-side before anything is forwarded).
+    device_id: Optional[StrictStr] = None
+    label: Optional[StrictStr] = None
+    offline_policy: Optional[Literal["ask", "credit_model"]] = None
 
     @model_validator(mode="after")
     def validate_selection(self):
-        if self.choice == "gateway":
+        local_fields = {"device_id", "label", "offline_policy"}
+        if self.choice == "local_device":
+            import uuid
+
+            if self.model_fields_set - {"choice", "model"} - local_fields:
+                raise ValueError("Unexpected model settings")
+            try:
+                parsed = uuid.UUID(self.device_id or "")
+            except ValueError:
+                raise ValueError("Invalid device_id") from None
+            if str(parsed) != (self.device_id or "").lower():
+                raise ValueError("Invalid device_id")
+            self.device_id = str(parsed)
+            if not self.model or not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,200}", self.model):
+                raise ValueError("Invalid local model")
+            if self.label is not None and not 1 <= len(self.label) <= 64:
+                raise ValueError("Invalid label")
+            if self.offline_policy is None:
+                self.offline_policy = "ask"
+        elif self.model_fields_set & local_fields:
+            raise ValueError("Unexpected local device settings")
+        elif self.choice == "gateway":
             if not self.model or not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,128}", self.model):
                 raise ValueError("Invalid gateway model")
         elif self.model_fields_set - {"choice"}:
@@ -676,6 +702,55 @@ def gateway_models(preset: Literal["openrouter"] = "openrouter",
     return deps.tenant_echo(with_envelope_fields({"models": models}), tenant)
 
 
+def _route_subject(tenant) -> Optional[str]:
+    """The verified user subject of this request, or None.
+
+    Only a live, authority-resolved JWT account has one; API keys, service
+    principals, back edges, demo and investor contexts do not. Never read from
+    the request body or a client header."""
+    if (not deps.auth_live() or not isinstance(tenant, deps.TenantContext)
+            or tenant.authority_resolved is not True or tenant.verified_demo or tenant.backedge):
+        return None
+    import investor_demo
+
+    if investor_demo.is_investor_context(tenant):
+        return None
+    subject = tenant.subject
+    if not isinstance(subject, str) or not subject.strip() or not tenant.tenant_id.strip():
+        return None
+    return subject
+
+
+def _model_route_headers(tenant, subject: Optional[str]) -> Dict[str, str]:
+    """Harness headers; X-Leaf-Subject is only ever the verified subject."""
+    import broker_client
+
+    hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+    hdrs = {k: v for k, v in hdrs.items() if k.lower() != "x-leaf-subject"}
+    if subject:
+        hdrs["X-Leaf-Subject"] = subject
+    return hdrs
+
+
+def _local_device_refusal(req: ModelRouteRequest, tenant, subject: Optional[str]) -> Optional[JSONResponse]:
+    """Refuse a local_device route unless the verified subject owns a live device."""
+    if req.choice != "local_device":
+        return None
+    if not subject:
+        return JSONResponse(status_code=403, content={"code": "local_device_requires_user"})
+    try:
+        import link_device_store
+
+        row = link_device_store.get_owned_device(tenant.tenant_id, subject, req.device_id)
+        revoked = row is None or link_device_store.is_revoked(row)
+    except Exception as exc:  # noqa: BLE001 - registry outages fail closed
+        logger.warning("link device registry unavailable exception_type=%s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"code": "service_unavailable"})
+    if revoked:
+        return JSONResponse(status_code=404, content={"code": "device_not_found"})
+    return None
+
+
 @router.get("/api/tenant/model-route")
 def model_route_status(tenant=Depends(_require_grant_owner)):
     """Workspace provider selection and available choices."""
@@ -684,8 +759,7 @@ def model_route_status(tenant=Depends(_require_grant_owner)):
         return _unreachable("LEAF_AUTHOR_HARNESS_URL not configured")
     try:
         import requests
-        import broker_client
-        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+        hdrs = _model_route_headers(tenant, _route_subject(tenant))
         r = requests.get(url, headers=hdrs, timeout=30)
     except Exception as exc:  # noqa: BLE001
         return _unreachable(f"harness request failed: {type(exc).__name__}")
@@ -703,13 +777,16 @@ def model_route_status(tenant=Depends(_require_grant_owner)):
 @router.put("/api/tenant/model-route")
 def set_model_route(req: ModelRouteRequest, tenant=Depends(_require_grant_owner)):
     """Select a server-defined workspace provider preset."""
+    subject = _route_subject(tenant)
+    refusal = _local_device_refusal(req, tenant, subject)
+    if refusal is not None:
+        return refusal
     url = _model_route_url(str(tenant))
     if url is None:
         return _unreachable("LEAF_AUTHOR_HARNESS_URL not configured")
     try:
         import requests
-        import broker_client
-        hdrs = {**broker_client.harness_headers(), **broker_client.openrouter_gateway_headers(str(tenant))}
+        hdrs = _model_route_headers(tenant, subject)
         r = requests.put(
             url,
             json=req.model_dump(exclude_none=True),
