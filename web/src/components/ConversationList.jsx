@@ -34,7 +34,8 @@
 // ---------------------------------------------------------------------------
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { ensureSession, listSessions, normalizeScope } from "../converse.js";
+import { listSessions, normalizeScope } from "../converse.js";
+import { rememberLoadedSessions, resumeConversationRow } from "../lib/conversationResume.js";
 
 import { fmtWhen } from "./JobRail.jsx";
 
@@ -133,9 +134,11 @@ export default function ConversationList({
           cursor: nextCursor,
         });
         if (generation !== generationRef.current) return;
-        setRows((current) =>
-          nextCursor ? [...current, ...page.sessions] : page.sessions,
-        );
+        setRows((current) => {
+          const next = nextCursor ? [...current, ...page.sessions] : page.sessions;
+          if (!scopeDeclared) rememberLoadedSessions(next);
+          return next;
+        });
         setCursor(page.nextCursor);
         setPages((current) => current + 1);
         setError(null);
@@ -171,30 +174,15 @@ export default function ConversationList({
       setResuming(row.id);
       const generation = generationRef.current;
       try {
-        const scope = normalizeScope(row.scope);
-        const drawingId = row.drawing_id ?? (scope?.kind === "drawing" ? scope.handle : null);
-        const hasLegacyScopeIdentity =
-          scope?.kind === "project" || (scope?.kind === "entity" && scope.drawingId);
-        if (!drawingId && !hasLegacyScopeIdentity) {
-          setError("Resume failed.");
-          return;
-        }
-        // Prefer the stored identity. Older scoped rows use the session client's
-        // project default or the drawing carried in the client-side scope.
-        const attached = drawingId
-          ? await ensureSession(drawingId, row.project_id ?? null)
-          : await ensureSession(scope);
-        if (generation !== generationRef.current) return;
-        // The listed cursor belongs to the listed session.
-        if (attached?.session_id !== row.id) {
-          setError("Resume failed.");
+        const outcome = await resumeConversationRow(row, onResume, {
+          isCurrent: () => generation === generationRef.current,
+        });
+        if (outcome.stale) return;
+        if (!outcome.ok) {
+          setError(outcome.error || "Resume failed.");
           return;
         }
         setError(null);
-        onResume?.(row.id, {
-          scope: row.scope,
-          afterSeq: Number(row.last_seq) || 0,
-        });
       } catch {
         if (generation !== generationRef.current) return;
         setError("Resume failed.");
