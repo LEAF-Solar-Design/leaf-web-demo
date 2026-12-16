@@ -230,6 +230,7 @@ import { ProfileMenu } from './vendor/studio-shell/chrome/ProfileMenu.jsx'
 import { CreditChip } from './vendor/studio-shell/chrome/CreditChip.jsx'
 import './vendor/studio-shell/chrome/chrome.css'
 import './site/conceptC.css'
+import './site/contrastC.css'
 import {
   PLAN_MODE_CONTEXT_KEY, THRESHOLDS, classifyAgentError, fetchSkills, listPendingApprovals,
 } from './converse.js'
