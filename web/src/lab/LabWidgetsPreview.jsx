@@ -10,7 +10,7 @@ export default function LabWidgetsPreview({ context }) {
   const { scopeKey, reason } = resolveLabPreviewScope(context)
   if (context?.enabled !== true) return null
   return (
-    <section className="lab-preview" aria-label="Lab">
+    <section className="lab-preview" role="region" aria-label="Lab">
       <button type="button" className="lab-preview-toggle" aria-expanded={open}
         aria-controls={`${id}-panel`} onClick={() => setOpen((value) => !value)}>Lab</button>
       <div id={`${id}-panel`} className="lab-preview-panel" hidden={!open}>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from '../../lib/preferences.js'
 
 export const CHAT_PANEL_SIZE_KEY = 'leaf.chatPanelSize'
 export const MIN_CHAT_WIDTH = 320
@@ -7,14 +8,6 @@ export const DEFAULT_CHAT_WIDTH = 640
 export const MAX_CHAT_WIDTH_RATIO = 0.45
 export const MAX_CHAT_HEIGHT_RATIO = 0.8
 export const KEYBOARD_RESIZE_STEP = 24
-
-function defaultStorage() {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null
-  } catch {
-    return null
-  }
-}
 
 function viewportWidthOf(fallback = 1440) {
   return typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
@@ -58,21 +51,22 @@ export function clampChatHeight(height, viewportHeight = viewportHeightOf()) {
 }
 
 export function readStoredChatSize({
-  storage = defaultStorage(),
+  storage,
   scopeKey = '',
   viewportWidth = viewportWidthOf(),
   viewportHeight = viewportHeightOf(),
 } = {}) {
   try {
-    const raw = storage?.getItem(chatSizeStorageKey(scopeKey))
-    if (!raw || typeof raw !== 'string') return { width: null, height: null }
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return { width: null, height: null }
-    const width = parsed.width != null && Number.isFinite(Number(parsed.width))
-      ? clampChatWidth(parsed.width, viewportWidth)
+    const stored = getPreference('chatPanelSize', {
+      ...(storage === undefined ? {} : { storage }),
+      legacyAccountScope: scopeKey,
+    })
+    if (!stored || typeof stored !== 'object') return { width: null, height: null }
+    const width = stored.width != null && Number.isFinite(Number(stored.width))
+      ? clampChatWidth(stored.width, viewportWidth)
       : null
-    const height = parsed.height != null && Number.isFinite(Number(parsed.height))
-      ? clampChatHeight(parsed.height, viewportHeight)
+    const height = stored.height != null && Number.isFinite(Number(stored.height))
+      ? clampChatHeight(stored.height, viewportHeight)
       : null
     return { width, height }
   } catch {
@@ -80,18 +74,14 @@ export function readStoredChatSize({
   }
 }
 
-export function writeStoredChatSize(size, { storage = defaultStorage(), scopeKey = '' } = {}) {
+export function writeStoredChatSize(size, { storage, scopeKey = '' } = {}) {
   try {
-    if (!storage) return false
-    const key = chatSizeStorageKey(scopeKey)
     const width = size?.width != null && Number.isFinite(Number(size.width)) ? Math.round(Number(size.width)) : null
     const height = size?.height != null && Number.isFinite(Number(size.height)) ? Math.round(Number(size.height)) : null
-    if (width == null && height == null) {
-      storage.removeItem(key)
-      return true
-    }
-    storage.setItem(key, JSON.stringify({ width, height }))
-    return true
+    return setPreference('chatPanelSize', { width, height }, {
+      ...(storage === undefined ? {} : { storage }),
+      legacyAccountScope: scopeKey,
+    })
   } catch {
     return false
   }
@@ -116,9 +106,13 @@ export default function useChatPanelSize({ scopeKey = '', cardRef = null } = {})
   const dragCleanupRef = useRef(null)
 
   useEffect(() => {
-    const stored = readStoredChatSize({ scopeKey })
-    setSize(stored)
-    applyChatWidthCssVar(stored.width)
+    const sync = () => {
+      const stored = readStoredChatSize({ scopeKey })
+      setSize((current) => (current.width === stored.width && current.height === stored.height ? current : stored))
+      applyChatWidthCssVar(stored.width)
+    }
+    sync()
+    return subscribePreferences('chatPanelSize', sync)
   }, [scopeKey])
 
   useEffect(() => {

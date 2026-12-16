@@ -90,6 +90,8 @@ export function createCheckoutController({ mock = false, drawingId = null, holde
     drawingId,
     holder,
     checkout: null,
+    serverHead: null,
+    serverHeadSeq: 0,
     busy: false,
     error: null,
     unknown: !mock,
@@ -139,7 +141,7 @@ export function createCheckoutController({ mock = false, drawingId = null, holde
     const seq = ++refreshSeq
     const drawing = state.drawingId
     if (state.mock || !drawing) {
-      publish({ checkout: null, error: null, unknown: false, readFailed: false, failure: null })
+      publish({ checkout: null, serverHead: null, error: null, unknown: false, readFailed: false, failure: null })
       return null
     }
     publish({ unknown: true, readFailed: false, failure: null, error: null })
@@ -149,8 +151,11 @@ export function createCheckoutController({ mock = false, drawingId = null, holde
       // Normalized, because `checkout: {}` is a truthy way of saying "nobody
       // holds it" and this is the one place the server's answer enters state.
       const live = normalizeCheckout(manifest?.checkout)
+      const serverHead = Number.isSafeInteger(manifest?.head) && manifest.head >= 1 ? manifest.head : null
       publish({
         checkout: live,
+        serverHead,
+        serverHeadSeq: state.serverHeadSeq + 1,
         error: null,
         unknown: false,
         readFailed: false,
@@ -161,6 +166,7 @@ export function createCheckoutController({ mock = false, drawingId = null, holde
       if (disposed || seq !== refreshSeq || drawing !== state.drawingId) return null
       publish({
         checkout: null,
+        serverHead: null,
         error: String(error?.message || error),
         failure: Object.freeze({
           at: new Date().toISOString(),
@@ -228,6 +234,7 @@ export function createCheckoutController({ mock = false, drawingId = null, holde
         drawingId: next.drawingId || null,
         holder: next.holder || null,
         checkout: changed ? null : state.checkout,
+        serverHead: changed ? null : state.serverHead,
         unknown: next.mock ? false : (changed ? true : state.unknown),
         readFailed: false,
         failure: null,

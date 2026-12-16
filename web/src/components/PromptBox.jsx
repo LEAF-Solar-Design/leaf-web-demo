@@ -27,6 +27,8 @@
 
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import EscCap from './EscCap.jsx'
+import ProviderLine from './ProviderLine.jsx'
+import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 import PlanToggle from './converse/PlanToggle.jsx'
 import AttachmentTray from './AttachmentTray.jsx'
 import useExit from '../useExit.js'
@@ -45,9 +47,15 @@ import {
   autoGrowHeight,
   LINE_PX,
   MAX_ROWS,
+  classifyComposerFiles,
+  clipboardFiles,
+  composerDrawingStatus,
+  composerDropHint,
   createPromptHistoryState,
+  DRAWING_EXTENSIONS,
   filterRunnable,
   historyKeydown,
+  isDrawingFile,
   mergePickerEntries,
   slashCommandHandlers,
   slashStaticEntries,
@@ -126,6 +134,7 @@ const isAttachableImage = (file) => !!file && IMAGE_MEDIA_TYPES.has(file.type)
 const IMAGE_ACCEPT = [...IMAGE_MEDIA_TYPES].join(',')
 
 export default function PromptBox({
+  lastTurnUsage,
   value, onChange, onDispatch: dispatchWithContext, routing, hintLane, projectName, inputRef, routeActive,
   onOpenAuthor, tools = [], skills = [], sessionId = null,
   planMode = false, onTogglePlanMode,
@@ -144,6 +153,7 @@ export default function PromptBox({
   // verdict that was actually enforced, and nothing else.
   secretRefusal = null,
   starter = null,
+  aiControls = null,
   // W4d Slice E: the reference's one-line docked "Command:" prompt. The DOM
   // is the same well; this only adds a class the studio's drafting-surface
   // CSS lays out as one row, and swaps the caret glyph for the prompt word.
@@ -215,6 +225,10 @@ export default function PromptBox({
   // mcpDiscoveryEnabled gate — a signed-out or non-entitled mount shows
   // neither source, one predicate instead of two.
   connectedMcpServers = [],
+  // FIL-01: optional drawing upload callback and controller state from the
+  // existing import path. Omitted callers keep default behavior unchanged.
+  onUploadDrawing = null,
+  drawingUpload = null,
 }) {
   // a11y (carried item 2, slice 5a round 2): disabledReason used to ride ONLY
   // on the Run chip's title, which a hover-only tooltip never reaches by
@@ -229,7 +243,14 @@ export default function PromptBox({
   const [scopeIdx, setScopeIdx] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [dropErr, setDropErr] = useState(null)
+  const [dropFallbackNotice, setDropFallbackNotice] = useState(null)
+  const [uploadNoticeDismissed, setUploadNoticeDismissed] = useState(false)
   const dragDepth = useRef(0) // dragenter/leave pair counter (children re-fire them)
+  const allowDrawings = typeof onUploadDrawing === 'function'
+  const drawingAccepted = drawingUpload?.policy?.accepted || DRAWING_EXTENSIONS
+  const attachAccept = allowDrawings
+    ? [...drawingAccepted, ...IMAGE_MEDIA_TYPES].join(',')
+    : IMAGE_ACCEPT
   const rootRef = useRef(null)
   const fieldRef = useRef(null)
   const starterSelectionRef = useRef(null)
@@ -569,7 +590,27 @@ export default function PromptBox({
       return result
     })
   }
+  const startDrawingUpload = (file) => {
+    if (!allowDrawings || !file) return
+    setDropErr(null)
+    setUploadNoticeDismissed(false)
+    if (!drawingUpload) {
+      const name = typeof file.name === 'string' && file.name.trim() ? file.name.trim() : 'drawing'
+      setDropFallbackNotice(`Uploading ${name}. It will open here when ready.`)
+    } else {
+      setDropFallbackNotice(null)
+    }
+    onUploadDrawing(file)
+  }
   const onPaste = (e) => {
+    if (allowDrawings) {
+      const pastedDrawing = clipboardFiles(e.clipboardData).find((file) => isDrawingFile(file, drawingAccepted))
+      if (pastedDrawing) {
+        e.preventDefault()
+        startDrawingUpload(pastedDrawing)
+        return
+      }
+    }
     if (!imageAttachmentsEnabled) {
       const items = Array.from(e.clipboardData?.items || [])
       const hasText = !!e.clipboardData?.getData?.('text/plain')?.trim()
@@ -604,9 +645,22 @@ export default function PromptBox({
     const files = [...(e.target.files || [])]
     // Clear the input so picking the same file again still fires onChange.
     e.target.value = ''
+    if (!files.length) return
+    if (allowDrawings) {
+      const classified = classifyComposerFiles(files, {
+        allowDrawings: true,
+        allowImages: imageAttachmentsEnabled,
+        drawingAccepted,
+      })
+      if (classified.images.length) attachImageFiles(classified.images)
+      if (classified.drawings.length) startDrawingUpload(classified.drawings[0])
+      if (classified.error) setAttachmentError(classified.error)
+      else if (classified.drawings.length > 1) setDropErr('One drawing imports at a time. Uploading the first selected file.')
+      return
+    }
     const images = files.filter(isAttachableImage)
     if (images.length) attachImageFiles(images)
-    else if (files.length) setAttachmentError('Only PNG, JPEG, WebP or GIF images can be attached.')
+    else setAttachmentError('Only PNG, JPEG, WebP or GIF images can be attached.')
   }
   const removeAttachment = (id) => setAttachments((current) => {
     const found = current.find((image) => image.id === id)
@@ -791,13 +845,19 @@ export default function PromptBox({
     }
   }, [scopeOpen, scopeIdx]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (drawingUpload?.busy || drawingUpload?.error || drawingUpload?.attachError) {
+      setUploadNoticeDismissed(false)
+    }
+  }, [drawingUpload?.busy, drawingUpload?.error, drawingUpload?.attachError])
+
   // --- G2 drop catcher -----------------------------------------------------
   const acceptsDrag = (dataTransfer) => {
     const types = [...(dataTransfer?.types || [])]
-    return types.includes('Files') || !!dataTransfer?.files?.length || (imageAttachmentsEnabled && types.length === 0)
+    return types.includes('Files') || !!dataTransfer?.files?.length || ((imageAttachmentsEnabled || allowDrawings) && types.length === 0)
   }
   const onDragEnter = (e) => {
-    // Some image drags withhold file metadata until the drop. Show a hint
+    // Some drags withhold file metadata until the drop. Show a hint
     // for those without cancelling the native handling of text selections.
     if (!acceptsDrag(e.dataTransfer)) return
     e.preventDefault()
@@ -805,7 +865,9 @@ export default function PromptBox({
     setDragging(true)
   }
   const onDragOver = (e) => {
-    if (acceptsDrag(e.dataTransfer)) e.preventDefault()
+    if (!acceptsDrag(e.dataTransfer)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
   }
   const onDragLeave = () => {
     dragDepth.current = Math.max(0, dragDepth.current - 1)
@@ -814,28 +876,68 @@ export default function PromptBox({
   const onDrop = (e) => {
     dragDepth.current = 0
     setDragging(false)
-    if (!e.dataTransfer?.files?.length) return
-    e.preventDefault()
-    // S22: with image attachments on, the images in a drop become chips and
-    // only the rest reaches G2 ingest. A drop of nothing but images is done.
     const files = [...(e.dataTransfer?.files || [])]
-    const images = imageAttachmentsEnabled ? files.filter(isAttachableImage) : []
-    if (images.length) {
-      attachImageFiles(images)
-      if (images.length === files.length) return
+    if (!files.length) return
+    e.preventDefault()
+    if (!allowDrawings) {
+      // S22: with image attachments on, the images in a drop become chips and
+      // only the rest reaches G2 ingest. A drop of nothing but images is done.
+      const images = imageAttachmentsEnabled ? files.filter(isAttachableImage) : []
+      if (images.length) {
+        attachImageFiles(images)
+        if (images.length === files.length) return
+      }
+      // This bar has no drawing upload action. Point to the supported control.
+      setDropErr(humanizeError('Files cannot be uploaded here. Use the drawing upload control.'))
+      return
     }
-    // This bar has no drawing upload action. Point to the supported control.
-    setDropErr(humanizeError('Files cannot be uploaded here. Use the drawing upload control.'))
+    const classified = classifyComposerFiles(files, {
+      allowDrawings: true,
+      allowImages: imageAttachmentsEnabled,
+      drawingAccepted,
+    })
+    if (classified.images.length) attachImageFiles(classified.images)
+    if (classified.drawings.length) startDrawingUpload(classified.drawings[0])
+    if (classified.error) {
+      setDropErr(classified.error)
+    } else if (classified.drawings.length > 1) {
+      setDropErr('One drawing imports at a time. Uploading the first dropped file.')
+    } else if (classified.drawings.length || classified.images.length) {
+      setDropErr(null)
+    }
   }
+
+  const uploadNotice = !uploadNoticeDismissed && drawingUpload && drawingUpload.active !== false
+    ? composerDrawingStatus(drawingUpload)
+    : (!uploadNoticeDismissed && dropFallbackNotice ? { kind: 'busy', text: dropFallbackNotice, canRetry: false } : null)
 
   return (
     <>
+      {uploadNotice && (
+        <div
+          className={uploadNotice.kind === 'error' ? 'strip-failed enter' : 'strip-decision enter'}
+          role={uploadNotice.kind === 'error' ? 'alert' : 'status'}
+          data-testid="composer-upload-status"
+        >
+          <span className={uploadNotice.kind === 'error' ? 'dot red' : uploadNotice.kind === 'busy' ? 'dot live pulse' : 'dot'} aria-hidden="true" />
+          <span className="strip-sentence">{uploadNotice.text}</span>
+          {uploadNotice.kind === 'busy' && typeof drawingUpload?.onCancel === 'function' && (
+            <button type="button" className="chip-neutral" onClick={() => { setUploadNoticeDismissed(true); setDropFallbackNotice(null); drawingUpload.onCancel(); focusPrompt() }}>Cancel</button>
+          )}
+          {uploadNotice.canRetry && typeof drawingUpload?.onRetryAttach === 'function' && (
+            <button type="button" className="chip-act" onClick={drawingUpload.onRetryAttach}>Retry</button>
+          )}
+          {uploadNotice.kind !== 'busy' && (
+            <button type="button" className="chip-act" onClick={() => { setUploadNoticeDismissed(true); setDropFallbackNotice(null); drawingUpload?.onDismiss?.(); focusPrompt() }}>Dismiss</button>
+          )}
+        </div>
+      )}
       {dropErr && (
-        <div className="strip-failed enter" role="alert">
+        <div className="strip-failed enter" role="alert" data-testid="composer-drop-error">
           <span className="dot red" aria-hidden="true" />
           <span className="strip-sentence">
             {dropErr}
-            <span className="dim"> · nothing was uploaded</span>
+            {!allowDrawings && <span className="dim"> · nothing was uploaded</span>}
           </span>
           <button type="button" className="chip-act" onClick={() => { setDropErr(null); focusPrompt() }}>Dismiss</button>
         </div>
@@ -843,6 +945,7 @@ export default function PromptBox({
       <div
         className={withAlias(`bar${dragging ? ' drag' : ''}${commandLine ? ' bar-command-line' : ''}`, classNames.bar)}
         data-tour="command-bar"
+        data-dragging={dragging ? 'true' : undefined}
         data-wrapped={wrapped ? 'true' : undefined}
         ref={rootRef}
         onDragEnter={dropIngestEnabled ? onDragEnter : undefined}
@@ -851,8 +954,13 @@ export default function PromptBox({
         onDrop={dropIngestEnabled ? onDrop : undefined}
       >
         {dragging && (
-          <div className="bar-drop-hint" aria-hidden="true">
-            {imageAttachmentsEnabled ? 'Drop an image to attach. Upload drawing files with the drawing upload control.' : 'Use the drawing upload control to upload a file.'}
+          <div className="bar-drop-hint" role="status" data-testid="composer-drop-hint">
+            {composerDropHint({
+              allowDrawings,
+              allowImages: imageAttachmentsEnabled,
+              drawingAccepted,
+              targetLabel: drawingUpload?.targetName || null,
+            })}
           </div>
         )}
         {menuOpen && (
@@ -1054,6 +1162,8 @@ export default function PromptBox({
             style={{ resize: 'none', overflowY: 'auto' }}
           />
         </div>
+        {aiControls && <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '0 13px 9px',
+          color: 'var(--muted)', font: '12px var(--font-label)' }}>{aiControls}</div>}
         {starter && !value.trim() && (
           <button type="button" className="chip-neutral" data-testid="prompt-starter" onClick={() => {
             starterSelectionRef.current = starter
@@ -1137,15 +1247,15 @@ export default function PromptBox({
                 className="bar-scope bar-attach"
                 style={{ display: 'inline-flex' }}
                 onClick={() => fileInputRef.current?.click()}
-                aria-label="Add image attachment"
-                title="Attach a PNG, JPEG, WebP or GIF image"
+                aria-label={allowDrawings ? 'Add drawing or image attachment' : 'Add image attachment'}
+                title={allowDrawings ? 'Upload a DWG or DXF drawing, or attach a PNG, JPEG, WebP or GIF image' : 'Attach a PNG, JPEG, WebP or GIF image'}
               >
                 + add
               </button>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept={IMAGE_ACCEPT}
+                accept={attachAccept}
                 multiple
                 hidden
                 data-testid="attachment-input"
@@ -1210,6 +1320,7 @@ export default function PromptBox({
         )}
       </div>
       <AttachmentTray attachments={attachments} onRemove={removeAttachment} onAttachmentsChange={setAttachments} error={attachmentError ? humanizeError(attachmentError) : null} text={value} onChangeText={changePrompt} composerRef={fieldRef} disabled={routing} />
+      {ENV_STUDIO_CONCEPT_C && <ProviderLine lastTurnUsage={lastTurnUsage} />}
     </>
   )
 }

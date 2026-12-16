@@ -24,9 +24,15 @@ import { track } from '../telemetry.js'
 import {
   acceptQueuedTurn,
   autoGrowHeight,
+  classifyComposerFiles,
   clearSendingQuestion,
   chooseQuestionOption,
+  clipboardFiles,
+  composerDrawingStatus,
+  composerDropHint,
   createQueuedTurnState,
+  DRAWING_EXTENSIONS,
+  isDrawingFile,
   LINE_PX,
   MAX_ROWS,
   questionChoiceState,
@@ -38,9 +44,11 @@ import {
 import { formatElementId } from '../lib/elementIdentity.js'
 import { REASONS } from '../lib/actionRegistry.js'
 import useEscapeOwner from '../lib/useEscapeOwner.js'
+import { isTerminalStatus, stopOwner, useStopBusy, useStoppedBuildIds, useStoppedJobIds } from '../lib/stopOwner.js'
 import { isSecretRefused } from '../lib/secretGuardTransport.js'
 import Markdown from './Markdown.jsx'
 import QuestionsCard from './converse/QuestionsCard.jsx'
+import QuestionCard from './converse/QuestionCard.jsx'
 import PlanCard, { MAX_CONFIRM_SENDS, WAITING_FOR_TURN } from './converse/PlanCard.jsx'
 import AuthoringCard from './converse/AuthoringCard.jsx'
 import AttachmentTray from './AttachmentTray.jsx'
@@ -61,6 +69,9 @@ import { subscribeBeforeLogout, subscribeTokenStored } from '../auth.js'
 import { deliverProjectPageProposal } from '../site/projectPageProposalDelivery.js'
 import { getStoredOrgId } from '../api.js'
 import { getStoredActorBindingId } from '../projects/api.js'
+import ChatAction from './ChatAction.jsx'
+import { CONDITION_PRIORITY, useCondition } from '../lib/conditions.js'
+import { useSurfaceFrame } from '../site/SurfaceFrame.jsx'
 
 const EXAMPLE_PROMPTS = Object.freeze([
   {
@@ -190,12 +201,132 @@ function CustomizeChipBody({ payload }) {
 }
 
 const shortId = (s) => String(s || '').slice(0, 8)
+const ACTIVE_BUILD_STATUSES = new Set(['queued', 'running'])
+const JOB_STARTER_TOOLS = new Set(['run_tool', 'run_capability'])
+const LAB_RUN_STARTER_TOOLS = new Set(['lab_run_start', 'start_lab_run', 'submit_lab_run', 'run_lab'])
+const BUILD_STARTER_TOOLS = new Set(['author_tool', 'build_start', 'start_build'])
+export const LINKABLE_STARTER_TOOLS = new Set([
+  ...JOB_STARTER_TOOLS,
+  ...LAB_RUN_STARTER_TOOLS,
+  ...BUILD_STARTER_TOOLS,
+])
+
+function authorBuildStatus(data) {
+  if (!data || typeof data !== 'object') return null
+  if (data.ok === false) return 'failed'
+  const result = data.result && typeof data.result === 'object' && !Array.isArray(data.result) ? data.result : null
+  const pubState = typeof result?.publication?.state === 'string' ? result.publication.state.trim().toLowerCase() : ''
+  if (pubState === 'published') return 'published'
+  const raw = result?.status ?? result?.receipt?.state ?? data.status
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase()
+  const phase = typeof result?.phase === 'string' ? result.phase.trim().toLowerCase() : ''
+  if (phase === 'authoring') return 'running'
+  if (phase) return phase
+  if (result?.receipt?.staged_commit) return 'staged'
+  return null
+}
+
+function toolResultStatus(data) {
+  if (!data || typeof data !== 'object') return null
+  if (data.ok === false) return 'failed'
+  const result = data.result && typeof data.result === 'object' && !Array.isArray(data.result) ? data.result : null
+  const raw = result?.status ?? result?.state ?? data.status
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().toLowerCase()
+  const progress = typeof result?.progress === 'string' ? result.progress.trim().toLowerCase() : ''
+  if (progress === 'closed') return 'closed'
+  return null
+}
+
+export function linkTurnWorkFromEvent(env, owner = stopOwner) {
+  if (!env || typeof env !== 'object' || !env.turn_id || !env.data) return
+  if (env.type === 'job_linked' && typeof env.data.job_id === 'string' && env.data.job_id) {
+    const jobStatus = typeof env.data.status === 'string' ? env.data.status : null
+    if (!isTerminalStatus(jobStatus)) {
+      owner.linkJob(env.turn_id, {
+        id: env.data.job_id,
+        kind: 'job',
+        label: env.data.tool || env.data.job_id,
+        status: jobStatus,
+      })
+    }
+    return
+  }
+  if (env.type !== 'tool_result') return
+  const tool = env.data.tool
+  const changeSetId = env.data.result?.change_set_id
+    || env.data.result?.receipt?.change_set_id
+    || env.data.change_set_id
+  if (typeof changeSetId === 'string' && changeSetId) {
+    const buildStatus = authorBuildStatus(env.data)
+    if (BUILD_STARTER_TOOLS.has(tool) && ACTIVE_BUILD_STATUSES.has(buildStatus)) {
+      owner.linkJob(env.turn_id, {
+        id: changeSetId,
+        kind: 'build',
+        label: env.data.result?.tool_name || env.data.result?.title || 'Tool build',
+        status: buildStatus,
+      })
+    } else if (
+      buildStatus
+      && owner.linkedJobs(env.turn_id).some((item) => item.kind === 'build' && item.id === changeSetId)
+    ) {
+      owner.linkJob(env.turn_id, {
+        id: changeSetId,
+        kind: 'build',
+        status: buildStatus,
+      })
+    }
+  }
+  const resultStatus = toolResultStatus(env.data)
+  if (typeof env.data.result?.job_id === 'string' && env.data.result.job_id) {
+    const jobId = env.data.result.job_id
+    if (JOB_STARTER_TOOLS.has(tool) && !isTerminalStatus(resultStatus)) {
+      owner.linkJob(env.turn_id, {
+        id: jobId,
+        kind: 'job',
+        label: env.data.result?.tool || tool || jobId,
+        status: resultStatus,
+      })
+    } else if (
+      isTerminalStatus(resultStatus)
+      && owner.linkedJobs(env.turn_id).some((item) => item.kind === 'job' && item.id === jobId)
+    ) {
+      owner.linkJob(env.turn_id, {
+        id: jobId,
+        kind: 'job',
+        status: resultStatus,
+      })
+    }
+  }
+  if (typeof env.data.result?.run_id === 'string' && env.data.result.run_id) {
+    const runId = env.data.result.run_id
+    if (LAB_RUN_STARTER_TOOLS.has(tool) && !isTerminalStatus(resultStatus)) {
+      owner.linkJob(env.turn_id, {
+        id: runId,
+        kind: 'lab_run',
+        label: tool || runId,
+        status: resultStatus,
+      })
+    } else if (
+      isTerminalStatus(resultStatus)
+      && owner.linkedJobs(env.turn_id).some((item) => item.kind === 'lab_run' && item.id === runId)
+    ) {
+      owner.linkJob(env.turn_id, {
+        id: runId,
+        kind: 'lab_run',
+        status: resultStatus,
+      })
+    }
+  }
+}
 
 // One agent tool step = one ledger row: a dot AND a word for its state (the
 // dot's colour alone is invisible to a screen reader and to a colour-blind
 // reader), then the verb (the tool, humanized) and its object (args_summary).
-function stepState(chip) {
-  if (chip.ok === null) return { word: 'Running', dot: 'dot live pulse', state: 'running' }
+function stepState(chip, turnStopped = false) {
+  if (chip.ok === null) {
+    if (turnStopped) return { word: 'Stopped', dot: 'dot square', state: 'stopped' }
+    return { word: 'Running', dot: 'dot live pulse', state: 'running' }
+  }
   return chip.ok
     ? { word: 'Done', dot: 'dot', state: 'done' }
     : { word: 'Failed', dot: 'dot red', state: 'failed' }
@@ -364,10 +495,19 @@ export default function ConversePanel({
   consumeCatalogPublication = null,
   // (envelope) -> App's result state; an authored host tool's Studio test run (leaf.host-run/v1).
   onHostTestResult = null,
+  drawingFidelity = false,
+  authorDrawing = null,
+  selectedHandle = null,
   // Cost meter (server-owned flag). When on, a settled turn calls onTurnSettled(turnId)
   // so the parent refreshes its spend total, and the reply shows its list-price estimate.
   costMeterEnabled = false,
   onTurnSettled = null,
+  onTurnStopped = null,
+  // FIL-01: optional drawing upload handler and controller status from the existing import path.
+  onUploadDrawing = null,
+  drawingUpload = null,
+  ticketsEnabled = false,
+  onReportTicket = null,
 }) {
   const [events, setEvents] = useState([])
   const [input, setInput] = useState('')
@@ -375,6 +515,8 @@ export default function ConversePanel({
   const [localTurns, setLocalTurns] = useState([]) // panel-sent follow-ups [{turnId, text}]
   const [queuedTurn, setQueuedTurn] = useState(null) // {queuedId, text}, parked behind the active turn
   const [sendErr, setSendErr] = useState(null)     // {kind, message} from a failed send/approve
+  const [ticketCue, setTicketCue] = useState({ key: '', text: '' })
+  const seenTicketTurnsRef = useRef(new WeakSet())
   const [decidedLocal, setDecidedLocal] = useState({}) // confirmation_id -> approved (optimistic; the confirmation_resolved event reconciles)
   const [deciding, setDeciding] = useState(null)   // confirmation_id with an approve/deny in flight
   const [pendingApprovals, setPendingApprovals] = useState([])
@@ -414,10 +556,13 @@ export default function ConversePanel({
   const [approvalsPollTick, setApprovalsPollTick] = useState(0)
   const approvalsPollTickRef = useRef(0)
   const [questionChoices, setQuestionChoices] = useState({ sendingQuestionIds: [] })
-  const [stopping, setStopping] = useState(false)  // an interrupt is in flight
   const [connectionState, setConnectionState] = useState('connecting')
   const [stoppedTurns, setStoppedTurns] = useState(new Set())
   const [endedTurns, setEndedTurns] = useState(new Set())
+  const stoppedJobIds = useStoppedJobIds()
+  const stoppedBuildIds = useStoppedBuildIds()
+  const onTurnStoppedRef = useRef(onTurnStopped)
+  onTurnStoppedRef.current = onTurnStopped
   const streamRef = useRef(null)
   const composerRef = useRef(null)
   const starterSelectionRef = useRef(false)
@@ -481,6 +626,12 @@ export default function ConversePanel({
   const [expandedTools, setExpandedTools] = useState({}) // chip key -> expanded (full args/result)
   const [attachments, setAttachments] = useState([])
   const [attachmentError, setAttachmentError] = useState(null)
+  const [dragging, setDragging] = useState(false)
+  const [dropFallbackNotice, setDropFallbackNotice] = useState(null)
+  const [uploadNoticeDismissed, setUploadNoticeDismissed] = useState(false)
+  const dragDepthRef = useRef(0)
+  const allowDrawings = typeof onUploadDrawing === 'function'
+  const drawingAccepted = drawingUpload?.policy?.accepted || DRAWING_EXTENSIONS
   const [assistantTab, setAssistantTab] = useState('conversation')
   const [engineChangesAccess, setEngineChangesAccess] = useState(false)
   const [engineChangesResult, setEngineChangesResult] = useState(null)
@@ -532,6 +683,22 @@ export default function ConversePanel({
   onCatalogChangedRef.current = onCatalogChanged
   consumeCatalogPublicationRef.current = consumeCatalogPublication
   onTurnSettledRef.current = costMeterEnabled ? onTurnSettled : null
+  useEffect(() => {
+    setTicketCue({ key: '', text: '' })
+    seenTicketTurnsRef.current = new WeakSet()
+  }, [sessionId, ticketsEnabled])
+  useEffect(() => {
+    if (!ticketsEnabled) return
+    let latest = null
+    for (const turn of userTurns) {
+      if (!turn || typeof turn !== 'object' || seenTicketTurnsRef.current.has(turn)) continue
+      seenTicketTurnsRef.current.add(turn)
+      if (typeof turn.text === 'string' && turn.text.trim()) latest = turn
+    }
+    if (latest) {
+      setTicketCue({ key: latest.turnId || latest.requestId || String(userTurns.length), text: latest.text })
+    }
+  }, [ticketsEnabled, userTurns])
   const writeHold = (isWrite) => {
     const held = isWrite && (writeLocked || engineDirty)
     return { held, label: writeLocked ? 'Editing locked' : 'Unsaved browser edits', title: writeLocked ? undefined : REASONS.unsavedEngineEdits }
@@ -704,9 +871,14 @@ export default function ConversePanel({
           if (authoredViewTurns.current.size > 32) authoredViewTurns.current.delete(authoredViewTurns.current.keys().next().value)
           setLocalTurns((prev) => [...prev, queued.turn])
         }
-        if (env.type === 'job_linked' && env.data?.job_id && !jobSeenRef.current.has(env.data.job_id)) {
-          jobSeenRef.current.add(env.data.job_id)
-          if (onJobLinked) onJobLinked(env.data.job_id, env.data.tool) // the rail shows the agent-dispatched job
+        if (env.type === 'job_linked' && env.data?.job_id) {
+          linkTurnWorkFromEvent(env)
+          if (!jobSeenRef.current.has(env.data.job_id)) {
+            jobSeenRef.current.add(env.data.job_id)
+            if (onJobLinked) onJobLinked(env.data.job_id, env.data.tool) // the rail shows the agent-dispatched job
+          }
+        } else if (env.type === 'tool_result' && env.turn_id && env.data) {
+          linkTurnWorkFromEvent(env)
         }
         setEvents((prev) => [...prev, env])
       },
@@ -958,6 +1130,7 @@ export default function ConversePanel({
     const approvedConfirmTurns = new Map() // confirmation_id -> approved confirm turn
     const planAuthoring = new Map() // plan confirmation_id -> change_set_id
     const changeSets = new Set()
+    const authoringById = new Map()
     const serviceCards = new Map()
     const questionCards = new Map()
     let openQuestions = []
@@ -1052,15 +1225,31 @@ export default function ConversePanel({
         else t.feed.push({ kind: 'tool', chip: { id: data.call_id || env.seq || t.feed.length, tool: data.tool, summary: '', ...result } })
         if (data.tool === 'author_tool') {
           const id = data.result?.change_set_id || data.result?.receipt?.change_set_id || data.change_set_id
-          if (typeof id === 'string' && id && !changeSets.has(id)) {
-            changeSets.add(id)
-            const planId = data.result?.plan_confirmation_id || open?.args?.plan_confirmation_id || t.planId
-            if (planId) planAuthoring.set(planId, id)
-            t.feed.push({ kind: 'authoring', id, planId })
+          const buildStatus = authorBuildStatus(data)
+          if (typeof id === 'string' && id) {
+            if (!changeSets.has(id)) {
+              changeSets.add(id)
+              const planId = data.result?.plan_confirmation_id || open?.args?.plan_confirmation_id || t.planId
+              if (planId) planAuthoring.set(planId, id)
+              const authoringItem = { kind: 'authoring', id, planId, status: buildStatus }
+              authoringById.set(id, authoringItem)
+              t.feed.push(authoringItem)
+            } else if (buildStatus && authoringById.has(id)) {
+              authoringById.get(id).status = buildStatus
+            }
           }
+        } else {
+          const id = data.result?.change_set_id || data.result?.receipt?.change_set_id || data.change_set_id
+          const buildStatus = typeof id === 'string' && authoringById.has(id) ? authorBuildStatus(data) : null
+          if (buildStatus) authoringById.get(id).status = buildStatus
         }
       } else if (type === 'job_linked') {
-        t.feed.push({ kind: 'job', jobId: data.job_id, tool: data.tool || null })
+        t.feed.push({
+          kind: 'job',
+          jobId: data.job_id,
+          tool: data.tool || null,
+          status: typeof data.status === 'string' ? data.status : null,
+        })
       } else if (type === 'proposed_run') {
         t.feed.push({
           kind: 'proposal', id: data.confirmation_id, tool: data.tool,
@@ -1221,29 +1410,75 @@ export default function ConversePanel({
   // interrupt, which is what the awaiting fallback covers.
   const stoppableTurnId = model.activeTurnId
     || (awaitingTurn && lastUser ? lastUser.turnId : null)
+  const stopping = useStopBusy(stoppableTurnId)
 
-  const stop = async () => {
-    if (!stoppableTurnId || stopping) return
-    setStopping(true); setSendErr(null)
-    try {
-      const result = await cancelTurn(sessionId, stoppableTurnId)
-      if (sessionIdRef.current !== sessionId) return
-      void streamRef.current?.reconcile?.()
-      if (result?.status === 'already_ended') {
-        setEndedTurns((prev) => new Set([...prev, stoppableTurnId]))
-        return
+  const linkedJobsForTurn = useCallback((turnId) => {
+    const turn = model.turns.find((item) => item.turnId === turnId)
+    if (!turn) return []
+    const linked = []
+    for (const item of turn.feed) {
+      if (item.kind === 'job' && item.jobId) {
+        if (!isTerminalStatus(item.status)) {
+          linked.push({ id: item.jobId, kind: 'job', label: item.tool || item.jobId, status: item.status ?? null })
+        }
+      } else if (item.kind === 'authoring' && item.id) {
+        if (ACTIVE_BUILD_STATUSES.has(item.status)) {
+          const plan = model.plans.get(item.planId)?.proposal
+          linked.push({ id: item.id, kind: 'build', label: plan?.title || 'Tool build', status: item.status })
+        }
+      } else if (item.kind === 'tool' && item.chip?.fullResult && typeof item.chip.fullResult === 'object') {
+        const resultStatus = toolResultStatus({ ok: item.chip.ok, result: item.chip.fullResult })
+        const jobId = item.chip.fullResult.job_id
+        if (typeof jobId === 'string' && jobId && JOB_STARTER_TOOLS.has(item.chip.tool) && !isTerminalStatus(resultStatus)) {
+          linked.push({ id: jobId, kind: 'job', label: item.chip.fullResult.tool || item.chip.tool || jobId, status: resultStatus })
+        }
+        const runId = item.chip.fullResult.run_id
+        if (typeof runId === 'string' && runId && LAB_RUN_STARTER_TOOLS.has(item.chip.tool) && !isTerminalStatus(resultStatus)) {
+          linked.push({ id: runId, kind: 'lab_run', label: item.chip.tool || runId, status: resultStatus })
+        }
       }
-      setStoppedTurns((prev) => new Set([...prev, stoppableTurnId]))
-      track('conversation.truncated', { reason: 'user_stop' }) // P2: interrupt ends the turn's output early
-      // Acknowledged cancellation unlocks this turn even if its final event
-      // was lost. A bounded transcript refresh recovers the durable ending.
-    } catch (e) {
-      setSendErr(bannerFor(e))
+    }
+    return linked
+  }, [model.plans, model.turns])
+
+  const handleStopOutcomeRef = useRef(null)
+  handleStopOutcomeRef.current = (outcome) => {
+    if (!outcome || outcome.noop) return
+    if (sessionIdRef.current !== sessionId) return
+    void streamRef.current?.reconcile?.()
+    if (outcome.turnError) {
+      setSendErr(bannerFor(outcome.turnError))
       // A refused stop leaves the turn running: Escape may ask again.
       setEscapeStoppedTurn(null)
-    } finally {
-      setStopping(false)
+    } else if (outcome.turnStatus === 'already_ended') {
+      setEndedTurns((prev) => new Set([...prev, outcome.turnId]))
+    } else if (outcome.turnStatus === 'cancelled' || outcome.turnStatus === 'already_stopped') {
+      setStoppedTurns((prev) => new Set([...prev, outcome.turnId]))
+      track('conversation.truncated', { reason: 'user_stop' }) // P2: interrupt ends the turn's output early
     }
+    try { onTurnStoppedRef.current?.(outcome) } catch { /* host cleanup never breaks transcript */ }
+  }
+  const onStopSettled = useCallback((outcome) => handleStopOutcomeRef.current?.(outcome), [])
+
+  useEffect(() => {
+    if (!busy || !stoppableTurnId) return undefined
+    stopOwner.registerTurn(stoppableTurnId, {
+      sessionId,
+      cancelTurn: ({ sessionId: sid, turnId: tid, signal }) => cancelTurn(sid, tid, { signal }),
+      onStopped: onStopSettled,
+    })
+    return () => stopOwner.unregisterTurn(stoppableTurnId)
+  }, [busy, onStopSettled, sessionId, stoppableTurnId])
+
+  const stop = () => {
+    if (!stoppableTurnId || stopping) return Promise.resolve(null)
+    setSendErr(null)
+    return stopOwner.stop(stoppableTurnId, {
+      sessionId,
+      jobs: linkedJobsForTurn(stoppableTurnId),
+      cancelTurn: ({ sessionId: sid, turnId: tid, signal }) => cancelTurn(sid, tid, { signal }),
+      onStopped: onStopSettled,
+    })
   }
 
   // Esc interrupts, matching the terminal client, wherever focus is in the page.
@@ -1314,6 +1549,9 @@ export default function ConversePanel({
         setLocalTurns((prev) => [...prev, { turnId: res.turn_id, text, images }])
       }
       if (clearInput) setInput('')
+      if (ticketsEnabled && text) {
+        setTicketCue({ key: res.turn_id || res.queued_id || String(Date.now()), text })
+      }
       if (includeAttachments) {
         clearAttachments()
         setAttachmentError(null)
@@ -1368,24 +1606,100 @@ export default function ConversePanel({
     }
   }
 
-  const onPaste = (e) => {
-    if (busy) { e.preventDefault(); return }
-    const result = clipboardImagesToAttachments(e.clipboardData?.items, attachments)
-    if (result.error) { e.preventDefault(); setAttachmentError(humanizeError(result.error)); return }
-    if (!result.attachments.length) return
-    e.preventDefault()
+  useEffect(() => {
+    if (drawingUpload?.busy || drawingUpload?.error || drawingUpload?.attachError) {
+      setUploadNoticeDismissed(false)
+    }
+  }, [drawingUpload?.busy, drawingUpload?.error, drawingUpload?.attachError])
+
+  const startDrawingUpload = (file) => {
+    if (!allowDrawings || !file) return
+    setAttachmentError(null)
+    setUploadNoticeDismissed(false)
+    if (!drawingUpload) {
+      const name = typeof file.name === 'string' && file.name.trim() ? file.name.trim() : 'drawing'
+      setDropFallbackNotice(`Uploading ${name}. It will open here when ready.`)
+    } else {
+      setDropFallbackNotice(null)
+    }
+    onUploadDrawing(file)
+  }
+  const attachImageResult = (result) => {
+    if (result.error) { setAttachmentError(humanizeError(result.error)); return false }
+    if (!result.attachments.length) return false
     setAttachmentError(null)
     setAttachments((current) => [...current, ...result.attachments.map((image) => {
       const thumbnailUrl = URL.createObjectURL(image.file)
       attachmentUrlsRef.current.add(thumbnailUrl)
       return { ...image, id: `${Date.now()}-${Math.random()}`, thumbnailUrl }
     })])
+    return true
+  }
+  const onPaste = (e) => {
+    if (allowDrawings) {
+      const pastedDrawing = clipboardFiles(e.clipboardData).find((file) => isDrawingFile(file, drawingAccepted))
+      if (pastedDrawing) {
+        e.preventDefault()
+        startDrawingUpload(pastedDrawing)
+        return
+      }
+    }
+    if (busy) { e.preventDefault(); return }
+    const result = clipboardImagesToAttachments(e.clipboardData?.items, attachments)
+    if (result.error || result.attachments.length) e.preventDefault()
+    attachImageResult(result)
+  }
+  const acceptsDrag = (dataTransfer) => {
+    const types = [...(dataTransfer?.types || [])]
+    return types.includes('Files') || !!dataTransfer?.files?.length || types.length === 0
+  }
+  const onDragEnter = (e) => {
+    if (!acceptsDrag(e.dataTransfer)) return
+    e.preventDefault()
+    dragDepthRef.current += 1
+    setDragging(true)
+  }
+  const onDragOver = (e) => {
+    if (!acceptsDrag(e.dataTransfer)) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+  }
+  const onDragLeave = () => {
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragging(false)
+  }
+  const onDrop = (e) => {
+    dragDepthRef.current = 0
+    setDragging(false)
+    const files = [...(e.dataTransfer?.files || [])]
+    if (!files.length) return
+    e.preventDefault()
+    const classified = classifyComposerFiles(files, {
+      allowDrawings,
+      allowImages: true,
+      drawingAccepted,
+    })
+    if (classified.images.length && !busy) {
+      const items = classified.images.map((file) => ({ kind: 'file', type: file.type || '', getAsFile: () => file }))
+      attachImageResult(clipboardImagesToAttachments(items, attachments))
+    }
+    if (classified.drawings.length) startDrawingUpload(classified.drawings[0])
+    if (classified.error) {
+      setAttachmentError(classified.error)
+    } else if (classified.images.length && busy) {
+      setAttachmentError('Wait for the current reply to finish, then drop the image again.')
+    } else if (classified.drawings.length > 1) {
+      setAttachmentError('One drawing imports at a time. Uploading the first dropped file.')
+    }
   }
   const removeAttachment = (id) => setAttachments((current) => {
     const found = current.find((image) => image.id === id)
     releaseAttachment(found)
     return current.filter((image) => image.id !== id)
   })
+  const uploadNotice = !uploadNoticeDismissed && drawingUpload && drawingUpload.active !== false
+    ? composerDrawingStatus(drawingUpload)
+    : (!uploadNoticeDismissed && dropFallbackNotice ? { kind: 'busy', text: dropFallbackNotice, canRetry: false } : null)
 
   // §7 split-turn decision: (a) record the approval, (b) post the confirm
   // message that starts the resume turn. Optimistic local mark; the
@@ -1742,7 +2056,7 @@ export default function ConversePanel({
     return 'Build did not start after approval. Ask to re-propose the plan to try again.'
   }
 
-  const renderFeedItem = (item, i, turnId) => {
+  const renderFeedItem = (item, i, turnId, turnStopped = false) => {
     if (item.kind === 'questions') return <QuestionsCard key={`questions-${sessionId}-${item.id}`}
       sessionId={sessionId} questionId={item.id} questions={item.questions}
       closed={item.closed} answers={item.answers} disabled={busy}
@@ -1765,7 +2079,9 @@ export default function ConversePanel({
       const bound = (tiedToBuild ?? model.plans.get(item.planId ?? resume?.approvedPlanId))?.proposal
       return <AuthoringCard key={`authoring-${sessionId}-${item.id}`} sessionId={sessionId} changeSetId={item.id}
         proposal={bound?.change_set_id && bound.change_set_id !== item.id ? undefined : bound}
-        disabled={busy} active={assistantTab === 'conversation'} sendTurn={sendAuthoringTurn} onRetry={rememberInlineTurn}
+        disabled={busy} active={assistantTab === 'conversation'} stopped={stoppedBuildIds.has(item.id)}
+        sendTurn={sendAuthoringTurn} onRetry={rememberInlineTurn}
+        drawingFidelity={drawingFidelity} authorDrawing={authorDrawing} selectedHandle={selectedHandle}
         onHostTestResult={onHostTestResult || undefined} />
     }
     if (item.kind === 'text') {
@@ -1789,7 +2105,7 @@ export default function ConversePanel({
       const expandable = detail !== undefined && detail !== null
       const key = JSON.stringify([turnId, c.id, c.tool])
       const open = !!expandedTools[key]
-      const st = stepState(c)
+      const st = stepState(c, turnStopped)
       const verb = stepVerb(c.tool)
       // The object is what the call acted on (args_summary); the result, once
       // it lands, follows it rather than replacing it.
@@ -1844,20 +2160,24 @@ export default function ConversePanel({
       )
     }
     if (item.kind === 'job') {
+      const jobStopped = stoppedJobIds.has(item.jobId)
       return (
-        <div key={i} className="converse-jobrow">
-          <span className="dot" aria-hidden="true" />
+        <div key={i} className="converse-jobrow" data-state={jobStopped ? 'stopped' : undefined}>
+          <span className={jobStopped ? 'dot square' : 'dot'} aria-hidden="true" />
           <span className="dim">
             job <span className="route-tool">{shortId(item.jobId)}</span>
             {item.tool ? ` · ${item.tool}` : ''}
+            {jobStopped ? ' · stopped' : ''}
           </span>
-          <button
-            type="button"
-            className="chip-act"
-            onClick={() => onAttachJob && onAttachJob(item.jobId, item.tool)}
-          >
-            Attach
-          </button>
+          {!jobStopped && (
+            <button
+              type="button"
+              className="chip-act"
+              onClick={() => onAttachJob && onAttachJob(item.jobId, item.tool)}
+            >
+              Attach
+            </button>
+          )}
         </div>
       )
     }
@@ -1952,37 +2272,7 @@ export default function ConversePanel({
       )
     }
     if (item.kind === 'question') {
-      const resolved = questionChoiceState(events, item.id)
-      return (
-        <div key={i} className="strip-decision converse-question" data-converse-role="question" data-ink={resolved.answered || resolved.dismissed ? 'answered' : 'question'}>
-          <span className="dot square" aria-hidden="true" />
-          <span className="strip-sentence">{item.question}</span>
-          <span className="converse-question-options">
-            {item.options.map((option, optionIndex) => {
-              const label = typeof option?.label === 'string' ? option.label : ''
-              // Resolution is FIRST-subsequent-turn (composer.js): only the
-              // option the user actually sent reads "selected"; a card the
-              // user moved past (dismissed) simply inerts — the renderer must
-              // never invent a historical selection (review round 2).
-              const inert = resolved.answered || resolved.dismissed
-              const isSelected = resolved.selectedLabel === label.trim()
-              const sendingChoice = questionChoices.sendingQuestionIds.includes(item.id)
-              return (
-                <button
-                  key={`${item.id}-${optionIndex}`}
-                  type="button"
-                  className="chip-act"
-                  disabled={!label || inert || sendingChoice || busy}
-                  onClick={() => answerQuestion(item.id, label)}
-                  title={option?.description || undefined}
-                >
-                  {isSelected ? `${label} selected` : label}
-                </button>
-              )
-            })}
-          </span>
-        </div>
-      )
+      return <QuestionCard key={`question-${sessionId}-${item.id ?? i}`} questionId={item.id} question={item.question} options={item.options} resolved={questionChoiceState(events, item.id)} sending={questionChoices.sendingQuestionIds.includes(item.id)} disabled={busy} onAnswer={(label) => answerQuestion(item.id, label)} />
     }
     if (item.kind === 'error') {
       return (
@@ -2015,15 +2305,43 @@ export default function ConversePanel({
     return cards.length === 0 || cards.some(item => !model.decisions.has(item.id) && decidedLocal[item.id] === undefined
       && !cardRetired(item))
   }
+  const useSharedBanner = useSurfaceFrame()?.scene === 'console'
+  const connectionNoticeText = connectionState !== 'connected' && connectionState !== 'connecting'
+    ? humanizeError(connectionState === 'authentication'
+        ? 'Your session has expired. Sign in again to continue.'
+        : connectionState === 'workspace'
+          ? 'Your account cannot access this workspace. Ask your workspace administrator for access.'
+          : 'The conversation connection was interrupted. Retrying. You can stop the current reply.')
+    : ''
+  useCondition(
+    'converse-connection',
+    useSharedBanner && connectionNoticeText
+      ? {
+          text: connectionNoticeText,
+          priority: connectionState === 'authentication' || connectionState === 'workspace'
+            ? CONDITION_PRIORITY.auth
+            : CONDITION_PRIORITY.cadHost - 2,
+          action: connectionState === 'retrying'
+            ? { label: 'Retry connection', onClick: () => { void streamRef.current?.reconcile?.() } }
+            : null,
+        }
+      : null,
+  )
+  useCondition(
+    'converse-grant',
+    useSharedBanner && showGrant && !model.grantRefused
+      ? {
+          text: 'Chat needs a linked Claude account.',
+          priority: CONDITION_PRIORITY.account,
+          action: onLinkClaude ? { label: 'Link account', onClick: onLinkClaude } : null,
+        }
+      : null,
+  )
   const conversation = (
     <>
-      {connectionState !== 'connected' && connectionState !== 'connecting' && (
+      {!useSharedBanner && connectionState !== 'connected' && connectionState !== 'connecting' && (
         <div className="banner converse-banner" role="status">
-          <span>{humanizeError(connectionState === 'authentication'
-            ? 'Your session has expired. Sign in again to continue.'
-            : connectionState === 'workspace'
-              ? 'Your account cannot access this workspace. Ask your workspace administrator for access.'
-              : 'The conversation connection was interrupted. Retrying. You can stop the current reply.')}</span>
+          <span>{connectionNoticeText}</span>
           {connectionState === 'retrying' && <button type="button" className="chip-neutral" onClick={() => { void streamRef.current?.reconcile?.() }}>Retry connection</button>}
         </div>
       )}
@@ -2043,7 +2361,7 @@ export default function ConversePanel({
             <button type="button" className="chip-act" onClick={() => { setSecretNotice(null); setInput(model.grantRefused.text); composerRef.current?.focus() }}>Use my message again</button>
           )}
         </div>
-      ) : showGrant && (
+      ) : !useSharedBanner && showGrant && (
         <div className="banner converse-banner">
           <span>Chat needs a linked Claude account.</span>
           <button type="button" className="chip-act" onClick={onLinkClaude}>Link account</button>
@@ -2114,6 +2432,7 @@ export default function ConversePanel({
             </div>
           )}
           {model.turns.map((t) => {
+            const turnStopped = stoppedTurns.has(t.turnId) || t.stopReason === 'interrupted'
             const turnImages = t.images?.length ? t.images : localImagesByTurn.get(t.turnId)
             const hasAssistant = t.feed.length > 0
               || (stoppedTurns.has(t.turnId) && !t.stopReason)
@@ -2142,11 +2461,11 @@ export default function ConversePanel({
                   </div>
                 )}
                 {t.feed.map((item, i) => {
-                  if (item.kind !== 'tool') return renderFeedItem(item, i, t.turnId)
+                  if (item.kind !== 'tool') return renderFeedItem(item, i, t.turnId, turnStopped)
                   if (t.feed[i - 1]?.kind === 'tool') return null
                   const chips = []
                   for (let j = i; j < t.feed.length && t.feed[j].kind === 'tool'; j++) {
-                    chips.push(renderFeedItem(t.feed[j], j, t.turnId))
+                    chips.push(renderFeedItem(t.feed[j], j, t.turnId, turnStopped))
                   }
                   return <ul key={i} className="converse-tool-row" aria-label="Tools used" data-converse-role="tool">{chips}</ul>
                 })}
@@ -2256,8 +2575,51 @@ export default function ConversePanel({
         </div>
       )}
 
+      <ChatAction
+        enabled={ticketsEnabled && typeof onReportTicket === 'function'}
+        message={ticketCue.text}
+        cueKey={ticketCue.key}
+        onReview={(draft) => onReportTicket?.(draft)}
+      />
+
       <div className="converse-input">
-        <div className="converse-composer-frame">
+        {uploadNotice && (
+          <div
+            className={uploadNotice.kind === 'error' ? 'strip-failed enter converse-upload-strip' : 'strip-decision enter converse-upload-strip'}
+            role={uploadNotice.kind === 'error' ? 'alert' : 'status'}
+            data-testid="converse-upload-status"
+          >
+            <span className={uploadNotice.kind === 'error' ? 'dot red' : uploadNotice.kind === 'busy' ? 'dot live pulse' : 'dot'} aria-hidden="true" />
+            <span className="strip-sentence">{uploadNotice.text}</span>
+            {uploadNotice.kind === 'busy' && typeof drawingUpload?.onCancel === 'function' && (
+              <button type="button" className="chip-neutral" onClick={() => { setUploadNoticeDismissed(true); setDropFallbackNotice(null); drawingUpload.onCancel(); composerRef.current?.focus() }}>Cancel</button>
+            )}
+            {uploadNotice.canRetry && typeof drawingUpload?.onRetryAttach === 'function' && (
+              <button type="button" className="chip-act" onClick={drawingUpload.onRetryAttach}>Retry</button>
+            )}
+            {uploadNotice.kind !== 'busy' && (
+              <button type="button" className="chip-act" onClick={() => { setUploadNoticeDismissed(true); setDropFallbackNotice(null); drawingUpload?.onDismiss?.(); composerRef.current?.focus() }}>Dismiss</button>
+            )}
+          </div>
+        )}
+        <div
+          className={dragging ? 'converse-composer-frame drag' : 'converse-composer-frame'}
+          data-dragging={dragging ? 'true' : undefined}
+          onDragEnter={onDragEnter}
+          onDragOver={onDragOver}
+          onDragLeave={onDragLeave}
+          onDrop={onDrop}
+        >
+          {dragging && (
+            <div className="converse-drop-hint" role="status" data-testid="converse-drop-hint">
+              {composerDropHint({
+                allowDrawings,
+                allowImages: true,
+                drawingAccepted,
+                targetLabel: drawingUpload?.targetName || null,
+              })}
+            </div>
+          )}
           <div className="converse-composer-row">
             <textarea
               ref={composerRef}

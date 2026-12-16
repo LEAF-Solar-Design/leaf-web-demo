@@ -57,6 +57,12 @@ import {
   resetProviderHealthCache,
 } from "../src/ports/impl/tenantProviderStore.js";
 import { GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
+import { LocalDeviceForbiddenError, LocalDeviceRouteStore, LocalTurnBusyError, LocalTurnGate,
+  resolveLocalDeviceTurn } from "../src/ports/impl/localDeviceRoute.js";
+import { LocalRelayBroker, LocalRelayError } from "../src/localRelay/localRelayBroker.js";
+import { createRelayFetch } from "../src/localRelay/relayFetch.js";
+import { readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = join(HERE, "fixtures", "tenant-repo");
@@ -2014,17 +2020,18 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
       // A chat turn on a reviewed model is pinned to that model's reviewed providers, like a build.
       expect(chat.provider).toMatchObject({ order: ["deepinfra/turbo"], allow_fallbacks: false, data_collection: "deny",
         max_price: { prompt: 0.3, completion: 1 } });
-      // Catalog price drift above the reviewed cap must not drop the pin (fails closed at the reviewed price).
-      request.mockResolvedValueOnce(Response.json({ data: [{ ...modelsRow, pricing: { prompt: "0.000002", completion: "0.000004" } }] }));
+      // Drift keeps chat and build pins.
+      request.mockImplementation(async () => Response.json({ data: [{ ...modelsRow, pricing: { prompt: "0.000002", completion: "0.000004" } }] }));
       invalidate("acme");
       const drifted = await resolveGateway("acme", { preset: "openrouter", model }, env, false, request);
       expect(drifted.provider).toMatchObject({ order: ["deepinfra/turbo"], max_price: { prompt: 0.3, completion: 1 } });
-      // ...but chat still reserves at the higher catalog-derived price, so the reservation never under-covers the turn.
       expect(drifted.rate.reservePrice.prompt).toBeGreaterThan(0.3);
       expect(drifted.rate.reservePrice.completion).toBeGreaterThan(1);
       expect(chat.rate.reservePrice.prompt).toBeGreaterThanOrEqual(0.3);
       expect(chat.rate.reservePrice.completion).toBeGreaterThanOrEqual(1);
       expect(drifted.rate.maxOutput).toBeLessThanOrEqual(8192);
+      expect((await resolveGateway("acme", { preset: "openrouter", model }, { ...env, LEAF_STUDIO_GATEWAY_AUTHOR: "1" },
+        true, request)).provider).toMatchObject({ max_price: { prompt: 0.3, completion: 1 } });
     });
     expect(new Headers(request.mock.calls[0][1]?.headers).get("authorization")).toBe("Bearer " + turnKey);
     expect(hasRequestGatewayKey()).toBe(false);
@@ -2223,5 +2230,165 @@ describe("gateway turns with a per-turn key", () => {
     acquireGrant.mockRejectedValueOnce(failure);
     await expect(run(key)).rejects.toBe(failure);
     expect(seen).toHaveLength(0);
+  });
+});
+
+describe("local_device route per (tenant, subject)", () => {
+  const DEV = "0f8fd2a4-5c1e-4a43-9d1e-2b0c7d6e9a11";
+  const pick = { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" };
+  let dir: string;
+  let owned: Set<string>;
+  const ownership = async (t: string, s: string, d: string) => owned.has(JSON.stringify([t, s, d]));
+  const admin = (env: NodeJS.ProcessEnv = AVAILABLE_ENV) =>
+    createModelRouteAdmin({ grantsDir: dir, env, fetchImpl: makeFetch(200), ownership });
+  const close = (s: Server) => new Promise<void>(r => s.close(() => r()));
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "leaf-local-device-"));
+    owned = new Set([JSON.stringify(["acme", "user-a", DEV])]);
+    resetProviderHealthCache();
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("keeps subject A's route invisible to subject B, who keeps the tenant route", async () => {
+    const a = admin();
+    const store = new LocalDeviceRouteStore(dir);
+    await a.set("acme", "local_mini");
+    const mine = await a.set("acme", pick, "user-a");
+    expect(mine.choice).toBe("local_device");
+    expect(mine.local_device).toEqual({ device_id: DEV, model: "qwen3-coder:30b", label: "LocalLink", offline_policy: "ask" });
+    expect(existsSync(join(dir, "acme.provider.json"))).toBe(true);
+    const theirs = await a.get("acme", "user-b");
+    expect(theirs.choice).toBe("local_mini");
+    expect(theirs.local_device).toBeUndefined();
+    expect(theirs.options).toContainEqual({ id: "local_device", label: "My computer (LocalLink)", available: true });
+    expect((await a.get("acme")).options.map(o => o.id)).not.toContain("local_device");
+    expect(await resolveLocalDeviceTurn("acme", "user-b", { store, ownership })).toBeNull();
+    expect((await resolveLocalDeviceTurn("acme", "user-a", { store, ownership }))?.device_id).toBe(DEV);
+    expect((await a.set("acme", "claude", "user-a")).choice).toBe("claude");
+    expect(await store.get("acme", "user-a")).toBeNull();
+  });
+
+  it("refuses an unowned device with 404 device_not_found and writes nothing", async () => {
+    await expect(admin().set("acme", pick, "user-b")).rejects.toMatchObject({ code: "device_not_found", status: 404 });
+    // Default ownership (Postgres) with no database configured fails closed.
+    const { server, baseUrl } = listenHarness(dir, AVAILABLE_ENV, { fetchImpl: makeFetch(200) });
+    try {
+      const r = await fetch(`${baseUrl}/model-route/acme`, { method: "PUT",
+        headers: { "content-type": "application/json", "x-leaf-subject": "user-a" },
+        body: JSON.stringify({ choice: "local_device", device_id: DEV, model: "qwen3-coder:30b" }) });
+      expect(r.status).toBe(404);
+      expect(await r.json()).toEqual({ error: { code: "device_not_found" } });
+    } finally { await close(server); }
+    expect(existsSync(join(dir, "local-device"))).toBe(false);
+  });
+
+  it("stores no base_url/api_key_env and never names the file after the subject", async () => {
+    await admin().set("acme", { ...pick, label: "Work laptop", offline_policy: "credit_model" }, "user-a");
+    const files = readdirSync(join(dir, "local-device", "acme"));
+    expect(files).toEqual([createHash("sha256").update("user-a").digest("hex") + ".json"]);
+    const text = readFileSync(join(dir, "local-device", "acme", files[0]!), "utf8");
+    expect(text).not.toMatch(/base_url|api_key_env|user-a/);
+    expect(Object.keys(JSON.parse(text)).sort())
+      .toEqual(["device_id", "label", "model", "offline_policy", "provider", "updated_at"]);
+    await expect(admin().set("acme", { ...pick, base_url: "https://evil.example" }, "user-a"))
+      .rejects.toThrow(TenantProviderConfigError);
+  });
+
+  it("LocalTurnGate allows one local turn per (tenant, subject) and never queues", () => {
+    const gate = new LocalTurnGate();
+    const release = gate.acquire("acme", "user-a");
+    expect(() => gate.acquire("acme", "user-a")).toThrow(LocalTurnBusyError);
+    expect(new LocalTurnBusyError()).toMatchObject({ code: "local_turn_busy", status: 429 });
+    const other = gate.acquire("acme", "user-b");
+    release();
+    const again = gate.acquire("acme", "user-a");
+    release(); // idempotent: a stale release must not free the new turn
+    expect(() => gate.acquire("acme", "user-a")).toThrow(LocalTurnBusyError);
+    again();
+    other();
+    expect(gate.size).toBe(0);
+  });
+
+  it("throws local_device_forbidden once the device is revoked", async () => {
+    await admin().set("acme", pick, "user-a");
+    owned.clear();
+    const turn = resolveLocalDeviceTurn("acme", "user-a", { store: new LocalDeviceRouteStore(dir), ownership });
+    await expect(turn).rejects.toBeInstanceOf(LocalDeviceForbiddenError);
+    await expect(turn).rejects.toMatchObject({ code: "local_device_forbidden", status: 404 });
+  });
+
+  it("lets a Lite-plan workspace choose local_device over HTTP (no plan refusal)", async () => {
+    owned.add(JSON.stringify(["lite-ws", "user-a", DEV]));
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), modelRoute: admin({}) }).listen(0);
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/model-route/lite-ws`;
+      const headers = { "content-type": "application/json", "x-leaf-subject": "user-a" };
+      const put = await fetch(url, { method: "PUT", headers,
+        body: JSON.stringify({ choice: "local_device", device_id: DEV, model: "qwen3-coder:30b" }) });
+      expect(put.status).toBe(200);
+      expect(await put.json()).toMatchObject({ choice: "local_device", local_device: { device_id: DEV } });
+      expect(await (await fetch(url)).json()).toMatchObject({ choice: "claude" });
+      expect(await (await fetch(url, { headers })).json()).toMatchObject({ choice: "local_device" });
+    } finally { await close(server); }
+  });
+
+  const pair = { tenantId: "acme", subject: "user-a", deviceId: DEV };
+  const CHAT = "http://local-device.invalid/v1/chat/completions";
+
+  it("relayFetch refuses anything but POST to a chat completions path", async () => {
+    const relay = createRelayFetch(pair, { firstTokenMs: 180_000 }, new LocalRelayBroker());
+    await expect(relay(CHAT)).rejects.toMatchObject({ code: "refused" });
+    await expect(relay("http://local-device.invalid/v1/models", { method: "POST", body: "{}" }))
+      .rejects.toMatchObject({ code: "refused" });
+  });
+
+  it("relayFetch streams the relayed lines and drops SSE comments", async () => {
+    const broker = new LocalRelayBroker();
+    const res = await createRelayFetch(pair, { firstTokenMs: 180_000 }, broker)(CHAT,
+      { method: "POST", body: JSON.stringify({ model: "m", messages: [], stream: false }) });
+    const claim = (await broker.claim(pair, { waitMs: 0 }))!;
+    expect(claim.body).toMatchObject({ model: "m", stream: true });
+    await broker.respond(pair, claim.requestId, claim.leaseToken,
+      (async function* () { yield ": loading"; yield 'data: {"x":1}'; yield "data: [DONE]"; })());
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream");
+    expect(await res.text()).toBe('data: {"x":1}\ndata: [DONE]\n');
+  });
+
+  it("a second concurrent local turn fails local_turn_busy; a failed turn frees the gate", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a",
+      { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b", offline_policy: "credit_model" });
+    const runners = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership,
+      gate: new LocalTurnGate(), broker: { enqueue: () => { throw new LocalRelayError("local_model_unavailable"); } } } });
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); } },
+      appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor: runners,
+    });
+    const turn = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "rooftop_demo", text: "hi", messages: [] };
+    const errorOf = async () => {
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn(turn, { subject: "user-a" })) events.push(event);
+      return events.find(e => e.type === "error")?.data.error;
+    };
+    const held = await runners.localTurn!("acme", "user-a");
+    expect(held?.local).toMatchObject({ label: "LocalLink", offline_policy: "credit_model" });
+    expect(await errorOf()).toEqual({ error_code: "local_turn_busy", fallback_offered: true,
+      message: "Your computer is already answering another turn. Wait for it to finish." });
+    held!.local.release();
+    expect(await errorOf()).toMatchObject({ error_code: "local_model_unavailable", fallback_offered: true,
+      message: expect.stringContaining("Is LocalLink running on LocalLink") });
+    const again = await runners.localTurn!("acme", "user-a");
+    expect(again).not.toBeNull();
+    again!.local.release();
+  });
+
+  it("a user with no local record keeps the existing tenant provider resolution", async () => {
+    const runners = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership } });
+    const grant: AgentGrant = { kind: "api_key", apiKey: "" };
+    expect(await runners.localTurn!("acme", "user-b")).toBeNull();
+    expect(await runners("acme", grant, { subject: "user-b" })).toBeNull();
+    expect(await runners("acme", grant)).toBeNull();
   });
 });

@@ -13,6 +13,11 @@ export interface ShutdownOptions {
   forceAfterMs?: number;
 }
 
+// Set on the first shutdown signal. A draining harness refuses NEW turns (503 + Retry-After) so the app's
+// retry lands on a healthy task instead of a turn that the forced-exit fallback would cut mid-stream.
+let draining = false;
+export function isDraining(): boolean { return draining; }
+
 export function createShutdownHandler(options: ShutdownOptions): (signal: string) => void {
   const now = options.now ?? Date.now;
   const schedule = options.schedule ?? ((callback, delayMs) => setTimeout(callback, delayMs));
@@ -26,6 +31,7 @@ export function createShutdownHandler(options: ShutdownOptions): (signal: string
       return;
     }
     stopping = true;
+    draining = true;
     const started = now();
     options.log(`[harness] ${signal} -> closing`);
     options.server.close(() => {

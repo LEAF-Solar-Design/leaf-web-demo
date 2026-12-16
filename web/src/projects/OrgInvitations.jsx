@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 import { createOrgInvitation, listOrgInvitations, revokeOrgInvitation } from './api.js'
 
 function invitationError(error) {
-  if (error.status === 409 && error.body?.detail === 'too_many_pending') {
+  if (error?.status === 409 && error?.body?.detail === 'too_many_pending') {
     return 'This organization already has 20 pending invitations.'
   }
-  return error.message || 'The invitation action could not be completed.'
+  return humanizeError(error)
 }
 
 function InvitationControls({ orgId, onForbidden }) {
@@ -14,36 +15,52 @@ function InvitationControls({ orgId, onForbidden }) {
   const [loading, setLoading] = useState(true)
   const [created, setCreated] = useState(null)
   const [error, setError] = useState(null)
+  const [retryAction, setRetryAction] = useState(null)
   const [busy, setBusy] = useState(false)
   const current = useRef(false)
   const pending = useRef(false)
+  const loadSeq = useRef(0)
+
+  const load = useCallback(async () => {
+    const seq = ++loadSeq.current
+    setLoading(true)
+    setError(null)
+    setRetryAction(null)
+    try {
+      const data = await listOrgInvitations(orgId)
+      if (current.current && loadSeq.current === seq) setInvitations(data.invitations || [])
+    } catch (e) {
+      if (current.current && loadSeq.current === seq) {
+        if (e.status === 403) onForbidden(true)
+        else {
+          setError(invitationError(e))
+          setRetryAction(() => () => void load())
+        }
+      }
+    } finally {
+      if (current.current && loadSeq.current === seq) setLoading(false)
+    }
+  }, [orgId, onForbidden])
 
   useEffect(() => {
     current.current = true
-    let cancelled = false
-    async function load() {
-      try {
-        const data = await listOrgInvitations(orgId)
-        if (!cancelled) setInvitations(data.invitations || [])
-      } catch (e) {
-        if (!cancelled) {
-          if (e.status === 403) onForbidden(true)
-          else setError(invitationError(e))
-        }
-      }
-      finally { if (!cancelled) setLoading(false) }
-    }
     void load()
-    return () => { cancelled = true; current.current = false }
-  }, [orgId, onForbidden])
+    return () => { current.current = false }
+  }, [load])
 
   async function run(action) {
     if (pending.current) return
     pending.current = true
     setBusy(true)
     setError(null)
+    setRetryAction(null)
     try { await action() }
-    catch (e) { if (current.current) setError(invitationError(e)) }
+    catch (e) {
+      if (current.current) {
+        setError(invitationError(e))
+        setRetryAction(() => () => void run(action))
+      }
+    }
     finally { pending.current = false; if (current.current) setBusy(false) }
   }
 
@@ -69,7 +86,17 @@ function InvitationControls({ orgId, onForbidden }) {
       <button type="button" disabled={busy} onClick={() => void run(() => navigator.clipboard.writeText(link))}>Copy</button>
       <p>Shown once. Anyone signed in with this link joins as an editor; it expires in 7 days.</p>
     </div>}
-    {error && <p role="alert">{error}</p>}
+    {error && (
+      <p role="alert">
+        {error}
+        {retryAction && (
+          <>
+            {' '}
+            <button type="button" className="chip-act" disabled={busy || loading} onClick={retryAction}>Retry</button>
+          </>
+        )}
+      </p>
+    )}
     {loading && <p role="status" aria-label="Loading invitations">Loading invitations</p>}
     {!loading && !error && invitations.length === 0 && <p>No pending invitations.</p>}
     <ul aria-label="Pending invitations">
