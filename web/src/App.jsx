@@ -123,6 +123,8 @@ import CostTransparencyPanel from './components/CostTransparencyPanel.jsx'
 import useTenantMcpRegistry from './useTenantMcpRegistry.js'
 import useDeviceRegistry from './useDeviceRegistry.js'
 import DemoBanner from './components/DemoBanner.jsx'
+import DirtyLeavePrompt from './components/DirtyLeavePrompt.jsx'
+import { dirtyRegistry } from './lib/dirtyRegistry.js'
 import { AccountSignOut } from './components/ProductSurfaceTabs.jsx'
 import { deriveWorkspaceProjectState } from './site/workspaceProjectState.js'
 import IosSurface from './ios/IosSurface.jsx'
@@ -1227,7 +1229,96 @@ export default function App() {
   // shared latch neither owns — the opposite of the per-mode isolation
   // DrawingIdentityProvider had to grow (see its header).
   const session = useSessionController()
-  const sessionActions = session.actions
+  const rawSessionActions = session.actions
+  // SAV-03: ask once through an inline prompt before leaving dirty work
+  // (project switch, project close, or sign-out). Never block when clean.
+  const [pendingLeave, setPendingLeave] = useState(null)
+  const pendingLeaveRef = useRef(null)
+  pendingLeaveRef.current = pendingLeave
+  useEffect(() => () => {
+    pendingLeaveRef.current?.resolve(false)
+    pendingLeaveRef.current = null
+  }, [])
+  const guardLeaveAction = useCallback((meta, proceed) => {
+    dirtyRegistry.notify()
+    if (!dirtyRegistry.isDirty()) return proceed()
+    if (pendingLeaveRef.current?.busy) return Promise.resolve(false)
+    if (pendingLeaveRef.current) pendingLeaveRef.current.resolve(false)
+    const caps = dirtyRegistry.capabilities()
+    return new Promise((resolve) => {
+      const entry = {
+        ...meta,
+        canSave: caps.canSave,
+        canKeepDraft: caps.canKeepDraft,
+        labels: caps.labels,
+        busy: false,
+        error: '',
+        proceed,
+        resolve,
+      }
+      pendingLeaveRef.current = entry
+      setPendingLeave(entry)
+    })
+  }, [])
+  const onLeaveChoice = useCallback(async (choice) => {
+    const current = pendingLeaveRef.current
+    if (!current || current.busy) return
+    if (choice === 'stay') {
+      pendingLeaveRef.current = null
+      setPendingLeave(null)
+      current.resolve(false)
+      return
+    }
+    const busyEntry = { ...current, busy: true, error: '' }
+    pendingLeaveRef.current = busyEntry
+    setPendingLeave(busyEntry)
+    if (choice === 'save') {
+      const outcome = await dirtyRegistry.saveAll()
+      if (pendingLeaveRef.current !== busyEntry) return
+      if (!outcome.ok) {
+        const failed = { ...busyEntry, busy: false, error: outcome.error || 'Could not save your changes.' }
+        pendingLeaveRef.current = failed
+        setPendingLeave(failed)
+        return
+      }
+    } else if (choice === 'keep-draft') {
+      const outcome = await dirtyRegistry.keepDraftAll()
+      if (pendingLeaveRef.current !== busyEntry) return
+      if (!outcome.ok) {
+        const failed = { ...busyEntry, busy: false, error: outcome.error || 'Could not keep a draft.' }
+        pendingLeaveRef.current = failed
+        setPendingLeave(failed)
+        return
+      }
+    } else if (choice === 'discard') {
+      await dirtyRegistry.discardAll()
+      if (pendingLeaveRef.current !== busyEntry) return
+    } else {
+      pendingLeaveRef.current = null
+      setPendingLeave(null)
+      current.resolve(false)
+      return
+    }
+    pendingLeaveRef.current = null
+    setPendingLeave(null)
+    try {
+      const result = await current.proceed()
+      current.resolve(result)
+    } catch {
+      current.resolve(false)
+    }
+  }, [])
+  const sessionActions = useMemo(() => ({
+    ...rawSessionActions,
+    signOut: () => guardLeaveAction(
+      {
+        kind: 'sign-out',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'signing out',
+      },
+      () => rawSessionActions.signOut(),
+    ),
+  }), [rawSessionActions, guardLeaveAction])
   // Byte-identical to the retired boolean: "live mode with no session: 401s
   // observed -> polls stop, footer says so".
   const authRequired = consoleAuthRequired(session.status)
@@ -1616,16 +1707,49 @@ export default function App() {
     orgBusy,
     projectBusy,
     adoptOrgId,
-    openProject: onOpenProject,
+    openProject: rawOpenProject,
     createOrg: createWorkspaceOrg,
     createProject: createWorkspaceProjectRequest,
     rehydrate,
-    closeProject: onCloseProject,
+    closeProject: rawCloseProject,
     selectCanonicalVersion,
   } = workspaceController
-  const createWorkspaceProject = useCallback((name) => (
-    createWorkspaceProjectRequest(name, { requireCreated: true })
-  ), [createWorkspaceProjectRequest])
+  const onOpenProject = useCallback((projectId, ...rest) => {
+    const snap = workspaceController.getSnapshot()
+    const binding = rest[0]
+    const sameTarget = projectId === snap.openProjectId
+      && (!binding?.input_version_id || binding.input_version_id === snap.canonicalVersionId)
+    if (sameTarget) return rawOpenProject(projectId, ...rest)
+    return guardLeaveAction(
+      {
+        kind: 'project-switch',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'switching projects',
+      },
+      () => rawOpenProject(projectId, ...rest),
+    )
+  }, [workspaceController, rawOpenProject, guardLeaveAction])
+  const onCloseProject = useCallback((...args) => (
+    guardLeaveAction(
+      {
+        kind: 'project-close',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'closing this project',
+      },
+      () => rawCloseProject(...args),
+    )
+  ), [rawCloseProject, guardLeaveAction])
+  const createWorkspaceProject = useCallback((name) => {
+    if (typeof name !== 'string' || !name.trim()) return null
+    return guardLeaveAction(
+      {
+        kind: 'project-switch',
+        title: 'Leave unsaved changes?',
+        actionLabel: 'creating a new project',
+      },
+      () => createWorkspaceProjectRequest(name, { requireCreated: true }),
+    )
+  }, [createWorkspaceProjectRequest, guardLeaveAction])
   const deviceRegistry = useDeviceRegistry({ mock: mock || knownGuest, projectId: openProjectId })
   const [linkDeviceOpen, setLinkDeviceOpen] = useState(false)
   useDrawingScopeReset(openProjectId)
@@ -1680,7 +1804,7 @@ export default function App() {
   }, [openProjectId])
   const onLifecycleProjectDeleted = useCallback((projectId, receiptId) => {
     if (projectId && workspaceController.getSnapshot().openProjectId === projectId) {
-      onCloseProject()
+      rawCloseProject()
       setProjectPane(null)
       setBoardJob(null)
     }
@@ -1690,7 +1814,7 @@ export default function App() {
         : 'Project deleted.',
     })
     void workspaceController.loadProjects()
-  }, [workspaceController, onCloseProject, showToast])
+  }, [workspaceController, rawCloseProject, showToast])
   // What the panels/legend/selection reflect: a read-only version PREVIEW wins,
   // else the applied write-loop version, else the base intake.
   // The MOUNTED DRAWING's own name — deliberately NOT called a project. It is
@@ -7746,6 +7870,7 @@ export default function App() {
       <DetailsDrawer data={sessionDetails} onClose={() => setDrawer(null)} />
 
       <ShortcutSheet open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <DirtyLeavePrompt prompt={pendingLeave} onChoice={onLeaveChoice} />
       <ProjectSourceCandidateReview controller={projectSource} />
 
       {/* M5: the ?demo=tour walkthrough. Mock-only — the tour drives real mock
