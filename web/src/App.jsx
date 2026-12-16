@@ -2787,10 +2787,11 @@ export default function App() {
     engineDocument, engineDirty, canonicalVersionId, projectDrawing.drawingKey])
   const drawingIntake = projectMode ? projectEngineIntake || projectDrawing.intake : activeIntake || shown
   const largeDrawingWarning = useMemo(() => {
+    if (!drawingFidelity) return ''
     if (studioLargeWarning) return studioLargeWarning
     if (drawingIntake?.largeDrawing?.message) return drawingIntake.largeDrawing.message
     return evaluateLargeDrawing(countDrawingEntities(drawingIntake))?.message || ''
-  }, [studioLargeWarning, drawingIntake])
+  }, [drawingFidelity, studioLargeWarning, drawingIntake])
   const projectDrawingName = projectDrawing.intake?.dwg || projectSolar.scope.binding?.drawing_id || ''
   const projectHiddenLayers = projectMode ? projectDrawing.intake?.hidden_layers : undefined
   const visibleLayers = projectMode ? projectSolarRuntime.visibleLayers : standaloneVisibleLayers

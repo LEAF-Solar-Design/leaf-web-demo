@@ -5,7 +5,10 @@ import { engineIntake } from '../cadedit/engineIntake.js'
 import {
   PARSE_DEADLINE_MS,
   cachePreparedDrawing,
+  countDrawingEntities,
+  countEngineEntities,
   getCachedPreparedDrawing,
+  shouldUseParseWorker,
   unpackEngineIntake,
   unpackPreparedDrawing,
 } from './drawingPrepareCodec.js'
@@ -138,7 +141,7 @@ export async function prepareDrawingOffThread(raw, supplement = null, options = 
   if (!raw || typeof raw !== 'object') return null
   const cached = getCachedPreparedDrawing(raw, supplement)
   if (cached) return cached
-  if (!isWorkerAvailable()) {
+  if (!isWorkerAvailable() || !shouldUseParseWorker(countDrawingEntities(raw, supplement))) {
     const { prepareDrawingData } = await import('../drawingCanvas/presentation.js')
     const prepared = prepareDrawingData(raw, supplement)
     cachePreparedDrawing(raw, supplement, prepared)
@@ -195,7 +198,7 @@ export function buildEngineIntakeOffThread(
       )
     })
   }
-  if (!isWorkerAvailable()) {
+  if (!isWorkerAvailable() || !shouldUseParseWorker(countEngineEntities(entities, sourceEntityCount))) {
     const value = engineIntake(entities, documentId, catalogue, sourceEntityCount)
     bucket.set(key, { value })
     return Promise.resolve(value)

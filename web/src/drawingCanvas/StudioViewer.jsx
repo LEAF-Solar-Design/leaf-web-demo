@@ -4,7 +4,9 @@ import { prepareDrawing, prepareDrawingData } from './presentation.js'
 import { drawHatches, labelOverlay, wideStroke } from './render.js'
 import {
   cachePreparedDrawing,
+  countDrawingEntities,
   getCachedPreparedDrawing,
+  shouldUseParseWorker,
 } from '../workers/drawingPrepareCodec.js'
 import {
   isWorkerAvailable,
@@ -67,7 +69,7 @@ export default forwardRef(function StudioViewer(
       return undefined
     }
 
-    if (!isWorkerAvailable()) {
+    if (!isWorkerAvailable() || !shouldUseParseWorker(countDrawingEntities(intake, null))) {
       const prepared = prepareDrawingData(intake, null)
       cachePreparedDrawing(intake, null, prepared)
       setBasePrepared({ intake, warning: prepared.largeDrawing?.message || '', error: '' })
@@ -168,7 +170,7 @@ export default forwardRef(function StudioViewer(
         return
       }
 
-      if (!isWorkerAvailable()) {
+      if (!isWorkerAvailable() || !shouldUseParseWorker(countDrawingEntities(newIntake, readOnlyDisplay))) {
         const prepared = prepareDrawingData(newIntake, readOnlyDisplay)
         cachePreparedDrawing(newIntake, readOnlyDisplay, prepared)
         setOverrideNotice({ active: true, warning: prepared.largeDrawing?.message || '', error: '' })

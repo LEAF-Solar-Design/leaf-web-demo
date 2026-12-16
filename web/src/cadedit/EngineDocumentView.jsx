@@ -24,6 +24,10 @@ import {
   getCachedEngineIntake,
   isWorkerAvailable,
 } from '../workers/drawingParseClient.js'
+import {
+  countEngineEntities,
+  shouldUseParseWorker,
+} from '../workers/drawingPrepareCodec.js'
 
 export default function EngineDocumentView({ viewerRef = null, consoleIntake = null, fidelitySource = null, onShown = null, onHidden = null, selectedHandle = null, onSelectedHandleChange = null, registerCanvasPick = null, registerCanvasMarquee = null }) {
   const { session, highlightedIds } = useEngineSessionContext()
@@ -38,6 +42,7 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
   const historyRef = useRef({ documentId: '', undoDepth: 0 })
   const pendingCreationRef = useRef(null)
   const parseAbortRef = useRef(null)
+  const parseTokenRef = useRef(0)
   const [preparedRev, setPreparedRev] = useState(0)
   // Both mirrors share this ref so each other's writes cannot echo as changes.
   const lastSelectedHandleRef = useRef(undefined)
@@ -130,6 +135,7 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
   useEffect(() => {
     const viewer = viewerRef?.current
     if (!entities) {
+      parseTokenRef.current += 1
       if (parseAbortRef.current) {
         parseAbortRef.current.abort()
         parseAbortRef.current = null
@@ -155,13 +161,14 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
     }
     const pendingStatusChanged = pendingCreationRef.current && previous.status !== session.status
 
-    const finishCommit = (computed) => {
+    const finishCommit = (computed, committedEntities = null) => {
       if (computed) {
         const layers = Object.keys(computed.sourceSummary?.countsByLayer || {})
         intakeRef.current = {
           ...computed,
-          layers: layers.length ? layers : ['0'],
+          layers,
         }
+        if (committedEntities !== null) lastRef.current = committedEntities
       }
       if (!intakeRef.current) return
       let createdResult = null
@@ -179,7 +186,7 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
 
     if (lastRef.current !== entities || previous.documentId !== documentId || previous.entityCount !== session.entityCount) {
       if (previous.documentId === documentId && session.undoDepth > previous.undoDepth
-        && lastRef.current) {
+        && lastRef.current && !pendingCreationRef.current) {
         const ids = new Set()
         for (const entity of lastRef.current) ids.add(String(entity.id))
         const addedIds = []
@@ -188,34 +195,51 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
         }
         if (addedIds.length) pendingCreationRef.current = { entities, documentId, undoDepth: session.undoDepth, addedIds }
       }
-      lastRef.current = entities
+
+      const useWorker = isWorkerAvailable()
+        && shouldUseParseWorker(countEngineEntities(entities, session.entityCount))
+      if (!useWorker) {
+        parseTokenRef.current += 1
+        if (parseAbortRef.current) {
+          parseAbortRef.current.abort()
+          parseAbortRef.current = null
+        }
+        finishCommit(engineIntake(entities, documentId, entities?.blocks, session.entityCount), entities)
+        return undefined
+      }
 
       const cached = getCachedEngineIntake(entities, documentId, session.entityCount)
       if (cached) {
-        finishCommit(cached)
-        return undefined
-      }
-      if (!isWorkerAvailable()) {
-        finishCommit(engineIntake(entities, documentId, entities?.blocks, session.entityCount))
+        parseTokenRef.current += 1
+        if (parseAbortRef.current) {
+          parseAbortRef.current.abort()
+          parseAbortRef.current = null
+        }
+        finishCommit(cached, entities)
         return undefined
       }
 
       if (parseAbortRef.current) parseAbortRef.current.abort()
+      const token = ++parseTokenRef.current
       const controller = new AbortController()
       parseAbortRef.current = controller
       buildEngineIntakeOffThread(entities, documentId, entities?.blocks, session.entityCount, { signal: controller.signal }).then(
         (computed) => {
-          if (controller.signal.aborted) return
+          if (controller.signal.aborted || parseTokenRef.current !== token) return
           if (parseAbortRef.current === controller) parseAbortRef.current = null
-          finishCommit(computed)
+          finishCommit(computed, entities)
           setPreparedRev((n) => n + 1)
         },
         (err) => {
-          if (controller.signal.aborted || err?.code === 'PARSE_ABORTED') return
+          if (controller.signal.aborted || parseTokenRef.current !== token || err?.code === 'PARSE_ABORTED') return
           if (parseAbortRef.current === controller) parseAbortRef.current = null
         },
       )
-      return () => controller.abort()
+      return () => {
+        if (parseTokenRef.current === token) parseTokenRef.current += 1
+        if (parseAbortRef.current === controller) parseAbortRef.current = null
+        controller.abort()
+      }
     } else if (previous.undoDepth === session.undoDepth && previous.redoDepth === session.redoDepth && !pendingStatusChanged) {
       return undefined
     }
@@ -259,6 +283,7 @@ export default function EngineDocumentView({ viewerRef = null, consoleIntake = n
   }, [consoleIntake, viewerRef])
   // Unmount (the surface leaves): the console drawing comes back.
   useEffect(() => () => {
+    parseTokenRef.current += 1
     if (parseAbortRef.current) {
       parseAbortRef.current.abort()
       parseAbortRef.current = null

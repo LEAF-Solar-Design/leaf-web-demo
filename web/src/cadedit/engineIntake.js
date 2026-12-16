@@ -12,6 +12,13 @@ import { evaluateLargeDrawing } from '../workers/drawingPrepareCodec.js'
 
 export const MAX_POINTS = 200_000
 export const CIRCLE_SEGMENTS = 48
+
+function isFullStudioDwgFidelityEnabled() {
+  if (typeof import.meta !== 'undefined' && import.meta.env) {
+    return import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1'
+  }
+  return false
+}
 export const ARC_STEP_DEG = 7.5
 export const MIN_ARC_POINTS = 8
 /** A TEXT's bounds/preview proxy is this many heights wide per character. */
@@ -494,7 +501,7 @@ export function entityToPolyline(entity, markSize = POINT_MARK, simplify = false
   // W4g-6d: a curved segment (bulge on its start vertex) draws as its arc;
   // a list that does not match the points is ignored as straight, since a
   // drawing is better than none and the kernel refuses such a list itself.
-  const bulges = !simplify && Array.isArray(entity.bulges) && entity.bulges.length === verts.length && pts.length === verts.length ? entity.bulges : null
+  const bulges = Array.isArray(entity.bulges) && entity.bulges.length === verts.length && pts.length === verts.length ? entity.bulges : null
   if (bulges && bulges.some((b) => Number.isFinite(b) && Math.abs(b) > 1e-10)) {
     const out = []
     const last = closed ? pts.length : pts.length - 1
@@ -764,7 +771,7 @@ export function projectServerBlocks(intake) {
     incompleteInserts: inserts.filter((insert) => insert.incomplete).length }
 }
 
-export function engineIntake(entities, documentId = '', catalogue = entities?.blocks, sourceEntityCount = null) {
+export function engineIntake(entities, documentId = '', catalogue = entities?.blocks, sourceEntityCount = null, options = null) {
   const polylines = []
   const inserts = []
   let points = 0
@@ -805,8 +812,9 @@ export function engineIntake(entities, documentId = '', catalogue = entities?.bl
   const effectiveEntityCount = Number.isSafeInteger(sourceEntityCount) && sourceEntityCount >= 0
     ? Math.max(sourceEntityCount, sourceCount)
     : sourceCount
-  const largeDrawing = evaluateLargeDrawing(effectiveEntityCount)
-  const simplify = Boolean(largeDrawing?.simplified)
+  const largeDrawingNoticeAllowed = isFullStudioDwgFidelityEnabled() && options?.largeDrawingNoticeShown !== false
+  const largeDrawing = largeDrawingNoticeAllowed ? evaluateLargeDrawing(effectiveEntityCount) : null
+  const simplify = Boolean(largeDrawing?.simplified && largeDrawing.message)
   for (const entity of list) {
     if (entity?.modelSpace === false) continue
     if (entity?.type === 'INSERT') {
@@ -846,7 +854,7 @@ export function engineIntake(entities, documentId = '', catalogue = entities?.bl
       }
       continue
     }
-    if (entity?.type === 'TEXT' && !simplify) {
+    if (entity?.type === 'TEXT') {
       const pt = point(entity.vertices?.[0])
       const rotationDeg = finite(entity.rotationDeg) ? entity.rotationDeg : 0
       if (typeof entity.text !== 'string' || !entity.text.length || !pt || !finite(entity.height) || entity.height <= 0) continue

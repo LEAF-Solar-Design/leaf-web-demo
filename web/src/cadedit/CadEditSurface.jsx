@@ -48,6 +48,10 @@ import {
   getCachedEngineIntake,
   isWorkerAvailable,
 } from '../workers/drawingParseClient.js'
+import {
+  countEngineEntities,
+  shouldUseParseWorker,
+} from '../workers/drawingPrepareCodec.js'
 import DrawingCameraControls from '../site/DrawingCameraControls.jsx'
 import { DrawingObjectsMount } from '../site/DrawingNavigationTools.jsx'
 import { profileHidesChrome } from '../site/studioAvailability.js'
@@ -92,16 +96,20 @@ export default function CadEditSurface({
     documentId = '', entities = [], entityCount = 0, selectedId = '', selectedIds = [], selected = null,
     status = '', savedBytes = null, busy = false,
   } = session ?? {}
+  const useWorkerForDiagnostics = isWorkerAvailable()
+    && shouldUseParseWorker(countEngineEntities(entities, entityCount))
   const [workerDiagnostics, setWorkerDiagnostics] = useState({ entities: null, documentId: '', diagnostics: null })
   const syncDiagnostics = useMemo(() => {
     if (!session?.engineParsed) return null
+    if (!useWorkerForDiagnostics) {
+      return engineIntake(entities, documentId, entities?.blocks, entityCount).diagnostics
+    }
     const cached = getCachedEngineIntake(entities, documentId, entityCount)
     if (cached) return cached.diagnostics
-    if (!isWorkerAvailable()) return engineIntake(entities, documentId, entities?.blocks, entityCount).diagnostics
     return null
-  }, [session?.engineParsed, entities, documentId, entityCount])
+  }, [session?.engineParsed, useWorkerForDiagnostics, entities, documentId, entityCount])
   useEffect(() => {
-    if (!session?.engineParsed || syncDiagnostics || !isWorkerAvailable()) return undefined
+    if (!session?.engineParsed || syncDiagnostics || !useWorkerForDiagnostics) return undefined
     const controller = new AbortController()
     buildEngineIntakeOffThread(entities, documentId, entities?.blocks, entityCount, { signal: controller.signal }).then(
       (intake) => {
@@ -112,7 +120,7 @@ export default function CadEditSurface({
       () => {},
     )
     return () => controller.abort()
-  }, [session?.engineParsed, syncDiagnostics, entities, documentId, entityCount])
+  }, [session?.engineParsed, syncDiagnostics, useWorkerForDiagnostics, entities, documentId, entityCount])
   const diagnostics = syncDiagnostics
     || (workerDiagnostics.entities === entities && workerDiagnostics.documentId === documentId ? workerDiagnostics.diagnostics : null)
   const summary = projectionSummary(diagnostics)

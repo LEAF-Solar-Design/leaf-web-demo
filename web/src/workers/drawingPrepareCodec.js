@@ -1,5 +1,6 @@
 // Shared codec, entity budget and transferable packing for off-thread drawing preparation.
 // Threshold derived from engineIntake MAX_POINTS (200_000) at ~8 vertices per entity.
+export const WORKER_ENTITY_THRESHOLD = 5_000
 export const LARGE_DRAWING_ENTITY_THRESHOLD = 25_000
 export const LARGE_DRAWING_LABEL_CAP = 2_000
 export const PARSE_DEADLINE_MS = 30_000
@@ -37,6 +38,22 @@ export function countDrawingEntities(raw, supplement = null) {
     }
   }
   return total
+}
+
+export function countEngineEntities(entities, sourceEntityCount = null) {
+  const listCount = Array.isArray(entities)
+    ? entities.length
+    : Array.isArray(entities?.entities)
+      ? entities.entities.length
+      : 0
+  return Number.isSafeInteger(sourceEntityCount) && sourceEntityCount > listCount
+    ? sourceEntityCount
+    : listCount
+}
+
+export function shouldUseParseWorker(entityCount) {
+  const count = Number.isSafeInteger(entityCount) && entityCount > 0 ? entityCount : 0
+  return count > WORKER_ENTITY_THRESHOLD
 }
 
 export function evaluateLargeDrawing(entityCount) {
