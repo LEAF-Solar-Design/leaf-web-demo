@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
+import './popovers.css'
 import { humanizeError } from '../errorHumanize.js'
+import { format } from '../lib/messages.js'
 
 // THE ONE version-list primitive (standardization slice 6a).
 //
@@ -52,13 +54,13 @@ export function DeltaChip({ delta }) {
   if (!delta) return null
   const { added = 0, modified = 0, deleted = 0 } = delta
   if (!added && !modified && !deleted) {
-    return <span className="vh-delta vh-delta-none" data-testid="vh-delta" title="No entity changes from the parent version">±0</span>
+    return <span className="vh-delta vh-delta-none" data-testid="vh-delta" title={format('versionList.deltaNoneTitle')}>{format('versionList.deltaNoneText')}</span>
   }
   return (
     <span
       className="vh-delta"
       data-testid="vh-delta"
-      title={`${added} added · ${modified} modified · ${deleted} removed (vs. the parent version)`}
+      title={format('versionList.deltaTitle', { added, modified, deleted })}
     >
       {added > 0 && <span className="vh-delta-add">+{added}</span>}
       {modified > 0 && <span className="vh-delta-mod">~{modified}</span>}
@@ -86,9 +88,9 @@ export function SourceRefChip({ sourceRef }) {
     <span
       className="vh-source"
       data-testid="vh-source-ref"
-      title={`Authored tool receipt ${sourceRef}`}
+      title={format('versionList.sourceRefTitle', { sourceRef })}
     >
-      authored tool · {sourceRef.slice(0, 8)}
+      {format('versionList.sourceRefText', { shortRef: sourceRef.slice(0, 8) })}
     </span>
   )
 }
@@ -108,37 +110,39 @@ export function isAgentTurnVersion(row) {
 // What Rewind does NOT cover, said on the control itself. Rewind is the
 // ordinary Undo step: it moves the drawing head back one version and touches
 // nothing outside the drawing.
-export const REWIND_COVERAGE =
-  'Rewind undoes this agent turn\'s drawing change only; server side effects and published tools stay as they are.'
+export const REWIND_COVERAGE = format('versionList.rewindCoverage')
 
 // The read-only-preview strip both shells show while an older version is
-// seated in the viewer. One behaviour (announce the seated version, offer the
-// way back to head), two skins pinned by each surface's e2e selectors.
+// seated in the viewer. Renders the 'Back to head' control from messages.js.
 export function VersionPreviewStrip({ variant = 'drawer', version, latest, onBackToHead }) {
   if (version == null) return null
   if (variant === 'tab') {
     return (
       <>
         <div className="tc-preview-note">
-          Viewing v{version} read-only
-          <button type="button" onClick={onBackToHead}>Back to head</button>
+          {format('versionList.previewTab', { version })}
+          <button type="button" onClick={onBackToHead}>{format('versionList.backToHead')}</button>
         </div>
-        {/* The lock is real (writeLocked folds previewLocked in) — say so here,
+        {/* The lock is real (writeLocked folds previewLocked in). Say so here,
             where the operator already is and where the control that lifts it
             sits. A SIBLING, not a child: .tc-preview-note is a two-item
             space-between flex row, and a third child would spread across it.
             Keeping the note's DOM intact also keeps the acceptance driver's
             `getByText(/Viewing v1 read-only/)` a single match. */}
         <div className="tc-preview-lock" role="status" data-testid="try-preview-write-lock">
-          Editing is paused until you return to head.
+          {format('versionList.previewWriteLock')}
         </div>
       </>
     )
   }
   return (
     <div className="vh-previewing">
-      <span>Viewing v{version}{latest != null ? ` of ${latest}` : ''}, read-only preview</span>
-      <button className="chip-act" onClick={onBackToHead}>Back to head</button>
+      <span>
+        {latest != null
+          ? format('versionList.previewDrawerOfLatest', { version, latest })
+          : format('versionList.previewDrawer', { version })}
+      </span>
+      <button className="chip-act" onClick={onBackToHead}>{format('versionList.backToHead')}</button>
     </div>
   )
 }
@@ -200,8 +204,8 @@ export default function VersionList({
   // carries the difference rather than the primitive normalizing it.
   const btnType = variant === 'tab' ? 'button' : undefined
   const mode = restore?.mode === 'recover' ? 'recover' : 'restore'
-  const verb = mode === 'recover' ? 'Recover' : 'Restore'
-  const running = mode === 'recover' ? 'Recovering…' : 'Restoring…'
+  const verb = format(mode === 'recover' ? 'versionList.recover' : 'versionList.restore')
+  const running = format(mode === 'recover' ? 'versionList.recovering' : 'versionList.restoring')
 
   async function runRestore(v) {
     if (!restore || pending != null || restore.disabled) return
@@ -227,7 +231,7 @@ export default function VersionList({
     try {
       await rewind.run()
     } catch (cause) {
-      setFailure({ version: v, message: cause?.message || 'Rewind failed.' })
+      setFailure({ version: v, message: cause?.message || format('versionList.rewindFailed') })
     } finally {
       setPending(null)
     }
@@ -243,7 +247,7 @@ export default function VersionList({
         disabled={pending != null || rewind.disabled}
         onClick={() => runRewind(v)}
       >
-        {pending === v ? 'Rewinding…' : 'Rewind'}
+        {format(pending === v ? 'versionList.rewinding' : 'versionList.rewind')}
       </button>
     )
   }
@@ -253,14 +257,16 @@ export default function VersionList({
     if (confirming === v) {
       return (
         <>
-          {variant === 'drawer' && <span className="confirm-q">Restore v{v} as the new head?</span>}
+          {variant === 'drawer' && <span className="confirm-q">{format('versionList.confirmRestore', { version: v })}</span>}
           <button
             type={btnType}
             className="chip-act"
             disabled={isRunning || pending != null || restore.disabled}
             onClick={() => runRestore(v)}
           >
-            {isRunning ? running : `${verb} ${mode === 'recover' ? 'from ' : ''}v${v}`}
+            {isRunning
+              ? running
+              : format(mode === 'recover' ? 'versionList.confirmRecoverAction' : 'versionList.confirmRestoreAction', { version: v })}
           </button>
           <button
             type={btnType}
@@ -268,7 +274,7 @@ export default function VersionList({
             disabled={pending != null}
             onClick={() => setConfirming(null)}
           >
-            Cancel
+            {format('versionList.cancel')}
           </button>
         </>
       )
@@ -295,6 +301,7 @@ export default function VersionList({
           const isHead = v === Number(head)
           const showRestore = Boolean(restore && restore.eligible(row, isHead))
           const showRewind = Boolean(rewind && isHead && isAgentTurnVersion(row))
+          const toolLabel = row.tool || format('versionList.drawingFallback')
           return (
             <div className="tc-version-row" key={v} data-testid={`try-version-v${v}`}>
               <button
@@ -302,9 +309,9 @@ export default function VersionList({
                 className={previewingVersion === v ? 'active' : ''}
                 onClick={() => onPreview(v)}
               >
-                <span>v{v}</span>
-                <span>{row.tool || 'drawing'}</span>
-                {isHead ? <b>head</b> : null}
+                <span>{format('versionList.versionTag', { version: v })}</span>
+                <span className="tc-version-tool" title={row.tool || undefined}><bdi>{toolLabel}</bdi></span>
+                {isHead ? <b>{format('versionList.head')}</b> : null}
                 <DeltaChip delta={row.delta} />
                 <SourceRefChip sourceRef={row.source_ref} />
               </button>
@@ -341,28 +348,28 @@ export default function VersionList({
                 <span className="lbar" />
                 <span className="vh-main">
                   <span className="vh-row-top">
-                    <span className="vh-v">v{v}</span>
-                    {row.tool && <span className="vh-tool">{row.tool}</span>}
-                    {isHead && <span className="vh-mark">head</span>}
+                    <span className="vh-v">{format('versionList.versionTag', { version: v })}</span>
+                    {row.tool && <span className="vh-tool" title={row.tool}><bdi>{row.tool}</bdi></span>}
+                    {isHead && <span className="vh-mark">{format('versionList.head')}</span>}
                     <DeltaChip delta={row.delta} />
                     <SourceRefChip sourceRef={row.source_ref} />
                   </span>
                   {rowSub?.(row)}
                 </span>
-                {isPreview && <span className="key hot">Enter</span>}
+                {isPreview && <span className="key hot">{format('versionList.enterKey')}</span>}
               </button>
 
               {/* Restoring the current head onto itself is a no-op-shaped
                   action the server would still accept; the UI skips it. */}
               {showRestore && (
-                <span className="vh-restore" aria-label={`Restore version ${v}`}>
+                <span className="vh-restore" aria-label={format('versionList.restoreAriaLabel', { version: v })}>
                   {restoreControls(v)}
                 </span>
               )}
               {/* S23: a SIBLING of the .vh-row button, never inside it (no
                   button inside a button), beside where .vh-restore sits. */}
               {showRewind && (
-                <span className="vh-rewind" aria-label={`Rewind version ${v}`}>
+                <span className="vh-rewind" aria-label={format('versionList.rewindAriaLabel', { version: v })}>
                   {rewindControl(v)}
                 </span>
               )}

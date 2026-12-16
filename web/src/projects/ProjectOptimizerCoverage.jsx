@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import '../components/panels.css'
 import { createProjectSolarClient, openProject } from '../api.js'
+import { format } from '../lib/messages.js'
 import { savedOptimizerMeasurement, validReconciliationResponse } from '../solar/projectReconciliation.js'
 import { createSolarDrawingBinding } from '../solar/solarDrawingBinding.js'
 
@@ -56,12 +58,12 @@ async function readCoverage(drawing, viewerId, signal) {
   }
 }
 
-const statuses = {
-  missing: 'Missing measured optimizer count',
-  stale: 'Saved optimizer measurement is for an earlier or different graph revision',
-  invalid: 'Missing verified optimizer count (saved measurement is invalid)',
-  unavailable: 'Saved design unavailable',
-  changed: 'Saved revision changed. Refresh to check the current revision.',
+const statusKeys = {
+  missing: 'optimizer.statusMissing',
+  stale: 'optimizer.statusStale',
+  invalid: 'optimizer.statusInvalid',
+  unavailable: 'optimizer.statusUnavailable',
+  changed: 'optimizer.statusChanged',
 }
 const order = ['missing', 'stale', 'invalid', 'changed', 'unavailable', 'measured']
 
@@ -75,7 +77,7 @@ export default function ProjectOptimizerCoverage({ orgId, projectId, viewerId })
     const request = new AbortController()
     pending.current = request
     const current = () => pending.current === request && !request.signal.aborted
-    const error = 'Optimizer measurement coverage could not be read. Try again.'
+    const error = format('optimizer.loadError')
     const failed = { ...previous, error }
     const timer = setTimeout(() => {
       if (current()) setView(failed)
@@ -110,26 +112,26 @@ export default function ProjectOptimizerCoverage({ orgId, projectId, viewerId })
     }
   }
 
-  return <section aria-label="Optimizer measurement coverage">
-    <h3>Optimizer measurement coverage</h3>
+  return <section className="optimizer-coverage" aria-label={format('optimizer.sectionLabel')}>
+    <h3>{format('optimizer.heading')}</h3>
     <button type="button" className="chip-act" disabled={view?.loading} onClick={() => load()}>
-      {view?.rows ? 'Refresh optimizer coverage' : 'Check optimizer coverage'}
+      {format(view?.rows ? 'optimizer.refresh' : 'optimizer.check')}
     </button>
-    {view?.loading && <p role="status">Checking saved drawing revisions…</p>}
+    {view?.loading && <p role="status">{format('optimizer.loading')}</p>}
     {view?.error && <p role="status">{view.error}</p>}
-    {view?.rows?.length === 0 && <p>No saved drawing revisions.</p>}
+    {view?.rows?.length === 0 && <p>{format('optimizer.empty')}</p>}
     {view?.rows?.length > 0 && <>
-      <p>Checked {view.rows.length} of {view.drawings.length} saved drawings.</p>
+      <p>{format('optimizer.checkedCount', { checked: view.rows.length, total: view.drawings.length })}</p>
       <table className="ops-table">
-        <caption>Optimizer evidence on current saved revisions</caption>
-        <thead><tr><th scope="col">Drawing</th><th scope="col">Revision</th><th scope="col">Optimizer count</th></tr></thead>
+        <caption>{format('optimizer.tableCaption')}</caption>
+        <thead><tr><th scope="col">{format('optimizer.colDrawing')}</th><th scope="col">{format('optimizer.colRevision')}</th><th scope="col">{format('optimizer.colCount')}</th></tr></thead>
         <tbody>{view.rows.map(row => <tr key={row.binding.drawing_id}>
-          <th scope="row">{row.name}</th><td>{row.seq}</td>
-          <td>{row.state === 'measured' ? `${row.count} measured` : statuses[row.state]}</td>
+          <th scope="row" title={row.name}><bdi className="i18n-name-trunc" title={row.name}>{row.name}</bdi></th><td>{row.seq}</td>
+          <td>{row.state === 'measured' ? format('optimizer.measuredCount', { count: row.count }) : format(statusKeys[row.state])}</td>
         </tr>)}</tbody>
       </table>
       {view.drawings.length > view.rows.length && <button type="button" className="chip-act"
-        disabled={view.loading} onClick={() => load(view)}>Check more drawings</button>}
+        disabled={view.loading} onClick={() => load(view)}>{format('optimizer.checkMore')}</button>}
     </>}
   </section>
 }
