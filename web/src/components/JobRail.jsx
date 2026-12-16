@@ -20,6 +20,7 @@ import './rails.css'
 import { ENV_STUDIO_CONCEPT_C } from '../projects/flag.js'
 
 import QueueCard from './BuildQueueCard.jsx'
+import { useDockController, useDockPanelReporter } from './DockController.jsx'
 import { currentJobCountsAsRunning, fromBrokerJob, runningBuildCount, toEpochMs } from '../lib/buildQueue.js'
 import { dayLabel, fmtWhen } from '../lib/railTime.js'
 import { useLoadingPhase } from '../lib/loadingTiming.js'
@@ -168,14 +169,22 @@ function PendingRunNote({ pendingRun, onResumePendingRun, onDiscardPendingRun })
 // expanded rail's header. Both undefined = the rail exactly as before (rail
 // OFF is byte-identical by construction).
 export default function JobRail({ mock, jobs, currentJob, inflight, reattaching, onSelectJob, onRetryJob, loading, builds, buildFeed, filterQuery = '', onClearFilter = null, totalCount = null, spine = false, onExpand, onCollapse, staleResults, onDismissStale, pendingRun, onResumePendingRun, onDiscardPendingRun, hideWhenEmpty = false }) {
+  const inDock = Boolean(useDockController())
+  const dockReporter = useDockPanelReporter()
   const toggleRef = useRef(null)
   const restoreToggleFocus = useRef(false)
+  const ledgerRef = useRef(null)
+  const savedLedgerScrollRef = useRef(0)
   useLayoutEffect(() => {
+    const ledger = ledgerRef.current
+    if (inDock && !spine && ledger && savedLedgerScrollRef.current > 0) {
+      ledger.scrollTop = savedLedgerScrollRef.current
+    }
     if (restoreToggleFocus.current) {
       toggleRef.current?.focus()
       restoreToggleFocus.current = false
     }
-  }, [spine])
+  }, [inDock, spine])
   const stoppedJobIds = useStoppedJobIds()
   const list = jobs || []
   const knownIds = new Set(list.map((j) => j.job_id))
@@ -193,6 +202,15 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
   const liveCount = list.filter((j) => (j.status === 'running' || j.status === 'submitted') && !isJobStopped(j, stoppedJobIds)).length
     + runningBuildCount(extra)
     + (currentJob && !isJobStopped(currentJob, stoppedJobIds) && currentJobCountsAsRunning(currentJob, list) ? 1 : 0)
+  useEffect(() => {
+    if (!dockReporter) return undefined
+    dockReporter.reportStatusText(liveCount > 0 ? `${liveCount} live` : '')
+    return undefined
+  }, [dockReporter, liveCount])
+  useEffect(() => {
+    if (!dockReporter) return undefined
+    return () => dockReporter.reportStatusText(null)
+  }, [dockReporter])
   // SL1: the row whose envelope the center pane is showing carries `current`.
   const selectedId = currentJob && currentJob.job_id
 
@@ -281,27 +299,24 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
     }
   }
 
-  if (spine) {
-    return (
-      <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-spine="true" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}>
-        <div className="rail-spine" role="toolbar" aria-label="Job monitor" aria-orientation="vertical">
-          <button
-            type="button"
-            className="spine-btn spine-expand"
-            ref={toggleRef}
-            aria-label={`Expand the job monitor (${liveCount} live)`}
-            title="Expand the job monitor"
-            onClick={(event) => { restoreToggleFocus.current = document.activeElement === event.currentTarget; onExpand?.() }}
-          >
-            «
-          </button>
-          <span className="rail-spine-count" title={`${liveCount} live jobs`} aria-hidden="true">{liveCount}</span>
-        </div>
-      </aside>
-    )
-  }
-  return (
-    <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-job-rail={ENV_STUDIO_CONCEPT_C || undefined} style={{ minWidth: 240 }}>
+  const spineToolbar = (
+    <div className="rail-spine" role="toolbar" aria-label="Job monitor" aria-orientation="vertical">
+      <button
+        type="button"
+        className="spine-btn spine-expand"
+        ref={toggleRef}
+        aria-label={`Expand the job monitor (${liveCount} live)`}
+        title="Expand the job monitor"
+        onClick={(event) => { restoreToggleFocus.current = document.activeElement === event.currentTarget; onExpand?.() }}
+      >
+        «
+      </button>
+      <span className="rail-spine-count" title={`${liveCount} live jobs`} aria-hidden="true">{liveCount}</span>
+    </div>
+  )
+
+  const railContent = (
+    <>
       <h2>
         Job monitor
         <span className="n">{mock ? 'session' : `${liveCount} live`}</span>
@@ -309,10 +324,14 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
           <button
             type="button"
             className="spine-btn spine-collapse"
-            ref={toggleRef}
+            ref={spine ? undefined : toggleRef}
             aria-label="Collapse the job monitor"
             title="Collapse the job monitor"
-            onClick={(event) => { restoreToggleFocus.current = document.activeElement === event.currentTarget; onCollapse() }}
+            onClick={(event) => {
+              if (inDock && ledgerRef.current) savedLedgerScrollRef.current = ledgerRef.current.scrollTop
+              restoreToggleFocus.current = document.activeElement === event.currentTarget
+              onCollapse()
+            }}
           >
             »
           </button>
@@ -341,7 +360,14 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
 
       <StaleResultNotes staleResults={staleResults} onDismissStale={onDismissStale} />
 
-      <div className="rail-ledger" style={!loaded && hasRows ? { opacity: 0.6 } : undefined}>
+      <div
+        className="rail-ledger"
+        ref={inDock ? ledgerRef : undefined}
+        onScroll={inDock ? (event) => {
+          if (!spine) savedLedgerScrollRef.current = event.currentTarget.scrollTop
+        } : undefined}
+        style={!loaded && hasRows ? { opacity: 0.6 } : undefined}
+      >
         {showCurrent && (
           <JobRow
             job={currentJob}
@@ -400,6 +426,40 @@ export default function JobRail({ mock, jobs, currentJob, inflight, reattaching,
           <button type="button" className="chip-act" onClick={focusComposer}>{emptyListState.actionLabel}</button>
         </div>
       )}
+    </>
+  )
+
+  if (!inDock) {
+    if (spine) {
+      return (
+        <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-spine="true" data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}>
+          {spineToolbar}
+        </aside>
+      )
+    }
+    return (
+      <aside id="job-rail" className="rail" role="complementary" aria-label="Job monitor" tabIndex={-1} data-job-rail={ENV_STUDIO_CONCEPT_C || undefined} style={{ minWidth: 240 }}>
+        {railContent}
+      </aside>
+    )
+  }
+
+  return (
+    <aside
+      id="job-rail"
+      className="rail"
+      role="complementary"
+      aria-label="Job monitor"
+      tabIndex={-1}
+      data-spine={spine ? 'true' : undefined}
+      data-job-rail={ENV_STUDIO_CONCEPT_C || undefined}
+      data-live-count={liveCount}
+      style={spine ? undefined : { minWidth: 240 }}
+    >
+      {spine && spineToolbar}
+      <div className="rail-body" hidden={spine} aria-hidden={spine ? 'true' : undefined}>
+        {railContent}
+      </div>
     </aside>
   )
 }
