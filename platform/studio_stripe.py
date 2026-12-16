@@ -83,6 +83,12 @@ MAX_SIGNATURE_HEADER = 4096
 MAX_URL = 2048
 MAX_EVENT_TEXT = 255
 MAX_INVOICE_LINES = 100
+# A renewal invoice's full lines are read in at most MAX_INVOICE_LINE_PAGES
+# pages of INVOICE_LINES_PAGE_LIMIT (bounded allocation); past the bound the
+# event answers 503 and is redelivered, never settled on a partial list.
+INVOICE_LINES_PAGE_LIMIT = 100
+MAX_INVOICE_LINE_PAGES = 10
+MAX_RENEWAL_INVOICE_LINES = INVOICE_LINES_PAGE_LIMIT * MAX_INVOICE_LINE_PAGES
 
 USAGE_THRESHOLD_USD = Decimal("20.00")
 MIN_TURN_HEADROOM_USD = Decimal("0.05")
@@ -1080,31 +1086,22 @@ def _has_failed_usage_invoice(cur: Any, org: uuid.UUID) -> bool:
                        "AND status = 'failed' LIMIT 1", (org,)).fetchone() is not None
 
 
-def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str], bool]:
-    """-> (invoice item ids, invoice_window_id metadata, complete) on
-    ``invoice``'s own lines, bounded by MAX_INVOICE_LINES. Reads both Stripe
-    line shapes (``invoice_item`` and ``parent.invoice_item_details.invoice_item``).
-    Malformed or missing fields contribute nothing, so they bind no window.
-    ``complete`` is False when the lines are missing or malformed, Stripe
-    reports more lines than the payload carries (``lines.has_more``), or the
-    cap truncated them; no Stripe call is made here (it runs in the event's
-    transaction), so a caller that must not miss a line fails safe instead."""
+def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
+    """-> (invoice item ids, invoice_window_id metadata) on ``invoice``'s own
+    lines, bounded by MAX_RENEWAL_INVOICE_LINES. Reads both Stripe line shapes
+    (``invoice_item`` and ``parent.invoice_item_details.invoice_item``).
+    Fails closed: a missing list, a malformed entry or a malformed field
+    contributes nothing, so it binds no window and never widens a settle.
+    Webhook delivery always passes the invoice's complete lines
+    (_with_renewal_lines reads them before the event's transaction)."""
     items: List[str] = []
     windows: List[str] = []
     lines = invoice.get("lines")
     data = lines.get("data") if isinstance(lines, dict) else None
     if not isinstance(data, list):
-        _logger.warning("studio stripe invoice lines unreadable: invoice %s",
-                        _stripe_id(invoice.get("id")))
-        return items, windows, False
-    truncated = lines.get("has_more") is True or len(data) > MAX_INVOICE_LINES
-    if truncated:
-        _logger.warning("studio stripe invoice lines truncated: invoice %s has_more=%s lines=%d",
-                        _stripe_id(invoice.get("id")), lines.get("has_more") is True, len(data))
-    complete = not truncated
-    for line in data[:MAX_INVOICE_LINES]:
+        return items, windows
+    for line in data[:MAX_RENEWAL_INVOICE_LINES]:
         if not isinstance(line, dict):
-            complete = False
             continue
         parent = line.get("parent")
         details = parent.get("invoice_item_details") if isinstance(parent, dict) else None
@@ -1116,43 +1113,37 @@ def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str]
         window = _own_meta(line, "invoice_window_id")
         if window is not None:
             windows.append(window)
-    return items, windows, complete
+    return items, windows
 
 
 def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str,
                          invoice: Mapping[str, Any]) -> None:
-    """Settle this org's renewal windows that sit on a subscription cycle
-    ``invoice``'s own lines (matched by invoice item id or invoice_window_id
-    line metadata).
+    """Settle or fail this org's renewal windows that sit on a subscription
+    cycle ``invoice``'s own lines (matched by invoice item id or
+    invoice_window_id line metadata), and no other window.
 
     Payment moves those windows, pending or failed, to paid: a declined
     renewal Stripe later collects clears its window, so the failed-usage check
-    stops forcing past_due. A window whose item sits on another invoice is
-    never settled by this one, so its usage is collected (or fails) on its own
-    invoice. Failure moves those windows, pending only, to failed. When the
-    failed invoice's lines are unreadable or truncated, failure falls back to
-    every pending attached renewal window of the org, so a decline is never
-    silently passed. A paid window is never billed again: _pending_renewal_attach
-    and _claim_unbilled take only pending windows and unstamped usage.
+    stops forcing past_due. Failure moves those windows, pending only, to
+    failed. A window whose item sits on another invoice is never touched by
+    this one, so its usage is collected (or fails) on its own invoice and a
+    paying customer is never left past_due by a window no invoice settles.
+    ``invoice`` carries its complete lines (_with_renewal_lines), so a decline
+    is never passed silently. A paid window is never billed again:
+    _pending_renewal_attach and _claim_unbilled take only pending windows and
+    unstamped usage.
     """
     if status not in ("paid", "failed"):
         raise ValueError("renewal window status must be paid or failed")
-    items, windows, complete = _invoice_line_refs(invoice)
+    items, windows = _invoice_line_refs(invoice)
     if status == "failed":
-        if complete:
-            cur.execute(
-                "UPDATE studio_usage_invoices SET status = 'failed' "
-                "WHERE org_id = %s AND status = 'pending' "
-                "AND strpos(invoice_window_id, ':renewal:') > 0 "
-                "AND (stripe_invoice_item_id = ANY(%s::text[]) "
-                "OR invoice_window_id = ANY(%s::text[]))",
-                (org, items, windows))
-        else:
-            cur.execute(
-                "UPDATE studio_usage_invoices SET status = 'failed' "
-                "WHERE org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NOT NULL "
-                "AND strpos(invoice_window_id, ':renewal:') > 0",
-                (org,))
+        cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'failed' "
+            "WHERE org_id = %s AND status = 'pending' "
+            "AND strpos(invoice_window_id, ':renewal:') > 0 "
+            "AND (stripe_invoice_item_id = ANY(%s::text[]) "
+            "OR invoice_window_id = ANY(%s::text[]))",
+            (org, items, windows))
         return
     cur.execute(
         "UPDATE studio_usage_invoices SET status = 'paid', paid_at = now() "
@@ -1648,6 +1639,70 @@ def _subscription_state(subscription: str, *,
             _invoice_settled(body.get("latest_invoice")))
 
 
+_RENEWAL_LINE_EVENTS = frozenset({"invoice.paid", "invoice.payment_failed"})
+
+
+def _embedded_lines_complete(invoice: Mapping[str, Any]) -> bool:
+    """True when the payload carries every line of ``invoice``: a readable
+    list that Stripe does not mark ``has_more``, within MAX_INVOICE_LINES."""
+    lines = invoice.get("lines")
+    data = lines.get("data") if isinstance(lines, dict) else None
+    return (isinstance(data, list) and lines.get("has_more") is not True
+            and len(data) <= MAX_INVOICE_LINES)
+
+
+def _invoice_lines(invoice: str, *, http: Optional[Callable[..., Any]],
+                   api_key: Optional[str]) -> List[Any]:
+    """Every line of ``invoice``: GET /v1/invoices/{id}/lines, following
+    has_more with starting_after, at most MAX_INVOICE_LINE_PAGES pages of
+    INVOICE_LINES_PAGE_LIMIT. Never called while a database transaction is
+    open. Fails closed: any read failure, a malformed page, a missing cursor or
+    a list past the bound raises StripeUnavailable, never a partial list."""
+    key = resolve_api_key(api_key)
+    lines: List[Any] = []
+    after: Optional[str] = None
+    for _page in range(MAX_INVOICE_LINE_PAGES):
+        params: Dict[str, Any] = {"limit": INVOICE_LINES_PAGE_LIMIT}
+        if after is not None:
+            params["starting_after"] = after
+        page = _stripe_get(f"/v1/invoices/{invoice}/lines", api_key=key, params=params,
+                           http=http)
+        data, more = page.get("data"), page.get("has_more")
+        if (page.get("object") != "list" or not isinstance(data, list)
+                or not isinstance(more, bool) or len(data) > INVOICE_LINES_PAGE_LIMIT):
+            raise StripeUnavailable("stripe invoice lines unreadable")
+        lines.extend(data)
+        if not more:
+            return lines
+        after = _stripe_id(data[-1]) if data else None
+        if after is None:
+            raise StripeUnavailable("stripe invoice lines cursor unreadable")
+    raise StripeUnavailable("stripe invoice lines exceed the read bound")
+
+
+def _with_renewal_lines(event_type: str, obj: Mapping[str, Any], *,
+                        http: Optional[Callable[..., Any]],
+                        api_key: Optional[str]) -> Mapping[str, Any]:
+    """``obj`` with its complete lines when it is a subscription_cycle
+    invoice.paid or invoice.payment_failed whose payload lines are unreadable,
+    marked has_more or past MAX_INVOICE_LINES; otherwise ``obj`` unchanged.
+    Never called while a database transaction is open. A missing invoice id
+    or any read failure raises StripeUnavailable: the webhook answers 503 and
+    Stripe redelivers, so renewal windows never move on a partial list."""
+    if (event_type not in _RENEWAL_LINE_EVENTS
+            or obj.get("billing_reason") != "subscription_cycle"
+            or _own_meta(obj, "invoice_window_id") is not None
+            or _embedded_lines_complete(obj)):
+        return obj
+    invoice = _stripe_id(obj.get("id"))
+    if invoice is None:
+        raise StripeUnavailable("renewal invoice has no id")
+    _logger.warning("studio stripe invoice lines incomplete: invoice %s; reading all lines",
+                    invoice)
+    return dict(obj, lines={"object": "list", "has_more": False,
+                            "data": _invoice_lines(invoice, http=http, api_key=api_key)})
+
+
 def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], *,
                          webhook_secret: Optional[str] = None,
                          http: Optional[Callable[..., Any]] = None,
@@ -1693,6 +1748,12 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
             live = frozenset({candidate})
         elif state in _ENDED_SUBSCRIPTION_STATUSES:
             ended = frozenset({candidate})
+    # A renewal invoice's windows move only by its complete lines, read here,
+    # also before the transaction; a failed read records nothing (503).
+    try:
+        obj = _with_renewal_lines(event_type, obj, http=http, api_key=api_key)
+    except (StripeUnavailable, StripeRequestError):
+        return 503, {"detail": "stripe unavailable; retry"}
 
     outcome: Optional[_Outcome] = None
     with _Tx(conn) as cur:
