@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import '../components/panels.css'
 import { createProjectSolarClient, openProject } from '../api.js'
+import { format, formatParts } from '../lib/messages.js'
 import { createSolarDrawingBinding } from '../solar/solarDrawingBinding.js'
 import {
   parseReconciliationNumber, RECONCILIATION_METRICS, reconciliationRowsFromValues,
@@ -93,7 +95,7 @@ export default function ProjectDiscrepancyRanking({ orgId, principalId, projects
     const timer = setTimeout(() => {
       request.abort()
       pending.current = null
-      setError('The project scan timed out. Retry this page.')
+      setError(format('discrepancy.timeoutError'))
       setLoading(false)
     }, 30000)
     try {
@@ -117,9 +119,9 @@ export default function ProjectDiscrepancyRanking({ orgId, principalId, projects
     setOpening(true)
     setError(null)
     try {
-      if (!await onOpenRevision(binding)) setError('This saved revision could not be opened.')
+      if (!await onOpenRevision(binding)) setError(format('discrepancy.openError'))
     } catch {
-      setError('This saved revision could not be opened.')
+      setError(format('discrepancy.openError'))
     } finally {
       navigation.current = false
       setOpening(false)
@@ -137,16 +139,16 @@ export default function ProjectDiscrepancyRanking({ orgId, principalId, projects
       }).slice(0, RANK_SIZE),
   }))
 
-  return <section aria-label="Engineering discrepancies across projects">
-    <div className="resolver-header">Engineering discrepancies</div>
+  return <section className="discrepancy-ranking" aria-label={format('discrepancy.sectionLabel')}>
+    <div className="resolver-header">{format('discrepancy.heading')}</div>
     <button type="button" className="chip-act" role="menuitem" disabled={loading || opening}
       onClick={() => { if (rows.length === projects.length) setRows([]); void load(rows.length === projects.length ? 0 : rows.length) }}>
-      {loading ? 'Checking saved revisions…' : rows.length === projects.length ? 'Refresh discrepancies' :
-        rows.length ? 'Check more projects' : 'Rank engineering discrepancies'}
+      {loading ? format('discrepancy.checking') : rows.length === projects.length ? format('discrepancy.refresh') :
+        rows.length ? format('discrepancy.checkMore') : format('discrepancy.rank')}
     </button>
-    {started && <p role="status">{rows.length} of {projects.length} projects checked.
-      {unavailable > 0 && ` ${unavailable} unavailable.`}
-      {unreadable > 0 && ` ${unreadable} revisions lack complete comparison evidence.`}
+    {started && <p role="status">{format('discrepancy.progress', { checked: rows.length, total: projects.length })}
+      {unavailable > 0 && format('discrepancy.unavailableCount', { count: unavailable })}
+      {unreadable > 0 && format('discrepancy.unreadableCount', { count: unreadable })}
     </p>}
     {error && <p role="alert">{error}</p>}
     {rows.length > 0 && <dl>
@@ -155,10 +157,13 @@ export default function ProjectDiscrepancyRanking({ orgId, principalId, projects
         <dd>{winners.length ? <ol>{winners.map(project => {
           const { binding, delta, seq } = project.metrics[metric]
           return <li key={project.projectId}>{delta} · <button className="chip-act" type="button"
-            role="menuitem" disabled={opening || loading} onClick={() => void open(binding)}>
-            {project.name}, revision {seq}
+            role="menuitem" title={project.name} disabled={opening || loading} onClick={() => void open(binding)}>
+            {formatParts('discrepancy.projectRevision', {
+              name: <bdi key="name" className="i18n-name-trunc" title={project.name}>{project.name}</bdi>,
+              seq,
+            })}
           </button></li>
-        })}</ol> : 'No verified discrepancy found'}</dd>
+        })}</ol> : format('discrepancy.noneFound')}</dd>
       </div>)}
     </dl>}
   </section>

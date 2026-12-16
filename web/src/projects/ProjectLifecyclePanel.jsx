@@ -24,6 +24,7 @@ import CloneDialog from './CloneDialog.jsx'
 import DangerZone from './DangerZone.jsx'
 import ExportDialog from './ExportDialog.jsx'
 import Membership from './Membership.jsx'
+import SharePanel from './SharePanel.jsx'
 import OrgInvitations from './OrgInvitations.jsx'
 import ReceiptPanel from './ReceiptPanel.jsx'
 import ProjectOptimizerCoverage from './ProjectOptimizerCoverage.jsx'
@@ -123,6 +124,7 @@ export default function ProjectLifecyclePanel({
   onProjectDeleted,
   identities,
   onLoadIdentities,
+  getShareUrl,
 }) {
   const [openTool, setOpenTool] = useState(null) // null | 'clone' | 'export'
   const [results, setResults] = useState([])
@@ -263,6 +265,19 @@ export default function ProjectLifecyclePanel({
             <div className="project-lifecycle-refreshing" role="status">Updating…</div>
           )}
           <div data-testid="membership-panel">
+            <SharePanel
+              projectId={projectId}
+              projectName={name}
+              viewerId={lifecycle.viewerId}
+              authority={lifecycle.authority}
+              members={lifecycle.members}
+              identities={availableIdentities}
+              identitiesBusy={identitiesBusy}
+              identitiesError={identitiesError}
+              onLoadIdentities={identityLoader ? loadIdentities : undefined}
+              onInvite={actions.invite}
+              getShareUrl={getShareUrl}
+            />
             <Membership
               viewerId={lifecycle.viewerId}
               authority={lifecycle.authority}

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { isCompositionKey } from '../lib/keyComposition.js'
+import { format } from '../lib/messages.js'
+import './panels.css'
 import './legend.css'
 
 export const MAX_LAYER_ROWS = 200
@@ -291,7 +293,7 @@ export default function Legend({
 
   return (
     <div className="legend" data-testid="layer-list" onKeyDown={handleContainerKeyDown}>
-      <div className="legend-title">Layers</div>
+      <div className="legend-title">{format('legend.title')}</div>
       <div className="legend-toolbar">
         <input
           id={filterId}
@@ -323,7 +325,7 @@ export default function Legend({
       {latestUndo && (
         <div className="legend-undo-bar" role="status">
           <span className="legend-undo-label" title={`Showing only ${latestUndo.layer}`}>
-            Only {latestUndo.layer}
+            Only <bdi>{latestUndo.layer}</bdi>
           </span>
           <button type="button" className="legend-undo" onClick={handleUndo}>
             Undo
@@ -371,7 +373,7 @@ export default function Legend({
                     style={{ background: swatchColor, opacity: on ? 1 : 0.25 }}
                     aria-hidden="true"
                   />
-                  <span className="legend-name">{layer}</span>
+                  <span className="legend-name" title={layer}><bdi>{layer}</bdi></span>
                   <span className="legend-count">{n.toLocaleString()}</span>
                 </button>
                 <button

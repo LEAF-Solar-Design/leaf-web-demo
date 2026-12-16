@@ -161,21 +161,35 @@ def tenant_tools(target: str | None = None, tenant=Depends(deps.require_active_t
 
 
 @router.get("/api/tool-envelopes/tenant/revocations")
-def tenant_revocations(tenant=Depends(deps.require_active_tenant)) -> Response:
+def tenant_revocations(scope: str | None = None, tenant=Depends(deps.require_active_tenant)) -> Response:
+    """Always a signed list when the signer is up: a missing list blocks every downloaded tool in AutoCAD.
+
+    ?scope=tenant returns the audience-bound list; without it the unscoped v1 shape that shipped plugins verify.
+    """
     if not _plugin_builder_visible(tenant):
         return _tenant_missing()
-    raw = tenant_catalog.revocations_bytes(os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant))
-    if raw is None:
-        return _tenant_missing("no_revocation_list")
+    root = os.environ["LEAF_TENANT_TOOLS_DIR"]
     now = datetime.now(timezone.utc)
     try:
-        issued_at = datetime.fromisoformat(json.loads(raw)["issued_at"].replace("Z", "+00:00"))
-        if now - issued_at > timedelta(days=3):
-            raw = tenant_publish.refresh_revocations(
-                os.environ["LEAF_TENANT_TOOLS_DIR"], str(tenant), online_signer.configured_signer(), now)
-    except (online_signer.SignerUnavailable, tenant_publish.TenantPublishError,
-            tenant_catalog.TenantCatalogError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        signer = online_signer.configured_signer()
+    except online_signer.SignerUnavailable:
+        signer = None
+    raw = tenant_catalog.revocations_bytes(root, str(tenant))
+    try:
+        if raw is not None:
+            issued_at = datetime.fromisoformat(json.loads(raw)["issued_at"].replace("Z", "+00:00"))
+            if now - issued_at > timedelta(days=3):
+                tenant_publish.refresh_revocations(root, str(tenant), signer, now)
+    except (tenant_publish.TenantPublishError, tenant_catalog.TenantCatalogError,
+            OSError, ValueError, KeyError, TypeError, AttributeError):
         pass  # Serve the last signed list if refresh is unavailable.
+    try:
+        raw = tenant_publish.served_revocations(root, str(tenant), signer, now, scoped=scope == "tenant")
+    except (tenant_publish.TenantPublishError, tenant_catalog.TenantCatalogError,
+            OSError, ValueError, KeyError, TypeError, AttributeError):
+        raw = None
+    if raw is None:
+        return _tenant_missing("no_revocation_list")
     return Response(raw, media_type="application/json", headers=_TENANT_CACHE)
 
 

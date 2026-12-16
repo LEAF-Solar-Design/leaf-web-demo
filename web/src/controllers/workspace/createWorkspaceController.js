@@ -183,6 +183,7 @@ export function createWorkspaceController({
   readRouteDrawingId = null,
   formatError = defaultFormatError,
   isBootstrapRequired = defaultIsBootstrapRequired,
+  initialProjectId = null,
   callbacks = {},
 } = {}) {
   if (!services) throw new TypeError('createWorkspaceController requires services')
@@ -291,9 +292,16 @@ export function createWorkspaceController({
         && generations.workspace === workspaceRequest && !state.mock
         && !state.openProjectId && !state.projectBusy && !resumeAttempted) {
         const routeProjectId = typeof readRouteProjectId === 'function' ? (readRouteProjectId() || null) : null
+        const requestedProjectId = typeof initialProjectId === 'string' && initialProjectId.trim()
+          ? initialProjectId.trim() : null
         if (routeProjectId) {
           resumeAttempted = true
           await openProject(routeProjectId, null, { reason: 'route' })
+        } else if (requestedProjectId) {
+          resumeAttempted = true
+          if (projects.some((project) => projectIdOf(project) === requestedProjectId)) {
+            await openProject(requestedProjectId, null, { reason: 'route' })
+          }
         } else {
           const projectId = readStoredProjectId(orgId, storage, tabStorage)
           if (projectId && projects.some((project) => projectIdOf(project) === projectId)) {

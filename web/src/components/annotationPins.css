@@ -1,0 +1,454 @@
+/* Shared drawing comment pin overlay and thread panel (Full Studio COL-02).
+   Uses existing design tokens exclusively via var(--...); no raw colors.
+   Canvas-mounted surfaces use the dark --cv-* instrument tokens;
+   board-mounted panels inherit the active surface tokens via variant="board". */
+
+.annotation-pins-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+  overflow: hidden;
+}
+
+.annotation-pins-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.annotation-pin-marker {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 13px 13px 13px 2px;
+  border: 1.5px solid var(--cv-text);
+  background: var(--primary);
+  color: var(--on-accent, var(--on-primary));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: var(--shadow-pop);
+  transition: background-color 120ms ease, border-color 120ms ease;
+  will-change: transform;
+}
+
+.annotation-pin-marker[data-pin-status="resolved"] {
+  background: var(--cv-ghost);
+  border-color: var(--cv-dim);
+  color: var(--cv-text);
+  opacity: 0.85;
+}
+
+.annotation-pin-marker[data-pin-active="true"],
+.annotation-pin-marker:focus-visible {
+  border-color: var(--cv-select);
+  outline: 2px solid var(--cv-select);
+  outline-offset: 2px;
+  z-index: 2;
+}
+
+.annotation-pin-marker[data-pin-draft="true"] {
+  background: var(--cv-select);
+  color: var(--cv-bg);
+  border-color: var(--cv-text);
+  pointer-events: none;
+}
+
+.annotation-pins-dock {
+  position: absolute;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  z-index: 8;
+  cursor: auto;
+}
+
+.annotation-pins-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--cv-panel-glass);
+  border: 1px solid var(--cv-border);
+  color: var(--cv-text);
+  box-shadow: var(--shadow-pop);
+}
+
+.annotation-pins-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--cv-border);
+  border-radius: 4px;
+  background: var(--cv-panel);
+  color: inherit;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.annotation-pins-trigger:hover:not(:disabled) {
+  border-color: var(--cv-dim);
+}
+
+.annotation-pins-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.annotation-pins-trigger[aria-pressed="true"],
+.annotation-pins-trigger[aria-expanded="true"] {
+  border-color: var(--cv-select);
+  background: color-mix(in srgb, var(--cv-select) 18%, var(--cv-panel));
+}
+
+.annotation-pins-trigger:focus-visible {
+  outline: 2px solid var(--cv-select);
+  outline-offset: 1px;
+}
+
+.annotation-pins-panel {
+  width: 320px;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 6px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  box-sizing: border-box;
+  overflow-y: auto;
+}
+
+.annotation-pins-panel[data-variant="canvas"] {
+  background: var(--cv-panel);
+  border: 1px solid var(--cv-border);
+  color: var(--cv-text);
+  box-shadow: var(--shadow-pop);
+}
+
+.annotation-pins-panel[data-variant="board"] {
+  width: 100%;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  margin-top: 12px;
+}
+
+.annotation-pins-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.annotation-pins-title {
+  margin: 0;
+  font-family: var(--font-display, var(--font-sans));
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.annotation-pins-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-note {
+  color: var(--cv-dim);
+}
+
+.annotation-pins-actions,
+.annotation-pins-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.annotation-pins-btn {
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-btn {
+  border-color: var(--cv-border);
+}
+
+.annotation-pins-btn:hover:not(:disabled) {
+  background: var(--hover-tint);
+}
+
+.annotation-pins-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.annotation-pins-btn[aria-pressed="true"] {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-accent, var(--on-primary));
+}
+
+.annotation-pins-btn-primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-accent, var(--on-primary));
+}
+
+.annotation-pins-btn-primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+}
+
+.annotation-pins-btn-danger {
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-btn-danger {
+  border-color: var(--cv-danger);
+  color: var(--cv-danger);
+}
+
+.annotation-pins-btn:focus-visible,
+.annotation-pin-row:focus-visible,
+.annotation-pins-input:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--primary));
+  outline-offset: 1px;
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-btn:focus-visible,
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-row:focus-visible,
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-input:focus-visible {
+  outline-color: var(--cv-select);
+}
+
+.annotation-pins-banner {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--status-warning) 14%, transparent);
+  border: 1px solid var(--status-warning);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-banner {
+  background: color-mix(in srgb, var(--cv-select) 16%, transparent);
+  border-color: var(--cv-select);
+}
+
+.annotation-pins-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-state {
+  border-color: var(--cv-border);
+}
+
+.annotation-pins-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--status-danger);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-error {
+  color: var(--cv-danger);
+}
+
+.annotation-pins-composer,
+.annotation-pin-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-composer,
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-thread {
+  border-color: var(--cv-border);
+}
+
+.annotation-pins-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  resize: vertical;
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pins-input {
+  border-color: var(--cv-border);
+}
+
+.annotation-pins-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.annotation-pin-row {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-row {
+  border-color: var(--cv-border);
+}
+
+.annotation-pin-row[aria-current="true"] {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, transparent);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-row[aria-current="true"] {
+  border-color: var(--cv-select);
+  background: color-mix(in srgb, var(--cv-select) 14%, transparent);
+}
+
+.annotation-pin-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.annotation-pin-row-body {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.annotation-pin-row-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-row-meta {
+  color: var(--cv-dim);
+}
+
+.annotation-pin-replies {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-replies {
+  border-top-color: var(--cv-border);
+}
+
+.annotation-pin-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border);
+  font-size: 12px;
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-reply {
+  border-left-color: var(--cv-border);
+}
+
+.annotation-pin-reply-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.annotation-pin-reply-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.annotation-pin-reply-form .annotation-pins-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.annotation-pin-meta {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.annotation-pins-panel[data-variant="canvas"] .annotation-pin-meta {
+  color: var(--cv-dim);
+}
+
+.annotation-pin-comment {
+  margin: 0;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

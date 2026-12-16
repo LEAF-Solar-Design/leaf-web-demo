@@ -88,6 +88,33 @@ def refresh_revocations(root, tenant_id, signer, now, *, entries=None):
     return raw
 
 
+def served_revocations(root, tenant_id, signer, now, *, scoped):
+    """The signed tenant revocation list one client fetch receives; None only when none can be signed.
+
+    A tenant with no stored list has revoked nothing (every revocation writes one), so it receives a fresh signed
+    empty list instead of a 404 that blocks every downloaded tool. A stored list that cannot be read is never
+    replaced: _entries raises. Unscoped clients get the same entries and issued_at without audience_tenant, because
+    Branch <= 1.1.4.105 rejects any list carrying that field.
+    """
+    raw = tenant_catalog.revocations_bytes(root, tenant_id)
+    if raw is None:
+        entries, issued_at = _entries(root, tenant_id), timestamp(now)
+    else:
+        stored = json.loads(raw)
+        if ("audience_tenant" in stored) == scoped:
+            return raw
+        entries, issued_at = stored["entries"], stored["issued_at"]
+    try:
+        if signer is None:
+            raise online_signer.SignerUnavailable("signer unavailable")
+        if scoped:
+            return online_signer.sign_revocations(signer, entries=entries, audience_tenant=tenant_id,
+                                                  issued_at=issued_at)
+        return online_signer.sign_unscoped_revocations(signer, entries=entries, issued_at=issued_at)
+    except (online_signer.SignerUnavailable, ValueError):
+        return raw
+
+
 def read_publication(root, tenant_id, name, version):
     # Include revoked versions: publication remains immutable after revocation.
     entry = tenant_catalog._entry(root, tenant_id, name, version, set())

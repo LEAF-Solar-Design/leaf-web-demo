@@ -15,6 +15,7 @@
 
 import { track, flushNow } from './telemetry.js'
 import { clearComposerDrafts } from './lib/composerDraft.js'
+import { clearRecentProjects } from './lib/recentProjects.js'
 import { clearAccountIdentity, readAccountIdentity, setAccountEmail, setAccountWorkspace } from './auth/accountIdentity.js'
 import { createSignOutBroadcast } from './auth/signOutBroadcast.js'
 import { clearInvestorWorkspace, INVESTOR_ORG_KEY, isInvestorSession } from './investorDemo.js'
@@ -537,6 +538,7 @@ function handleRemoteSignOut(detail) {
     serviceSession().logout()
     try { serviceStorage?.removeItem(INFLIGHT_AUTHOR_KEY) } catch { /* storage unavailable */ }
     clearComposerDrafts(serviceStorage)
+    clearRecentProjects(serviceStorage)
   } else {
     lastObservedJwt = null
     rememberedHumanPrincipal = null
@@ -607,6 +609,7 @@ export async function logout(hint) {
   if (isHostAuthMode()) {
     for (const listener of beforeLogoutListeners) { try { await listener() } catch { /* observer */ } }
     clearAccountIdentity()
+    clearRecentProjects()
     hostSignOut()
     return
   }
@@ -642,6 +645,7 @@ export async function logout(hint) {
     serviceSession().logout()
     try { serviceStorage?.removeItem(INFLIGHT_AUTHOR_KEY) } catch { /* storage unavailable */ }
     clearComposerDrafts(serviceStorage)
+    clearRecentProjects(serviceStorage)
     if (jointHeaders?.Authorization) {
       try {
         await fetch(`${API_BASE}/api/auth/agent/logout`, { method: 'POST', credentials: 'same-origin', headers: jointHeaders })
@@ -658,6 +662,7 @@ export async function logout(hint) {
     if (investor) clearInvestorWorkspace(localStorage)
   } catch { /* ignore */ }
   clearComposerDrafts()
+  clearRecentProjects()
   lastObservedJwt = null
   rememberedHumanPrincipal = null
   signOutBroadcast.publish({ scope: 'human', principal })

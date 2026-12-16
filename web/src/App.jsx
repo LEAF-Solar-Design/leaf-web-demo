@@ -9,6 +9,7 @@ import { solarOverlayCanvasIntake } from './solar/solarGraphOverlay.js'
 import { withHiddenLayerDefaults } from './lib/hiddenLayers.js'
 import './site/studioShell.css'
 import './site/cadReview.css'
+import './site/mobileSheet.css'
 import './site/cadStatusBar.css'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback, Suspense } from 'react'
 import { createPortal, flushSync } from 'react-dom'
@@ -48,14 +49,16 @@ import { drawingHeaderName, drawingHeaderSource, editedDrawingFileName } from '.
 import { familiesForSurface, familyMonogram } from './lib/surfaceRails.js'
 import { byId, ladderListener, slashCommandHandlers } from './lib/actionRegistry.js'
 import useEscapeOwner, { closeTopEscapeOwner, topEscapeOwnerId } from './lib/useEscapeOwner.js'
-import { stopOwner } from './lib/stopOwner.js'
+import { stopOwner, useStoppedBuildIds, useStoppedJobIds } from './lib/stopOwner.js'
+import { reconcileBuildsFeed } from './lib/buildRecord.js'
 import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
 import { isWriteTool } from './lib/toolRecord.js'
 import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
-import { parse, pushOnOpen, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParamSeat } from './lib/urlState.js'
+import { formatCamParam, parse, pushOnOpen, readViewParam, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParam, useViewParamSeat, writeViewParams } from './lib/urlState.js'
+import { MISSING_OBJECT_MESSAGE, copyTextToClipboard, formatObjectLink, parseObjectLink, resolveObjectInDrawing } from './lib/objectLink.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
 import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from './lib/preferences.js'
 import { useLoadingPhase } from './lib/loadingTiming.js'
@@ -78,6 +81,7 @@ import { loadDemoSolve } from './site/intakeCache.js'
 import usePickerRegistry from './lib/usePickerRegistry.js'
 import { useCatalogPublicationRefresh } from './lib/catalogPublications.js'
 const DRAWER_FRAME_QUERY = '(max-width: 599px), (max-width: 1023px) and (min-height: 500px)'
+const COARSE_PHONE_QUERY = '(max-width: 639px) and (pointer: coarse)'
 // The 3D viewer drags in `three`; loading it lazily (mirroring the auth.js
 // dynamic-import pattern) keeps first paint off the critical path.
 const Viewer = React.lazy(() => import.meta.env.VITE_FULL_STUDIO_DWG_FIDELITY === '1'
@@ -113,7 +117,10 @@ import { CONDITION_PRIORITY, useCondition, useOnlineCondition } from './lib/cond
 import OverlayDecisionCard from './components/OverlayDecisionCard.jsx'
 import { useOverlay } from './useOverlay.js'
 import AnnotationDecisionCard from './components/AnnotationDecisionCard.jsx'
+import AnnotationPinsOverlay from './components/AnnotationPinsOverlay.jsx'
+import AnnotationPinsPanel from './components/AnnotationPinsPanel.jsx'
 import { useAnnotations } from './useAnnotations.js'
+import { useAnnotationPins } from './useAnnotationPins.js'
 import VersionHistory from './components/VersionHistory.jsx'
 import * as mockVersions from './mock/mockVersions.js'
 import ProjectSwitcher from './components/ProjectSwitcher.jsx'
@@ -205,6 +212,8 @@ import useExit from './useExit.js'
 import WorkspaceUsage from './components/WorkspaceUsage.jsx'
 import DetailsDrawer, { ServiceStatus } from './components/DetailsDrawer.jsx'
 import ShortcutSheet from './components/ShortcutSheet.jsx'
+import WorkspaceSearchDialog from './components/WorkspaceSearchDialog.jsx'
+import { modChord } from './lib/keys.js'
 import TicketInbox, { openTicketInbox, openReportProblem } from './components/TicketInbox.jsx'
 import StudioHelpHost from './components/StudioHelpHost.jsx'
 import {
@@ -288,6 +297,7 @@ import { labPreviewEnabled } from './lab/labPreview.js'
 import { checkoutScopeDrawingId, deriveCheckout } from './controllers/checkout/createCheckoutController.js'
 import { useDrawingIdentity, useDrawingScopeReset } from './drawing/DrawingIdentityProvider.jsx'
 import SentCopyLine, { useLandOnQueryDrawing } from './drawing/SentCopyHeader.jsx'
+import { queryDrawingVersionId } from './drawing/sentCopyHeader.js'
 import DrawingHeadsLine from './drawing/DrawingHeadsLine.jsx'
 import { hasDrawingSelection } from './drawing/drawingIdentity.js'
 
@@ -1428,6 +1438,19 @@ export default function App() {
 
   // --- slice 10b: the shortcut sheet (Shift+? / bar:shortcuts) ---
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [workspaceSearchOpen, setWorkspaceSearchOpen] = useState(false)
+
+  useEffect(() => {
+    const onSearchShortcut = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === 'k' || event.key === 'K')) {
+        event.preventDefault()
+        setWorkspaceSearchOpen((open) => !open)
+      }
+    }
+    window.addEventListener('keydown', onSearchShortcut)
+    return () => window.removeEventListener('keydown', onSearchShortcut)
+  }, [])
+
   // CAD-12: read-only viewer Measure tool mode (never mutates drawing or history).
   const [measureActive, setMeasureActive] = useState(false)
   const measureActiveRef = useRef(false)
@@ -1737,7 +1760,12 @@ export default function App() {
   // state in place so no reload is needed.
   const autoProvisionEnabled = !mock && !knownGuest && authConfigured && signedIn
   const workspaceProvisionedRef = useRef(null)
+  const bootLinkRef = useRef(null)
+  if (bootLinkRef.current === null) {
+    bootLinkRef.current = parseObjectLink(typeof window === 'undefined' ? '' : window.location.search)
+  }
   const workspaceController = useWorkspaceController({
+    initialProjectId: bootLinkRef.current.projectId,
     mock,
     readsPaused: knownGuest || session.reason === 'signed_out',
     services: workspaceServices,
@@ -1953,6 +1981,22 @@ export default function App() {
     selectPane: setProjectPane,
     selectStandaloneDrawing: selectNoticeDrawing,
   })
+  const landedLinkDrawingRef = useRef(new Set())
+  useEffect(() => {
+    const targetDrawingId = bootLinkRef.current?.drawingId
+    if (!targetDrawingId || mock || !openProjectId || !workspace) return
+    const key = JSON.stringify([openProjectId, targetDrawingId.toLowerCase()])
+    if (landedLinkDrawingRef.current.has(key)) return
+    const currentDrawingId = projectSelectedDrawingVersion?.drawing_id
+    if (typeof currentDrawingId === 'string' && currentDrawingId.toLowerCase() === targetDrawingId.toLowerCase()) {
+      landedLinkDrawingRef.current.add(key)
+      return
+    }
+    const versionId = queryDrawingVersionId({ workspace, openProjectId, drawingId: targetDrawingId })
+    if (versionId == null) return
+    landedLinkDrawingRef.current.add(key)
+    if (versionId !== canonicalVersionId) selectCanonicalVersion(versionId)
+  }, [mock, openProjectId, workspace, projectSelectedDrawingVersion, canonicalVersionId, selectCanonicalVersion])
   const canUndo = projectMode ? !!projectSelectedDrawingVersion && !!projectEditorTarget?.restoreVersion
     && workspace.drawing_versions.some((row) => row.drawing_id === projectSelectedDrawingVersion.drawing_id
       && row.seq < projectSelectedDrawingVersion.seq) : standaloneCanUndo
@@ -2278,11 +2322,21 @@ export default function App() {
     REQUESTED_DRAWING_ID, drawingState?.drawing_id, projectSelectedDrawingVersion?.drawing_id,
     activeIntake?.documentId, session.generation])
   const [editingDocument, setEditingDocument] = useState(null)
+  const [coarsePhone, setCoarsePhone] = useState(() => {
+    try { return window.matchMedia(COARSE_PHONE_QUERY).matches } catch { return false }
+  })
+  useEffect(() => {
+    let mq
+    try { mq = window.matchMedia(COARSE_PHONE_QUERY) } catch { return undefined }
+    const sync = () => setCoarsePhone(mq.matches)
+    mq.addEventListener?.('change', sync)
+    return () => mq.removeEventListener?.('change', sync)
+  }, [])
   const ownsDrawing = mock ? !demoLocked : projectMode
     ? projectSolar.ready && projectSolar.checkout.ownsCheckout : heldByUs
-  const cadReview = reviewFirst && (editingDocument !== cadDocument || !ownsDrawing
+  const cadReview = reviewFirst && (coarsePhone || editingDocument !== cadDocument || !ownsDrawing
     || !!previewing || localCadActive || knownGuest)
-  const drawingMutationsBlocked = versionMutationsBlocked || cadReview
+  const drawingMutationsBlocked = versionMutationsBlocked || cadReview || coarsePhone
   const writeLocked = lock.writeLocked || drawingMutationsBlocked
 
   // Current open project's display name (from the hydration payload, else the list).
@@ -3136,6 +3190,33 @@ export default function App() {
   const {
     pushView: pushViewSnapshot, fit: fitWithHistory, back: viewBack, up: viewUp, announcement: viewAnnouncement,
   } = viewNavigation
+  const annotationUiActiveRef = useRef(false)
+  const annotationPinScope = useMemo(() => {
+    if (!projectMode || !openProjectId) return null
+    const drawingId = projectDrawingBinding?.drawing_id || projectSelectedDrawingVersion?.drawing_id || null
+    if (!drawingId) return null
+    return {
+      orgId: projectDrawingBinding?.organization_id || orgId || null,
+      projectId: projectDrawingBinding?.project_id || openProjectId,
+      drawingId,
+    }
+  }, [
+    projectMode,
+    openProjectId,
+    orgId,
+    projectDrawingBinding?.organization_id,
+    projectDrawingBinding?.project_id,
+    projectDrawingBinding?.drawing_id,
+    projectSelectedDrawingVersion?.drawing_id,
+  ])
+  const annotationPins = useAnnotationPins({
+    scope: annotationPinScope,
+    enabled: Boolean(annotationPinScope && signedIn && session.status === 'active'),
+    objectIndex: consoleObjectIndex,
+    viewerRef,
+    onSelectHandle: setSelectedHandle,
+    onBeforeFrame: pushViewSnapshot,
+  })
   // An engine document opened, closed or swapped is a new drawing scope: the
   // CAD engine path sets activeIntake without resetDrawingSelection.
   useEffect(() => {
@@ -4954,10 +5035,150 @@ export default function App() {
     mode: 'replace',
   })
   useCameraViewParam(viewerRef, { ready: drawingIntake != null })
+  const selectDrawingEntity = useCallback((handle, gesture) => {
+    if (annotationPins.placingPoint) return
+    if (workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
+    if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
+    if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
+    if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
+    setSelectedHandle(handle)
+  }, [annotationPins.placingPoint, projectMode])
+  const selectedHandleRef = useRef(selectedHandle)
+  selectedHandleRef.current = selectedHandle
+  const urlObjectHandle = useViewParam('object')
+  const missingObjectAnnouncedRef = useRef(new Set())
+  const framedObjectLinksRef = useRef(new Set())
+  const landedObjectRef = useRef(null)
+  const objectLinkScopeKey = projectMode
+    ? projectDrawing.drawingKey || projectDrawingScopeKey || null
+    : drawingLoad.drawingId ? consoleDrawingKey : null
+  const objectLinkReady = useMemo(() => {
+    if (!urlObjectHandle || !drawingIntake || !objectLinkScopeKey) return false
+    const link = parseObjectLink(typeof window === 'undefined' ? '' : window.location.search)
+    if (!mock && link.projectId) {
+      if (openProjectId !== link.projectId || projectDrawing.mode !== 'ready') return false
+      if (link.drawingId) {
+        const currentDrawingId = projectSelectedDrawingVersion?.drawing_id || projectSolar.scope.binding?.drawing_id || ''
+        const targetVersion = queryDrawingVersionId({ workspace, openProjectId, drawingId: link.drawingId })
+        if (targetVersion != null && currentDrawingId.toLowerCase() !== link.drawingId.toLowerCase()) return false
+      }
+      return true
+    }
+    if (projectMode) return projectDrawing.mode === 'ready'
+    if (!mock && link.drawingId) {
+      const loadedId = drawingState?.drawing_id || drawingLoad.drawingId || ''
+      if (drawingLoad.state === 'pending') return false
+      if (loadedId && loadedId.toLowerCase() !== link.drawingId.toLowerCase()
+        && loadedId.toLowerCase() !== (REQUESTED_DRAWING_ID || '').toLowerCase()) {
+        return false
+      }
+    }
+    return true
+  }, [
+    urlObjectHandle, drawingIntake, objectLinkScopeKey, mock, openProjectId, projectMode,
+    projectDrawing.mode, projectSelectedDrawingVersion, projectSolar.scope.binding,
+    workspace, drawingState, drawingLoad.drawingId, drawingLoad.state, REQUESTED_DRAWING_ID,
+  ])
+  useEffect(() => {
+    if (!objectLinkReady || !urlObjectHandle || !drawingIntake || !objectLinkScopeKey) return undefined
+    const attemptKey = `${objectLinkScopeKey}|${urlObjectHandle}`
+    const resolved = resolveObjectInDrawing(drawingIntake, consoleObjectIndex, urlObjectHandle)
+    if (!resolved) {
+      landedObjectRef.current = null
+      if (!missingObjectAnnouncedRef.current.has(attemptKey)) {
+        missingObjectAnnouncedRef.current.add(attemptKey)
+        showToast({ text: MISSING_OBJECT_MESSAGE })
+        writeViewParams({ object: null }, { mode: 'replace' })
+      }
+      return undefined
+    }
+    if (framedObjectLinksRef.current.has(attemptKey)) return undefined
+    landedObjectRef.current = { scopeKey: objectLinkScopeKey, handle: resolved.handle, confirmed: selectedHandleRef.current === resolved.handle }
+    if (selectedHandleRef.current !== resolved.handle) {
+      selectDrawingEntity(resolved.handle)
+    }
+    if (!resolved.bounds || readViewParam('cam') != null) {
+      framedObjectLinksRef.current.add(attemptKey)
+      return undefined
+    }
+    let cancelled = false
+    let frameId = 0
+    let tries = 0
+    const tryFrame = () => {
+      if (cancelled) return
+      const viewer = viewerRef.current
+      if (viewer && typeof viewer.frame === 'function') {
+        const scene = typeof viewer.getDrawingScene === 'function' ? viewer.getDrawingScene() : { ready: true }
+        if (scene?.ready && (!scene.intake || scene.intake === drawingIntake)) {
+          if (viewer.frame(resolved.bounds)) {
+            framedObjectLinksRef.current.add(attemptKey)
+            return
+          }
+        }
+      }
+      tries += 1
+      if (tries < 600 && typeof requestAnimationFrame === 'function') {
+        frameId = requestAnimationFrame(tryFrame)
+      }
+    }
+    tryFrame()
+    return () => {
+      cancelled = true
+      if (frameId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameId)
+    }
+  }, [objectLinkReady, urlObjectHandle, drawingIntake, objectLinkScopeKey, consoleObjectIndex, selectDrawingEntity, showToast])
+  useEffect(() => {
+    const landed = landedObjectRef.current
+    if (!landed || !urlObjectHandle || landed.scopeKey !== objectLinkScopeKey) return
+    if (selectedHandle === landed.handle) {
+      landed.confirmed = true
+      return
+    }
+    if (landed.confirmed) {
+      landedObjectRef.current = null
+      writeViewParams({ object: null }, { mode: 'replace' })
+    }
+  }, [selectedHandle, urlObjectHandle, objectLinkScopeKey])
+  const currentLinkDrawingId = projectMode
+    ? (projectSelectedDrawingVersion?.drawing_id || projectSolar.scope.binding?.drawing_id || null)
+    : (drawingState?.drawing_id || REQUESTED_DRAWING_ID || null)
+  const buildCurrentShareUrl = useCallback(({ includeLivePose = true, objectHandle = selectedHandle } = {}) => {
+    const cam = includeLivePose
+      ? (formatCamParam(viewerRef.current?.getPose?.()) || readViewParam('cam'))
+      : readViewParam('cam')
+    return formatObjectLink({
+      href: typeof window !== 'undefined' ? window.location.href : 'http://localhost/app',
+      projectId: openProjectId || null,
+      drawingId: currentLinkDrawingId,
+      objectHandle: objectHandle || null,
+      cam,
+      surface: activeSurface,
+    })
+  }, [openProjectId, currentLinkDrawingId, selectedHandle, activeSurface])
+  const copyObjectLink = useCallback(async (handleOverride) => {
+    const targetHandle = handleOverride !== undefined ? handleOverride : selectedHandle
+    const url = buildCurrentShareUrl({ includeLivePose: false, objectHandle: targetHandle })
+    const copied = await copyTextToClipboard(url)
+    showToast({ text: copied ? 'Object link copied.' : 'Could not copy link.' })
+    return copied
+  }, [buildCurrentShareUrl, selectedHandle, showToast])
   // Slice 11a: the builds poll (GET /api/builds, validated records from
   // every lane). Mock mode makes no request; the rail hosts one
   // BuildQueueCard per record and the toolbar badge counts the open ones.
   const buildQueue = useBuildQueue({ mock: mock || knownGuest, scopeKey: `${orgId || ''}:${openProjectId || ''}` })
+  const stoppedJobIds = useStoppedJobIds()
+  const stoppedBuildIds = useStoppedBuildIds()
+  const buildsFeed = useMemo(
+    () => reconcileBuildsFeed({
+      jobs,
+      currentJob,
+      builds: buildQueue.builds,
+      authorStages: [authorStage],
+      stoppedJobIds,
+      stoppedBuildIds,
+    }),
+    [jobs, currentJob, buildQueue.builds, authorStage, stoppedJobIds, stoppedBuildIds],
+  )
   const onTurnStopped = useCallback(({ stoppedJobIds: ids } = {}) => {
     if (!ids?.length) return
     if (currentJobId && ids.includes(currentJobId)) interruptRun()
@@ -4994,7 +5215,7 @@ export default function App() {
     return () => { currentCadDocument.current = null }
   }, [reviewFirst, cadDocument])
   const changeCadMode = async () => {
-    if (cadBusy || (projectMode && (!projectSolar.ready || !projectSolar.isCurrent()))) return
+    if (coarsePhone || cadBusy || (projectMode && (!projectSolar.ready || !projectSolar.isCurrent()))) return
     const current = () => currentCadDocument.current === cadDocument
     try {
       if (cadReview && !ownsDrawing) {
@@ -6239,6 +6460,15 @@ export default function App() {
         id: shortcuts.id, label: shortcuts.label, icon: shortcuts.icon, kbd: shortcuts.kbd,
         disabled: false, reason: '', onSelect: () => setShortcutsOpen(true),
       },
+      {
+        id: 'bar:workspace-search',
+        label: 'Search projects, drawings, threads, and builds',
+        icon: '',
+        kbd: modChord('Shift+K'),
+        disabled: false,
+        reason: '',
+        onSelect: () => setWorkspaceSearchOpen(true),
+      },
     ]
   }, [ribbon])
   // W4e round 2: the pane's Drawing section, the document's own facts from
@@ -6389,6 +6619,51 @@ export default function App() {
     track('gate.choice', { choice: 'sign_in' })
     onLogin()
   }
+  const onResumeConversation = useCallback((sessionId, { scope } = {}) => {
+    const href = resumeHref(scope, REQUESTED_DRAWING_ID, window.location.href)
+    if (href) { window.location.assign(href); return }
+    openAgentMode()
+  }, [openAgentMode])
+  const onOpenSearchDrawing = useCallback((drawing) => {
+    if (drawing?.version_id) { selectCanonicalVersion(drawing.version_id); return }
+    returnToDrawing()
+  }, [selectCanonicalVersion, returnToDrawing])
+  const onOpenSearchBuild = useCallback((record) => {
+    if (!record) return
+    const id = record.id || record.job_id
+    const matchedJob = (buildsFeed.jobs || []).find((job) => job.job_id === id)
+    const candidate = matchedJob || (record.lane === 'broker' || record.job_id
+      ? {
+          job_id: id,
+          tool: record.tool || record.tool_name || record.title,
+          status: record.state === 'done' ? 'complete' : (record.state || record.status),
+        }
+      : null)
+    if (candidate && (candidate.status === 'complete' || candidate.status === 'failed')) {
+      onSelectJob(candidate)
+      return
+    }
+    setJobRailExpanded(true)
+  }, [buildsFeed.jobs, onSelectJob, setJobRailExpanded])
+  const searchDrawings = useMemo(() => {
+    const items = []
+    if (shown && activeDrawingName) {
+      items.push({ drawing_id: REQUESTED_DRAWING_ID, name: activeDrawingName })
+    }
+    for (const version of workspace?.drawing_versions || []) {
+      items.push({
+        version_id: version.version_id,
+        drawing_id: version.drawing_id,
+        seq: version.seq,
+        name: version.filename || version.name || version.drawing_id,
+      })
+    }
+    return items
+  }, [shown, activeDrawingName, workspace?.drawing_versions])
+  const searchBuilds = useMemo(() => [
+    ...(buildsFeed.builds || []),
+    ...(buildsFeed.jobs || []),
+  ], [buildsFeed.builds, buildsFeed.jobs])
 
   const projectCrumb = (
     <>
@@ -6658,6 +6933,7 @@ export default function App() {
         running: !!running,
         previewing: !!previewing,
         mutationsBlocked: !!drawingMutationsBlocked,
+        onCopyObjectLink: (handle) => { void copyObjectLink(handle) },
       }}
       posture={{
         studio: !!studioGround,
@@ -6687,17 +6963,7 @@ export default function App() {
       // already on screen just opens the panel on the attached session.
       conversations={{
         activeSessionId: agentSessionId,
-        onResume: (sessionId, { scope } = {}) => {
-          const href = resumeHref(scope, REQUESTED_DRAWING_ID, window.location.href)
-          if (href) { window.location.assign(href); return }
-          // The catalog controller owns agent mode; `openAgentMode` is the
-          // action that publishes agentMode 'primary' (the agent-mode button
-          // below calls the same one). There is no setAgentMode binding in
-          // this module: the three that grep finds are inside a commented-out
-          // legacy block, so calling one would have thrown on the first
-          // same-drawing resume.
-          openAgentMode()
-        },
+        onResume: onResumeConversation,
       }}
       commandBar={() => (
         <PromptBox
@@ -6755,13 +7021,13 @@ export default function App() {
       )}
       jobRail={{
         mock,
-        jobs,
-        currentJob,
+        jobs: buildsFeed.jobs,
+        currentJob: buildsFeed.currentJob,
         inflight: inflightPtr,
         reattaching,
         onSelectJob,
         onRetryJob,
-        builds: buildQueue.builds,
+        builds: buildsFeed.builds,
         loading: buildQueue.loading && !buildQueue.loaded,
         buildFeed: { status: buildQueue.status, dropped: buildQueue.dropped, errorStatus: buildQueue.errorStatus, onRetry: buildQueue.resume },
         staleResults,
@@ -7125,6 +7391,7 @@ export default function App() {
                 projectsLoaded={workspaceController.projectsLoaded}
                 projectsLoading={projectsLoading}
                 openProjectId={openProjectId}
+                orgId={orgId}
                 projectsError={projectsErr}
                 projectsErrorStatus={workspaceController.projectsErrorStatus}
                 orgBusy={orgBusy}
@@ -7137,6 +7404,7 @@ export default function App() {
                 onCreateProject={createWorkspaceProject}
                 onOpenProject={onOpenProject}
                 onLoadProjects={workspaceController.loadProjects}
+                onOpenSearch={() => setWorkspaceSearchOpen(true)}
               />}
               <ProjectWorkspacePanels
                 project={workspace?.project}
@@ -7168,9 +7436,19 @@ export default function App() {
                       : agentSessionId ? <div ref={setConversationDestination} />
                         : <ConversationOpening status={conversationOpening.status} onRetry={conversationOpening.retry} />}
                   </BoardPaneState>,
-                  annotations: <BoardPaneState pane="annotations" context={boardPaneContext} onOpenConversation={() => setProjectPane('conversation')}>
-                    <AnnotationPaneState annotations={annotations}><div ref={setAnnotationDestination} /></AnnotationPaneState>
-                  </BoardPaneState>,
+                  annotations: <>
+                    <BoardPaneState pane="annotations" context={boardPaneContext} onOpenConversation={() => setProjectPane('conversation')}>
+                      <AnnotationPaneState annotations={annotations}><div ref={setAnnotationDestination} /></AnnotationPaneState>
+                    </BoardPaneState>
+                    <AnnotationPinsPanel
+                      controller={annotationPins}
+                      objectIndex={consoleObjectIndex}
+                      selectedHandle={selectedHandle}
+                      hasDrawing={Boolean(annotationPins.hasScope)}
+                      variant="board"
+                      onAfterFrame={() => setProjectPane(null)}
+                    />
+                  </>,
                   authoring: <BoardPaneState pane="authoring" context={boardPaneContext}><div ref={setAuthorDestination} /></BoardPaneState>,
                   settings: paneSeats.settingsReason
                     ? <p>{paneSeats.settingsReason}</p>
@@ -7454,7 +7732,7 @@ export default function App() {
               before the ground attaches); tools are the ACTIVE SURFACE's fold, wired through
               the same run-decision path as the rail (source 'ribbon'). */}
           {/* Keep the band observer measuring the document row in review, without mounting edit tools. */}
-          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(cadReview ?
+          {studioShell && surfaceSlots.toolbar.ribbon && studioRibbonHost && createPortal(cadReview || coarsePhone ?
             <DraftingRibbon clusters={[]} tab={activeRibbonTab} /> :
             <DraftingRibbon
               clusters={ribbonClusters}
@@ -7616,8 +7894,8 @@ export default function App() {
               <>
                 <button type="button" className="doc-tab-close" onClick={closeCadView}>Close</button>
                 <EscCap className="doc-tab-esc" label="Close the drawing view and return to Start" onClick={closeCadView} />
-                <button type="button" className="doc-tab-edit dp-focus" onClick={changeCadMode}
-                  disabled={cadBusy || signedOut || knownGuest || localCadActive || !!previewing || demoLocked
+                <button type="button" className="doc-tab-edit dp-focus" hidden={coarsePhone} onClick={changeCadMode}
+                  disabled={coarsePhone || cadBusy || signedOut || knownGuest || localCadActive || !!previewing || demoLocked
                     || (!mock && !projectMode && lock.unknown)
                     || (projectMode && (!projectSolar.ready || (!ownsDrawing && !projectSolar.checkout.canTake)))}>
                   {cadReview ? 'Edit drawing' : 'Done editing'}
@@ -7635,7 +7913,7 @@ export default function App() {
                 ×
               </button>
             )}
-            {ENV_CAD_EDIT && studioGround && drafting && (
+            {ENV_CAD_EDIT && studioGround && drafting && !coarsePhone && (
               <button
                 type="button"
                 className="doc-tab-add"
@@ -7805,7 +8083,7 @@ export default function App() {
               module's own documented call-site contract). The engine fence
               stands: the only /cad/ contact stays engineWorker, inside
               cadedit/, never from here. */}
-          {ENV_CAD_EDIT && (
+          {ENV_CAD_EDIT && !coarsePhone && (
             <CadEditSurface
               // F-4: the engine attribution NOTICE arrives from the tenant
               // capability contract at runtime (web source may not name the
@@ -7820,7 +8098,7 @@ export default function App() {
               rows render in both shells), the same way CadEditSurface above
               is. Portals into the cockpit-dock-properties-slot div rendered
               further down, wherever propertyRowsEl sits. */}
-          {ENV_CAD_EDIT && !projectMode && !cadReview && <EngineDockProperties />}
+          {ENV_CAD_EDIT && !projectMode && !cadReview && !coarsePhone && <EngineDockProperties />}
           <div
             className="viewer-wrap"
             id={!viewerPortaled ? 'drawing-canvas' : undefined}
@@ -7896,14 +8174,9 @@ export default function App() {
                   // W4f slice A1: a click that answers an armed point prompt
                   // is not a selection (the picker stamps the card while a
                   // point command is live).
-                  onSelectEntity={(handle, gesture) => {
-                    if (workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
-                    if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
-                    if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
-                    if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
-                    setSelectedHandle(handle)
-                  }}
-                  marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function')
+                  onSelectEntity={selectDrawingEntity}
+                  marqueeGate={() => !annotationPins.placingPoint && !annotationUiActiveRef.current
+                    && (projectMode || typeof canvasMarqueeRef.current === 'function')
                     && workspaceCardRef.current?.dataset.cockpitPicking !== '1'
                     && workspaceCardRef.current?.dataset.cockpitMeasuring !== '1'}
                   onMarqueeSelect={(handles, gesture) => {
@@ -7925,6 +8198,18 @@ export default function App() {
                   pendingEdit={projectMode ? null : pendingEdit || writeGhost}
                   background={studioGround ? 'transparent' : undefined}
                   safeRect={studioGround ? drawingViewport : null}
+                  annotationOverlay={annotationPins.hasScope ? (
+                    <AnnotationPinsOverlay
+                      controller={annotationPins}
+                      viewerRef={projectMode ? viewerRef : intake ? viewerRef : solarStarterViewerRef}
+                      objectIndex={consoleObjectIndex}
+                      selectedHandle={selectedHandle}
+                      safeRect={studioGround ? drawingViewport : null}
+                      drawingKey={projectMode ? projectDrawing.drawingKey : consoleDrawingKey}
+                      hasDrawing={Boolean(annotationPins.hasScope)}
+                      onUiInteractChange={(active) => { annotationUiActiveRef.current = active }}
+                    />
+                  ) : null}
                 />
                 </Suspense>
               )
@@ -7992,7 +8277,11 @@ export default function App() {
                 : <ReadOnlyObjectPropertiesMount intake={drawingIntake} selectedHandle={selectedHandle} selection={selection} />
               const readoutEl = (projectMode ? projectDrawing.mode === 'ready' : intake) ? (
                 <>
-                  <SelectionReadout selection={selection} onDeselect={() => setSelectedHandle(null)} />
+                  <SelectionReadout
+                    selection={selection}
+                    onDeselect={() => setSelectedHandle(null)}
+                    onCopyLink={() => { void copyObjectLink(selection?.handle) }}
+                  />
                   {objectPropsEl}
                   {propertyRowsEl}
                 </>
@@ -8235,6 +8524,7 @@ export default function App() {
               projectId={openProjectId}
               projectName={currentProjectName}
               onProjectDeleted={onLifecycleProjectDeleted}
+              getShareUrl={() => buildCurrentShareUrl({ includeLivePose: true })}
             />
           </PersistentSeat>
         )}
@@ -8517,6 +8807,19 @@ export default function App() {
         onClose={() => setShortcutsOpen(false)}
         onOpenTickets={ticketsEnabled ? () => openTickets(null) : null}
         ticketReadyCount={ticketsEnabled ? ticketReadyCount : 0}
+      />
+      <WorkspaceSearchDialog
+        open={workspaceSearchOpen}
+        onClose={() => setWorkspaceSearchOpen(false)}
+        mock={mock}
+        signedIn={signedIn && !knownGuest && !signedOut}
+        projects={projects}
+        drawings={searchDrawings}
+        builds={searchBuilds}
+        onOpenProject={onOpenProject}
+        onOpenDrawing={onOpenSearchDrawing}
+        onResumeConversation={onResumeConversation}
+        onOpenBuild={onOpenSearchBuild}
       />
       <DirtyLeavePrompt prompt={pendingLeave} onChoice={onLeaveChoice} />
       <TicketInbox

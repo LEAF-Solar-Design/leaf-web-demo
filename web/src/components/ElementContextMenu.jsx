@@ -279,7 +279,15 @@ export default function ElementContextMenu({ ctx = {} }) {
                 {accessibleName(row.label, row.disabled ? row.reason : '')}
               </RadixContextMenu.Item>
             ))}
-            {rows.length > 0 && <RadixContextMenu.Separator />}
+            {identity.kind === 'entity' && typeof ctx.onCopyObjectLink === 'function' && (
+              <RadixContextMenu.Item
+                data-testid="element-context-menu-copy-link"
+                onSelect={() => ctx.onCopyObjectLink(identity.id)}
+              >
+                Copy link to object
+              </RadixContextMenu.Item>
+            )}
+            {(rows.length > 0 || (identity.kind === 'entity' && typeof ctx.onCopyObjectLink === 'function')) && <RadixContextMenu.Separator />}
             {(() => {
               const reason = askClaudeReason(identity, ctx)
               return (
