@@ -700,7 +700,8 @@ describe("library compose", () => {
 });
 
 describe("local relay ownership and resource limits", () => {
-  const owner = { tenantId: "T", subject: "A" };
+  const deviceB = "00000000-0000-4000-8000-0000000000b2";
+  const owner = { tenantId: "T", subject: "A", deviceId: "00000000-0000-4000-8000-0000000000a1" };
   async function* lines(...values: string[]) { yield* values; }
 
   describe("broker with simulated timers", () => {
@@ -876,6 +877,37 @@ describe("local relay ownership and resource limits", () => {
         await expect(stream[Symbol.asyncIterator]().next()).rejects.toMatchObject({ code: "too_large" });
       }
     });
+
+    it("binds work to one device of one user and refuses malformed device ids", async () => {
+      broker.enqueue(owner, { prompt: "device A" });
+      // Same user on device B, and user V presenting the same device id.
+      for (const other of [{ ...owner, deviceId: deviceB }, { ...owner, subject: "V" }]) {
+        expect(await broker.claim(other, { waitMs: 0 })).toBeNull();
+      }
+      expect((await broker.claim(owner, { waitMs: 0 }))?.body).toEqual({ prompt: "device A" });
+      for (const deviceId of ["", "device-a", owner.deviceId.toUpperCase()]) {
+        expect(() => broker.enqueue({ ...owner, deviceId }, {})).toThrow("refused");
+      }
+    });
+
+    it("bounds firstTokenMs to 1..180000 and applies it after claim", async () => {
+      for (const firstTokenMs of [0, 180_001]) {
+        expect(() => broker.enqueue(owner, {}, { firstTokenMs })).toThrow("refused");
+      }
+      const stream = broker.enqueue(owner, {}, { firstTokenMs: 180_000 })[Symbol.asyncIterator]();
+      const lease = (await broker.claim(owner))!;
+      const upload = broker.respond(owner, lease.requestId, lease.leaseToken, (async function* () {
+        await new Promise<void>(() => {});
+      })());
+      const next = stream.next();
+      const failed = vi.fn();
+      next.catch(failed);
+      await vi.advanceTimersByTimeAsync(179_999);
+      expect(failed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await expect(next).rejects.toMatchObject({ code: "first_token_timeout" });
+      await expect(upload).rejects.toMatchObject({ code: "first_token_timeout" });
+    });
   });
 
   it("binds an authenticated response to both query fields before reading the upload", async () => {
@@ -894,10 +926,13 @@ describe("local relay ownership and resource limits", () => {
       await harness.handler(req, res);
       return writeHead.mock.calls[0][0];
     }
-    expect(await upload("tenantId=T&subject=B")).toBe(409);
-    expect(await upload("tenantId=T2&subject=A")).toBe(409);
+    const device = "&deviceId=" + owner.deviceId;
+    expect(await upload("tenantId=T&subject=B" + device)).toBe(409);
+    expect(await upload("tenantId=T2&subject=A" + device)).toBe(409);
+    expect(await upload("tenantId=T&subject=A&deviceId=" + deviceB)).toBe(409);
+    expect(await upload("tenantId=T&subject=A")).toBe(409);
     expect(iterator).not.toHaveBeenCalled();
-    expect(await upload("tenantId=T&subject=A")).toBe(204);
+    expect(await upload("tenantId=T&subject=A" + device)).toBe(204);
     expect((await output.next()).value).toBe("ok\n");
     expect((await output.next()).done).toBe(true);
   });

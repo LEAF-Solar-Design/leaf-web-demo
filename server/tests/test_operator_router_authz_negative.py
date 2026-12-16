@@ -205,6 +205,11 @@ CLAIM = "/api/local-llm/relay/claim"
 UPLOAD = "/api/local-llm/relay/requests/abc/response"
 AUTH = {"Authorization": "Bearer synthetic"}
 LEASE = {"X-Relay-Lease": "x" * 43}
+DEVICE = "00000000-0000-4000-8000-0000000000d1"
+
+
+async def _signed_device(request, context, device_id=None, *, stream_body=False):
+    return {"device_id": DEVICE}
 
 
 @pytest.fixture
@@ -212,6 +217,8 @@ def bridge(monkeypatch):
     app = FastAPI()
     app.include_router(relay.router)
     monkeypatch.setattr(deps, "auth_live", lambda: True)
+    # The real device check is exercised by the link_relay cases below.
+    monkeypatch.setattr(relay.link_devices, "require_link_device", _signed_device)
     monkeypatch.setenv("LEAF_HARNESS_SECRET", "internal-test")
     monkeypatch.setenv("LEAF_CONVERSE_HARNESS_URL", "https://harness.invalid/")
     app.dependency_overrides[deps.require_active_tenant] = lambda: deps.TenantContext(
@@ -286,7 +293,7 @@ def test_auth_off_and_missing_lease_never_forward(bridge, monkeypatch):
 def test_only_server_stamped_pair_and_headers_reach_harness(bridge):
     client, calls = bridge
     spoof = {"tenantId": "other", "subject": "b"}
-    owner = {"tenantId": "tenant", "subject": "auth0|a+b"}
+    owner = {"tenantId": "tenant", "subject": "auth0|a+b", "deviceId": DEVICE}
     assert client.post(CLAIM, headers=AUTH, params=spoof, json=spoof).status_code == 204
     data = b'{"tenantId":"other","subject":"b"}\nsecond\n'
     assert client.post(UPLOAD, headers={**AUTH, **LEASE}, params=spoof, content=data).status_code == 204
@@ -475,3 +482,62 @@ def test_link_golden_vector_verifies_through_store_key_path(link_client):
     assert signed == vector["signed_string"].encode("utf-8")
     link_device_store.load_public_key(row["public_key"]).verify(
         device_auth._decode(vector["signature"], 64), signed)
+
+
+# The relay is bound to one owned, signed LocalLink device. The harness is mocked.
+RELAY_UPLOAD = "/api/local-llm/relay/requests/req-1/response"
+
+
+@pytest.fixture
+def link_relay(link_client, monkeypatch):
+    forwarded = []
+
+    async def forward(path, owner, **kwargs):
+        forwarded.append(owner)
+        return relay.Response(status_code=204)
+
+    monkeypatch.setattr(relay, "_forward", forward)
+    app = FastAPI()
+    app.include_router(relay.router)
+    with TestClient(app) as client:
+        yield client, forwarded
+
+
+def _link_relay_signed(subject, key, device_id, path):
+    # Claim and the streamed response both sign the empty-body hash.
+    timestamp, nonce = str(int(time.time())), _link_b64(secrets.token_bytes(16))
+    signature = key.sign(device_auth.canonical("POST", path, timestamp, nonce, b""))
+    return {**_link_auth(subject), "X-Leaf-Device": device_id, "X-Leaf-Timestamp": timestamp,
+            "X-Leaf-Nonce": nonce, "X-Leaf-Signature": _link_b64(signature)}
+
+
+def test_link_relay_claim_without_device_signature_is_invalid(link_client, link_relay):
+    client, forwarded = link_relay
+    response = client.post(CLAIM, headers=_link_auth("auth0|link-relay-unsigned"))
+    assert response.status_code == 401
+    assert response.json() == {"code": "signature_invalid"}
+    assert not forwarded
+
+
+def test_link_relay_claim_by_other_subjects_device_not_found(link_client, link_relay):
+    client, forwarded = link_relay
+    owner, other = "auth0|link-relay-owner", "auth0|link-relay-other"
+    device_id, key = _link_register(link_client, owner)
+    _link_not_found(client.post(CLAIM, headers=_link_relay_signed(other, key, device_id, CLAIM)))
+    assert not forwarded
+    assert client.post(CLAIM, headers=_link_relay_signed(owner, key, device_id, CLAIM)).status_code == 204
+    assert forwarded == [{"tenantId": TENANT, "subject": owner, "deviceId": device_id}]
+
+
+def test_link_relay_respond_for_unowned_device_not_found(link_client, link_relay):
+    client, forwarded = link_relay
+    owner, other = "auth0|link-relay-up-owner", "auth0|link-relay-up-other"
+    device_id, key = _link_register(link_client, owner)
+    _link_not_found(client.post(RELAY_UPLOAD, content=b"data: x\n",
+                                headers={**_link_relay_signed(other, key, device_id, RELAY_UPLOAD), **LEASE}))
+    assert not forwarded
+    # The owner's streamed upload is accepted without signing its body.
+    reply = client.post(RELAY_UPLOAD, content=b"data: x\n",
+                        headers={**_link_relay_signed(owner, key, device_id, RELAY_UPLOAD), **LEASE})
+    assert reply.status_code == 204
+    assert forwarded == [{"tenantId": TENANT, "subject": owner, "deviceId": device_id}]
