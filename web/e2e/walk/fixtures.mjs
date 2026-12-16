@@ -1565,7 +1565,7 @@ const propertiesPane = (page) => page.getByRole('complementary', { name: 'Proper
 const propertiesSection = (page, name) => propertiesPane(page).getByRole('button', { name, exact: true })
   .locator('xpath=parent::section')
 const legendRow = (page, name) => propertiesPane(page).getByRole('button', {
-  name: new RegExp('^' + name + ', [\d,]+, '),
+  name: new RegExp('^' + name + ', [0-9,]+, '),
 })
 const ribbonLayer = (page, name) => layerButtons(page).and(page.getByRole('button', { name, exact: true }))
 export async function requireNoDrawing(page, assertions = expect) {
