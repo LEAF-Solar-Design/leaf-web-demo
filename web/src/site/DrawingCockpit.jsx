@@ -831,6 +831,7 @@ export function ViewerMeasure({
   const attached = active && typeof Element !== 'undefined' && ground instanceof Element
   useEffect(() => {
     if (!attached || typeof window === 'undefined') return undefined
+    ground.dataset.cockpitMeasuring = '1'
     let api = null
     let off = null
     let attachFrame = 0
@@ -934,7 +935,6 @@ export function ViewerMeasure({
       if (moved >= MEASURE_CLICK_MOVE_PX || dt >= MEASURE_CLICK_MAX_MS) return
       const v = viewerRef?.current
       if (!v || typeof v.unproject !== 'function') return
-      event.stopPropagation()
       const p = v.unproject(event.clientX, event.clientY)
       if (!p) return
       const { p1, p2 } = pointsRef.current
@@ -967,20 +967,23 @@ export function ViewerMeasure({
     }
 
     ground.addEventListener('pointermove', onMove, { passive: true })
-    ground.addEventListener('pointerdown', onDown, true)
-    ground.addEventListener('pointerup', onUp, true)
+    ground.addEventListener('pointerdown', onDown)
+    ground.addEventListener('pointerup', onUp)
     ground.addEventListener('pointerleave', onLeave)
     ground.addEventListener('pointercancel', onCancel)
+    window.addEventListener('pointercancel', onCancel)
     return () => {
       stopped = true
       if (attachFrame) window.cancelAnimationFrame(attachFrame)
       if (moveFrame) window.cancelAnimationFrame(moveFrame)
       off?.()
       ground.removeEventListener('pointermove', onMove)
-      ground.removeEventListener('pointerdown', onDown, true)
-      ground.removeEventListener('pointerup', onUp, true)
+      ground.removeEventListener('pointerdown', onDown)
+      ground.removeEventListener('pointerup', onUp)
       ground.removeEventListener('pointerleave', onLeave)
       ground.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('pointercancel', onCancel)
+      delete ground.dataset.cockpitMeasuring
       const v = viewerRef?.current
       if (v) showMarker(v, null)
     }

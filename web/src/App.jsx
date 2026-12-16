@@ -44,7 +44,7 @@ import PropertiesDock, { drawingExtents, drawingPropertyName } from './site/Prop
 import { drawingHeaderName, drawingHeaderSource, editedDrawingFileName } from './site/drawingHeaderName.js'
 import { familiesForSurface, familyMonogram } from './lib/surfaceRails.js'
 import { byId, ladderListener, slashCommandHandlers } from './lib/actionRegistry.js'
-import useEscapeOwner from './lib/useEscapeOwner.js'
+import useEscapeOwner, { closeTopEscapeOwner, topEscapeOwnerId } from './lib/useEscapeOwner.js'
 import usePhoneDrawerEscape from './lib/usePhoneDrawerEscape.js'
 import useDockRise from './lib/useDockRise.js'
 import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileEntryTab, solarRouteStatus, solarRouteDisplay, solarRefusalEnvelope, routeErrorText, authorCluster, catalogClusters, catalogTabClusters, layersCluster, railCluster, versionCluster, viewCluster, referencePanels, referencePanelsForTab } from './lib/ribbonClusters.js'
@@ -1279,8 +1279,31 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   // CAD-12: read-only viewer Measure tool mode (never mutates drawing or history).
   const [measureActive, setMeasureActive] = useState(false)
+  const measureActiveRef = useRef(false)
+  measureActiveRef.current = measureActive
+  const [cockpitPicking, setCockpitPicking] = useState(false)
+  const cockpitPickingRef = useRef(false)
+  cockpitPickingRef.current = cockpitPicking
+  const [commandArmed, setCommandArmed] = useState(false)
+  const commandArmedRef = useRef(false)
+  commandArmedRef.current = commandArmed
   const onToggleMeasure = useCallback(() => {
-    setMeasureActive((on) => !on)
+    if (measureActiveRef.current) {
+      setMeasureActive(false)
+      return
+    }
+    if (topEscapeOwnerId() === 'armed-command') closeTopEscapeOwner()
+    setMeasureActive(true)
+  }, [])
+  const onToggleMeasureKey = useCallback(() => {
+    if (measureActiveRef.current) {
+      setMeasureActive(false)
+      return
+    }
+    if (cockpitPickingRef.current || commandArmedRef.current
+        || workspaceCardRef.current?.dataset.cockpitPicking === '1'
+        || topEscapeOwnerId() === 'armed-command') return
+    setMeasureActive(true)
   }, [])
 
   // --- Claude account grant (Concern 2 — the user's Claude login) ---
@@ -1858,7 +1881,12 @@ export default function App() {
     }
   }, [armedPromptAsk, returnToDrawing])
   useEffect(() => {
-    const onArmed = (event) => setArmedPromptAsk(typeof event.detail?.ask === 'string' ? event.detail.ask : '')
+    const onArmed = (event) => {
+      const hasArmed = event.detail !== null && event.detail !== undefined
+      commandArmedRef.current = hasArmed
+      setCommandArmed(hasArmed)
+      setArmedPromptAsk(typeof event.detail?.ask === 'string' ? event.detail.ask : '')
+    }
     window.addEventListener('cockpit:armed', onArmed)
     window.dispatchEvent(new CustomEvent('cockpit:armed-request'))
     return () => window.removeEventListener('cockpit:armed', onArmed)
@@ -5018,6 +5046,8 @@ export default function App() {
       hasDrawing: drawingHasContent,
       canMeasure: canMeasureDrawing,
       measureActive,
+      picking: cockpitPicking,
+      armedCommand: commandArmed,
       // S25: the version undo / redo records' own gates, so Mod+Z off the
       // drafting surface answers to exactly the ribbon's Undo and Redo.
       hasVersions,
@@ -5048,7 +5078,7 @@ export default function App() {
       onRetryCatalog: () => loadCatalog(),
       onRetryRefresh: () => onRetryViewerRefresh(),
       onOpenShortcuts: () => setShortcutsOpen(true),
-      onToggleMeasure,
+      onToggleMeasure: onToggleMeasureKey,
       onUndo: () => { void onUndo() },
       onRedo: () => { void onRedo() },
     })
@@ -5059,7 +5089,7 @@ export default function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [startOpen, onReturnToDrawing, drawer, drawerViewport, studioShell, studioDrawer, historyOpen, route, routeErr, runErr, running, selectedHandle,
-      onStopRun, onDispatch, openProjectId, onCloseProject, rTarget, drawingHasContent, canMeasureDrawing, measureActive, onToggleMeasure,
+      onStopRun, onDispatch, openProjectId, onCloseProject, rTarget, drawingHasContent, canMeasureDrawing, measureActive, cockpitPicking, commandArmed, onToggleMeasureKey,
       closeHistory, loadHistory, retryTools, loadCatalog, onRetryViewerRefresh, dismissRoute, clearRouteError,
       onDismissSolarFlowRoute, drawingState, hasVersions, canUndo, canRedo, versionBusy, previewing, drawingMutationsBlocked, onUndo, onRedo])
   // S27: Escape from inside the typed Solar settings form closes it through
@@ -6636,9 +6666,12 @@ export default function App() {
                   ground={studioGround}
                   canvasSelector=".viewer-canvas"
                   onPicking={(live) => {
+                    const active = !!live
+                    cockpitPickingRef.current = active
+                    setCockpitPicking(active)
                     const el = workspaceCardRef.current
                     if (!el) return
-                    if (live) el.dataset.cockpitPicking = '1'
+                    if (active) el.dataset.cockpitPicking = '1'
                     else delete el.dataset.cockpitPicking
                   }}
                 />

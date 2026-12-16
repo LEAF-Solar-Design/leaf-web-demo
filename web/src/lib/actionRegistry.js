@@ -609,12 +609,14 @@ export function ladderDecision(event, ctx = {}) {
   // (when measuring is available) are no longer the ladder's at all (null, no
   // fall-through). Read only for these keys, so every other key costs nothing.
   const topOwner = topEscapeOwnerId(event)
-  const measureKey = ctx.canMeasure === true
+  const measureCandidate = ctx.canMeasure === true
     && !typing && !isInteractiveTarget(event.target)
     && !ctx.drawer && !ctx.historyOpen && !ctx.startOpen
     && !event.metaKey && !event.ctrlKey && !event.altKey
     && (event.key === 'm' || event.key === 'M')
-    && (topOwner === '' || topOwner === 'measure')
+  if (measureCandidate && !ctx.measureActive
+      && (ctx.picking || ctx.armedCommand || topOwner === 'armed-command')) return null
+  const measureKey = measureCandidate && (topOwner === '' || topOwner === 'measure')
   const singleKey = !typing && !event.metaKey && !event.ctrlKey && !event.altKey
     && (event.key === 'r' || event.key === 'R' || event.key === '?' || measureKey)
   if (singleKey && !singleKeyShortcutsOn(ctx)) return null
