@@ -222,6 +222,13 @@ def test_ceiling_cents_and_checkout_preflight_fail_closed(monkeypatch):
         2000, 2001, 0, 2000]
     with pytest.raises(ValueError):
         billing.to_cents(20.0)
+    # Activation liveness: only an expanded invoice that is paid, or owes an
+    # integer 0, is settled; anything else fails closed.
+    assert [billing._invoice_settled(v) for v in (
+        {"status": "paid", "amount_due": 999}, {"status": "open", "amount_due": 999},
+        {"status": "draft", "amount_due": 0}, {"status": "open", "amount_due": 0.0},
+        "in_123", None, {"status": "open"}, {})] == [
+        True, False, True, False, False, False, False, False]
 
     monkeypatch.delenv(billing.ALLOWED_ORIGINS_ENV, raising=False)
     monkeypatch.setenv(billing.PRICE_ENV["studio_byok"], "price_byok_test")
@@ -1005,6 +1012,16 @@ def test_new_subscription_deleted_before_completion_never_activates(org):
                       ("customer.subscription.updated", dict(deleted, id=ach, status="active"))):
         assert org.webhook(kind, obj)[1]["status"] == "inactive"
     assert org.account()["stripe_subscription_id"] == ach
+    # An ended other subscription binds only while a reservation still awaits
+    # its completion: an expired reservation (past the skew) is not awaiting.
+    other = {"id": f"sub_{uuid.uuid4().hex}", "customer": org.customer, "status": "canceled"}
+    for expires, reply in ((int(time.time()) - billing.CHECKOUT_SKEW_S - 5, "ignored"),
+                           (int(time.time()) + billing.CHECKOUT_TTL_S, "status")):
+        org.q("UPDATE studio_accounts SET checkout_attempt = 'a1', checkout_expires = %s "
+              "WHERE org_id = %s", (expires, org.id))
+        assert reply in org.webhook("customer.subscription.deleted", other)[1]
+    account = org.account()
+    assert (account["status"], account["stripe_subscription_id"]) == ("canceled", other["id"])
 
 
 def test_liveness_read_failure_answers_503_and_redelivery_activates(org):
@@ -1076,7 +1093,10 @@ def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_inv
     # Paid before, but the failed renewal was marked uncollectible: still past_due.
     org.stripe.invoices[org.subscription] = "uncollectible"
     assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
+    # Live, latest invoice settled, paid before, no checkout bound: the update promotes.
     org.stripe.invoices[org.subscription] = "paid"
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "active"
+    assert org.webhook("invoice.payment_failed", invoice)[1]["status"] == "past_due"
     cycle = dict(invoice, billing_reason="subscription_cycle")
     assert org.webhook("invoice.paid", cycle)[1]["status"] == "active"
 
@@ -1426,6 +1446,34 @@ def test_invoice_upcoming_attaches_remainder_once_and_retries_failed_attach(org)
     assert org.webhook("invoice.upcoming", dict(upcoming, period_end=1893456001),
                        http=stripe) == (200, {"received": True, "attached": False})
     assert len(stripe.calls) == 2 and org.unbilled() == 1
+
+    # Renewal R carrying usage is declined, then collected on retry: invoice.paid(R)
+    # settles the failed window on R's lines and the account leaves past_due.
+    org.q("UPDATE studio_accounts SET plan = 'studio_usage' WHERE org_id = %s", (org.id,))
+    org.usage("3.000000")
+    renew = dict(upcoming, period_end=1893456002)
+    assert org.webhook("invoice.upcoming", renew, http=stripe)[1]["attached"]
+    item = org.windows()[-1]["stripe_invoice_item_id"]
+    cycle = {"id": f"in_{uuid.uuid4().hex}", "customer": org.customer,
+             "subscription": org.subscription, "billing_reason": "subscription_cycle"}
+    assert org.webhook("invoice.payment_failed", cycle)[1]["status"] == "past_due"
+    assert [w["status"] for w in org.windows()] == ["paid", "failed"]
+    lines = {"data": [{"period": {"end": 1893456002}},
+                      {"parent": {"invoice_item_details": {"invoice_item": item}}}]}
+    assert org.webhook("invoice.paid", dict(cycle, lines=lines))[1]["status"] == "active"
+    assert [w["status"] for w in org.windows()] == ["paid", "paid"]
+    assert billing.check_usage_turn_allowed(org.conn, org.id).allowed is True
+    calls = len(stripe.calls)  # the settled window is never attached again
+    assert org.webhook("invoice.upcoming", renew, http=stripe)[1]["attached"] is False
+    assert len(stripe.calls) == calls
+    # A failed window whose item sits on another invoice is untouched.
+    org.q("INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status, "
+          "stripe_invoice_item_id) VALUES (%s, %s, 1, 'failed', 'ii_elsewhere')",
+          (f"{org.id}:renewal:in_elsewhere", org.id))
+    other = dict(cycle, id=f"in_{uuid.uuid4().hex}",
+                 lines={"data": [{"invoice_item": "ii_unrelated"}]})
+    assert org.webhook("invoice.paid", other)[1]["status"] == "past_due"
+    assert [w["status"] for w in org.windows()] == ["paid", "paid", "failed"]
 
 
 def test_portal_uses_only_the_stored_customer_and_never_creates_one(

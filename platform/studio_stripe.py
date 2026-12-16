@@ -1080,16 +1080,61 @@ def _has_failed_usage_invoice(cur: Any, org: uuid.UUID) -> bool:
                        "AND status = 'failed' LIMIT 1", (org,)).fetchone() is not None
 
 
-def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str) -> None:
-    """Settle attached renewal windows when the subscription cycle invoice settles."""
+def _invoice_line_refs(invoice: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
+    """-> (invoice item ids, invoice_window_id metadata) on ``invoice``'s own
+    lines, bounded by MAX_INVOICE_LINES. Reads both Stripe line shapes
+    (``invoice_item`` and ``parent.invoice_item_details.invoice_item``).
+    Malformed or missing fields contribute nothing, so they bind no window."""
+    items: List[str] = []
+    windows: List[str] = []
+    lines = invoice.get("lines")
+    data = lines.get("data") if isinstance(lines, dict) else None
+    for line in data[:MAX_INVOICE_LINES] if isinstance(data, list) else ():
+        if not isinstance(line, dict):
+            continue
+        parent = line.get("parent")
+        details = parent.get("invoice_item_details") if isinstance(parent, dict) else None
+        for ref in (line.get("invoice_item"),
+                    details.get("invoice_item") if isinstance(details, dict) else None):
+            found = _stripe_id(ref)
+            if found is not None:
+                items.append(found)
+        window = _own_meta(line, "invoice_window_id")
+        if window is not None:
+            windows.append(window)
+    return items, windows
+
+
+def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str,
+                         invoice: Optional[Mapping[str, Any]] = None) -> None:
+    """Settle attached renewal windows when the subscription cycle invoice settles.
+
+    Failure moves this org's pending attached windows to failed. Payment moves
+    them to paid, and also settles any of this org's renewal windows, pending
+    or failed, whose invoice item or window id is on the paid ``invoice``'s
+    own lines: a declined renewal Stripe later collects clears its window, so
+    the failed-usage check stops forcing past_due. A failed window whose item
+    sits on another invoice is untouched. A paid window is never billed
+    again: _pending_renewal_attach and _claim_unbilled take only pending
+    windows and unstamped usage.
+    """
     if status not in ("paid", "failed"):
         raise ValueError("renewal window status must be paid or failed")
-    paid_at = "now()" if status == "paid" else "paid_at"
+    if status == "failed":
+        cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'failed' "
+            "WHERE org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NOT NULL "
+            "AND strpos(invoice_window_id, ':renewal:') > 0",
+            (org,))
+        return
+    items, windows = _invoice_line_refs(invoice or {})
     cur.execute(
-        f"UPDATE studio_usage_invoices SET status = %s, paid_at = {paid_at} "
-        "WHERE org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NOT NULL "
-        "AND strpos(invoice_window_id, ':renewal:') > 0",
-        (status, org))
+        "UPDATE studio_usage_invoices SET status = 'paid', paid_at = now() "
+        "WHERE org_id = %s AND strpos(invoice_window_id, ':renewal:') > 0 "
+        "AND ((status = 'pending' AND stripe_invoice_item_id IS NOT NULL) "
+        "OR (status IN ('pending', 'failed') AND (stripe_invoice_item_id = ANY(%s::text[]) "
+        "OR invoice_window_id = ANY(%s::text[]))))",
+        (org, items, windows))
 
 
 _CLEAR_CHECKOUT = ("checkout_attempt = NULL, checkout_digest = NULL, checkout_expires = NULL, "
@@ -1255,7 +1300,7 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any], *,
         return _Outcome({"received": True, "status": account["status"], "counted": False})
     period_end = _invoice_period_end(obj)
     if reason == "subscription_cycle":
-        _set_renewal_windows(cur, org, "paid")
+        _set_renewal_windows(cur, org, "paid", obj)
     subscription, recorded = _subscription_ref(obj), account["stripe_subscription_id"]
     # A subscription the account does not track yet: record it when the account
     # tracks none, or when the recorded one ended (canceled) and this one is
@@ -1357,8 +1402,11 @@ def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool,
             # This holds from past_due too: a failed first ACH debit moves an
             # inactive account to past_due, and Stripe reports the subscription
             # active while that payment processes. First activation comes only
-            # from a paid completion, async_payment_succeeded or invoice.paid;
-            # recovery from a failed invoice comes through invoice.paid.
+            # from a paid completion, async_payment_succeeded or invoice.paid.
+            # Past this guard an update also returns past_due to active: the
+            # subscription is live with its latest invoice settled, the account
+            # has paid before, and it is not a checkout still bound unpaid
+            # (unless a failed usage window remains, checked below).
             status = account["status"]
         if status == "active" and _has_failed_usage_invoice(cur, org):
             status = "past_due"
