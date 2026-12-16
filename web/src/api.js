@@ -11,6 +11,7 @@
 // see the same shape the old synchronous /api/run used to return.
 
 import { createRunSubmissionRequest } from './runIntent.js'
+import { compactBytes, MAX_SEED_BYTES } from './components/converse/autoCadSeed.js'
 import { clearInvestorWorkspace, isInvestorToken } from './investorDemo.js'
 import { readSourceFailureBody, sourceInitializationError } from './lib/sourceFailureDiagnostic.js'
 import { isSolarReasonCode } from './solar/solarSettingsWire.js'
@@ -2539,7 +2540,7 @@ export async function getAuthorStageSource(changeSetId, commit, signal) {
   return { path: file, text: await response.text() }
 }
 
-// leaf.host-run/v1 caps: request body <= 16 KiB (C3), overlay <= 5,000 polylines (C3),
+// leaf.host-run/v1 caps: args <= 16 KiB, overlay <= 5,000 polylines (C3),
 // <= 200,000 points (C1 emulator cap). The harness run is bounded at 60 s; the client waits 75 s.
 const HOST_TEST_RUN_BODY_LIMIT = 16 * 1024
 const HOST_TEST_RUN_MAX_POLYLINES = 5000
@@ -2583,18 +2584,26 @@ function checkHostTestRunEnvelope(env) {
 // Runs a STAGED host package (e.g. an Archicad tool) inside Studio against the host
 // emulator (POST /api/author/stages/{id}/test-run, leaf.host-run/v1). Fails closed on a
 // non-object or oversized args body and on an envelope outside the contract.
-export async function testRunAuthorStage(changeSetId, args, signal, drawingSeed) {
+export async function testRunAuthorStage(changeSetId, args, signal, drawingSeed, autoCad = false) {
   if (typeof changeSetId !== 'string' || !changeSetId) throw invalidHostTestRun('No build to test.')
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw invalidHostTestRun('Tool inputs must be an object.')
   const body = JSON.stringify({ args, drawing_seed: drawingSeed })
-  if (new TextEncoder().encode(body).length > HOST_TEST_RUN_BODY_LIMIT) {
+  if (autoCad && (!drawingSeed || typeof drawingSeed !== 'object' || Array.isArray(drawingSeed)
+    || compactBytes(drawingSeed) > MAX_SEED_BYTES || compactBytes(args) > HOST_TEST_RUN_BODY_LIMIT)) {
+    throw invalidHostTestRun('The drawing or tool inputs are too large to test in Studio.')
+  }
+  if (new TextEncoder().encode(body).length > (autoCad ? 512 * 1024 : HOST_TEST_RUN_BODY_LIMIT)) {
     throw invalidHostTestRun('Tool inputs are too large to test in Studio.')
   }
   const env = await http(`/api/author/stages/${encodeURIComponent(changeSetId)}/test-run`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': TENANT },
     body, signal, cache: 'no-store',
   }, HOST_TEST_RUN_TIMEOUT_MS)
-  return checkHostTestRunEnvelope(env)
+  const checked = checkHostTestRunEnvelope(env)
+  if (autoCad && (checked.result?.host !== 'branch' || checked.result.emulated !== true)) {
+    throw invalidHostTestRun('The Studio test run returned an invalid AutoCAD result.')
+  }
+  return checked
 }
 
 export function reviewContext(changeSetId, signal) {

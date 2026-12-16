@@ -2817,6 +2817,21 @@ export default function App() {
     previousProjectDrawing.current = { projectMode, drawingKey: projectDrawingScopeKey }
   }, [projectMode, projectDrawingScopeKey, clearViewHistory])
   const consoleDrawingKey = `console:${drawingLoad.drawingId}`
+  const authorDrawing = useMemo(() => {
+    if (!drawingFidelity || !drawingIntake || mock) return null
+    if (projectMode && projectDrawing.mode !== 'ready') return null
+    const engine = drawingIntake.source === 'engine'
+    if (engine && drawingIntake.documentId !== engineDocument?.documentId) return null
+    if (!projectMode && (!activeIntake || (engine && engineDocument?.documentOrigin === 'head'))) {
+      if (unreadableHead || drawingLoad.drawingId !== REQUESTED_DRAWING_ID
+        || (engine && !holdsHeadDocument(engineDocument, REQUESTED_DRAWING_ID))) return null
+    }
+    return { intake: drawingIntake, visibleLayers: shownLayers,
+      key: projectMode ? projectDrawingScopeKey : activeIntake?.documentId || consoleDrawingKey,
+      version: engine ? engineDocument?.committedVersion : drawingState?.version }
+  }, [drawingFidelity, drawingIntake, mock, projectMode, projectDrawing.mode, activeIntake,
+    unreadableHead, drawingLoad.drawingId, REQUESTED_DRAWING_ID, shownLayers, projectDrawingScopeKey,
+    consoleDrawingKey, engineDocument, drawingState?.version])
   const consoleObjectIndex = useMemo(() => projectMode
     ? projectDrawing.mode === 'ready' ? buildDrawingObjectIndex({
         drawingKey: projectDrawing.drawingKey, intake: projectDrawing.intake,
@@ -7338,6 +7353,9 @@ export default function App() {
             onCatalogChanged={refreshCatalog}
             consumeCatalogPublication={catalogController.consumeCatalogPublication}
             onHostTestResult={onHostTestResult}
+            drawingFidelity={drawingFidelity}
+            authorDrawing={authorDrawing}
+            selectedHandle={drawingFidelity ? selectedHandle : null}
             onDismiss={() => { clearAgentMode(); if (boardConversation) setProjectPane(null) }}
             onNewConversation={startNewConversation}
             onLinkClaude={() => setClaudeOpen(true)}
