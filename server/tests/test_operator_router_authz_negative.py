@@ -541,3 +541,121 @@ def test_link_relay_respond_for_unowned_device_not_found(link_client, link_relay
                         headers={**_link_relay_signed(owner, key, device_id, RELAY_UPLOAD), **LEASE})
     assert reply.status_code == 204
     assert forwarded == [{"tenantId": TENANT, "subject": owner, "deviceId": device_id}]
+
+
+# The model-route proxy forwards only the verified subject and owned devices.
+import broker_client  # noqa: E402
+import requests  # noqa: E402
+
+from routers import tenant as tenant_router  # noqa: E402
+
+MODEL_ROUTE = "/api/tenant/model-route"
+LOCAL_MODEL = "llama3.1:8b"
+
+
+@pytest.fixture
+def link_route(link_client, monkeypatch):
+    calls = []
+
+    def harness(method):
+        def call(url, headers=None, timeout=None, **kwargs):
+            calls.append({"method": method, "url": url, "headers": dict(headers or {}),
+                          "json": kwargs.get("json")})
+            choice = (kwargs.get("json") or {}).get("choice", "claude")
+            return SimpleNamespace(status_code=200, headers={},
+                                   json=lambda: {"choice": choice, "options": []})
+        return call
+
+    monkeypatch.setattr(requests, "get", harness("GET"))
+    monkeypatch.setattr(requests, "put", harness("PUT"))
+    monkeypatch.setattr(broker_client, "openrouter_gateway_headers", lambda org_id: {})
+    monkeypatch.setenv("LEAF_AUTHOR_HARNESS_URL", "https://harness.invalid")
+    monkeypatch.setenv("LEAF_HARNESS_SECRET", "internal-test")
+    monkeypatch.setattr(platform_link, "platform_store", lambda: SimpleNamespace(
+        resolve_active_identity_binding=lambda authority, subject: SimpleNamespace(
+            platform_tenant_id=_LINK_BINDINGS.get(subject, TENANT), binding_id="binding-1"),
+        active_identity_role=lambda org_id, binding_id: "owner"))
+    app = FastAPI()
+    app.include_router(tenant_router.router)
+    with TestClient(app) as client:
+        yield client, calls
+
+
+def _link_route_body(device_id, **extra):
+    return {"choice": "local_device", "device_id": device_id, "model": LOCAL_MODEL, **extra}
+
+
+def _link_route_subject_headers(call):
+    return [(k, v) for k, v in call["headers"].items() if k.lower() == "x-leaf-subject"]
+
+
+def test_link_route_put_other_subjects_device_not_found(link_client, link_route):
+    client, calls = link_route
+    owner, other = "auth0|link-route-owner", "auth0|link-route-other"
+    device_id, _ = _link_register(link_client, owner)
+    _link_not_found(client.put(MODEL_ROUTE, headers=_link_auth(other), json=_link_route_body(device_id)))
+    _link_not_found(client.put(MODEL_ROUTE, headers=_link_auth(other),
+                               json=_link_route_body("00000000-0000-4000-8000-00000000abcd")))
+    assert not calls
+    saved = client.put(MODEL_ROUTE, headers=_link_auth(owner),
+                       json=_link_route_body(device_id, label="Workstation"))
+    assert saved.status_code == 200, saved.text
+    assert [c["json"] for c in calls] == [{"choice": "local_device", "device_id": device_id,
+                                           "model": LOCAL_MODEL, "label": "Workstation",
+                                           "offline_policy": "ask"}]
+    assert _link_route_subject_headers(calls[0]) == [("X-Leaf-Subject", owner)]
+    # A revoked device is not the owner's to route to either.
+    assert link_client.delete(f"{LINK}/{device_id}", headers=_link_auth(owner)).status_code == 204
+    _link_not_found(client.put(MODEL_ROUTE, headers=_link_auth(owner), json=_link_route_body(device_id)))
+    assert len(calls) == 1
+
+
+def test_link_route_client_subject_header_ignored(link_client, link_route):
+    client, calls = link_route
+    owner = "auth0|link-route-spoofed"
+    device_id, _ = _link_register(link_client, owner)
+    spoof = {"X-Leaf-Subject": "auth0|link-route-attacker"}
+    for body in (_link_route_body(device_id), {"choice": "claude"}):
+        response = client.put(MODEL_ROUTE, headers={**_link_auth(owner), **spoof}, json=body)
+        assert response.status_code == 200, response.text
+    assert [_link_route_subject_headers(c) for c in calls] == [[("X-Leaf-Subject", owner)]] * 2
+
+
+@pytest.mark.parametrize("body", [
+    {"choice": "local_device", "device_id": DEVICE, "model": LOCAL_MODEL,
+     "base_url": "http://127.0.0.1:11434"},
+    {"choice": "local_device", "device_id": DEVICE},
+    {"choice": "local_device", "device_id": "not-a-uuid", "model": LOCAL_MODEL},
+    {"choice": "local_device", "device_id": DEVICE, "model": "bad model"},
+    {"choice": "local_device", "device_id": DEVICE, "model": LOCAL_MODEL, "label": ""},
+    {"choice": "claude", "device_id": DEVICE},
+    {"choice": "claude", "offline_policy": "ask"},
+])
+def test_link_route_invalid_local_device_body_rejected(link_route, body):
+    client, calls = link_route
+    response = client.put(MODEL_ROUTE, headers=_link_auth("auth0|link-route-invalid"), json=body)
+    assert response.status_code == 422, response.text
+    assert not calls
+
+
+def test_link_route_get_forwards_verified_subject(link_route):
+    client, calls = link_route
+    subject = "auth0|link-route-reader"
+    response = client.get(MODEL_ROUTE, headers={**_link_auth(subject),
+                                                "X-Leaf-Subject": "auth0|link-route-attacker"})
+    assert response.status_code == 200, response.text
+    assert [c["method"] for c in calls] == ["GET"]
+    assert _link_route_subject_headers(calls[0]) == [("X-Leaf-Subject", subject)]
+
+
+def test_link_route_without_verified_user_refuses_local_device(link_route):
+    client, calls = link_route
+    client.app.dependency_overrides[tenant_router._require_grant_owner] = lambda: deps.TenantContext(
+        TENANT, subject="auth0|link-route-demo", authority_resolved=True, verified_demo=True)
+    spoof = {"X-Leaf-Subject": "auth0|link-route-attacker"}
+    response = client.put(MODEL_ROUTE, headers=spoof, json=_link_route_body(DEVICE))
+    assert response.status_code == 403
+    assert response.json() == {"code": "local_device_requires_user"}
+    assert not calls
+    assert client.get(MODEL_ROUTE, headers=spoof).status_code == 200
+    assert [_link_route_subject_headers(c) for c in calls] == [[]]
