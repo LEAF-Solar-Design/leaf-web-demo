@@ -10,8 +10,10 @@ Contract:
   ``LifecycleForbidden`` (403), an archived project or a full drawing raises
   ``LifecycleConflict`` (409), malformed input raises ``ValueError`` (422).
 - Every read is bounded: page size, pins per drawing, replies per pin.
-- Writers need a drawing write role (owner or editor), the same rule every
-  drawing write route applies. Every project member may read.
+- Roles: every project member who can view the drawing may read, create a
+  pin and reply (COMMENT_ROLES). Resolve and reopen need a drawing write role
+  (RESOLVE_ROLES: owner or editor). Deleting a pin or reply is the author's
+  alone, checked by author binding id regardless of role.
 """
 from __future__ import annotations
 
@@ -23,7 +25,8 @@ from typing import Any, Dict, List, Optional
 from . import project_lifecycle as lifecycle
 from .db import run_transaction
 
-COMMENT_ROLES = lifecycle.WRITE_ROLES
+COMMENT_ROLES = lifecycle.PROJECT_ROLES
+RESOLVE_ROLES = lifecycle.WRITE_ROLES
 MAX_BODY = 2000
 MAX_LABEL = 120
 MAX_COORD = 1e15
@@ -122,13 +125,18 @@ def _scope(org_id, project_id, drawing_id) -> Dict[str, Any]:
     return {"org": org_id, "project": project_id, "drawing": drawing_id}
 
 
-def _authorize(cur, scope: Dict[str, Any], actor, *, write: bool) -> str:
-    """Re-read membership and drawing visibility in the caller's transaction."""
+def _authorize(cur, scope: Dict[str, Any], actor, *, roles=None) -> str:
+    """Re-read membership and drawing visibility in the caller's transaction.
+
+    ``roles`` None is a read. Any role set marks a mutation: the project must
+    not be archived and the membership row is held until commit.
+    """
+    write = roles is not None
     project = lifecycle._project_row(cur, scope["org"], scope["project"], lock=False)
     role = lifecycle._require_project_role(
         cur, scope["org"], scope["project"], actor, write=False, lock=write, project=project)
     if write:
-        if role not in COMMENT_ROLES:
+        if role not in roles:
             raise lifecycle.LifecycleForbidden("project role does not permit comments")
         if project.get("status") == "archived":
             raise lifecycle.LifecycleConflict("project is archived")
@@ -138,7 +146,7 @@ def _authorize(cur, scope: Dict[str, Any], actor, *, write: bool) -> str:
             "AND binding_id = %s AND status = 'active' FOR SHARE",
             (scope["org"], scope["project"], actor))
         held = cur.fetchone()
-        if held is None or held["role"] not in COMMENT_ROLES:
+        if held is None or held["role"] not in roles:
             raise lifecycle.LifecycleForbidden("project role does not permit comments")
     cur.execute(
         "SELECT 1 FROM drawing_artifacts WHERE org_id = %(org)s AND project_id = %(project)s "
@@ -195,7 +203,7 @@ def list_pins(org_id, project_id, drawing_id, actor, *, status: str = "open",
 
     def operation(conn):
         with conn.cursor() as cur:
-            _authorize(cur, scope, actor, write=False)
+            _authorize(cur, scope, actor)
             filter_sql = "" if status == "all" else "AND p.status = %(status)s "
             cur.execute(_PIN_SELECT + filter_sql + "AND p.number > %(after)s "
                         "ORDER BY p.number LIMIT %(limit)s",
@@ -224,7 +232,7 @@ def create_pin(org_id, project_id, drawing_id, actor, *, anchor: Any, body: Any)
 
     def operation(conn):
         with conn.cursor() as cur:
-            _authorize(cur, scope, actor, write=True)
+            _authorize(cur, scope, actor, roles=COMMENT_ROLES)
             # Serializes numbering per drawing without blocking foreign-key readers.
             cur.execute("SELECT drawing_id FROM drawing_artifacts WHERE org_id = %(org)s "
                         "AND project_id = %(project)s AND drawing_id = %(drawing)s "
@@ -254,7 +262,7 @@ def add_reply(org_id, project_id, drawing_id, actor, pin_id, *, body: Any) -> Di
 
     def operation(conn):
         with conn.cursor() as cur:
-            _authorize(cur, scope, actor, write=True)
+            _authorize(cur, scope, actor, roles=COMMENT_ROLES)
             _load_pin(cur, scope, pin_id, actor, lock=True)
             cur.execute("SELECT count(*) AS n FROM drawing_comment_replies WHERE org_id = %s "
                         "AND project_id = %s AND pin_id = %s",
@@ -280,7 +288,7 @@ def set_status(org_id, project_id, drawing_id, actor, pin_id, status: str) -> Di
 
     def operation(conn):
         with conn.cursor() as cur:
-            _authorize(cur, scope, actor, write=True)
+            _authorize(cur, scope, actor, roles=RESOLVE_ROLES)
             _load_pin(cur, scope, pin_id, actor, lock=True)
             # Idempotent: resolving a resolved pin keeps the first resolver.
             cur.execute(
@@ -299,7 +307,7 @@ def delete_pin(org_id, project_id, drawing_id, actor, pin_id) -> Dict[str, Any]:
 
     def operation(conn):
         with conn.cursor() as cur:
-            _authorize(cur, scope, actor, write=True)
+            _authorize(cur, scope, actor, roles=COMMENT_ROLES)
             pin = _load_pin(cur, scope, pin_id, actor, lock=True)
             if not pin["mine"]:
                 raise lifecycle.LifecycleForbidden("only the author may delete a comment")
@@ -307,4 +315,25 @@ def delete_pin(org_id, project_id, drawing_id, actor, pin_id) -> Dict[str, Any]:
                         "AND project_id = %(project)s AND drawing_id = %(drawing)s "
                         "AND pin_id = %(pin)s", {**scope, "pin": pin_id})
             return {"id": pin["id"], "deleted": True}
+    return run_transaction(operation, isolation="read committed")
+
+
+def delete_reply(org_id, project_id, drawing_id, actor, pin_id, reply_id) -> Dict[str, Any]:
+    """Delete the actor's own reply. Others' replies are refused."""
+    scope = _scope(org_id, project_id, drawing_id)
+
+    def operation(conn):
+        with conn.cursor() as cur:
+            _authorize(cur, scope, actor, roles=COMMENT_ROLES)
+            _load_pin(cur, scope, pin_id, actor, lock=True)
+            cur.execute("SELECT author_binding_id FROM drawing_comment_replies WHERE org_id = %s "
+                        "AND project_id = %s AND pin_id = %s AND reply_id = %s FOR UPDATE",
+                        (scope["org"], scope["project"], pin_id, reply_id))
+            row = cur.fetchone()
+            if row is None:
+                raise lifecycle.LifecycleUnavailable("reply not found")
+            if str(row["author_binding_id"]) != str(actor):
+                raise lifecycle.LifecycleForbidden("only the author may delete a reply")
+            cur.execute("DELETE FROM drawing_comment_replies WHERE reply_id = %s", (reply_id,))
+            return {"id": str(reply_id), "deleted": True}
     return run_transaction(operation, isolation="read committed")

@@ -3,11 +3,13 @@
 Tenancy and membership use the same path as the canonical project drawing
 routes: ``project_drawings._headers`` rejects mismatched org or project
 headers, and ``solar_project_context._access`` resolves the verified caller's
-org and identity binding and re-reads project membership (read for GET, the
-drawing write roles for every mutation). The store then re-reads membership
-inside its own transaction, so no selector ever comes from the client.
-Cross-tenant and unknown projects are 404, same-tenant non-members and
-read-only members writing are 403. Responses are never cached.
+org and identity binding and re-reads project membership. Viewing members
+(any project role) may list, create a pin and reply, so those routes use the
+read access path; resolve and reopen need the drawing write roles (write=True).
+Deleting a pin or reply is the author's alone, checked by the store. The store
+re-reads membership inside its own transaction, so no selector ever comes from
+the client. Cross-tenant and unknown projects are 404, same-tenant
+non-members are 403. Responses are never cached.
 """
 from __future__ import annotations
 
@@ -105,7 +107,7 @@ def create_comment(project_id: UUID, drawing_id: UUID, req: PinIn,
     anchor = req.anchor.model_dump()
     return _run(tenant, project_id, drawing_id, x_org_id, x_project_id,
                 lambda *scope: {"pin": store.create_pin(*scope, anchor=anchor, body=req.body)},
-                write=True, status=201)
+                write=False, status=201)
 
 
 @router.post(_BASE + "/{pin_id}/replies", status_code=201)
@@ -115,7 +117,7 @@ def reply_to_comment(project_id: UUID, drawing_id: UUID, pin_id: UUID, req: Repl
                      x_project_id: Optional[UUID] = Header(default=None)):
     return _run(tenant, project_id, drawing_id, x_org_id, x_project_id,
                 lambda *scope: store.add_reply(*scope, pin_id, body=req.body),
-                write=True, status=201)
+                write=False, status=201)
 
 
 def _status_route(new_status: str):
@@ -139,4 +141,14 @@ def delete_comment(project_id: UUID, drawing_id: UUID, pin_id: UUID,
                    x_org_id: Optional[UUID] = Header(default=None),
                    x_project_id: Optional[UUID] = Header(default=None)):
     return _run(tenant, project_id, drawing_id, x_org_id, x_project_id,
-                lambda *scope: store.delete_pin(*scope, pin_id), write=True)
+                lambda *scope: store.delete_pin(*scope, pin_id), write=False)
+
+
+@router.delete(_BASE + "/{pin_id}/replies/{reply_id}",
+               dependencies=[Depends(project_drawings._no_delete_body)])
+def delete_reply(project_id: UUID, drawing_id: UUID, pin_id: UUID, reply_id: UUID,
+                 tenant=Depends(deps.require_active_tenant),
+                 x_org_id: Optional[UUID] = Header(default=None),
+                 x_project_id: Optional[UUID] = Header(default=None)):
+    return _run(tenant, project_id, drawing_id, x_org_id, x_project_id,
+                lambda *scope: store.delete_reply(*scope, pin_id, reply_id), write=False)

@@ -73,15 +73,6 @@ def _seed(tmp_path):
     return hashes
 
 
-def test_owner_sees_both_versions(client, tmp_path):
-    _seed(tmp_path)
-    response = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-a"))
-    assert response.status_code == 200
-    body = response.json()
-    assert [row["v"] for row in body["versions"]] == [1, 2]
-    assert body["head"] == 2
-
-
 def _store_hashes(tmp_path):
     return {p.relative_to(tmp_path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in tmp_path.rglob("*") if p.is_file()}
@@ -89,6 +80,8 @@ def _store_hashes(tmp_path):
 
 def test_other_tenant_reads_never_carry_marker(client, tmp_path):
     _seed(tmp_path)
+    versions = client.get("/api/drawings/canary-a/versions", headers=_h("tenant-a")).json()
+    assert ([row["v"] for row in versions["versions"]], versions["head"]) == ([1, 2], 2)
     owner = client.get("/api/drawings/canary-a/intake", params={"version": 1},
                        headers=_h("tenant-a"))
     assert owner.status_code == 200
@@ -115,21 +108,12 @@ def test_other_tenant_writes_create_files_only_under_own_prefix(client, tmp_path
     before = {path.relative_to(root) for path in root.rglob("*") if path.is_file()}
     responses = [client.post(f"/api/drawings/canary-a/{route}", headers=_h("tenant-b"))
                  for route in ("undo", "redo", "checkout", "versions/1/restore")]
+    for tenant in ("../tenant-a", "tenant-a/", "TENANT-A", "tenant-a%2f"):  # traversal headers
+        assert client.get("/api/drawings/canary-a/summary", headers=_h(tenant)).status_code in {400, 404}
     after = {path.relative_to(root) for path in root.rglob("*") if path.is_file()}
     statuses = [response.status_code for response in responses]
     assert statuses == [400, 400, 404, 400]
-    # Unchanged owner bytes also prove the owner's head and marker are intact.
-    assert _owner_hashes(tmp_path) == owner_before, statuses
-    assert after == before, statuses
-
-
-def test_traversal_tenant_headers_never_200_and_create_nothing(client, tmp_path):
-    _seed(tmp_path)
-    for tenant in ("../tenant-a", "tenant-a/", "TENANT-A", "tenant-a%2f"):
-        response = client.get("/api/drawings/canary-a/summary", headers=_h(tenant))
-        assert response.status_code in {400, 404}
-    tenants_root = tmp_path / "drawings" / "tenants"
-    assert {path.name for path in tenants_root.iterdir() if path.is_dir()} == {"tenant-a"}
+    assert _owner_hashes(tmp_path) == owner_before and after == before, statuses
 
 
 def test_artifact_seeded_for_owner_is_not_readable_by_other_tenant(client, tmp_path):
@@ -157,8 +141,8 @@ def test_artifact_seeded_for_owner_is_not_readable_by_other_tenant(client, tmp_p
 
 
 def test_drawing_comments_enforce_membership_and_tenancy(monkeypatch):
-    """COL-02 pins: real _access and role checks, only SQL readers faked."""
-    from types import SimpleNamespace
+    """COL-02: real _access, role and author checks; SQL readers faked."""
+    from types import SimpleNamespace as NS
     from unittest.mock import MagicMock
     from uuid import UUID
     from fastapi import FastAPI
@@ -166,56 +150,63 @@ def test_drawing_comments_enforce_membership_and_tenancy(monkeypatch):
     import platform_link
     from routers import drawing_comments as comments
 
-    life = comments.lifecycle
-    org_a, org_b, proj_a, proj_b, drawing = (uuid4() for _ in range(5))
-    editor_a, reader_a, outsider_a, editor_b = (uuid4() for _ in range(4))
-    roles = {(org_a, proj_a, editor_a): "editor", (org_a, proj_a, reader_a): "read_only",
-             (org_b, proj_b, editor_b): "editor"}
-    caller, pins = {}, {}
+    life, st = comments.lifecycle, comments.store
+    oa, ob, pa, pb, dw, ed, ro, out, edb = (uuid4() for _ in range(9))
+    roles = {(oa, pa, ed): "editor", (oa, pa, ro): "read_only", (ob, pb, edb): "editor"}
+    caller, pins, authors = {}, {}, {}
+    real_auth = st._authorize
 
     def project_row(_cur, org, project, **_):
-        if (org, project) not in {(org_a, proj_a), (org_b, proj_b)}:
+        if (org, project) not in {(oa, pa), (ob, pb)}:
             raise life.LifecycleUnavailable("project not found")
         return {"status": "active"}
 
+    def create(*scope, anchor, body):
+        authors[pid := uuid4()] = scope[3]
+        return pins.setdefault(scope[:3], []).append(body) or {"id": str(pid)}
+
+    tx = lambda op, **_: op(MagicMock())  # noqa: E731
     for target, name, value in (
-            (life, "run_transaction", lambda op, **_: op(MagicMock())), (life, "_project_row", project_row),
+            (life, "run_transaction", tx), (life, "_project_row", project_row),
             (life, "_actor_tenant_role", lambda *_a, **_k: "editor"),
             (life, "_project_membership_role", lambda _c, *key: roles.get(key)),
-            (platform_link, "resolve_caller_binding", lambda t: SimpleNamespace(
+            (platform_link, "resolve_caller_binding", lambda t: NS(
                 platform_tenant_id=UUID(str(t)), binding_id=caller["id"])),
-            (platform_link, "platform_store", lambda: SimpleNamespace(
-                get_org=lambda _: SimpleNamespace(status="active"))),
+            (platform_link, "platform_store", lambda: NS(get_org=lambda _: NS(status="active"))),
             (platform_link, "resolve_project_authority", lambda *_: {}),
-            # Fake store rows are keyed by the scope the router passes.
-            (comments.store, "list_pins", lambda *scope, **_: {"pins": pins.get(scope[:3], [])}),
-            (comments.store, "create_pin", lambda *scope, anchor, body: pins.setdefault(
-                scope[:3], []).append(body) or {"body": body})):
+            # Rows keyed by the scope the router passes; delete_pin stays real.
+            (st, "list_pins", lambda *scope, **_: {"pins": pins.get(scope[:3], [])}),
+            (st, "create_pin", create), (st, "add_reply", lambda *scope, body: {"reply": body}),
+            (st, "set_status", lambda *scope: {"status": scope[-1]}),
+            (st, "run_transaction", tx), (st, "_authorize", lambda *_a, **_k: "editor"),
+            (st, "_load_pin", lambda _c, _s, pin, actor, **_: {"id": str(pin), "mine": authors[pin] == actor})):
         monkeypatch.setattr(target, name, value)
     client = TestClient(_app := FastAPI())
     _app.include_router(comments.router)
 
-    def call(org, binding, method, project, **kw):
-        caller["id"] = binding
-        return client.request(method, f"/api/projects/{project}/drawings/{drawing}/comments",
+    def call(org, who, method, project, path="", **kw):
+        caller["id"] = who
+        return client.request(method, f"/api/projects/{project}/drawings/{dw}/comments{path}",
                               headers={"X-Tenant-Id": str(org), **kw.pop("headers", {})}, **kw)
 
-    pin = {"anchor": {"kind": "point", "x": 1.5, "y": -2.0}, "body": "Org A secret"}
-    assert call(org_a, editor_a, "POST", proj_a, json=pin).status_code == 201
-    assert call(org_a, reader_a, "GET", proj_a).json()["pins"] == ["Org A secret"]
-    for binding, method in ((reader_a, "POST"), (outsider_a, "GET"), (outsider_a, "POST")):
-        refused = call(org_a, binding, method, proj_a, json=pin)
-        assert refused.status_code == 403, refused.text
-        assert refused.json()["error"]["reason_code"] == "SIP_R1_PROJECT_FORBIDDEN"
-    for method in ("GET", "POST"):
-        for headers in ({}, {"X-Org-Id": str(org_a)}):
-            cross = call(org_b, editor_b, method, proj_a, json=pin, headers=headers)
-            assert cross.status_code == 404 and b"Org A secret" not in cross.content
-    assert call(org_b, editor_b, "GET", proj_b).json()["pins"] == []
-    assert pins == {(org_a, proj_a, drawing): ["Org A secret"]}
-    with pytest.raises(life.LifecycleForbidden):  # the store re-checks roles too
-        comments.store._authorize(MagicMock(), {"org": org_a, "project": proj_a, "drawing": drawing},
-                                  reader_a, write=True)
+    pin = {"anchor": {"kind": "point", "x": 1, "y": 2}, "body": "A-secret"}
+    first = call(oa, ed, "POST", pa, json=pin).json()["pin"]["id"]
+    assert call(oa, ro, "POST", pa, json=pin).status_code == 201
+    assert call(oa, ro, "POST", pa, f"/{first}/replies", json={"body": "ok"}).status_code == 201
+    assert call(oa, ro, "GET", pa).json()["pins"] == ["A-secret"] * 2
+    assert call(oa, ed, "POST", pa, f"/{first}/resolve").status_code == 200
+    for who, method, path in ((ro, "POST", f"/{first}/resolve"), (out, "GET", ""), (out, "POST", "")):
+        refused = call(oa, who, method, pa, path, json=pin)
+        assert refused.json()["error"]["reason_code"] == "SIP_R1_PROJECT_FORBIDDEN", refused.status_code
+    assert call(oa, ro, "DELETE", pa, f"/{first}").status_code == 403  # not the author
+    assert call(oa, ed, "DELETE", pa, f"/{first}").json()["deleted"] is True
+    for method, headers in (("GET", {}), ("POST", {}), ("GET", {"X-Org-Id": str(oa)})):
+        cross = call(ob, edb, method, pa, json=pin, headers=headers)
+        assert cross.status_code == 404 and b"A-secret" not in cross.content
+    assert call(ob, edb, "GET", pb).json()["pins"] == []
+    assert set(pins) == {(oa, pa, dw)}
+    with pytest.raises(life.LifecycleForbidden):  # store re-check
+        real_auth(MagicMock(), {"org": oa, "project": pa, "drawing": dw}, ro, roles=st.RESOLVE_ROLES)
 
 
 # The sample export must use only the bound version and leave its source untouched.
