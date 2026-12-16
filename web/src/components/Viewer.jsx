@@ -17,6 +17,7 @@ import { buildSolarGraphOverlayLayer } from '../solar/solarGraphOverlayLayer.js'
 import SolarRouteInspector from '../solar/SolarRouteInspector.jsx'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { attachDoubleMiddleFit, configureCadControls, readCadMousePreset } from '../lib/cadControls.js'
 
 // Edit-capable top-down CADViewport (CONTRACT §1/§3). Plain three.js with an
 // orthographic camera + OrbitControls locked to pan+zoom (no rotate). Renders:
@@ -138,25 +139,11 @@ export function createStackedPickCycle({ movePx = STACKED_PICK_MOVE_PX, windowMs
 }
 
 function configureControls(controls, enabled, rotate) {
-  controls.enabled = enabled !== false
-  controls.enableRotate = rotate === true
-  controls.screenSpacePanning = true
-  controls.touches = {
-    ONE: rotate ? THREE.TOUCH.ROTATE : THREE.TOUCH.PAN,
-    TWO: rotate ? THREE.TOUCH.DOLLY_ROTATE : THREE.TOUCH.DOLLY_PAN,
-  }
-  controls.mouseButtons = rotate ? {
-    LEFT: THREE.MOUSE.ROTATE,
-    MIDDLE: THREE.MOUSE.DOLLY,
-    RIGHT: THREE.MOUSE.PAN,
-  } : {
-    LEFT: THREE.MOUSE.PAN,
-    MIDDLE: THREE.MOUSE.DOLLY,
-    RIGHT: THREE.MOUSE.PAN,
-  }
-  controls.zoomSpeed = 1.3
-  controls.rotateSpeed = 0.65
-  controls.panSpeed = 0.8
+  configureCadControls(controls, {
+    mode: rotate ? '3d' : '2d',
+    preset: readCadMousePreset(),
+    enabled,
+  }, THREE)
 }
 
 function readTokens() {
@@ -418,6 +405,9 @@ const Viewer = forwardRef(function Viewer(
       controlsEnabledRef.current,
       rotateEnabledRef.current,
     )
+    const detachDoubleMiddleFit = attachDoubleMiddleFit(renderer.domElement, () => fitToBounds(true), {
+      isEnabled: () => controlsEnabledRef.current !== false,
+    })
 
     // W4g-3b: circles and arcs a server intake carries (the contract v2's
     // additive lists) draw as sampled polylines; an intake without them
@@ -1460,6 +1450,7 @@ const Viewer = forwardRef(function Viewer(
       controls.removeEventListener('change', onControlsChange)
       controls.removeEventListener('end', onControlsEnd)
       interactingRef.current = false
+      detachDoubleMiddleFit()
       controls.dispose()
       labels?.dispose()
       renderer.dispose()
