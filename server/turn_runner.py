@@ -429,6 +429,28 @@ def _register_turn_grant(tenant_id: str, session_id: str, turn_id: str,
 def _drop_turn_grant(tenant_id: str, session_id: str, turn_id: str) -> None:
     with _active_turn_grants_lock:
         _active_turn_grants.pop((str(tenant_id), str(session_id), str(turn_id)), None)
+        _active_local_turns.discard((str(tenant_id), str(session_id), str(turn_id)))
+
+
+# Same lifetime and posture as the grant registry above (S5d, money path): the
+# turns this process dispatched on the user's local_device route. They hold no
+# reservation, so the author route refuses any build bound to one.
+_active_local_turns: set = set()
+
+
+def _register_local_turn(tenant_id: str, session_id: str, turn_id: str) -> None:
+    with _active_turn_grants_lock:
+        _active_local_turns.add((str(tenant_id), str(session_id), str(turn_id)))
+
+
+def active_turn_route_kind(tenant_id: str, session_id: Optional[str],
+                           turn_id: Optional[str]) -> Optional[str]:
+    """``local_device`` while that turn is an in-flight local turn, else None."""
+    if not session_id or not turn_id:
+        return None
+    with _active_turn_grants_lock:
+        local = (str(tenant_id), str(session_id), str(turn_id)) in _active_local_turns
+    return studio_paid_turns.ROUTE_KIND_LOCAL if local else None
 
 
 def active_turn_credential_grant(tenant_id: str, session_id: Optional[str],
@@ -1373,18 +1395,23 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             clamp_turn_budget(budget_usd) or turn_budget_max_usd(), credential_grant,
             route=turn_route,
         )
+        import trial_actor  # noqa: PLC0415 - same lazy seam as studio_paid_turns
+        if (isinstance(subject, str) and subject.strip()
+                and not trial_actor.is_guest_subject(subject)):
+            # Every non-guest turn carries the verified subject (never a client
+            # value) its local_device route is keyed on, so the harness refuses
+            # a contradiction either way: a local-marked turn off the relay, and
+            # a hosted-marked turn for a user whose route is local (route_mismatch).
+            harness_headers["x-leaf-subject"] = subject
         if isinstance(paid, studio_paid_turns.LocalTurn):
             # No hold, no budget rewrite: the terminal writes the one $0 usage row.
-            # A local turn spends nothing, so it carries no budget ceiling, and the
-            # harness gets the verified subject its local_device route is keyed on
-            # (without it the harness refuses the turn route_mismatch).
+            # A local turn spends nothing, so it carries no budget ceiling.
             payload.pop("budget_usd", None)
-            harness_headers["x-leaf-subject"] = subject
             local_terminal = on_terminal
             local_turn = paid
 
             def finish_local(completed_id, usage, reason, error_code=None):
-                local_turn.finish(usage, error_code)
+                local_turn.finish(usage, error_code, stop_reason=reason)
                 if local_terminal is not None:
                     local_terminal(completed_id, usage, reason)
 
@@ -1459,6 +1486,9 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     # Ephemeral, for author sub-calls during THIS turn only; every exit below
     # drops it (_release_cas, or the relay's _finalize_terminal).
     _register_turn_grant(tenant_id, session_id, turn_id, credential_grant)
+    if isinstance(paid, studio_paid_turns.LocalTurn):
+        # Dropped with the grant on every exit; the author route refuses builds bound to it.
+        _register_local_turn(tenant_id, session_id, turn_id)
     if grant_hold is not None:
         # Leaf's platform key, ONLY while this turn holds its free-grant hold
         # (a grant turn has no BYOK key: reserve_turn checked precedence).

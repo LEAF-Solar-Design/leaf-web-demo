@@ -450,6 +450,8 @@ export class SpineTurnAdapter implements ConverseRunner {
         instantExecutor: this.ports.instantExecutor,
         // A keyed gateway turn without a Claude lease can author Branch tools only.
         ...(keyedGateway && !lease && !input.credential_grant ? { branchOnlyAuthoring: true } : {}),
+        // Money path (S5d): a local turn has no reservation, so it never builds on a hosted model.
+        ...(local || routeKind === "local_device" ? { localTurn: true } : {}),
         ...(this.ports.intentFor && !tenantRunner ? { intent: this.ports.intentFor(grant) } : {}),
       },
       {

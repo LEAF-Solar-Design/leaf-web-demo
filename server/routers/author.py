@@ -192,6 +192,66 @@ def _free_grant_author_gate(tenant: Any, authority_session_id: str | None,
     return held.hold_usd if effective_budget is None else min(effective_budget, held.hold_usd)
 
 
+LOCAL_TURN_NO_HOSTED_BUILD = "local_turn_no_hosted_build"
+LOCAL_TURN_NO_HOSTED_BUILD_MESSAGE = (
+    "Builds run on Leaf Automation's hosted models. Switch this turn to the credit model to build.")
+AUTHOR_BUDGET_REQUIRED = "author_budget_required"
+AUTHOR_BUDGET_REQUIRED_MESSAGE = "This build has no run budget. Send the message again to build."
+
+
+def _author_money_refusal(status: int, code: str, error_code: str, message: str) -> JSONResponse:
+    """Refused before any harness call or enqueue: nothing was spent."""
+    return JSONResponse(status_code=status, content=with_envelope_fields({
+        "tool": None, "code": None, "preview": message, "source": code, "static_scan": [],
+        "error_code": code, "reason_code": code, "harness_not_called": True,
+        "error": error_obj(error_code, message, retryable=False),
+    }))
+
+
+def _local_turn_author_refusal(tenant_id: str, authority_session_id: str | None,
+                               authority_turn_id: str | None) -> JSONResponse | None:
+    """Money path (S5d), defense in depth behind the harness's own refusal: a
+    build bound to an in-flight local_device turn (that turn holds no
+    reservation) is refused 409 ``local_turn_no_hosted_build``."""
+    if turn_runner.active_turn_route_kind(
+            tenant_id, authority_session_id, authority_turn_id) != "local_device":
+        return None
+    return _author_money_refusal(409, LOCAL_TURN_NO_HOSTED_BUILD, ErrorCode.BAD_PARAMS,
+                                 LOCAL_TURN_NO_HOSTED_BUILD_MESSAGE)
+
+
+def _unbudgeted_usage_author_refusal(tenant: Any, authority_session_id: str | None,
+                                     authority_turn_id: str | None,
+                                     effective_budget: Decimal | None) -> JSONResponse | None:
+    """Money path (S5d): a turn-bound author call (both authority ids) with no
+    budget, no per-turn credential grant, auth live and a UUID tenant whose
+    Studio plan is ``studio_usage`` (Leaf-paid usage, which every hosted turn
+    reserves and meters) is refused 402 ``author_budget_required`` instead of
+    being enqueued unbudgeted. An unreadable plan refuses too (fail closed)."""
+    if effective_budget is not None or not (authority_session_id and authority_turn_id):
+        return None
+    if getattr(tenant, "verified_demo", False) or getattr(tenant, "verified_trial", False):
+        return None  # reserve_turn never holds for these either
+    if not deps.auth_live() or _server_credential_grant(
+            str(tenant).strip(), authority_session_id, authority_turn_id) is not None:
+        return None
+    try:
+        org = UUID(str(tenant).strip())
+    except ValueError:
+        return None  # no platform billing account: nothing Leaf-paid to reserve
+    try:
+        import studio_paid_turns  # noqa: PLC0415 - lazy money-path import
+        from leaf_platform import studio_stripe  # noqa: PLC0415
+        with studio_paid_turns.platform_link.platform_db().connection() as conn:
+            requires_budget = studio_stripe.account_summary(conn, org)["plan"] == "studio_usage"
+    except Exception:  # noqa: BLE001 - fail closed for money; never echo the cause
+        requires_budget = True
+    if not requires_budget:
+        return None
+    return _author_money_refusal(402, AUTHOR_BUDGET_REQUIRED, ErrorCode.LLM_QUOTA_EXHAUSTED,
+                                 AUTHOR_BUDGET_REQUIRED_MESSAGE)
+
+
 def _finite_cost(value: Any) -> float | None:
     """A reported USD spend: a finite JSON number >= 0 (never bool), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1061,6 +1121,9 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     # Never wider than the authority turn's durable budget (P4-S2c).
     effective_budget = _effective_author_budget(
         req.budget_usd, tenant_id, authority_session_id, authority_turn_id)
+    local_refusal = _local_turn_author_refusal(tenant_id, authority_session_id, authority_turn_id)
+    if local_refusal is not None:
+        return local_refusal
     try:
         tool_record_fields.validate_optional_fields({"icon": req.icon, "placement": req.placement})
     except ToolRecordFieldError as exc:
@@ -1127,6 +1190,10 @@ def author(req: AuthorRequest, tenant=Depends(deps.require_tenant),
     if isinstance(gated, JSONResponse):
         return gated
     effective_budget = gated
+    unbudgeted = _unbudgeted_usage_author_refusal(
+        tenant, authority_session_id, authority_turn_id, effective_budget)
+    if unbudgeted is not None:
+        return unbudgeted
     try:
         service = CustomizationService.configured()
         if effective_budget is None:

@@ -1154,8 +1154,8 @@ def test_local_hosted_route_is_the_old_dispatch_plus_route_kind(ledger, monkeypa
 @pytest.mark.parametrize("route, kind", [(LOCAL_ROUTE_BODY, "local_device"), ({"choice": "gateway"}, "hosted")])
 def test_local_turn_payload_carries_no_budget_and_the_subject_the_harness_checks(
         ledger, monkeypatch, route, kind):
-    """A local turn has no hold, so no budget ceiling rides it; the harness gets the
-    subject its local route is keyed on. A hosted turn is unchanged."""
+    """A local turn has no hold, so no budget ceiling rides it; every non-guest turn
+    carries the subject the harness's route check is keyed on (S5d)."""
     org, credits, stripe = ledger
     rec = _local_start(ledger, monkeypatch, route)
     turn_runner.start_turn(org, "s-local", text="hi", subject=SUBJECT, turn_id="turn-1",
@@ -1168,5 +1168,97 @@ def test_local_turn_payload_carries_no_budget_and_the_subject_the_harness_checks
         assert "budget_usd" not in body and headers["x-leaf-subject"] == SUBJECT
         credits.reserve.assert_not_called()
     else:
-        assert body["budget_usd"] == 0.2 and "x-leaf-subject" not in headers
+        assert body["budget_usd"] == 0.2 and headers["x-leaf-subject"] == SUBJECT
         assert credits.reserve.call_count == 1
+
+
+# --------------------------------------------------------------------------- #
+# S5d (money path): subject on every non-guest turn; no unheld hosted author
+# --------------------------------------------------------------------------- #
+from routers import author as author_router  # noqa: E402  (before any test swaps leaf_platform out)
+
+GUEST_SUBJECT = "guest-0123456789abcdef"
+
+
+@pytest.mark.parametrize("route", [LOCAL_ROUTE_BODY, {"choice": "gateway"}])
+def test_s5d_every_non_guest_dispatch_carries_the_verified_subject_guest_none(
+        ledger, monkeypatch, route):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, route)
+    _raw, _body, headers = rec["start"]()
+    assert headers["x-leaf-subject"] == SUBJECT
+    turn_runner.start_turn(org, "s-local", text="hi", subject=GUEST_SUBJECT, turn_id="turn-2",
+                           entitlement_tier="hosted_pro", entitlement_roles=(),
+                           entitlement_elevated=False)
+    _url, data, guest_headers = rec["post"][-1]
+    assert json.loads(data.decode("utf-8"))["route_kind"] == "hosted"
+    assert "x-leaf-subject" not in guest_headers
+
+
+@pytest.mark.parametrize("reason, outcome", [
+    ("end_turn", "completed"), ("interrupted", "failed"), ("cancelled", "failed"),
+    ("error", "failed"), ("timeout", "failed")])
+def test_s5d_local_finish_outcome_follows_the_stop_reason(ledger, monkeypatch, reason, outcome):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()
+    rec["relay"]["on_terminal"]("turn-1", {}, reason, None)
+    assert credits.record_local_usage.call_args.kwargs["outcome"] == outcome
+
+
+def _author_call(monkeypatch, tenant, *, budget=None, recorded=None):
+    staged = []
+    for target, name, value in [
+        (author_router.deps, "auth_live", lambda: True),
+        (author_router, "customization_enabled", lambda *_a: True),
+        (author_router.agent_gate, "author_plan_mode", lambda *_a: False),
+        (author_router.turn_runner, "turn_plan_choice", lambda *_a: None),
+        (author_router.turn_runner, "turn_budget", lambda *_a: recorded),
+        (author_router.deps, "stage_author_identity", lambda t, *_a: t),
+        (author_router, "_customization_gate", lambda *_a: None),
+        (author_router, "_free_grant_author_gate", lambda _t, _s, _tt, b: b),
+        (author_router.CustomizationService, "configured", classmethod(lambda cls: SimpleNamespace(
+            enqueue_stage=lambda **kw: staged.append(kw) or {"status": "staged"},
+            stage=lambda **kw: staged.append(kw) or {"status": "staged"}))),
+    ]:
+        monkeypatch.setattr(target, name, value)
+    req = author_router.AuthorRequest.model_validate(
+        {"description": "draw a box", **({"budget_usd": budget} if budget else {})})
+    result = author_router.author(req, tenant=tenant, idempotency_key="author:k",
+                                  authority_session_id="s-local", authority_turn_id="turn-1",
+                                  author_async=None, author_poll_change_set=None)
+    return result, staged
+
+
+def test_s5d_author_refuses_a_build_bound_to_a_local_turn(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    monkeypatch.setattr(turn_runner, "_active_local_turns", set())
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()  # the real dispatch marks this turn local
+    # Even a recorded or requested budget never lets a local turn reach the hosted author.
+    result, staged = _author_call(monkeypatch, org, budget=0.2, recorded=Decimal("0.5"))
+    assert result.status_code == 409 and staged == []
+    body = json.loads(result.body)
+    assert body["error_code"] == "local_turn_no_hosted_build" and body["harness_not_called"] is True
+    assert "credit model" in body["error"]["message"]
+    turn_runner._drop_turn_grant(org, "s-local", "turn-1")  # the terminal clears the marker
+    result, staged = _author_call(monkeypatch, org, budget=0.2)
+    assert result == {"status": "staged"} and len(staged) == 1
+
+
+def test_s5d_author_refuses_an_unbudgeted_turn_build_for_a_usage_org(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    monkeypatch.setattr(turn_runner, "_active_local_turns", set())
+    result, staged = _author_call(monkeypatch, org)
+    assert result.status_code == 402 and staged == []
+    assert json.loads(result.body)["error_code"] == "author_budget_required"
+    # A budgeted call, or an org that is not on Leaf-paid usage, builds as before.
+    result, staged = _author_call(monkeypatch, org, budget=0.2)
+    assert result == {"status": "staged"} and staged[0]["budget_usd"] == Decimal("0.2")
+    stripe.account_summary.return_value["plan"] = "none"
+    result, staged = _author_call(monkeypatch, org)
+    assert result == {"status": "staged"} and "budget_usd" not in staged[0]
+    # An unreadable plan refuses (fail closed for money).
+    stripe.account_summary.side_effect = RuntimeError("db down")
+    result, staged = _author_call(monkeypatch, org)
+    assert result.status_code == 402 and staged == []

@@ -159,6 +159,13 @@ export class ConfirmationInvalidError extends Error {
 
 const GATEWAY_PLAN_TARGET = "This workspace's OpenRouter model builds AutoCAD (Branch) tools only: use target \"branch\".";
 
+/** A local_device turn never builds: builds run on hosted, Leaf-paid models (money path). */
+export const LOCAL_TURN_NO_HOSTED_BUILD = "local_turn_no_hosted_build";
+export const LOCAL_TURN_NO_HOSTED_BUILD_MESSAGE =
+  "Builds run on Leaf Automation's hosted models. Switch this turn to the credit model to build.";
+const LOCAL_TURN_NO_HOSTED_BUILD_TOOL_ERROR =
+  `Build failed: ${LOCAL_TURN_NO_HOSTED_BUILD_MESSAGE} (${LOCAL_TURN_NO_HOSTED_BUILD})`;
+
 export interface ConversePorts {
   runner: SpineConverseRunner & {
     readonly bindsStudioRecipes?: boolean;
@@ -176,6 +183,13 @@ export interface ConversePorts {
    * refused before approval instead of failing on a Claude grant after it.
    */
   branchOnlyAuthoring?: boolean;
+  /**
+   * This turn runs on the user's local_device route: it holds no reservation and
+   * has no budget meter, so it must never reach a hosted, Leaf-paid build. Every
+   * author_tool call (model-called or loop-called after plan approval) is refused
+   * local_turn_no_hosted_build before any gate, app or author request.
+   */
+  localTurn?: boolean;
   /**
    * Optional per-turn surface classifier (drawing vs the product itself).
    * Absent = no signal, which is exactly the pre-existing behaviour.
@@ -1218,7 +1232,17 @@ export class ConverseLoop {
       // and the model ended normally without executing any plan-gated action,
       // dispatch author_tool once through the same gated executor so the approval
       // never silently completes without queuing a build or explaining why not.
-      if (
+      // A local_device turn never dispatches it (money path, S5d): it ends with the
+      // local_turn_no_hosted_build error instead of reaching the hosted author.
+      if (approvedPlanId && this.ports.localTurn) {
+        if (stopReason === "end_turn") {
+          stopReason = "error";
+          await emit("error", {
+            error: { error_code: LOCAL_TURN_NO_HOSTED_BUILD, message: LOCAL_TURN_NO_HOSTED_BUILD_MESSAGE, retryable: false },
+            degraded_mode: false,
+          });
+        }
+      } else if (
         approvedPlanId &&
         !(lastUsage && "provider_request_id" in lastUsage) &&
         !state.planActionExecuted &&
@@ -1780,6 +1804,13 @@ export class ConverseLoop {
       }
       // The complete author_tool call reached the executor; the gate checks below still run.
       if (tool === "author_tool") logTurnTiming(turnId, "author_tool_execute", state.startedAtMs);
+      // Money path (S5d): a local_device turn holds no reservation, so it never reaches the
+      // hosted, Leaf-paid author. Refused before any gate, confirmation or app request.
+      if (tool === "author_tool" && this.ports.localTurn) {
+        state.authorToolFailure = LOCAL_TURN_NO_HOSTED_BUILD_TOOL_ERROR;
+        state.authorFailureExplained = false;
+        return err(LOCAL_TURN_NO_HOSTED_BUILD_TOOL_ERROR);
+      }
       if (tool === "propose_plan" && !instant.planMode) return err("plan mode is off");
       if (tool === "customize_platform" && instant.studioDirect === true) {
         return err(STUDIO_PLATFORM_EDIT_DENIED);

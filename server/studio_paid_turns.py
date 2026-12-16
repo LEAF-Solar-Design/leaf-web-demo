@@ -638,6 +638,8 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
 ROUTE_KIND_LOCAL = "local_device"
 ROUTE_KIND_HOSTED = "hosted"
 LOCAL_TURN_REF_PREFIX = "local:"
+# Terminal stop reasons that end a local turn as failed, not completed.
+LOCAL_FAILED_STOP_REASONS = frozenset({"cancelled", "interrupted", "error", "timeout"})
 
 
 @dataclass(frozen=True)
@@ -739,7 +741,7 @@ class LocalTurn:
         return self.route.dispatch_fields()
 
     def finish(self, usage: Any, error_code: Optional[str] = None, *,
-               no_model: bool = False) -> None:
+               no_model: bool = False, stop_reason: Optional[str] = None) -> None:
         del no_model  # a local turn that never reached the device is still a failed turn
         with self._lock:
             if self._done:
@@ -753,6 +755,10 @@ class LocalTurn:
             outcome = studio_credits.local_turn_outcome(error_code)
             if outcome is None:
                 return
+            if outcome == "completed" and stop_reason in LOCAL_FAILED_STOP_REASONS:
+                # A cancelled, timed-out or errored turn carries no error code on
+                # its turn_complete terminal; its stop reason still makes it failed.
+                outcome = "failed"
             with db.connection() as conn:
                 studio_credits.record_local_usage(
                     conn, studio_credits.Principal("org", self.org), turn_ref=self.turn_ref,
