@@ -2426,4 +2426,42 @@ describe("local_device route per (tenant, subject)", () => {
     expect(await runners("acme", grant, { subject: "user-b" })).toBeNull();
     expect(await runners("acme", grant)).toBeNull();
   });
+
+  it("route_kind: a local_device turn runs only on the relay, a hosted turn never on it, and the gate still applies", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const runners = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership,
+      gate: new LocalTurnGate(), broker: { enqueue: () => { throw new LocalRelayError("local_model_unavailable"); } } } });
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); } },
+      appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor: runners,
+    });
+    type Opts = Parameters<typeof adapter.runTurn>[1];
+    const turn = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "rooftop_demo", text: "hi", messages: [] };
+    const errorOf = async (opts: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn({ ...turn, ...extra } as typeof turn, opts as unknown as Opts)) events.push(event);
+      return events.find(e => e.type === "error")?.data.error;
+    };
+    const mismatch = { error_code: "route_mismatch", message: expect.stringContaining("Send it again") };
+    // Marked hosted while the user's route is local: refused before any model, and the slot is freed.
+    expect(await errorOf({ subject: "user-a", routeKind: "hosted" })).toEqual(mismatch);
+    expect(await errorOf({ subject: "user-a" }, { route_kind: "hosted" })).toEqual(mismatch);
+    // Marked local without a local route (switched away, or no subject): never a hosted model.
+    expect(await errorOf({ subject: "user-b", routeKind: "local_device" })).toEqual(mismatch);
+    expect(await errorOf({ routeKind: "local_device" })).toEqual(mismatch);
+    // Marked local on the local route: it reaches the relay, and its budget ceiling is moot ($0).
+    expect(await errorOf({ subject: "user-a", routeKind: "local_device" }, { budget_usd: 0.5 }))
+      .toMatchObject({ error_code: "local_model_unavailable" });
+    // Unmarked turns keep the old refusal of a budget on a tenant runner.
+    await expect(errorOf({ subject: "user-a" }, { budget_usd: 0.5 })).rejects.toThrow("converse_turn_budget_unsupported_provider");
+    await expect(errorOf({ subject: "user-a", routeKind: "free" })).rejects.toThrow("converse_turn_route_kind_invalid");
+    // The one-local-turn cap (S3) still applies to a turn marked local.
+    const held = await runners.localTurn!("acme", "user-a");
+    expect(await errorOf({ subject: "user-a", routeKind: "local_device" })).toMatchObject({ error_code: "local_turn_busy" });
+    held!.local.release();
+    const again = await runners.localTurn!("acme", "user-a");
+    expect(again).not.toBeNull();
+    again!.local.release();
+  });
 });

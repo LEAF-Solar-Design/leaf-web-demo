@@ -43,6 +43,12 @@ One turn:
      free AI grant principals ``('org', 'trial:<org_id>')``, retain the
      full charge. The caller alarms.
 3. :func:`sweep` applies the same missing-usage rule to stale open holds.
+4. A local-model turn (LocalLink ``local_device`` route, DESIGN 3.8 and A1)
+   never calls :func:`reserve` or :func:`settle`: it takes no hold, debits no
+   credit and charges no daily cap. :func:`record_local_usage` writes its one
+   ``studio_local_usage_events`` row at exactly ``Decimal("0")``; repeating it
+   for the same ``turn_ref`` writes nothing. A ``turn_ref`` that ever held a
+   hosted hold is refused, so a hosted turn can never take the zero-cost path.
 
 Daily caps are stored as integer micro-USD (1 USD = 1000000) in
 ``studio_credit_counters`` because the shared counter primitive is
@@ -652,3 +658,119 @@ def sweep(
         if not result.replayed:
             settlements.append(result)
     return settlements
+
+
+# --------------------------------------------------------------------------- #
+# Local-model turns: $0 credit, one usage row
+# --------------------------------------------------------------------------- #
+LOCAL_PROVIDER = "local_device"
+LOCAL_OUTCOMES = ("completed", "failed")
+LOCAL_CREDIT_USD = Decimal("0")
+# The one concurrent local turn cap refuses before any model call; it is not a turn.
+LOCAL_NO_ROW_ERRORS = frozenset({"local_turn_busy"})
+MAX_TOKENS = 2 ** 62
+MAX_DURATION_MS = 7 * 24 * 3600 * 1000
+_LOCAL_MODEL_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-")
+
+
+@dataclass(frozen=True)
+class LocalUsage:
+    event_id: uuid.UUID
+    turn_ref: str
+    device_id: uuid.UUID
+    model: str
+    prompt_tokens: Optional[int]
+    completion_tokens: Optional[int]
+    duration_ms: int
+    outcome: str
+    credit_usd: Decimal
+    replayed: bool
+
+
+def local_turn_outcome(error_code: Optional[str]) -> Optional[str]:
+    """``completed`` / ``failed`` for a local turn's terminal, or None when the
+    turn never started (``local_turn_busy``) and so writes no usage row."""
+    if error_code is None:
+        return "completed"
+    return None if error_code in LOCAL_NO_ROW_ERRORS else "failed"
+
+
+def _local_tokens(value: Any, field: str) -> Optional[int]:
+    """A reported count or None. Never estimated: anything else is refused."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_TOKENS:
+        raise ValueError(f"{field} must be None or a non-negative integer")
+    return value
+
+
+def _local_model(value: Any) -> str:
+    _text(value, "model", 128)
+    if value[0] in "._:/-" or any(char not in _LOCAL_MODEL_CHARS for char in value):
+        raise ValueError("model must be a local model id")
+    return value
+
+
+def record_local_usage(
+    conn: Any, principal: Any, *, turn_ref: str, device_id: Any, model: str,
+    prompt_tokens: Optional[int], completion_tokens: Optional[int], duration_ms: int,
+    outcome: str, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> LocalUsage:
+    """Write the one usage row of a local-model turn at exactly $0 credit.
+
+    Touches no account, hold or daily cap, so a principal with no credit (or
+    no account at all) still records its local turns. Idempotent on
+    ``turn_ref``: a repeat returns the stored row with ``replayed=True`` and
+    writes nothing; the same ``turn_ref`` under another principal, or one that
+    ever held a hosted hold, raises ``ValueError`` with nothing written."""
+    principal = _principal(principal)
+    turn_ref = _text(turn_ref, "turn_ref", MAX_TEXT)
+    device = _hold_uuid(device_id) if isinstance(device_id, (str, uuid.UUID)) else None
+    if device is None:
+        raise ValueError("device_id must be a UUID")
+    model = _local_model(model)
+    prompt = _local_tokens(prompt_tokens, "prompt_tokens")
+    completion = _local_tokens(completion_tokens, "completion_tokens")
+    if (isinstance(duration_ms, bool) or not isinstance(duration_ms, int)
+            or not 0 <= duration_ms <= MAX_DURATION_MS):
+        raise ValueError("duration_ms must be a non-negative integer")
+    if outcome not in LOCAL_OUTCOMES:
+        raise ValueError("outcome must be completed or failed")
+    attempts = _attempts(max_attempts)
+
+    def stored(row: Any, replayed: bool) -> LocalUsage:
+        return LocalUsage(row["event_id"], row["turn_ref"], row["device_id"], row["model"],
+                          row["prompt_tokens"], row["completion_tokens"], row["duration_ms"],
+                          row["outcome"], row["credit_usd"], replayed)
+
+    columns = ("event_id, principal_kind, principal_id, turn_ref, device_id, model, "
+               "prompt_tokens, completion_tokens, duration_ms, outcome, credit_usd")
+
+    def operation(c: Any) -> LocalUsage:
+        with c.cursor(row_factory=dict_row) as cur:
+            if cur.execute("SELECT 1 FROM studio_credit_holds WHERE turn_ref = %s",
+                           (turn_ref,)).fetchone() is not None:
+                raise ValueError("turn_ref belongs to a hosted turn")
+            row = cur.execute(
+                "INSERT INTO studio_local_usage_events "
+                "(event_id, principal_kind, principal_id, turn_ref, provider, device_id, model, "
+                "prompt_tokens, completion_tokens, duration_ms, outcome, credit_usd) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                f"ON CONFLICT (turn_ref) DO NOTHING RETURNING {columns}",
+                (uuid.uuid4(), principal.kind, principal.id, turn_ref, LOCAL_PROVIDER, device,
+                 model, prompt, completion, duration_ms, outcome, LOCAL_CREDIT_USD),
+            ).fetchone()
+            if row is not None:
+                return stored(row, False)
+            row = cur.execute(
+                f"SELECT {columns} FROM studio_local_usage_events WHERE turn_ref = %s",
+                (turn_ref,),
+            ).fetchone()
+            if row is None:
+                raise LedgerInconsistent("local usage row vanished after a conflict")
+            if (row["principal_kind"], row["principal_id"]) != (principal.kind, principal.id):
+                raise ValueError("turn_ref belongs to another principal")
+            return stored(row, True)
+
+    return _serializable(conn, operation, max_attempts=attempts, retry_unique=True)
