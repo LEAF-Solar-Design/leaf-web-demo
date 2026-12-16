@@ -114,7 +114,10 @@ import { CONDITION_PRIORITY, useCondition, useOnlineCondition } from './lib/cond
 import OverlayDecisionCard from './components/OverlayDecisionCard.jsx'
 import { useOverlay } from './useOverlay.js'
 import AnnotationDecisionCard from './components/AnnotationDecisionCard.jsx'
+import AnnotationPinsOverlay from './components/AnnotationPinsOverlay.jsx'
+import AnnotationPinsPanel from './components/AnnotationPinsPanel.jsx'
 import { useAnnotations } from './useAnnotations.js'
+import { useAnnotationPins } from './useAnnotationPins.js'
 import VersionHistory from './components/VersionHistory.jsx'
 import * as mockVersions from './mock/mockVersions.js'
 import ProjectSwitcher from './components/ProjectSwitcher.jsx'
@@ -3137,6 +3140,33 @@ export default function App() {
   const {
     pushView: pushViewSnapshot, fit: fitWithHistory, back: viewBack, up: viewUp, announcement: viewAnnouncement,
   } = viewNavigation
+  const annotationUiActiveRef = useRef(false)
+  const annotationPinScope = useMemo(() => {
+    if (!projectMode || !openProjectId) return null
+    const drawingId = projectDrawingBinding?.drawing_id || projectSelectedDrawingVersion?.drawing_id || null
+    if (!drawingId) return null
+    return {
+      orgId: projectDrawingBinding?.organization_id || orgId || null,
+      projectId: projectDrawingBinding?.project_id || openProjectId,
+      drawingId,
+    }
+  }, [
+    projectMode,
+    openProjectId,
+    orgId,
+    projectDrawingBinding?.organization_id,
+    projectDrawingBinding?.project_id,
+    projectDrawingBinding?.drawing_id,
+    projectSelectedDrawingVersion?.drawing_id,
+  ])
+  const annotationPins = useAnnotationPins({
+    scope: annotationPinScope,
+    enabled: Boolean(annotationPinScope && signedIn && session.status === 'active'),
+    objectIndex: consoleObjectIndex,
+    viewerRef,
+    onSelectHandle: setSelectedHandle,
+    onBeforeFrame: pushViewSnapshot,
+  })
   // An engine document opened, closed or swapped is a new drawing scope: the
   // CAD engine path sets activeIntake without resetDrawingSelection.
   useEffect(() => {
@@ -7182,9 +7212,19 @@ export default function App() {
                       : agentSessionId ? <div ref={setConversationDestination} />
                         : <ConversationOpening status={conversationOpening.status} onRetry={conversationOpening.retry} />}
                   </BoardPaneState>,
-                  annotations: <BoardPaneState pane="annotations" context={boardPaneContext} onOpenConversation={() => setProjectPane('conversation')}>
-                    <AnnotationPaneState annotations={annotations}><div ref={setAnnotationDestination} /></AnnotationPaneState>
-                  </BoardPaneState>,
+                  annotations: <>
+                    <BoardPaneState pane="annotations" context={boardPaneContext} onOpenConversation={() => setProjectPane('conversation')}>
+                      <AnnotationPaneState annotations={annotations}><div ref={setAnnotationDestination} /></AnnotationPaneState>
+                    </BoardPaneState>
+                    <AnnotationPinsPanel
+                      controller={annotationPins}
+                      objectIndex={consoleObjectIndex}
+                      selectedHandle={selectedHandle}
+                      hasDrawing={Boolean(annotationPins.hasScope)}
+                      variant="board"
+                      onAfterFrame={() => setProjectPane(null)}
+                    />
+                  </>,
                   authoring: <BoardPaneState pane="authoring" context={boardPaneContext}><div ref={setAuthorDestination} /></BoardPaneState>,
                   settings: paneSeats.settingsReason
                     ? <p>{paneSeats.settingsReason}</p>
@@ -7911,13 +7951,15 @@ export default function App() {
                   // is not a selection (the picker stamps the card while a
                   // point command is live).
                   onSelectEntity={(handle, gesture) => {
+                    if (annotationPins.placingPoint) return
                     if (workspaceCardRef.current?.dataset.cockpitMeasuring === '1') return
                     if (!projectMode && workspaceCardRef.current?.dataset.cockpitPicking === '1') return
                     if (!projectMode && canvasPickRef.current?.(handle, { additive: !!gesture?.additive })) return
                     if (projectMode && !gesture?.additive) viewerRef.current?.setHighlight?.([], { nativeHandles: true })
                     setSelectedHandle(handle)
                   }}
-                  marqueeGate={() => (projectMode || typeof canvasMarqueeRef.current === 'function')
+                  marqueeGate={() => !annotationPins.placingPoint && !annotationUiActiveRef.current
+                    && (projectMode || typeof canvasMarqueeRef.current === 'function')
                     && workspaceCardRef.current?.dataset.cockpitPicking !== '1'
                     && workspaceCardRef.current?.dataset.cockpitMeasuring !== '1'}
                   onMarqueeSelect={(handles, gesture) => {
@@ -7939,6 +7981,18 @@ export default function App() {
                   pendingEdit={projectMode ? null : pendingEdit || writeGhost}
                   background={studioGround ? 'transparent' : undefined}
                   safeRect={studioGround ? drawingViewport : null}
+                  annotationOverlay={annotationPins.hasScope ? (
+                    <AnnotationPinsOverlay
+                      controller={annotationPins}
+                      viewerRef={projectMode ? viewerRef : intake ? viewerRef : solarStarterViewerRef}
+                      objectIndex={consoleObjectIndex}
+                      selectedHandle={selectedHandle}
+                      safeRect={studioGround ? drawingViewport : null}
+                      drawingKey={projectMode ? projectDrawing.drawingKey : consoleDrawingKey}
+                      hasDrawing={Boolean(annotationPins.hasScope)}
+                      onUiInteractChange={(active) => { annotationUiActiveRef.current = active }}
+                    />
+                  ) : null}
                 />
                 </Suspense>
               )

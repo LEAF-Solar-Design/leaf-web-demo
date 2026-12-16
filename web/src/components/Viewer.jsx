@@ -218,7 +218,7 @@ const Viewer = forwardRef(function Viewer(
     marqueeGate, onMarqueeSelect,
     background, controlsEnabled = true, rotateEnabled = false, reportCadCursor = false,
     panelSculpture = false, stringRoutes, onGlError, safeRect = null, drawingKey = null, engineObservationBinding = null, onSceneReady, solarOverlay = null,
-    onIntakeOverride,
+    onIntakeOverride, annotationOverlay = null,
   },
   ref,
 ) {
@@ -2258,6 +2258,7 @@ const Viewer = forwardRef(function Viewer(
             onRouteSelect={id => selectSolarRoute(inspectorLayer.layer, id)} />
         </div>
       )}
+      {annotationOverlay}
       {glError && (
         <div className="viewer-fallback">
           3D preview needs WebGL, which is unavailable in this browser.
