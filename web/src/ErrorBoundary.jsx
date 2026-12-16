@@ -6,6 +6,7 @@
 // Deliberately dependency-light: React only, no JSON imports, no api.js — the
 // boundary has to survive whatever broke below it.
 import React from 'react'
+import { ENV_STUDIO_CONCEPT_C } from './projects/flag.js'
 
 const WRAP = {
   minHeight: '100vh',
@@ -13,9 +14,9 @@ const WRAP = {
   alignItems: 'center',
   justifyContent: 'center',
   padding: '24px',
-  background: '#e9e7e0',
-  color: '#191d1a',
-  fontFamily: "'Barlow', system-ui, -apple-system, sans-serif",
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--background, #0a0a0a)' : '#e9e7e0',
+  color: ENV_STUDIO_CONCEPT_C ? 'var(--foreground, #fff)' : '#191d1a',
+  fontFamily: ENV_STUDIO_CONCEPT_C ? "'Inter', system-ui, sans-serif" : "'Barlow', system-ui, -apple-system, sans-serif",
 }
 
 const CARD = {
@@ -23,8 +24,8 @@ const CARD = {
   width: '100%',
   padding: '28px',
   borderRadius: '6px',
-  background: '#ffffff',
-  border: '1px solid #d6d4cb',
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--card, #18181b)' : '#ffffff',
+  border: ENV_STUDIO_CONCEPT_C ? '1px solid var(--border, #27272a)' : '1px solid #d6d4cb',
   boxShadow: '0 12px 32px rgba(25,29,26,0.16)',
   textAlign: 'center',
 }
@@ -33,19 +34,19 @@ const DIAMOND = {
   width: '18px',
   height: '18px',
   margin: '0 auto 18px',
-  background: '#1e6b45',
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--primary, #22c55e)' : '#1e6b45',
   transform: 'rotate(45deg)',
   borderRadius: '4px',
 }
 
-const TITLE = { margin: '0 0 8px', fontSize: '18px', fontWeight: 600, letterSpacing: '-0.01em' }
-const BODY = { margin: '0 0 20px', fontSize: '14px', lineHeight: 1.55, color: '#4f5851' }
+const TITLE = { margin: '0 0 8px', fontSize: '18px', fontWeight: 600, letterSpacing: '-0.01em', fontFamily: ENV_STUDIO_CONCEPT_C ? "'Inter Tight', system-ui, sans-serif" : undefined }
+const BODY = { margin: '0 0 20px', fontSize: '14px', lineHeight: 1.55, color: ENV_STUDIO_CONCEPT_C ? 'var(--muted, #a1a1aa)' : '#4f5851' }
 
 const BUTTON = {
   appearance: 'none',
-  border: '1px solid #1e6b45',
-  background: '#1e6b45',
-  color: '#f5faf6',
+  border: ENV_STUDIO_CONCEPT_C ? '1px solid var(--primary, #22c55e)' : '1px solid #1e6b45',
+  background: ENV_STUDIO_CONCEPT_C ? 'var(--primary, #22c55e)' : '#1e6b45',
+  color: ENV_STUDIO_CONCEPT_C ? 'var(--on-primary, #04140a)' : '#f5faf6',
   fontSize: '14px',
   fontWeight: 600,
   padding: '10px 22px',

@@ -1,0 +1,259 @@
+/* SYNTHESIS block: Tokens and modes (BRD-01, A11-04, CAD-10, decisions 1 and 2). */
+/* One token source for Leaf Automation Studio, Lite and Full. Framework-light: plain custom
+   properties, no app-specific names. Scopes: dark default (:root, .leaf-dark), .leaf-light,
+   .leaf-cad (CS1 skin) and the opt-in paper theme ([data-leaf-theme="paper"]). One accent per scope
+   (ruling R-C: #22c55e dark, #16a34a light; #1e6b45 only inside paper; #04b255 commands and #00b4ff
+   selection only inside .leaf-cad). One canvas color, --leaf-canvas, shared by every scope.
+   The global modes block is LAST so it wins over the scope blocks above it; apps import this file
+   before their own token aliases, which point here and so resolve to the mode values. */
+
+:root,
+.leaf-dark {
+  --background: #0a0a0a;
+  --foreground: #ffffff;
+  --card: #18181b;
+  --border: #27272a;
+  --primary: #22c55e;
+  --primary-hover: #4ade80;
+  --on-primary: #04140a;
+  --muted: #a1a1aa;
+  --tertiary: #71717a;
+
+  --status-success: #22c55e;
+  --status-warning: oklch(0.8 0.14 85);
+  --status-danger: oklch(0.62 0.19 25);
+  --status-info: oklch(0.72 0.12 230);
+
+  --bar-well: #141416;
+  --bar-chip: #1f1f23;
+  --bar-focus-ring: rgba(34, 197, 94, 0.07);
+
+  --rail: #0c0c0e;
+  --hover-tint: rgba(255, 255, 255, 0.03);
+  --hairline: #1c1c20;
+  --keycap-bg: #1c1c20;
+  --keycap-fg: #8b8b94;
+  --lift: linear-gradient(180deg, #17171a, #111113);
+  --panel-glass: rgba(24, 24, 27, 0.9);
+  --focus-ring: var(--primary);
+
+  --font-label: 'Inter', system-ui, sans-serif;
+  --font-sans: 'Inter Tight', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --label-size: 12px;
+
+  color-scheme: dark;
+}
+
+/* Scope-independent tokens: declared once, inherited by every scope. */
+:root {
+  /* CAD-10: the one canvas color for dark, light, CAD and paper alike. */
+  --leaf-canvas: #0d0f0e;
+  --cad-selection: #00b4ff;
+  --cad-command: #04b255;
+
+  /* Hit targets: fine pointers get 24px, coarse pointers 44px. */
+  --hit-fine: 24px;
+  --hit-coarse: 44px;
+  --hit: var(--hit-fine);
+
+  /* Motion: micro transitions, enter and exit, one curve. */
+  --motion-micro-enter: 520ms;
+  --motion-micro-exit: 180ms;
+  --motion-curve: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (pointer: coarse) {
+  :root {
+    --hit: var(--hit-coarse);
+  }
+}
+
+.leaf-light {
+  --background: #fafafa;
+  --foreground: #18181b;
+  --card: #ffffff;
+  --border: #e4e4e7;
+  --primary: #16a34a;
+  --primary-hover: #15803d;
+  --on-primary: #ffffff;
+  --muted: #71717a;
+  --tertiary: #a1a1aa;
+
+  --status-success: #16a34a;
+  --status-warning: #d97706;
+  --status-danger: #dc2626;
+  --status-info: oklch(0.5 0.12 230);
+
+  --bar-well: #f0f0f2;
+  --bar-chip: #e3e3e6;
+  --bar-focus-ring: rgba(22, 163, 74, 0.08);
+
+  --rail: #f4f4f5;
+  --hover-tint: rgba(0, 0, 0, 0.035);
+  --hairline: #ececef;
+  --keycap-bg: #e4e4e7;
+  --keycap-fg: #52525b;
+  --lift: linear-gradient(180deg, #ffffff, #fbfbfb);
+  --panel-glass: rgba(255, 255, 255, 0.92);
+  --focus-ring: var(--primary);
+
+  color-scheme: light;
+}
+
+/* CS1 CAD skin: AutoCAD-grade chrome, Segoe UI 11px label voice, command green, cyan selection. */
+.leaf-cad {
+  --background: #2a2a2a;
+  --foreground: #e2e2e2;
+  --card: #232323;
+  --border: #3c3c3c;
+  --primary: var(--cad-command);
+  --primary-hover: #05c968;
+  --on-primary: #ffffff;
+  --muted: #949494;
+  --tertiary: #7a7a7a;
+
+  --bar-well: #1e1e1e;
+  --bar-chip: #333333;
+  --bar-focus-ring: rgba(4, 178, 85, 0.12);
+
+  --rail: #2a2a2a;
+  --hover-tint: rgba(255, 255, 255, 0.05);
+  --hairline: #3c3c3c;
+  --keycap-bg: #333333;
+  --keycap-fg: #949494;
+  --lift: linear-gradient(180deg, #2f2f2f, #2a2a2a);
+  --panel-glass: rgba(35, 35, 35, 0.94);
+  --focus-ring: var(--cad-command);
+
+  --font-label: 'Segoe UI', system-ui, sans-serif;
+  --label-size: 11px;
+
+  color-scheme: dark;
+}
+
+/* Paper theme (decision 1, opt-in): Full's Drafting Studio grounds and inks from styles.css. */
+[data-leaf-theme='paper'] {
+  --background: #e9e7e0;
+  --foreground: #191d1a;
+  --card: #ffffff;
+  --border: #d6d4cb;
+  --primary: #1e6b45;
+  --primary-hover: #175437;
+  --on-primary: #f5faf6;
+  --muted: #4f5851;
+  --tertiary: #5d645d;
+
+  --status-success: #1e6b45;
+  --status-warning: #855805;
+  --status-danger: #b42318;
+  --status-info: #1f6390;
+
+  --bar-well: #efede6;
+  --bar-chip: #e5e3da;
+  --bar-focus-ring: rgba(30, 107, 69, 0.14);
+
+  --rail: #e4e2da;
+  --hover-tint: rgba(25, 29, 26, 0.04);
+  --hairline: #dedcd3;
+  --keycap-bg: #e5e3da;
+  --keycap-fg: #4f5851;
+  --lift: linear-gradient(180deg, #ffffff, #fbfaf6);
+  --panel-glass: rgba(255, 255, 255, 0.94);
+  --focus-ring: var(--primary);
+
+  color-scheme: light;
+}
+
+/* ---- Global modes block (A11-04). Keep LAST. ---- */
+
+/* Reduced motion: zero every duration so things freeze at their end state; never animation: none,
+   which would drop fill-mode end states and animationend handlers. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-micro-enter: 0ms;
+    --motion-micro-exit: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Forced colors: accent and borders become system colors; focus rings stay visible. */
+@media (forced-colors: active) {
+  :root,
+  .leaf-dark,
+  .leaf-light,
+  .leaf-cad,
+  [data-leaf-theme='paper'] {
+    --primary: Highlight;
+    --primary-hover: Highlight;
+    --on-primary: HighlightText;
+    --border: CanvasText;
+    --hairline: CanvasText;
+    --focus-ring: Highlight;
+    --cad-selection: Highlight;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px;
+  }
+}
+
+/* More contrast: raise muted text and boundaries in every scope. */
+@media (prefers-contrast: more) {
+  :root,
+  .leaf-dark {
+    --muted: #d4d4d8;
+    --tertiary: #a1a1aa;
+    --border: #71717a;
+    --hairline: #52525b;
+  }
+
+  .leaf-light {
+    --muted: #3f3f46;
+    --tertiary: #52525b;
+    --border: #71717a;
+    --hairline: #a1a1aa;
+  }
+
+  .leaf-cad {
+    --muted: #c8c8c8;
+    --border: #6a6a6a;
+    --hairline: #6a6a6a;
+  }
+
+  [data-leaf-theme='paper'] {
+    --muted: #30362f;
+    --tertiary: #3f463f;
+    --border: #8a887f;
+    --hairline: #a6a49b;
+  }
+}
+
+/* Reduced transparency: translucent panels go opaque and backdrop blur is removed. */
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  .leaf-dark,
+  .leaf-light,
+  .leaf-cad,
+  [data-leaf-theme='paper'] {
+    --panel-glass: var(--card);
+  }
+
+  *,
+  *::before,
+  *::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
