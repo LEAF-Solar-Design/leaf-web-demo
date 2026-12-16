@@ -162,6 +162,7 @@ import { agentBannerFor } from './lib/agentBanner.js'
 import { selectEntity } from './lib/selectEntity.js'
 import { useSelectedObjectProperties } from './lib/useSelectedObjectProperties.js'
 import { countEntitiesByLayer } from './lib/layerCounts.js'
+import { countDrawingEntities, evaluateLargeDrawing } from './workers/drawingPrepareCodec.js'
 import { ENV_CAD_EDIT } from './cadedit/flag.js'
 import {
   DEFAULT_PRODUCT_SURFACE,
@@ -1250,6 +1251,7 @@ export default function App() {
   const onViewerIntakeOverride = useCallback((override, base) => {
     setViewerOverride(override == null ? null : { base, intake: override })
   }, [])
+  const [studioLargeWarning, setStudioLargeWarning] = useState('')
   const [engineHistory, setEngineHistory] = useState(null)
   const [resultCandidate, setResultCandidate] = useState(null)
   const [offscreenResult, setOffscreenResult] = useState(null)
@@ -3056,6 +3058,12 @@ export default function App() {
   }), [projectMode, projectEditorEngine?.scopeKey, projectEditorKey, projectEngineIntake,
     engineDocument, engineDirty, canonicalVersionId, projectDrawing.drawingKey])
   const drawingIntake = projectMode ? projectEngineIntake || projectDrawing.intake : activeIntake || shown
+  const largeDrawingWarning = useMemo(() => {
+    if (!drawingFidelity) return ''
+    if (studioLargeWarning) return studioLargeWarning
+    if (drawingIntake?.largeDrawing?.message) return drawingIntake.largeDrawing.message
+    return evaluateLargeDrawing(countDrawingEntities(drawingIntake))?.message || ''
+  }, [drawingFidelity, studioLargeWarning, drawingIntake])
   const projectDrawingName = projectDrawing.intake?.dwg || projectSolar.scope.binding?.drawing_id || ''
   const projectHiddenLayers = projectMode ? projectDrawing.intake?.hidden_layers : undefined
   const visibleLayers = projectMode ? projectSolarRuntime.visibleLayers : standaloneVisibleLayers
@@ -7856,6 +7864,7 @@ export default function App() {
                 <Viewer
                   key={projectMode ? projectDrawing.drawingKey : 'standalone'}
                   drawingFidelity={drawingFidelity}
+                  onLargeDrawingWarning={drawingFidelity ? setStudioLargeWarning : undefined}
                   ref={projectMode ? viewerRef : intake ? viewerRef : solarStarterViewerRef}
                   intake={projectMode ? projectDrawing.intake : intake ?? SOLAR_STARTER_EMPTY_INTAKE}
                   drawingKey={projectMode ? projectDrawing.drawingKey : consoleDrawingKey}
@@ -7921,7 +7930,15 @@ export default function App() {
                     data-ground-phase={leavingGround === 'drawing' ? 'leaving' : effectiveGround === 'drawing' && leavingGround ? 'entering' : undefined}
                     aria-hidden={leavingGround === 'drawing' ? 'true' : undefined}
                     inert={leavingGround === 'drawing' ? '' : undefined}
-                  >{viewerEl}</div>, studioGround)
+                  >{viewerEl}{largeDrawingWarning && (
+                    <div role="status" data-testid="large-drawing-warning" style={{
+                      position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)',
+                      zIndex: 12, maxWidth: 'min(520px, calc(100% - 24px))', padding: '6px 12px',
+                      borderRadius: 6, background: 'var(--leaf-raised)',
+                      border: '1px solid var(--leaf-line)', color: 'var(--leaf-ink)',
+                      fontSize: 12, lineHeight: 1.4, pointerEvents: 'auto',
+                    }}>{largeDrawingWarning}</div>
+                  )}</div>, studioGround)
                 : null
             })()}
             {/* W4c-V2: under the studio the Legend and the readout live in
