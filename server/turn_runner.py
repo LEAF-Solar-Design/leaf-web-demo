@@ -1437,6 +1437,14 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
         resp = requests.post(f"{harness_url}/turn", data=body,
                              headers=harness_headers,
                              stream=True, timeout=(5, max_s))
+        if resp.status_code == 503 and (_safe_json(resp) or {}).get("errorCode") == "harness_draining":
+            # A draining harness task refused before reading the body or entering the runner, so
+            # nothing ran. One retry on a fresh connection reaches a healthy task.
+            resp.close()
+            time.sleep(1)
+            resp = requests.post(f"{harness_url}/turn", data=body,
+                                 headers=harness_headers,
+                                 stream=True, timeout=(5, max_s))
     except requests.exceptions.ConnectTimeout as exc:
         # The ONLY pre_harness leg here. A connect-phase timeout means the TCP
         # connection was never established, so no byte of this request reached
