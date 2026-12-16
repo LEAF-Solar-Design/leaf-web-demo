@@ -18,6 +18,7 @@
  * this whole subtree out of a flag-off bundle (see flag.js, bundleFence.test.js).
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { humanizeError } from '../errorHumanize.js'
 
 import CloneDialog from './CloneDialog.jsx'
 import DangerZone from './DangerZone.jsx'
@@ -60,7 +61,7 @@ function RenameProject({ projectId, name, onRename }) {
       setDraft('')
     } catch (error) {
       if (current.current !== startedFor) return
-      setMessage({ ok: false, text: error?.message || 'The project was not renamed.' })
+      setMessage({ ok: false, text: humanizeError(error) })
     } finally {
       if (current.current === startedFor) setBusy(false)
     }
@@ -76,7 +77,17 @@ function RenameProject({ projectId, name, onRename }) {
       <button type="submit" disabled={busy || !proposed || proposed === name}>
         {busy ? 'Renaming…' : 'Rename project'}
       </button>
-      {message && <p role={message.ok ? 'status' : 'alert'}>{message.text}</p>}
+      {message && (
+        <p role={message.ok ? 'status' : 'alert'}>
+          {message.text}
+          {!message.ok && proposed && proposed !== name && (
+            <>
+              {' '}
+              <button type="submit" className="chip-act" disabled={busy}>Retry</button>
+            </>
+          )}
+        </p>
+      )}
     </form>
   )
 }

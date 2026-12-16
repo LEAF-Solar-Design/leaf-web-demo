@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
+import ProgressStrip from '../components/ProgressStrip.jsx'
 import { SOLAREDGE_PDF_MAX_BYTES, SOLAREDGE_SELECTION_ORDERS, solarEdgeReason } from './solarImportClient.js'
 import { acceptParams, parseTolerance, reportSummary } from './solarEdgeImportModel.js'
 
@@ -241,6 +242,16 @@ export default function SolarEdgeImportPanel({
     } else finish(result)
   }
 
+  function cancelRequest() {
+    const inflight = active.current
+    if (!inflight) return
+    token.current += 1
+    active.current = null
+    inflight.controller.abort()
+    setPending(null)
+    setOutcome({ step: pending || 'upload', drawingId, message: 'Import cancelled.' })
+  }
+
   return (
     <section aria-label="SolarEdge PDF import">
       <h2>SolarEdge PDF import</h2>
@@ -252,7 +263,12 @@ export default function SolarEdgeImportPanel({
         onClick={() => run('upload')}>Upload</button>
       {!file && <p>{SOLAREDGE_PANEL_REASONS.file_required}</p>}
       {!sourceValue && <p>{SOLAREDGE_PANEL_REASONS.source_required}</p>}
-      {pending && <p>{SOLAREDGE_PANEL_REASONS.request_pending}</p>}
+      <ProgressStrip
+        active={pending !== null}
+        phase={pending === 'upload' ? 'Uploading SolarEdge PDF' : 'Building SolarEdge report'}
+        onCancel={cancelRequest}
+        testId="solaredge-progress"
+      />
       {sourceValue && <>
         <h3>2. Build the report</h3>
         <p>Uploaded PDF: {sourceValue.page_count} pages. Source version: {sourceValue.input_version_id ?? sourceValue.source_version}.</p>

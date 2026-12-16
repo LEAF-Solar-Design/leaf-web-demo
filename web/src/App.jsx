@@ -3224,7 +3224,7 @@ export default function App() {
       if (drawingAttachProjectRef.current === projectId) await rehydrate()
     } else if (result.reason === 'attach-failed') {
       const notifyAttachFailure = (error) => showToast({
-        text: `Project created, but this drawing was not added: ${error?.message || String(error)}.`,
+        text: `Project created, but this drawing was not added: ${humanizeError(error)}`,
         kind: 'error',
         action: { label: 'Retry', onClick: async () => {
           try {
@@ -4004,7 +4004,7 @@ export default function App() {
     try {
       runnableTool = resolvePublishedCatalogTool(tool, refreshedTools)
     } catch (cause) {
-      showToast({ text: cause?.message || 'The published tool is not ready to run yet.' })
+      showToast({ text: humanizeError(cause) })
       return
     }
     setLastAuthoredTool(runnableTool)

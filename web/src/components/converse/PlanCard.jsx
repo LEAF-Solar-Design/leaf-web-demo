@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { classifyAgentError, resolveApproval } from '../../converse.js'
+import { humanizeError } from '../../errorHumanize.js'
 import { track } from '../../telemetry.js'
 import './inlineAuthoring.css'
 
@@ -20,17 +21,10 @@ function Items({ title, items, ordered, note }) {
     ? <List>{items.map((item, i) => <li key={i}>{item}</li>)}</List> : <p>None</p>}</div>
 }
 
-// The server's refusal reason (bounded to 200 chars, whitespace collapsed) and
-// HTTP status, rendered as plain text; a failure with no status stays generic.
-const REASON_MAX = 200
 function decisionErrorText(e) {
-  if (typeof e?.status !== 'number') return 'Could not complete the plan decision. Try again.'
-  const raw = e.body?.error?.message
-  let reason = typeof raw === 'string' ? raw.trim().replace(/\s+/g, ' ') : ''
-  if (reason.length > REASON_MAX) reason = reason.slice(0, REASON_MAX) + '...'
-  return reason
-    ? `Could not complete the plan decision: ${reason} (HTTP ${e.status}).`
-    : `Could not complete the plan decision (HTTP ${e.status}). Try again.`
+  const detail = humanizeError(e?.body?.error?.message || e)
+  if (!detail) return 'Could not complete the plan decision. Try again.'
+  return detail
 }
 
 // confirmGate (ConversePanel's, shared with its decision rows): claim/release
@@ -54,6 +48,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
   const [expired, setExpired] = useState(false)
   const [staleResume, setStaleResume] = useState(false)
   const [error, setError] = useState('')
+  const [lastDecision, setLastDecision] = useState(null)
   const lastDeadline = useRef(NaN)
   const suppliedDeadline = typeof expiresAt === 'number'
     ? (expiresAt < 1e12 ? expiresAt * 1000 : expiresAt) : Date.parse(expiresAt)
@@ -151,6 +146,7 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
         if (decisionRecorded && (classifyAgentError(e) === 'approval_stale' || e.body?.approval_recovered === false)) {
           setStaleResume(true)
         }
+        setLastDecision(e.secretRefused ? null : { approved, feedback: note })
         setError(e.secretRefused ? e.message : decisionErrorText(e))
       }
     } finally {
@@ -210,6 +206,18 @@ export default function PlanCard({ sessionId, proposal, replacedBy, expiresAt, r
     {state && decision === true && buildFailure && <p className="inline-alert" role="alert">{buildFailure}</p>}
     {!state && (!continuing || waiting) && !error && (busy || disabled) && <p className="inline-status" role="status">
       {waiting ? WAITING_FOR_TURN : busy ? inFlightText : busyReason}</p>}
-    {error && !state && <p className="inline-alert" role="alert">{error}</p>}
+    {error && !state && (
+      <p className="inline-alert" role="alert">
+        {error}
+        {lastDecision && !busy && !disabled && !expired && !staleResume && (
+          <>
+            {' '}
+            <button type="button" className="chip-act" onClick={() => decide(lastDecision.approved, lastDecision.feedback)}>
+              Retry
+            </button>
+          </>
+        )}
+      </p>
+    )}
   </section>
 }

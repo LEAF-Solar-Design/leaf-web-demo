@@ -1,4 +1,5 @@
 import DrawingUploadControl from '../components/DrawingUploadControl.jsx'
+import ProgressStrip from '../components/ProgressStrip.jsx'
 import ReferenceMaterialIntake from './ReferenceMaterialIntake.jsx'
 import { humanizeError } from '../errorHumanize.js'
 
@@ -7,7 +8,7 @@ export function materialError(error) {
   return humanizeError(/\bHTTP\s+\d{3}\b|\bat\s+\S+\s*\(/i.test(raw) ? null : raw)
 }
 
-export default function ProjectMaterialIntake({ project, upload = {}, intake = {}, artifacts, onStartUpload, onRetry, mock, photos, onRunArlo }) {
+export default function ProjectMaterialIntake({ project, upload = {}, intake = {}, artifacts, onStartUpload, onRetry, onCancelAttach, mock, photos, onRunArlo }) {
   if (mock) return <section className="ground-pane" data-pane="material-intake">
     <DrawingUploadControl disabled={!project || mock === true} />
     <p>Uploads are unavailable in this demo.</p>
@@ -32,11 +33,16 @@ export default function ProjectMaterialIntake({ project, upload = {}, intake = {
       {photos && <h3>Drawings</h3>}
       <DrawingUploadControl {...upload} error={null} phase={upload.phase === 'ready' ? 'idle' : upload.phase}
         disabled={!project} onUpload={onStartUpload} onCancel={upload.actions?.cancel} onEngineChange={upload.actions?.setEngine} />
-      <p role="status">{sentence}</p>
-      {failed && <>
+      <ProgressStrip
+        active={intake.phase === 'attaching'}
+        phase={`Attaching ${fileName}`}
+        onCancel={onCancelAttach || intake.reset}
+        testId="attach-progress"
+      />
+      <p role={failed ? 'alert' : 'status'}>{sentence}</p>
+      {failed && (
         <p>{intake.phase === 'attach-failed' ? 'Retry to attach this drawing to the project.' : 'Choose the drawing again to retry the upload.'}</p>
-        <details><summary>Diagnostic details</summary><pre>{String(error?.message || error || '')}</pre></details>
-      </>}
+      )}
       {intake.beginRefused && !failed && <p role="status">{materialError(intake.beginRefused)}</p>}
       {!project && sentence !== 'Open a project first.' && <p>Open a project first.</p>}
       {intake.phase === 'attach-failed' && <button type="button" onClick={onRetry}>Retry</button>}

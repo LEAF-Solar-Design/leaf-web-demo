@@ -404,7 +404,7 @@ export default function CustomizePanel({ onDismiss, exiting, tenant }) {
                       </>
                     )
                     : record.pr && record.pr.error
-                      ? `Branch pushed to ${record.push.remote}, but the pull request could not be opened automatically (${record.pr.error}). Land again to retry, or open it manually.`
+                      ? `Branch pushed to ${record.push.remote}, but the pull request could not be opened automatically (${humanizeError(record.pr.error)}). Land again to retry, or open it manually.`
                       : `Branch pushed to ${record.push.remote}. Next: pull request, review gate, merge, staging canary.`}
               </div>
             )}

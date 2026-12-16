@@ -66,6 +66,7 @@ export default function SessionPanel({ onSignedOut }) {
   const active = sessions.find((s) => s.session_id === activeId) || null
 
   const load = useCallback(async () => {
+    setError(null)
     try {
       setSessions(await operatorClient.listSessions())
     } catch (e) {
@@ -155,7 +156,7 @@ export default function SessionPanel({ onSignedOut }) {
             </button>
           </li>
         ))}
-        {sessions.length === 0 && <li className="dim">No sessions yet.</li>}
+        {sessions.length === 0 && !error && <li className="dim">No sessions yet.</li>}
       </ul>
 
       {activeId && (
@@ -210,7 +211,12 @@ export default function SessionPanel({ onSignedOut }) {
         </div>
       )}
 
-      {error && <p className="operator-panel-error" role="alert">{error}</p>}
+      {error && (
+        <p className="operator-panel-error" role="alert">
+          {error}{' '}
+          <button type="button" className="chip-act" onClick={load}>Retry</button>
+        </p>
+      )}
     </section>
   )
 }
