@@ -133,8 +133,9 @@ async function request(path, opts = {}) {
   const headers = { ...(options.headers || {}), ...identityHeaders(options.orgId) }
   const { orgId: _ignored, ...init } = options
   const serviceAuthority = serviceRequestAuthority()
-  const budgetMs = timeoutMs == null ? DEFAULT_FETCH_TIMEOUT_MS : timeoutMs
-  const res = await fetchWithBudget(fetch, `${config.apiBase}${path}`, { ...init, headers }, budgetMs)
+  const res = timeoutMs == null
+    ? await fetch(`${config.apiBase}${path}`, { ...init, headers })
+    : await fetchWithBudget(fetch, `${config.apiBase}${path}`, { ...init, headers }, timeoutMs)
   if (res.status === 401) noteUnauthorized(res, path, headers.Authorization, { serviceAuthority })
   if (!res.ok) {
     let body = null
@@ -307,7 +308,7 @@ export async function createBlankProject(name, orgId) {
 // GET /api/orgs/{id}/identities returns existing organization bindings.
 export async function getOrgIdentities(orgId, { signal } = {}) {
   const id = requireUuid(orgId, 'organization')
-  return request(`/api/orgs/${id}/identities`, { orgId: id, signal })
+  return request(`/api/orgs/${id}/identities`, { orgId: id, signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })
 }
 
 export function createOrgInvitation(orgId, label) {
@@ -319,7 +320,7 @@ export function createOrgInvitation(orgId, label) {
 
 export function listOrgInvitations(orgId, { signal } = {}) {
   const id = requireUuid(orgId, 'organization')
-  return request(`/api/orgs/${id}/invitations`, { orgId: id, signal })
+  return request(`/api/orgs/${id}/invitations`, { orgId: id, signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })
 }
 
 export function revokeOrgInvitation(orgId, invitationId) {
@@ -351,7 +352,7 @@ export async function setIdentityDisplayName(orgId, bindingId, displayName) {
 // useProjectLifecycle.js for the one-fetch/refetch-after-mutation contract.
 export async function getProjectLifecycle(projectId, { signal } = {}) {
   const id = requireUuid(projectId, 'project')
-  return request(`/api/projects/${id}/lifecycle`, { signal })
+  return request(`/api/projects/${id}/lifecycle`, { signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })
 }
 
 // POST /api/projects/{id}/members {binding_id, role} -> {member, receipt}.

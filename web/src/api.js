@@ -22,7 +22,7 @@ import { CAD_SYNC_SUFFIX, cadSyncForm, hasSyncablePlan, storeRefusalSentence } f
 import { PLAN_REQUIRED_MESSAGE } from './errorPresentation.js'
 import { groupToolsByFamily } from './mock/mockCapabilities.js'
 import { listMockCatalogTools, registerMockCatalogTool } from './mock/mockCatalog.js'
-import { DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MUTATION_TIMEOUT_MS, fetchWithBudget } from './fetchBudget.js'
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchWithBudget } from './fetchBudget.js'
 import * as mockVersions from './mock/mockVersions.js'
 import { track, trackErrorShown } from './telemetry.js'
 // The credential guard rides the WIRE, not the composers (slice 8a round 3).
@@ -403,11 +403,13 @@ export function noteUnauthorized(response, source = 'api', sentAuth = undefined,
   return response
 }
 
-async function apiFetch(input, init, source = 'api', timeoutMs = DEFAULT_MUTATION_TIMEOUT_MS) {
+async function apiFetch(input, init, source = 'api', timeoutMs = null) {
   // Every api.js call site passes plain-object headers, so the sent bearer is
   // readable directly; a Headers instance would read as undefined -> no wipe.
   const serviceAuthority = serviceRequestAuthority()
-  const res = await fetchWithBudget(fetch, input, init || {}, timeoutMs)
+  const res = timeoutMs == null
+    ? await fetch(input, init)
+    : await fetchWithBudget(fetch, input, init || {}, timeoutMs)
   return noteUnauthorized(res, source, init?.headers?.Authorization, { serviceAuthority })
 }
 
@@ -454,11 +456,12 @@ const requestFailures = []
 export function recentRequestFailures() { return requestFailures.slice() }
 export function clearRequestFailures() { requestFailures.length = 0 }
 
-async function http(path, opts, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+async function http(path, opts, timeoutMs = null) {
   const headers = { ...(opts?.headers || {}), ...authHeaders() }
   const serviceAuthority = serviceRequestAuthority()
-  const budgetMs = timeoutMs == null ? DEFAULT_FETCH_TIMEOUT_MS : timeoutMs
-  const request = fetchWithBudget(fetch, `${API_BASE}${path}`, { ...opts, headers }, budgetMs)
+  const request = timeoutMs == null
+    ? fetch(`${API_BASE}${path}`, { ...opts, headers })
+    : fetchWithBudget(fetch, `${API_BASE}${path}`, { ...opts, headers }, timeoutMs)
   const res = noteUnauthorized(await request, path, headers.Authorization, { serviceAuthority })
   if (!res.ok) {
     const e = new Error(`${opts?.method || 'GET'} ${path} -> ${res.status}`)
@@ -942,7 +945,7 @@ export async function getOrg(orgId) {
 
 // GET /api/projects -> {projects:[{project_id,name,status,created_at,...}]}. X-Org-Id scoped.
 export async function listProjects(orgId, { signal } = {}) {
-  const data = await http('/api/projects', { headers: { ...orgHeaders(orgId) }, signal })
+  const data = await http('/api/projects', { headers: { ...orgHeaders(orgId) }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   return data.projects || []
 }
 
@@ -1023,7 +1026,7 @@ export async function importUploadedDrawingVersion(projectId, { drawingId, versi
 }
 
 export async function openProject(projectId, orgId, { signal } = {}) {
-  return http(`/api/projects/${encodeURIComponent(projectId)}`, { headers: { ...orgHeaders(orgId) }, signal })
+  return http(`/api/projects/${encodeURIComponent(projectId)}`, { headers: { ...orgHeaders(orgId) }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
 }
 
 // --- Operator tenant controls (?ops=1 only) -------------------------------
@@ -1307,7 +1310,7 @@ export async function unlinkClaudeGrant(accountId) {
 //   DELETE /api/tenant/mcp-servers/{id}           unlink
 // List failures must remain distinguishable from a successful empty list.
 export async function listTenantMcpServers({ signal } = {}) {
-  const body = await http('/api/tenant/mcp-servers', { headers: { 'X-Tenant-Id': TENANT }, signal })
+  const body = await http('/api/tenant/mcp-servers', { headers: { 'X-Tenant-Id': TENANT }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   if (!Array.isArray(body?.servers)) throw new Error('Linked services could not be loaded. Try again.')
   return body.servers
 }
@@ -1597,7 +1600,7 @@ export async function getJob(jobId, { approvalOnly = false } = {}) {
 // GET recent jobs for a tenant (reconnect-after-tab-close list).
 export async function listJobs(tenantId = TENANT, limit = 20, { signal } = {}) {
   // tenant scope is enforced from the header server-side; the query param is legacy/ignored
-  const data = await http(`/api/jobs?limit=${limit}&summary=1`, { headers: { 'X-Tenant-Id': tenantId }, signal })
+  const data = await http(`/api/jobs?limit=${limit}&summary=1`, { headers: { 'X-Tenant-Id': tenantId }, signal }, DEFAULT_FETCH_TIMEOUT_MS)
   return data.jobs || []
 }
 
@@ -2216,13 +2219,15 @@ export async function getUploadedDrawingIntake(drawingId, guestSession = null, t
 // `includeDeltas`: opt-in per-row `delta` chips (?include_deltas=1). The
 // server computes them by loading EVERY version payload, so only the history
 // drawer asks; checkout-state reads keep the cheap default shape.
+export const DRAWING_VERSIONS_DELTAS_TIMEOUT_MS = 60_000
 export async function getDrawingVersions(mock, drawingId, { includeDeltas = false, signal } = {}) {
   if (mock) { await nap(120); return mockVersions.list({ includeDeltas }) }
   const query = includeDeltas ? '?include_deltas=1' : ''
+  const timeoutMs = includeDeltas ? DRAWING_VERSIONS_DELTAS_TIMEOUT_MS : DEFAULT_FETCH_TIMEOUT_MS
   return http(`/api/drawings/${encodeURIComponent(drawingId)}/versions${query}`, {
     headers: { 'X-Tenant-Id': TENANT, ...guestDrawingHeaders(drawingId) },
     signal,
-  })
+  }, timeoutMs)
 }
 
 export async function getDrawingVersionPlan(drawingId, version) {

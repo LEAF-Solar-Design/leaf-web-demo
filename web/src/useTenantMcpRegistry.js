@@ -27,17 +27,20 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
   const [listError, setListError] = useState(null)
   const [listErrorStatus, setListErrorStatus] = useState(null)
   const generation = useRef(0)
-  const guardRef = useRef(null)
-  if (!guardRef.current) guardRef.current = createRequestGuard()
+  const listGuardRef = useRef(null)
+  if (!listGuardRef.current) listGuardRef.current = createRequestGuard()
+  const mutationRefreshGuardRef = useRef(null)
+  if (!mutationRefreshGuardRef.current) mutationRefreshGuardRef.current = createRequestGuard()
   const scope = `${mock ? 'mock' : 'live'}:${scopeKey || ''}`
   // Read after an await: a mutation that settles after the switch to mock acts on the current mode.
   const mockRef = useRef(mock)
   mockRef.current = mock
 
-  const refresh = useCallback(async () => {
+  const runListRefresh = useCallback(async (guard) => {
     if (mock) {
       generation.current += 1
-      guardRef.current.invalidate(scope)
+      listGuardRef.current.invalidate(scope)
+      mutationRefreshGuardRef.current.invalidate(scope)
       setServers([])
       setLoading(false)
       setError(null)
@@ -46,7 +49,7 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
       return []
     }
     const gen = ++generation.current
-    const req = guardRef.current.begin(scope)
+    const req = guard.begin(scope)
     setLoading(true)
     setError(null)
     try {
@@ -66,8 +69,11 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
       if (req.isCurrent() && gen === generation.current) setLoading(false)
     }
   }, [mock, scope])
-  const refreshRef = useRef(refresh)
-  refreshRef.current = refresh
+
+  const refresh = useCallback(() => runListRefresh(listGuardRef.current), [runListRefresh])
+  const refreshAfterMutation = useCallback(() => runListRefresh(mutationRefreshGuardRef.current), [runListRefresh])
+  const refreshAfterMutationRef = useRef(refreshAfterMutation)
+  refreshAfterMutationRef.current = refreshAfterMutation
 
   useEffect(() => {
     setServers([])
@@ -76,7 +82,8 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
     refresh()
     return () => {
       generation.current += 1
-      guardRef.current.abort()
+      listGuardRef.current.abort()
+      mutationRefreshGuardRef.current.abort()
     }
   }, [mock, scope, refresh])
 
@@ -86,7 +93,7 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
     setError(null)
     try {
       const record = await registerTenantMcpServer(url, label)
-      await refreshRef.current()
+      await refreshAfterMutationRef.current()
       return record
     } catch (e) {
       if (!mockRef.current) setError(e?.body?.error?.message || humanizeError(e))
@@ -104,7 +111,7 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
     setBusy(true)
     try {
       const result = await connectTenantMcpServer(id)
-      await refreshRef.current()
+      await refreshAfterMutationRef.current()
       return result
     } finally {
       setBusy(false)
@@ -122,7 +129,7 @@ export default function useTenantMcpRegistry({ mock = false, scopeKey = null } =
     setError(null)
     try {
       const result = await unlinkTenantMcpServer(id)
-      await refreshRef.current()
+      await refreshAfterMutationRef.current()
       return result
     } catch (e) {
       if (!mockRef.current) setError(e?.body?.error?.message || humanizeError(e))

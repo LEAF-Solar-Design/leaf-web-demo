@@ -65,62 +65,71 @@ export default function useBuildQueue({
     let alive = true
     let timer = null
     const guard = createRequestGuard()
+    // Scope-level guard: invalidated only on scope or project change, resume,
+    // or unmount, never on a same-scope poll tick.
+    const scopeReq = guard.begin(scopeKey)
     // Out-of-order guard: each request is numbered and scoped, and a result
     // applies only when it is newer than the last applied one for this scope.
     let seq = 0
     let applied = 0
     let paused = false
+    let inFlight = false
     const tick = async () => {
+      if (inFlight || paused || !alive) return
+      inFlight = true
       const mine = ++seq
-      const req = guard.begin(scopeKey)
-      const mayApply = () => alive && !paused && req.isCurrent() && mine > applied
-      let body
+      const mayApply = () => alive && !paused && scopeReq.isCurrent() && mine > applied
       try {
-        body = await listRef.current(undefined, limit, { signal: req.signal })
-      } catch (cause) {
+        let body
+        try {
+          body = await listRef.current(undefined, limit, { signal: scopeReq.signal })
+        } catch (cause) {
+          if (!mayApply()) return
+          applied = mine
+          setLoading(false)
+          if (isUnauthorized(cause)) {
+            paused = true
+            if (timer) {
+              clearInterval(timer)
+              timer = null
+            }
+            setStatus('auth')
+            setErrorStatus(401)
+            setWarnings(['builds: sign-in required'])
+            return
+          }
+          if (isForbidden(cause)) {
+            paused = true
+            if (timer) {
+              clearInterval(timer)
+              timer = null
+            }
+            setStatus('forbidden')
+            setErrorStatus(403)
+            setWarnings(['builds: access denied'])
+            return
+          }
+          setStatus('stale')
+          setErrorStatus(typeof cause?.status === 'number' ? cause.status : null)
+          setWarnings(['builds: poll failed'])
+          return
+        }
         if (!mayApply()) return
         applied = mine
+        const { records, dropped: bad } = parseBuildRecords(body && body.builds)
+        const serverWarnings = Array.isArray(body && body.warnings)
+          ? body.warnings.filter((w) => typeof w === 'string' && w.length <= 200).slice(0, 20)
+          : []
+        setBuilds(records)
+        setDropped(bad.length)
+        setStatus('live')
+        setLoaded(true)
         setLoading(false)
-        if (isUnauthorized(cause)) {
-          paused = true
-          if (timer) {
-            clearInterval(timer)
-            timer = null
-          }
-          setStatus('auth')
-          setErrorStatus(401)
-          setWarnings(['builds: sign-in required'])
-          return
-        }
-        if (isForbidden(cause)) {
-          paused = true
-          if (timer) {
-            clearInterval(timer)
-            timer = null
-          }
-          setStatus('forbidden')
-          setErrorStatus(403)
-          setWarnings(['builds: access denied'])
-          return
-        }
-        setStatus('stale')
-        setErrorStatus(typeof cause?.status === 'number' ? cause.status : null)
-        setWarnings(['builds: poll failed'])
-        return
+        setErrorStatus(null)
+        setWarnings(bad.length ? [...serverWarnings, `builds: ${bad.length} malformed record(s) dropped`] : serverWarnings)
+      } finally {
+        inFlight = false
       }
-      if (!mayApply()) return
-      applied = mine
-      const { records, dropped: bad } = parseBuildRecords(body && body.builds)
-      const serverWarnings = Array.isArray(body && body.warnings)
-        ? body.warnings.filter((w) => typeof w === 'string' && w.length <= 200).slice(0, 20)
-        : []
-      setBuilds(records)
-      setDropped(bad.length)
-      setStatus('live')
-      setLoaded(true)
-      setLoading(false)
-      setErrorStatus(null)
-      setWarnings(bad.length ? [...serverWarnings, `builds: ${bad.length} malformed record(s) dropped`] : serverWarnings)
     }
     tick()
     timer = setInterval(tick, pollIntervalMs)

@@ -50,10 +50,13 @@ export function readAddonCatalog(payload, readerVersion = ADDON_READER_VERSION) 
 
 async function request(orgId, suffix, options = {}) {
   if (!orgId) throw new Error('Choose a workspace to manage add-ons.')
+  const { timeoutMs, ...init } = options
   const path = `/api/orgs/${encodeURIComponent(orgId)}/${suffix}`
-  const headers = { ...options.headers, 'X-Org-Id': orgId, ...authHeaders() }
+  const headers = { ...init.headers, 'X-Org-Id': orgId, ...authHeaders() }
   const response = noteUnauthorized(
-    await fetchWithBudget(fetch, `${config.apiBase}${path}`, { ...options, headers }, DEFAULT_FETCH_TIMEOUT_MS),
+    timeoutMs == null
+      ? await fetch(`${config.apiBase}${path}`, { ...init, headers })
+      : await fetchWithBudget(fetch, `${config.apiBase}${path}`, { ...init, headers }, timeoutMs),
     path,
     headers.Authorization,
   )
@@ -74,7 +77,7 @@ async function request(orgId, suffix, options = {}) {
 }
 
 export async function getAddons(orgId, { signal } = {}) {
-  return readAddonCatalog(await request(orgId, 'addons', { signal }))
+  return readAddonCatalog(await request(orgId, 'addons', { signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS }))
 }
 
 export async function setAddonMode(orgId, addon, mode, byoRef) {
@@ -93,5 +96,5 @@ export async function setAddonMode(orgId, addon, mode, byoRef) {
 }
 
 export async function getStatement(orgId, period, { signal } = {}) {
-  return (await request(orgId, `billing/statement?period=${encodeURIComponent(period)}`, { signal })).statement
+  return (await request(orgId, `billing/statement?period=${encodeURIComponent(period)}`, { signal, timeoutMs: DEFAULT_FETCH_TIMEOUT_MS })).statement
 }
