@@ -218,6 +218,13 @@ import useProjectSourceController from './site/useProjectSourceController.js'
 import ProjectSourceCandidateReview from './site/ProjectSourceCandidateReview.jsx'
 import ProjectLifecyclePanel from './projects/ProjectLifecyclePanel.jsx'
 import { ENV_LIFECYCLE_UI, ENV_STUDIO_CONCEPT_C } from './projects/flag.js'
+import { formatEstimatedUsd } from './usage.js'
+import { TopBar } from './vendor/studio-shell/chrome/TopBar.jsx'
+import { IconRail } from './vendor/studio-shell/chrome/IconRail.jsx'
+import { ProfileMenu } from './vendor/studio-shell/chrome/ProfileMenu.jsx'
+import { CreditChip } from './vendor/studio-shell/chrome/CreditChip.jsx'
+import './vendor/studio-shell/chrome/chrome.css'
+import './site/conceptC.css'
 import {
   PLAN_MODE_CONTEXT_KEY, THRESHOLDS, classifyAgentError, fetchSkills, listPendingApprovals,
 } from './converse.js'
@@ -5061,6 +5068,12 @@ export default function App() {
     ? (studioActivityHost ? createPortal(content, studioActivityHost) : null)
     : content
   const projectSwitcherRef = useRef(null)
+  const conceptPanelsRef = useRef(null)
+  const openProjects = useCallback(() => {
+    const button = projectSwitcherRef.current?.querySelector('button.proj-chip')
+    flushSync(() => { if (button?.getAttribute('aria-expanded') !== 'true') button?.click() })
+    button?.focus()
+  }, [])
   // Each bump opens the header switcher on its inline create field.
   const [projectCreateRequest, setProjectCreateRequest] = useState(0)
   // Every studio profile shares the status regions at the wide breakpoint.
@@ -5249,11 +5262,6 @@ export default function App() {
   [agentDisabled, signedIn, running, routing, clearAgentSession, openAgentMode])
   // One profile ribbon over the same project, catalog and conversation owners.
   const profileTabs = useMemo(() => {
-    const openProjects = () => {
-      const button = projectSwitcherRef.current?.querySelector('button.proj-chip')
-      flushSync(() => { if (button?.getAttribute('aria-expanded') !== 'true') button?.click() })
-      button?.focus()
-    }
     const openJobs = () => setJobRailExpanded(true)
     return profileRibbonTabs(surfaceSlots.toolbar.profile, {
       families: railFamilies,
@@ -5285,7 +5293,7 @@ export default function App() {
       activity: { onJobs: openJobs, onReceipts: jobs.length ? openJobs : null },
       ship,
     }).filter((tab) => !profileHidesChrome(`ribbon.${tab.id}`, demoEnv))
-  }, [surfaceSlots.toolbar.profile, railFamilies, onRequestCatalogRun, setFamilyOpen,
+  }, [surfaceSlots.toolbar.profile, railFamilies, onRequestCatalogRun, setFamilyOpen, openProjects,
     running, previewing, writeLocked, canRunWrite, engineDirty, mock, signedIn, projectsErr,
     orgId, openProjectId, standalonePolicyReady, projectBusy, startNewConversation, jobs.length, ship, openToolRail, setJobRailExpanded,
     solarRoutesStatus, showSolarStrings, selectedHandle, drafting, catalog.families, solarFormTool, catalogRunContext?.projectId, onOpenSolarForm])
@@ -5701,6 +5709,195 @@ export default function App() {
     onLogin()
   }
 
+  const projectCrumb = (
+    <>
+      {projectMode && (
+        <>
+          {projectSolarRuntime.canRetryReadback && !projectSolarRuntime.busy && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Refresh</button>}
+        </>
+      )}
+      <div className="proj" ref={projectSwitcherRef}>
+        {!profileHidesChrome('header.projects', demoEnv) && <ProjectSwitcher
+          mock={mock}
+          projectName={projectName}
+          orgId={orgId}
+          projects={projects}
+          openProjectId={openProjectId}
+          workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
+          unavailable={projectsErr}
+          loading={projectsLoading}
+          orgBusy={orgBusy}
+          projectBusy={projectBusy}
+          projectDraftError={workspaceController.projectDraftError}
+          createRequest={projectCreateRequest}
+          onCreateOrg={onCreateOrg}
+          onCreateProject={onCreateProject}
+          onOpenProject={onOpenProject}
+        />}
+        <span className="meta">
+          {drawingMetadata
+            ? drawingMetadata
+            : signedIn && !signedOut && drafting && drawingLoadShown && (
+              <span className="meta-loading" role="status">
+                <span className="dot hollow" aria-hidden="true" />Loading drawing
+              </span>
+            )}
+        </span>
+        {mock && <span className="tag amber">Demo</span>}
+      </div>
+      {investorDemo && <span className="tag amber">View-only demo</span>}
+      <ProjectWorkspaceControls {...projectLayout} active={!studioShell && projectLayout.active} />
+    </>
+  )
+  const accountPanels = (
+    <>
+      {headerChrome.cost && <CostTransparencyPanel mock={mock} readsPaused={knownGuest} />}
+      {!mock && headerChrome.accounts && (
+        <ClaudeAccountPanel
+          mock={mock}
+          signedOut={signedOut}
+          grant={grant}
+          loading={grantLoading}
+          busy={grantBusy}
+          error={grantErr}
+          open={claudeOpen}
+          onToggle={setClaudeOpen}
+          onLink={onLinkClaude}
+          onRefresh={platformActions.loadGrant}
+          onUnlink={onUnlinkClaude}
+        />
+      )}
+      {!addonsLocked && (
+        <>{!mock && !knownGuest && !signedOut && signedIn && <AddonsPanel mock={mock} orgId={orgId} open={addonsOpen} onToggle={setAddonsOpen} />}</>
+      )}
+    </>
+  )
+  const mockSwitch = devControls && (
+    <label className="switch">
+      <input
+        type="checkbox"
+        checked={mock}
+        disabled={tourOn}
+        onChange={(e) => setMock(e.target.checked)}
+        aria-label="Use mock data (off = live backend)"
+      />
+      <span>Mock</span>
+    </label>
+  )
+  let conceptBar = null
+  let conceptRail = null
+  if (ENV_STUDIO_CONCEPT_C) {
+    const account = mock ? 'Demo' : signedIn && !knownGuest && !accountPanelsLocked ? tenantLabel : 'Guest'
+    const words = (account || '').split(/[\s@._-]+/).filter(Boolean)
+    const initials = (words.length > 1 ? words[0][0] + words[1][0] : words[0]?.slice(0, 2) || 'LA').toUpperCase()
+    const sections = [
+      !accountPanelsLocked && { id: 'details', label: 'Details', onOpen: openSessionDetails,
+        title: `Session details · plan and usage · build ${__BUILD_HASH__}` },
+      canOpenCustomize && { id: 'customize', label: 'Customize', onOpen: () => setCustomizeOpen(true) },
+      !mock && agentSessionId && {
+        id: 'approvals', onOpen: openAgentMode, ariaLabel: `Pending approvals ${pendingApprovalCount}`,
+        title: pendingApprovalsUnavailable ? 'Pending approvals could not be refreshed. Open the inbox to retry.' : 'Open pending approvals',
+        label: <>Approvals
+          {pendingApprovalCount > 0 && !pendingApprovalsUnavailable && <span className="dot approvals-dot" aria-hidden="true" />}
+          {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
+        </>,
+      },
+      integrationsVisible && (!drawerViewport || browserAssetActive) && {
+        id: 'integrations', label: 'Integrations', onOpen: () => toggleStudioDrawer('integrations'),
+      },
+      !mock && headerChrome.cost && { id: 'cost', label: 'What Leaf costs to operate',
+        onOpen: () => conceptPanelsRef.current?.querySelector('.chip-neutral')?.click() },
+      !mock && headerChrome.accounts && { id: 'claude', label: 'Claude accounts', onOpen: () => setClaudeOpen(true) },
+      !addonsLocked && !mock && !knownGuest && !signedOut && signedIn && {
+        id: 'addons', label: 'Add-ons', onOpen: () => setAddonsOpen(true),
+      },
+    ].filter(Boolean)
+
+    const projectAction = !mock && !profileHidesChrome('header.projects', demoEnv) && {
+      id: 'projects', label: 'Projects', icon: 'M3 6h7l2 2h9v12H3z M3 10h18', onSelect: openProjects,
+    }
+    const builds = (!emptySidebarHidden || jobs.length || currentJob || buildQueue.builds?.length ||
+      (reattaching && inflightPtr) || pendingRun || staleResults?.length) && {
+      id: 'builds', label: 'Builds', icon: 'M4 5h16v14H4z M10 9l5 3-5 3z',
+      active: jobRailExpanded && (!studioShell || browserPanel === 'studio'),
+      onSelect: () => {
+        if (studioShell) setBrowserPanel('studio')
+        else if (projectLayout.active && !projectLayout.activityOpen) projectLayout.toggleActivity()
+        setJobRailExpanded(true)
+      },
+    }
+    const home = studioGround && { id: 'home', label: 'Home', current: boardVisible, onSelect: () => {
+      setProjectPane(null)
+      setBrowserPanel('none')
+      onOpenStart()
+    } }
+    // Match CostMeterChip. Partial coverage only supports an observed subtotal.
+    const month = meter.summary?.month
+    const partial = ['partial', 'truncated'].includes(month?.coverage)
+    const value = partial ? month.observed_usd : month?.coverage === 'complete' ? month.total_usd : null
+    const usd = (typeof value === 'number' || (typeof value === 'string' && value.trim())) ? Number(value) : NaN
+    const amount = Number.isFinite(usd) ? (usd > 0 && usd < 0.01 ? '<$0.01' : formatEstimatedUsd(usd))
+      : meter.loading && !meter.summary ? 'Loading' : 'Unavailable'
+    conceptBar = (
+      <TopBar productLabel="Studio" homeHref="/"
+        markSrcDark="/brand/leaf-automation-horizontal-on-dark.svg"
+        markSrcLight="/brand/leaf-automation-horizontal-on-light.svg"
+        breadcrumb={projectCrumb}
+        nav={[home, projectAction, builds].filter(Boolean)}
+        onOpenPalette={() => barInputRef.current?.focus()}
+        credit={meter.enabled && <CreditChip amount={amount}
+          label={`API spend this month${partial ? ` (${month.coverage})` : ''}`}
+          tone={partial || !Number.isFinite(usd) ? 'low' : 'ok'} expanded={meterOpen}
+          onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
+        profile={<ProfileMenu initials={initials} accountName={account} compact={drawerViewport}
+          sections={sections} help={[{ id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) }]}
+          footer={<>{mockSwitch}<AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} /></>} />}
+      />
+    )
+    conceptRail = (
+      <IconRail mode="icons" groups={[
+        [
+          projectAction,
+          boardHostsProject && { id: 'drawings', label: 'Drawings', icon: 'M5 3h10l4 4v14H5z M14 3v5h5 M8 17l3-5 2 3 2-2 2 4z',
+            active: projectPane === 'material' && browserPanel === 'project',
+            onSelect: () => { setProjectPane('material'); setBrowserPanel('project') } },
+          builds,
+        ].filter(Boolean),
+        [
+          drawingIntake?.layers?.length > 0 && { id: 'layers', label: 'Layers', icon: 'M2 8l10-5 10 5-10 5z M2 12l10 5 10-5 M2 16l10 5 10-5',
+            onSelect: () => {
+              returnToDrawing()
+              flushSync(() => {
+                setPaneOpen(true)
+                if (drawerViewport) setStudioDrawer('plan')
+              })
+              const app = projectLayout.appRef.current
+              const layers = Array.from(app?.querySelectorAll('.dock-section-head') || [])
+                .find(button => button.textContent.startsWith('Layers'))
+              if (layers?.getAttribute('aria-expanded') === 'false') flushSync(() => layers.click())
+              const target = app?.querySelector('.legend-row:not(:disabled)') || layers
+              target?.focus()
+              target?.scrollIntoView?.({ block: 'nearest' })
+            } },
+          (projectMode || drawingState) && !versionBusy && { id: 'versions', label: 'Versions',
+            icon: 'M3 4v6h6 M3 10a9 9 0 1 1 2 8 M12 7v5l4 2', active: projectMode ? projectPane === 'versions' && browserPanel === 'project' : historyOpen,
+            onSelect: onToggleHistoryTracked },
+          (!emptySidebarHidden || railFamilies.length || (catalogErr && !signedOut) || canBuild) && { id: 'tools', label: 'Tools',
+            icon: 'M14 4a6 6 0 0 0-7 7l-5 6 4 4 6-6a6 6 0 0 0 8-7l-4 4-4-4z',
+            active: navExpanded && (!studioShell || browserPanel === 'studio') && (toolsOpen || authorOpen),
+            onSelect: () => {
+              openToolRail()
+              projectLayout.revealTools()
+              if (catalogErr && !signedOut) setToolsOpen(true)
+              else if (canBuild) setAuthorOpen(true)
+            } },
+        ].filter(Boolean),
+        !accountPanelsLocked ? [{ id: 'settings', label: 'Settings', icon: 'M3 7h5m4 0h9M3 17h10m4 0h4 M8 4h4v6H8z M13 14h4v6h-4z',
+          active: drawer?.urlKey === 'details', onSelect: openSessionDetails }] : [],
+      ]} />
+    )
+  }
+
   return (
     // Slice 4a: THE SURFACE FRAME (site/SurfaceFrame.jsx). One wrapper both
     // scenes mount, carrying the normalized shell contract; its slots below
@@ -5907,129 +6104,61 @@ export default function App() {
     >
       <InviteAccept signedIn={signedIn} onAccepted={async ({ org_id }) => { adoptOrgId(org_id); await workspaceController.loadProjects() }} />
       <header className="top">
-        {ENV_STUDIO_CONCEPT_C ? (
-          <a className="mark dp-focus" href="/" aria-label="Leaf Automation Home">
-            <img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" height="20" />
-            <img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" height="20" />
-          </a>
-        ) : (
+        {ENV_STUDIO_CONCEPT_C ? conceptBar : (
           <div className="mark" role="img" aria-label="Leaf Automation"><img className="mark-lockup mark-lockup-light" src="/brand/leaf-automation-horizontal-on-light.svg" alt="" aria-hidden="true" height="20" /><img className="mark-lockup mark-lockup-dark" src="/brand/leaf-automation-horizontal-on-dark.svg" alt="" aria-hidden="true" height="20" /></div>
         )}
-        {/* W4e: on the studio's drafting surfaces the header IS the
-            reference's top band: quick access, then the ribbon tabs. The
-            engine's Open/Save portal into the band's slot. Every other
-            surface: nothing here. */}
         {studioShell && surfaceSlots.toolbar.ribbon && (
           <CockpitTopBand tabs={profileTabs} tab={activeRibbonTab} onTab={setRibbonTab} before={ribbon.quickBefore.map((tool) => profileLockedQuickTool(tool, demoEnv))} after={ribbon.quickAfter} />
         )}
-        {projectMode && (
+        {ENV_STUDIO_CONCEPT_C ? (
+          <div className="concept-panels" ref={conceptPanelsRef}>{accountPanels}</div>
+        ) : (
           <>
-            {projectSolarRuntime.canRetryReadback && !projectSolarRuntime.busy && <button type="button" className="chip-act" disabled={projectSolarRuntime.busy} onClick={projectSolarRuntime.retryReadback}>Refresh</button>}
+            {projectCrumb}
+            <div className="spacer" />
+            <div className="who">
+              <CostMeterChip meter={meter} open={meterOpen} onOpen={() => setOpenMeterScope(sessionProofScope)} />
+              <SurfaceFrame.Integrations triggerOnly />
+              <AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} />
+              {browserAssetActive && (
+                <button type="button" className="chip-act browser-header-actions-toggle"
+                  aria-expanded={browserHeaderActionsOpen} aria-controls="studio-header-actions"
+                  onClick={() => setBrowserHeaderActionsOpen(open => !open)}>
+                  Workspace actions
+                </button>
+              )}
+              <div id="studio-header-actions" className="studio-header-actions">
+                {/* Header metadata (org · tenant · tier · spend · API base) is demoted
+                    behind Details -> the DT2 session drawer, per the standard. */}
+                {canOpenCustomize && (
+                  <button type="button" className="chip-act" onClick={() => setCustomizeOpen(true)}>Customize</button>
+                )}
+                {!mock && agentSessionId && (
+                  <button
+                    type="button"
+                    className="chip-act"
+                    onClick={openAgentMode}
+                    aria-label={`Pending approvals ${pendingApprovalCount}`}
+                    title={pendingApprovalsUnavailable
+                      ? 'Pending approvals could not be refreshed. Open the inbox to retry.'
+                      : 'Open pending approvals'}
+                  >
+                    Approvals
+                    {/* S20 (F-studio-nt2-count): a dot, never a visible number, while
+                        items wait; the count lives in the aria-label above. */}
+                    {pendingApprovalCount > 0 && !pendingApprovalsUnavailable && <span className="dot approvals-dot" aria-hidden="true" />}
+                    {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
+                  </button>
+                )}
+                {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · plan and usage · build ${__BUILD_HASH__}`}>Details</button>}
+                {mockSwitch}
+                {accountPanels}
+              </div>
+            </div>
           </>
         )}
-        <div className="proj" ref={projectSwitcherRef}>
-          {!profileHidesChrome('header.projects', demoEnv) && <ProjectSwitcher
-            mock={mock}
-            projectName={projectName}
-            orgId={orgId}
-            projects={projects}
-            openProjectId={openProjectId}
-            workspaceProject={signedIn && !signedOut && drafting || workspaceProjectState.kind !== 'drawing-only' ? workspaceProjectState : deriveWorkspaceProjectState()}
-            unavailable={projectsErr}
-            loading={projectsLoading}
-            orgBusy={orgBusy}
-            projectBusy={projectBusy}
-            projectDraftError={workspaceController.projectDraftError}
-            createRequest={projectCreateRequest}
-            onCreateOrg={onCreateOrg}
-            onCreateProject={onCreateProject}
-            onOpenProject={onOpenProject}
-          />}
-          <span className="meta">
-            {drawingMetadata
-              ? drawingMetadata
-              : signedIn && !signedOut && drafting && drawingLoadShown && (
-                <span className="meta-loading" role="status">
-                  <span className="dot hollow" aria-hidden="true" />Loading drawing
-                </span>
-              )}
-          </span>
-          {mock && <span className="tag amber">Demo</span>}
-        </div>
-        {investorDemo && <span className="tag amber">View-only demo</span>}
-        <ProjectWorkspaceControls {...projectLayout} active={!studioShell && projectLayout.active} />
-        <div className="spacer" />
-        <div className="who">
-          <CostMeterChip meter={meter} open={meterOpen} onOpen={() => setOpenMeterScope(sessionProofScope)} />
-          <SurfaceFrame.Integrations triggerOnly />
-          <AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} />
-          {browserAssetActive && (
-            <button type="button" className="chip-act browser-header-actions-toggle"
-              aria-expanded={browserHeaderActionsOpen} aria-controls="studio-header-actions"
-              onClick={() => setBrowserHeaderActionsOpen(open => !open)}>
-              Workspace actions
-            </button>
-          )}
-          <div id="studio-header-actions" className="studio-header-actions">
-            {/* Header metadata (org · tenant · tier · spend · API base) is demoted
-                behind Details -> the DT2 session drawer, per the standard. */}
-            {canOpenCustomize && (
-              <button type="button" className="chip-act" onClick={() => setCustomizeOpen(true)}>Customize</button>
-            )}
-            {!mock && agentSessionId && (
-              <button
-                type="button"
-                className="chip-act"
-                onClick={openAgentMode}
-                aria-label={`Pending approvals ${pendingApprovalCount}`}
-                title={pendingApprovalsUnavailable
-                  ? 'Pending approvals could not be refreshed. Open the inbox to retry.'
-                  : 'Open pending approvals'}
-              >
-                Approvals
-                {/* S20 (F-studio-nt2-count): a dot, never a visible number, while
-                    items wait; the count lives in the aria-label above. */}
-                {pendingApprovalCount > 0 && !pendingApprovalsUnavailable && <span className="dot approvals-dot" aria-hidden="true" />}
-                {pendingApprovalsUnavailable && <span className="dot red approvals-dot" aria-hidden="true" />}
-              </button>
-            )}
-            {!accountPanelsLocked && <button type="button" className="chip-act" onClick={openSessionDetails} title={`Session details · plan and usage · build ${__BUILD_HASH__}`}>Details</button>}
-            {devControls && (
-              <label className="switch">
-                <input
-                  type="checkbox"
-                  checked={mock}
-                  disabled={tourOn}
-                  onChange={(e) => setMock(e.target.checked)}
-                  aria-label="Use mock data (off = live backend)"
-                />
-                <span>Mock</span>
-              </label>
-            )}
-            {/* Live-only chrome (Claude-account terminal panel) is hidden in the
-                demo — it can't work signed-out. Guarded on !mock. */}
-            {headerChrome.cost && <CostTransparencyPanel mock={mock} readsPaused={knownGuest} />}
-            {!mock && headerChrome.accounts && (
-              <ClaudeAccountPanel
-                mock={mock}
-                signedOut={signedOut}
-                grant={grant}
-                loading={grantLoading}
-                busy={grantBusy}
-                error={grantErr}
-                open={claudeOpen}
-                onToggle={setClaudeOpen}
-                onLink={onLinkClaude}
-                onRefresh={platformActions.loadGrant}
-                onUnlink={onUnlinkClaude}
-              />
-            )}
-            {!addonsLocked && (
-              <>{!mock && !knownGuest && !signedOut && signedIn && <AddonsPanel mock={mock} orgId={orgId} open={addonsOpen} onToggle={setAddonsOpen} />}</>
-            )}
-          </div>
-        </div>
       </header>
+      {ENV_STUDIO_CONCEPT_C && conceptRail}
       {meterOpen && <CostMeterPanel meter={meter} onClose={() => setOpenMeterScope(null)} />}
 
       {/* Slice 4a: the rail's DOM moved to site/NavRail.jsx byte-identically.
