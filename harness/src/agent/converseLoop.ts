@@ -2158,7 +2158,7 @@ export class ConverseLoop {
           : undefined
       : undefined;
     const edit = instant.studioDirect && !instant.planMode ? instant.storeyEdit : undefined;
-    const executor = { list: () => names, execute, boundRecipe: edit
+    const executor = { list: () => names, execute: withCatalogSearchBudget(execute, emit), boundRecipe: edit
       ? { target: "revit" as const, description: edit.description, revisionName: edit.name }
       : boundRecipe };
     return executor;
@@ -2836,6 +2836,54 @@ export class ConverseLoop {
 
 function ok(content: string): SpineToolResult {
   return { content };
+}
+
+// Staging 12-16: one planning turn spent 20 of 22 tool calls on near-identical catalog searches.
+export const CATALOG_SEARCH_MAX_PER_TURN = 3;
+export const CATALOG_SEARCH_BUDGET_SPENT = "Catalog search budget for this turn is spent (" +
+  CATALOG_SEARCH_MAX_PER_TURN + " searches). Do not search again. Use what you found and proceed " +
+  "with propose_plan or author_tool, or ask the user if required information is truly missing.";
+// Draft validators (fill, compose, clash and group previews) check a plan rather than search, so they are not capped.
+const CATALOG_VALIDATOR_QUERY = /^"?(?:library:)?(?:fill|compose):|^sdk:(?:compose|clashes|groups):/;
+
+/** Stable per-turn cache key: plain searches ignore case and spacing; structured queries keep their exact text. */
+function catalogSearchKey(args: Record<string, unknown>): string {
+  const raw = String(args.query ?? "").trim();
+  const query = /^(?:"|library:|sdk:|fill:)/.test(raw) ? raw : raw.replace(/\s+/g, " ").toLowerCase();
+  const rest = Object.keys(args).filter((k) => k !== "query").sort().map((k) => [k, args[k]]);
+  return JSON.stringify([query, rest]);
+}
+
+/**
+ * Wrap one turn's executor: identical catalog_search calls return the cached result
+ * without counting, and after CATALOG_SEARCH_MAX_PER_TURN distinct searches further
+ * searches return a budget notice without running. State lives only in this closure,
+ * which is built per turn, so nothing persists across turns.
+ */
+export function withCatalogSearchBudget(
+  execute: (toolName: string, args: Record<string, unknown>) => Promise<SpineToolResult>,
+  emit: (type: ConverseEventType, data: Record<string, unknown>) => Promise<void>,
+): (toolName: string, args: Record<string, unknown>) => Promise<SpineToolResult> {
+  const cache = new Map<string, SpineToolResult>();
+  let searches = 0;
+  return async (toolName, args) => {
+    if (baseToolName(toolName) !== "catalog_search") return execute(toolName, args);
+    const key = catalogSearchKey(args);
+    const cached = cache.get(key);
+    const validator = CATALOG_VALIDATOR_QUERY.test(String(args.query ?? "").trim());
+    if (cached || (!validator && searches >= CATALOG_SEARCH_MAX_PER_TURN)) {
+      const result = cached ?? ok(CATALOG_SEARCH_BUDGET_SPENT);
+      await emit("tool_call", { tool: "catalog_search", args_summary: argsSummary("catalog_search", args),
+        ...(cached ? { cached: true } : { budget_spent: true }) });
+      await emit("tool_result", { tool: "catalog_search", ok: !result.isError,
+        summary: cached ? resultSummary("catalog_search", result) : "Catalog search budget spent" });
+      return result;
+    }
+    if (!validator) searches += 1;
+    const result = await execute(toolName, args);
+    if (!result.isError) cache.set(key, result);
+    return result;
+  };
 }
 function err(content: string): SpineToolResult {
   return { content, isError: true };
