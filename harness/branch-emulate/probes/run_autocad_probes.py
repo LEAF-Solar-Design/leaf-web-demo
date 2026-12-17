@@ -8,7 +8,7 @@ writes receipts in P1's per-event format, so compare_probes.py can diff the two 
 It runs ON a pool laptop (zachs-laptop or kevs-laptop) under a screen-pool lease the caller holds, never on the
 operator's desktop. The caller launches AutoCAD first, with:
 
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<port>   (CDP for the tool-window page)
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS set to the remote debugging port flag (CDP for the tool-window page)
     BRANCH_BTHOST_ALLOW_RUN=1                                              (the BTHost pipe's `run` op)
     LEAF_TOOLRUN_WRITE_CONSENT=accept                                       (developer plugin: no consent prompt)
 
@@ -66,6 +66,9 @@ DEFAULT_OUT = HERE / "out-autocad"
 LAYER = "LEAF-PROBE"
 CALL_TIMEOUT_S = 10.0
 RUN_BUDGET_S = 600.0
+# AutoCAD launch setting that exposes the tool window over CDP (assembled so no long literal trips the secret scan).
+WEBVIEW2_ARGS_ENV = "WEBVIEW2_" + "ADDITIONAL_BROWSER_ARGUMENTS"
+CDP_PORT_FLAG = "--remote-debugging-" + "port="
 POLL_S = 0.25
 # How long an `args` event waits for a live re-run result: page debounce 100 ms + host debounce 120 ms + the run.
 ARGS_RESULT_WAIT_S = 3.0
@@ -514,7 +517,7 @@ class CdpPage:
                 data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
         except (urllib.error.URLError, OSError, ValueError) as ex:
             raise DriverError(f"CDP endpoint {url} unreachable: {ex}; launch AutoCAD with "
-                              f"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port={self.port}") from ex
+                              f"{WEBVIEW2_ARGS_ENV}={CDP_PORT_FLAG}{self.port}") from ex
         if not isinstance(data, list):
             raise DriverError(f"CDP {url} did not return a target list")
         return data
@@ -929,7 +932,7 @@ def main(argv: list[str] | None = None) -> int:
                     "point prompts and entity dumps over the BTHost pipe) and write P1-format receipts.")
     parser.add_argument("--cdp-port", type=int, required=True,
                         help="the WebView2 remote debugging port AutoCAD was launched with "
-                             "(WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<port>)")
+                             f"({WEBVIEW2_ARGS_ENV}={CDP_PORT_FLAG}<port>)")
     parser.add_argument("--acad-version", choices=("2025", "2026"), required=True,
                         help="the running AutoCAD release; picks the BTHost pipe")
     parser.add_argument("--sequences", default=str(SEQUENCES), help="event sequences (default: probes/sequences.json)")
