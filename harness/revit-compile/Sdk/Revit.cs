@@ -1,13 +1,18 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Leaf.Revit;
 
 public readonly record struct Pt(double X, double Y, double Z = 0);
 public readonly record struct ElementId(string UniqueId);
+public sealed record EquipmentBox(string Name, Pt Origin, double Width, double Depth, double Height, double RotationDeg = 0, double Level = 0);
+public sealed record ParameterRow(ElementId Id, IReadOnlyDictionary<string, object?> Values);
 
 public sealed class RevitException(string message) : Exception(message)
 {
     public static RevitException ForResponse(string command, JsonNode response) => new($"{command}: {response.ToJsonString()}");
+    internal static RevitException BadArgument(string command, string message) => ForResponse(command,
+        new JsonObject { ["succeeded"] = false, ["error"] = new JsonObject { ["code"] = -2, ["message"] = message } });
 }
 
 public interface ITransport
@@ -78,6 +83,95 @@ public sealed class Revit : IDisposable
         var data = new JsonArray(runs.Select(r => (JsonNode)new JsonObject { ["begin"] = Coord(r.Begin),
             ["end"] = Coord(r.End), ["diameter"] = diameter, ["level"] = level }).ToArray());
         return data.Count == 0 ? new() : Ids(Call("CreateConduits", new JsonObject { ["conduitsData"] = data }));
+    }
+    public List<ElementId> PlaceEquipment(IEnumerable<EquipmentBox> boxes)
+    {
+        var data = new JsonArray();
+        foreach (var box in boxes)
+        {
+            if (box is null) throw RevitException.BadArgument("PlaceEquipment", "expected an equipment box");
+            var entry = Coord(box.Origin);
+            entry["name"] = box.Name; entry["width"] = box.Width; entry["depth"] = box.Depth;
+            entry["height"] = box.Height; entry["rotation"] = box.RotationDeg; entry["level"] = box.Level;
+            data.Add(entry);
+        }
+        return data.Count == 0 ? new() : Ids(Call("PlaceEquipment", new JsonObject { ["equipmentData"] = data }));
+    }
+    public void SetParameters(IEnumerable<(ElementId Id, IReadOnlyDictionary<string, object> Values)> items)
+    {
+        var data = new JsonArray();
+        foreach (var (id, values) in items)
+        {
+            if (values is null) throw RevitException.BadArgument("SetParameters", "values must be an object");
+            var entry = Id(id);
+            var fields = new JsonObject();
+            foreach (var (name, value) in values)
+                fields[name] = value switch
+                {
+                    string s => JsonValue.Create(s),
+                    bool b => JsonValue.Create(b),
+                    byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal
+                        => JsonValue.Create(Convert.ToDouble(value)),
+                    _ => throw RevitException.BadArgument("SetParameters", "expected a number, string or boolean"),
+                };
+            entry["values"] = fields;
+            data.Add(entry);
+        }
+        ExecuteBatch("SetParameters", "parameterData", data, false);
+    }
+    public IReadOnlyList<ParameterRow> GetParameters(IEnumerable<ElementId> ids, IEnumerable<string> names)
+    {
+        var elements = IdsArg(ids);
+        if (elements.Count == 0) return [];
+        var keys = names.ToArray();
+        if (keys.Length == 0) return [];
+        var response = Call("GetParameters", new JsonObject { ["elements"] = elements,
+            ["names"] = new JsonArray(keys.Select(k => (JsonNode?)k).ToArray()) });
+        if (response["parameters"] is not JsonArray rows || rows.Count != elements.Count)
+            throw new RevitException("Malformed GetParameters response.");
+        var result = new List<ParameterRow>(rows.Count);
+        foreach (var row in rows)
+        {
+            var id = new ElementId(row!["elementId"]!["uniqueId"]!.GetValue<string>());
+            var fields = row["values"]!.AsObject();
+            var values = new Dictionary<string, object?>();
+            foreach (var key in keys)
+            {
+                var value = fields[key];
+                values[key] = value?.GetValueKind() switch
+                {
+                    null => null,
+                    JsonValueKind.Number => value.Deserialize<double>(),
+                    JsonValueKind.String => value.GetValue<string>(),
+                    JsonValueKind.True or JsonValueKind.False => value.GetValue<bool>(),
+                    _ => throw new RevitException("Malformed GetParameters value."),
+                };
+            }
+            result.Add(new ParameterRow(id, values));
+        }
+        return result;
+    }
+    public void ColorElements(IEnumerable<(ElementId Id, int R, int G, int B)> items)
+    {
+        var data = new JsonArray();
+        foreach (var (id, r, g, b) in items)
+        {
+            var entry = Id(id);
+            entry["r"] = r; entry["g"] = g; entry["b"] = b;
+            data.Add(entry);
+        }
+        ExecuteBatch("ColorElements", "colorData", data, false);
+    }
+    public List<ElementId> CreateTextNotes(IEnumerable<(Pt At, string Text)> notes, double level = 0)
+    {
+        var data = new JsonArray();
+        foreach (var (at, text) in notes)
+        {
+            var entry = Coord(at);
+            entry["text"] = text; entry["level"] = level;
+            data.Add(entry);
+        }
+        return data.Count == 0 ? new() : Ids(Call("CreateTextNotes", new JsonObject { ["notesData"] = data }));
     }
     public List<ElementId> CreateModelLines(IEnumerable<IReadOnlyList<Pt>> lines, double level = 0) =>
         CreateModelLines(lines, level, null);

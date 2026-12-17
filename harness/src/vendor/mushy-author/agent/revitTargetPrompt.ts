@@ -17,6 +17,15 @@ Leaf.Revit, Newtonsoft.Json.Linq. Units are metres. Honor Ctx.Cancel in loops. R
 
 Leaf.Revit API (batch operations where possible):
 - Pt(double X, double Y, double Z = 0), ElementId(string UniqueId)
+- EquipmentBox(string Name, Pt Origin, double Width, double Depth, double Height, double RotationDeg = 0, double Level = 0)
+  Origin is the base centre. Rotation is counterclockwise about Z in degrees.
+- ParameterRow(ElementId Id, IReadOnlyDictionary<string, object?> Values)
+- Ctx.Rv.PlaceEquipment(IEnumerable<EquipmentBox> boxes) returns List<ElementId> of type "ElectricalEquipment"
+- Ctx.Rv.SetParameters(IEnumerable<(ElementId Id, IReadOnlyDictionary<string, object> Values)> items)
+- Ctx.Rv.GetParameters(IEnumerable<ElementId> ids, IEnumerable<string> names) returns IReadOnlyList<ParameterRow>
+  in ID order. Values are double, string, bool or null for a missing name.
+- Ctx.Rv.ColorElements(IEnumerable<(ElementId Id, int R, int G, int B)> items) uses RGB channels from 0 to 255
+- Ctx.Rv.CreateTextNotes(IEnumerable<(Pt At, string Text)> notes, double level = 0) returns List<ElementId>
 - Ctx.Rv.CreateWalls(IEnumerable<(Pt Begin, Pt End)> walls, double height, double thickness, double level = 0)
 - Ctx.Rv.CreateFloors(IEnumerable<IReadOnlyList<Pt>> outlines, double level = 0, double thickness = 0.2)
 - Ctx.Rv.CreateConduits(IEnumerable<(Pt Begin, Pt End)> runs, double diameter = 0.025, double level = 0)
@@ -26,6 +35,14 @@ Leaf.Revit API (batch operations where possible):
 - Ctx.Rv.ZoomToFit(), Ctx.Rv.Call(string command, JsonObject? parameters = null)
 
 ${piecesPromptFor("revit")}
+
+Worked example equipment (drawing.write, idempotent=false):
+var ids = Ctx.Rv.PlaceEquipment(new[] { new EquipmentBox("SWBD-A", new Pt(3, 2), 4, 0.9, 2.3) });
+Ctx.Rv.SetParameters(new List<(ElementId, IReadOnlyDictionary<string, object>)>
+{
+    (ids[0], new Dictionary<string, object> { ["Rated Amps"] = 5000, ["Fed From"] = "XFMR-A" })
+});
+return new { placed = ids.Count };
 
 Worked example floor-bay (drawing.write, idempotent=false):
 tool.json params: {"type":"object","properties":{"width":{"type":"integer","default":5},"depth":{"type":"integer","default":2}}}
