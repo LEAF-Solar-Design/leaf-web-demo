@@ -94,6 +94,16 @@ MAX_RENEWAL_INVOICE_LINES = INVOICE_LINES_PAGE_LIMIT * MAX_INVOICE_LINE_PAGES
 # it the event answers 503 and is redelivered, never applied on a partial
 # read; each read's timeouts shrink to the time left.
 PRE_TX_READ_DEADLINE_S = 15.0
+# Adopt-by-metadata lookups (a resumed threshold window, a replayed renewal
+# attach) list a customer's invoices or invoice items created since the window
+# row, at most STRIPE_LIST_PAGES pages of STRIPE_LIST_PAGE_LIMIT under one
+# PRE_TX_READ_DEADLINE_S deadline. Absence is concluded only from a complete
+# listing: past the bound the lookup fails closed and nothing is created.
+STRIPE_LIST_PAGE_LIMIT = 100
+STRIPE_LIST_PAGES = 10
+# The created[gte] filter starts this far before the window row's created_at,
+# so clock skew between PostgreSQL and Stripe never hides an object.
+LOOKUP_CLOCK_SKEW_S = 3600
 
 USAGE_THRESHOLD_USD = Decimal("20.00")
 MIN_TURN_HEADROOM_USD = Decimal("0.05")
@@ -495,6 +505,57 @@ def _stripe_get(path: str, *, api_key: str, params: Optional[Mapping[str, Any]] 
     if not isinstance(body, dict):
         raise StripeUnavailable("stripe read unavailable")
     return body
+
+
+def _window_objects(path: str, params: Mapping[str, Any], window_id: str, *, api_key: str,
+                    http: Optional[Callable[..., Any]], deadline: float) -> List[Dict[str, Any]]:
+    """Every object listed at ``path`` (filtered by ``params``) whose own
+    metadata invoice_window_id is ``window_id``: the adopt-by-metadata lookup
+    that keeps an expired idempotency key (Stripe prunes them after 24 h) from
+    ever creating a second invoice or invoice item for one window.
+
+    Follows has_more with starting_after, at most STRIPE_LIST_PAGES pages of
+    STRIPE_LIST_PAGE_LIMIT, each read bounded by ``deadline``. Never called
+    while a database transaction is open. Fails closed: any read failure, a
+    malformed page, a missing cursor or a list past the bound raises
+    StripeUnavailable, so absence is concluded only from a complete listing."""
+    found: List[Dict[str, Any]] = []
+    after: Optional[str] = None
+    for _page in range(STRIPE_LIST_PAGES):
+        query: Dict[str, Any] = dict(params, limit=STRIPE_LIST_PAGE_LIMIT)
+        if after is not None:
+            query["starting_after"] = after
+        page = _stripe_get(path, api_key=api_key, params=query, http=http, deadline=deadline)
+        data, more = page.get("data"), page.get("has_more")
+        if (page.get("object") != "list" or not isinstance(data, list)
+                or not isinstance(more, bool) or len(data) > STRIPE_LIST_PAGE_LIMIT):
+            raise StripeUnavailable("stripe list unreadable")
+        found.extend(obj for obj in data
+                     if isinstance(obj, dict) and _own_meta(obj, "invoice_window_id") == window_id)
+        if not more:
+            return found
+        last = data[-1] if data else None
+        after = _stripe_id(last.get("id")) if isinstance(last, dict) else None
+        if after is None:
+            raise StripeUnavailable("stripe list cursor unreadable")
+    raise StripeUnavailable("stripe list exceeds the read bound")
+
+
+def _lookup_since(created_epoch: Any) -> int:
+    """created[gte] for an adopt lookup: the window row's creation less the
+    clock-skew margin. A missing or malformed value fails closed."""
+    if isinstance(created_epoch, bool) or not isinstance(created_epoch, (int, Decimal)):
+        raise StripeUnavailable("window creation time unreadable")
+    return max(0, int(created_epoch) - LOOKUP_CLOCK_SKEW_S)
+
+
+def _adoptable_item(item: Mapping[str, Any], cents: int) -> Optional[str]:
+    """The id of an existing invoice item that carries exactly this window's
+    charge (integer ``amount`` and usd), else None (needs review)."""
+    amount = item.get("amount")
+    if type(amount) is not int or amount != cents or item.get("currency") != "usd":
+        return None
+    return _stripe_id(item.get("id"))
 
 
 def _stripe_delete(path: str, *, api_key: str, idempotency_key: Optional[str] = None,
@@ -1071,6 +1132,9 @@ class _Attach:
     customer: str
     subscription: str
     amount_usd: Decimal
+    # A replayed attach (window row created at this epoch) first adopts an
+    # item Stripe already holds for the window; a first attach has none.
+    replay_since: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -1688,29 +1752,51 @@ def _pending_renewal_attach(conn: Any, obj: Mapping[str, Any]) -> Optional[_Atta
         if window is None:
             return None
         row = cur.execute(
-            "SELECT amount_usd FROM studio_usage_invoices WHERE invoice_window_id = %s "
+            "SELECT amount_usd, extract(epoch FROM created_at)::bigint AS created_epoch "
+            "FROM studio_usage_invoices WHERE invoice_window_id = %s "
             "AND org_id = %s AND status = 'pending' AND stripe_invoice_item_id IS NULL",
             (window[0], account["org_id"])).fetchone()
         if row is None or not _verified_window(cur, account["org_id"], window[0], row["amount_usd"]):
             return None
-    return _Attach(window[0], account["stripe_customer"], window[1], row["amount_usd"])
+    return _Attach(window[0], account["stripe_customer"], window[1], row["amount_usd"],
+                   replay_since=row["created_epoch"])
 
 
 def _attach_renewal(conn: Any, attach: _Attach, *, http: Optional[Callable[..., Any]],
                     api_key: Optional[str]) -> Tuple[int, Dict[str, Any]]:
+    """Attach the renewal window's invoice item, then stamp its id. A replay
+    (``attach.replay_since``) first lists the customer's invoice items created
+    since the window and adopts the one whose metadata names the window,
+    whatever the age of the idempotency key, so a late replay never creates a
+    second item. No database transaction is open during any Stripe call."""
+    cents = to_cents(attach.amount_usd)
     try:
         key = resolve_api_key(api_key)
-        item = _stripe_post("/v1/invoiceitems", [
-            ("customer", attach.customer),
-            ("subscription", attach.subscription),
-            ("amount", str(to_cents(attach.amount_usd))),
-            ("currency", "usd"),
-            ("description", USAGE_DESCRIPTION),
-            ("metadata[invoice_window_id]", attach.window_id),
-        ], api_key=key, idempotency_key=attach.window_id, http=http)
+        item: Optional[Dict[str, Any]] = None
+        if attach.replay_since is not None:
+            found = _window_objects(
+                "/v1/invoiceitems",
+                {"customer": attach.customer, "created[gte]": _lookup_since(attach.replay_since)},
+                attach.window_id, api_key=key, http=http,
+                deadline=_monotonic() + PRE_TX_READ_DEADLINE_S)
+            if len(found) > 1 or (found and _adoptable_item(found[0], cents) is None):
+                # Two items, or one with another charge: never stamp or add one.
+                _logger.error("Studio renewal usage window needs review: Stripe holds %d "
+                              "invoice items for it", len(found))
+                return 200, {"received": True, "attached": False}
+            item = found[0] if found else None
+        if item is None:
+            item = _stripe_post("/v1/invoiceitems", [
+                ("customer", attach.customer),
+                ("subscription", attach.subscription),
+                ("amount", str(cents)),
+                ("currency", "usd"),
+                ("description", USAGE_DESCRIPTION),
+                ("metadata[invoice_window_id]", attach.window_id),
+            ], api_key=key, idempotency_key=attach.window_id, http=http)
     except (StripeUnavailable, StripeRequestError):
-        # Non-2xx makes Stripe redeliver; the replay path retries this attach
-        # with the same idempotency key.
+        # Non-2xx makes Stripe redeliver; the replay path looks the item up
+        # again, then retries this attach with the same idempotency key.
         return 503, {"detail": "stripe unavailable; retry"}
     item_id = _stripe_id(item.get("id"))
     if item_id is None:
@@ -1720,6 +1806,122 @@ def _attach_renewal(conn: Any, attach: _Attach, *, http: Optional[Callable[..., 
                     "WHERE invoice_window_id = %s AND stripe_invoice_item_id IS NULL",
                     (item_id, attach.window_id))
     return 200, {"received": True, "attached": attach.window_id}
+
+
+def _threshold_invoice_outcome(invoice: Mapping[str, Any]) -> Optional[str]:
+    """The window status Stripe's view of its recorded threshold invoice
+    implies: 'paid' when paid, 'forgiven' when voided (operator decision
+    2026-12-16: a manual void forgives, never re-billed), else None (draft,
+    open or processing, uncollectible, a void in a revision chain, anything
+    unknown): the window stays pending and its webhooks decide it."""
+    status = invoice.get("status")
+    if status == "paid":
+        return "paid"
+    if status == "void" and not (invoice.get("latest_revision") or invoice.get("from_invoice")):
+        return "forgiven"
+    return None
+
+
+def _settle_threshold_window(conn: Any, org: uuid.UUID, window_id: str, amount: Decimal,
+                             invoice: Mapping[str, Any], *, record: bool) -> Optional[Dict[str, Any]]:
+    """Apply Stripe's status of ``invoice`` (already read, no Stripe call here)
+    to the pending threshold window: record its id when ``record`` (an adopted
+    invoice), then paid or forgiven per _threshold_invoice_outcome. One short
+    transaction, compare-and-set on status 'pending' and on the recorded id, so
+    a webhook or a concurrent caller that moved the window first wins. Account
+    status is never changed (a paid usage window touches neither status nor
+    subscription_paid_count; a void alone never activates)."""
+    invoice_id = _stripe_id(invoice.get("id"))
+    outcome = _threshold_invoice_outcome(invoice)
+    if invoice_id is None or (outcome is None and not record):
+        return None
+    with _Tx(conn) as cur:
+        cur.execute("SELECT org_id FROM studio_accounts WHERE org_id = %s FOR UPDATE", (org,))
+        match = ("WHERE invoice_window_id = %s AND org_id = %s AND status = 'pending' "
+                 "AND (stripe_invoice_id IS NULL OR stripe_invoice_id = %s) "
+                 "RETURNING status")
+        if outcome == "paid":
+            row = cur.execute(
+                "UPDATE studio_usage_invoices SET status = 'paid', "
+                "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), "
+                "paid_at = COALESCE(paid_at, now()) " + match,
+                (invoice_id, window_id, org, invoice_id)).fetchone()
+        elif outcome == "forgiven":
+            row = cur.execute(
+                "UPDATE studio_usage_invoices SET status = 'forgiven', "
+                "stripe_invoice_id = COALESCE(stripe_invoice_id, %s) " + match,
+                (invoice_id, window_id, org, invoice_id)).fetchone()
+        else:
+            row = cur.execute(
+                "UPDATE studio_usage_invoices SET "
+                "stripe_invoice_id = COALESCE(stripe_invoice_id, %s) " + match,
+                (invoice_id, window_id, org, invoice_id)).fetchone()
+    if row is None:
+        return None
+    return {
+        "invoice_window_id": window_id,
+        "status": row["status"],
+        "amount_usd": _usd_text(amount),
+        "amount_cents": to_cents(amount),
+        "stripe_invoice_id": invoice_id,
+    }
+
+
+def _reconcile_recorded_window(conn: Any, org: uuid.UUID, window_id: str, amount: Decimal,
+                               invoice_id: str, *, api_key: str,
+                               http: Optional[Callable[..., Any]]) -> Optional[Dict[str, Any]]:
+    """A stale pending threshold window whose Stripe invoice id is recorded
+    NEVER creates or pays anything: one bounded GET of that invoice (outside
+    any transaction, under PRE_TX_READ_DEADLINE_S), then paid -> paid, void ->
+    forgiven, anything else (open, processing ACH, uncollectible) -> nothing.
+    A read failure, or a body that is not this window's invoice, changes
+    nothing this round."""
+    try:
+        invoice = _stripe_get(f"/v1/invoices/{invoice_id}", api_key=api_key, http=http,
+                              deadline=_monotonic() + PRE_TX_READ_DEADLINE_S)
+    except StripeUnavailable:
+        _logger.warning("studio usage window reconcile read failed; retrying next round")
+        return None
+    if (_stripe_id(invoice.get("id")) != invoice_id
+            or _own_meta(invoice, "invoice_window_id") != window_id):
+        _logger.error("Studio usage invoice needs review: Stripe invoice does not match its window")
+        return None
+    return _settle_threshold_window(conn, org, window_id, amount, invoice, record=False)
+
+
+def _adopt_threshold_invoice(customer: str, window_id: str, cents: int, since: int, *,
+                             api_key: str, http: Optional[Callable[..., Any]]
+                             ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """-> (the invoice Stripe already holds for ``window_id``, or None; for a
+    draft one, the id of its existing item, or None). Lists the customer's
+    invoices created since ``since`` and a draft's items, under one
+    PRE_TX_READ_DEADLINE_S deadline, outside any transaction. Raises
+    StripeUnavailable on any read failure, and (logged as needing review) on
+    two invoices or two items for the window or an item with another charge:
+    the caller then creates nothing."""
+    deadline = _monotonic() + PRE_TX_READ_DEADLINE_S
+    invoices = _window_objects("/v1/invoices", {"customer": customer, "created[gte]": since},
+                               window_id, api_key=api_key, http=http, deadline=deadline)
+    if not invoices:
+        return None, None
+    invoice = invoices[0]
+    invoice_id = _stripe_id(invoice.get("id"))
+    if len(invoices) > 1 or invoice_id is None or not isinstance(invoice.get("status"), str):
+        _logger.error("Studio usage invoice needs review: Stripe holds %d invoices for one window",
+                      len(invoices))
+        raise StripeUnavailable("usage window needs review")
+    if invoice["status"] != "draft":
+        return invoice, None
+    items = _window_objects("/v1/invoiceitems", {"invoice": invoice_id}, window_id,
+                            api_key=api_key, http=http, deadline=deadline)
+    if not items:
+        return invoice, None
+    item_id = _adoptable_item(items[0], cents)
+    if len(items) > 1 or item_id is None:
+        _logger.error("Studio usage invoice needs review: Stripe holds %d invoice items for one "
+                      "window", len(items))
+        raise StripeUnavailable("usage window needs review")
+    return invoice, item_id
 
 
 _HANDLERS: Dict[str, Callable[[Any, Mapping[str, Any]], _Outcome]] = {
@@ -2166,8 +2368,23 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
 
     Claim (commit) -> Stripe invoice, invoice item, pay (deterministic keys from
     the window id) -> record. A concurrent caller sees the fresh pending window
-    and returns None; a window left pending by a crash resumes after
-    RESUME_PENDING_AFTER_S with the same keys, so Stripe never bills twice.
+    and returns None. A pending window older than RESUME_PENDING_AFTER_S never
+    relies on the idempotency keys alone (Stripe prunes them after 24 h, and an
+    ACH payment can process for days):
+
+    * its Stripe invoice id is recorded: it NEVER creates or pays again. One
+      bounded read of that invoice reconciles it (_reconcile_recorded_window):
+      paid -> paid, void -> forgiven, anything else or a read failure ->
+      nothing this round.
+    * no invoice id is recorded (a crash before the record): the customer's
+      invoices are listed first (_adopt_threshold_invoice). One found for the
+      window is adopted: a draft resumes with its existing item and is paid,
+      any other status is recorded and reconciled as above. Only a complete
+      listing with none found creates the invoice; a read failure or an
+      ambiguous listing creates nothing this round.
+
+    No database lock is held across any Stripe call: state is read and
+    committed, Stripe is called, then one short transaction compares and sets.
     Transport errors propagate and leave the window pending; an explicit payment
     failure (HTTP 402 decline, or status uncollectible/void) marks it failed and
     the account past_due at once. Any other unpaid status (for example "open",
@@ -2185,17 +2402,23 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
         if account is None or account["stripe_customer"] is None:
             return None
         pending = cur.execute(
-            "SELECT invoice_window_id, amount_usd, "
+            "SELECT invoice_window_id, amount_usd, stripe_invoice_id, "
+            "extract(epoch FROM created_at)::bigint AS created_epoch, "
             "created_at < now() - make_interval(secs => %s::double precision) AS stale "
             "FROM studio_usage_invoices WHERE org_id = %s AND status = 'pending' "
             "AND strpos(invoice_window_id, ':renewal:') = 0 ORDER BY created_at LIMIT 1",
             (RESUME_PENDING_AFTER_S, org)).fetchone()
+        recorded: Optional[str] = None
+        resumed_since: Optional[int] = None
         if pending is not None:
             if not pending["stale"]:
                 return None
             window_id, amount = pending["invoice_window_id"], pending["amount_usd"]
-            if not _verified_window(cur, org, window_id, amount):
-                return None
+            recorded = pending["stripe_invoice_id"]
+            if recorded is None:
+                if not _verified_window(cur, org, window_id, amount):
+                    return None
+                resumed_since = pending["created_epoch"]
         else:
             window_id = f"{org}:{account['next_invoice_window_seq']}"
             amount = _claim_unbilled(
@@ -2210,31 +2433,52 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
                         (org,))
         customer = account["stripe_customer"]
 
+    if recorded is not None:
+        return _reconcile_recorded_window(conn, org, window_id, amount, recorded,
+                                          api_key=key, http=http)
     cents = to_cents(amount)
-    invoice = _stripe_post("/v1/invoices", [
-        ("customer", customer),
-        ("collection_method", "charge_automatically"),
-        ("auto_advance", "false"),
-        # The item below is attached by id, so pending renewal items stay on
-        # the subscription's own invoice.
-        ("pending_invoice_items_behavior", "exclude"),
-        ("metadata[invoice_window_id]", window_id),
-        ("metadata[org_id]", str(org)),
-    ], api_key=key, idempotency_key=f"{window_id}:invoice", http=http)
-    invoice_id = _stripe_id(invoice.get("id"))
+    invoice_id: Optional[str] = None
+    item_id: Optional[str] = None
+    if resumed_since is not None:
+        try:
+            adopted, item_id = _adopt_threshold_invoice(
+                customer, window_id, cents, _lookup_since(resumed_since), api_key=key, http=http)
+        except StripeUnavailable:
+            _logger.warning("studio usage window adopt lookup failed; nothing created this round")
+            return None
+        if adopted is not None:
+            if adopted["status"] != "draft":
+                # Finalized already (paid, open or processing, void, ...):
+                # record it and reconcile; never pay it again.
+                return _settle_threshold_window(conn, org, window_id, amount, adopted,
+                                                record=True)
+            invoice_id = _stripe_id(adopted.get("id"))
     if invoice_id is None:
-        raise StripeUnavailable("stripe invoice response has no id")
-    item = _stripe_post("/v1/invoiceitems", [
-        ("customer", customer),
-        ("invoice", invoice_id),
-        ("amount", str(cents)),
-        ("currency", "usd"),
-        ("description", USAGE_DESCRIPTION),
-        ("metadata[invoice_window_id]", window_id),
-    ], api_key=key, idempotency_key=f"{window_id}:item", http=http)
-    item_id = _stripe_id(item.get("id"))
+        invoice = _stripe_post("/v1/invoices", [
+            ("customer", customer),
+            ("collection_method", "charge_automatically"),
+            ("auto_advance", "false"),
+            # The item below is attached by id, so pending renewal items stay on
+            # the subscription's own invoice.
+            ("pending_invoice_items_behavior", "exclude"),
+            ("metadata[invoice_window_id]", window_id),
+            ("metadata[org_id]", str(org)),
+        ], api_key=key, idempotency_key=f"{window_id}:invoice", http=http)
+        invoice_id = _stripe_id(invoice.get("id"))
+        if invoice_id is None:
+            raise StripeUnavailable("stripe invoice response has no id")
     if item_id is None:
-        raise StripeUnavailable("stripe invoice item response has no id")
+        item = _stripe_post("/v1/invoiceitems", [
+            ("customer", customer),
+            ("invoice", invoice_id),
+            ("amount", str(cents)),
+            ("currency", "usd"),
+            ("description", USAGE_DESCRIPTION),
+            ("metadata[invoice_window_id]", window_id),
+        ], api_key=key, idempotency_key=f"{window_id}:item", http=http)
+        item_id = _stripe_id(item.get("id"))
+        if item_id is None:
+            raise StripeUnavailable("stripe invoice item response has no id")
     try:
         paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [], api_key=key,
                             idempotency_key=f"{window_id}:pay", http=http)
