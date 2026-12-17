@@ -1,11 +1,33 @@
 """Studio support storage on the platform transaction pool."""
 
+import threading
 import time
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from studio_ticket_intake import classify, normalize
+
+_ATTEMPTS_LOCK = threading.Lock()
+_ATTEMPTS: dict[str, list[float]] = {}
+_ATTEMPT_WINDOW_SECONDS = 3600.0
+_MAX_ATTEMPTS_PER_WINDOW = 30
+_MAX_ATTEMPT_OWNERS = 2048
+
+
+def _record_attempt(owner: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _ATTEMPT_WINDOW_SECONDS
+    with _ATTEMPTS_LOCK:
+        hits = [t for t in _ATTEMPTS.get(owner, ()) if t > cutoff]
+        if len(hits) >= _MAX_ATTEMPTS_PER_WINDOW:
+            _ATTEMPTS[owner] = hits
+            raise HTTPException(429, "Please try again in an hour")
+        if owner not in _ATTEMPTS and len(_ATTEMPTS) >= _MAX_ATTEMPT_OWNERS:
+            oldest = next(iter(_ATTEMPTS))
+            del _ATTEMPTS[oldest]
+        hits.append(now)
+        _ATTEMPTS[owner] = hits
 
 
 def transaction():
@@ -38,6 +60,7 @@ def inbox(owner):
 
 
 def create(owner, body):
+    _record_attempt(owner)
     with transaction() as db:
         # Serialize the per-account rate limit and retry check across API tasks.
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (owner,))
