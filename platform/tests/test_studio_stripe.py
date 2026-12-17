@@ -115,9 +115,11 @@ class FakeStripe:
         key = headers.get("Idempotency-Key")
         with self._lock:
             self.calls.append((path, params, key))
-            for suffix, status in self.fail.items():
+            for suffix, status in self.fail.items():  # status, or (status, error body)
                 if path.endswith(suffix):
-                    return _Response(status, {"error": {"type": "card_error"}})
+                    status, err = status if isinstance(status, tuple) else (status, {
+                        "error": {"type": "card_error"}})
+                    return _Response(status, err)
             if key is not None and key in self._replay:
                 if self._replay[key][0] != params:
                     return _Response(400, {"error": {"type": "idempotency_error"}})
@@ -153,6 +155,9 @@ class FakeStripe:
                     return _Response(402, missing)
                 if body["id"] in self.objects:
                     self.objects[body["id"]]["status"] = self.pay_status
+            elif path.startswith("/v1/invoices/"):  # metadata update
+                body = self.objects.setdefault(path.rsplit("/", 1)[1], {"metadata": {}})
+                body["metadata"].update({k[9:-1]: v for k, v in params.items()})
             elif path.startswith("/v1/customers/"):
                 body = {"id": path.rsplit("/", 1)[1], "object": "customer"}
                 self.customer_pm[body["id"]] = params["invoice_settings[default_payment_method]"]
@@ -1360,10 +1365,18 @@ def test_threshold_invoice_claims_once_under_concurrency(org):
     assert len(stripe.calls) == 3
 
 
-def test_declined_usage_invoice_sets_past_due_and_blocks_turns(org):
+@pytest.mark.parametrize("error", [  # every 402 but code "missing" is a payment failure
+    {"type": "card_error"},
+    {"type": "invalid_request_error", "code": "invoice_payment_intent_requires_action"},
+    {"type": "invalid_request_error", "code": "billing_invalid_mandate"},
+    {"type": "card_error", "code": "missing"}])
+def test_declined_usage_invoice_sets_past_due_and_blocks_turns(org, error):
+    with pytest.raises(billing.StripeCardDeclined):
+        billing._stripe_post("/v1/invoices/in_x/pay", [], api_key=KEY,
+                             http=lambda *_a, **_k: _Response(402, {"error": error}))
     org.activate()
     stripe = FakeStripe()
-    stripe.fail["/pay"] = 402
+    stripe.fail["/pay"] = (402, {"error": error})
     org.usage("25.000000")
     result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
     assert result["status"] == "failed"
@@ -1410,6 +1423,10 @@ def test_usage_invoice_charges_the_card_checkout_left_on_the_subscription(org, c
     assert org.webhook("checkout.session.completed", session)[1]["status"] == "active"
     assert stripe.customer_pm == {org.customer: card} and stripe.calls[-1][1] == {
         "invoice_settings[default_payment_method]": card}
+    stripe.customer_pm[org.customer] = "pm_chosen"  # a default the customer set is kept
+    posts = len(stripe.calls)
+    assert org.webhook("checkout.session.completed", session)[1]["status"] == "active"
+    assert stripe.customer_pm[org.customer] == "pm_chosen" and len(stripe.calls) == posts
     # Usage resolves the subscription's card itself, whatever the customer holds.
     stripe.customer_pm.clear()
     org.usage("25.000000")
@@ -1438,55 +1455,126 @@ def test_usage_invoice_charges_the_card_checkout_left_on_the_subscription(org, c
     second = f"{org.id}:2"
     windows = lambda: {w["invoice_window_id"]: w for w in org.windows()}  # noqa: E731
     assert (windows()[second]["status"], windows()[second]["stripe_invoice_id"]) == ("pending", None)
-    # Customer default as the fallback; a 402 "missing" is never a decline.
+    # Customer default as the fallback. A 402 "missing" after a card was
+    # resolved is a collection failure (failed, past_due), never a pending
+    # window no webhook settles; recovery then pays it.
     stripe.customer_pm[org.customer] = "pm_customer"
     org.q(aged, (org.id,))
     result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=_no_card_on_pay(stripe),
                                                   api_key=KEY)
     created = [p for path, p, _k in stripe.calls if path == "/v1/invoices"]
-    assert result["status"] == "pending" and created[-1]["default_payment_method"] == "pm_customer"
-    assert [w["status"] for w in windows().values()].count("paid") == 1
+    assert result["status"] == "failed" and created[-1]["default_payment_method"] == "pm_customer"
     assert (windows()[second]["status"], windows()[second]["stripe_invoice_id"]) == (
-        "pending", result["stripe_invoice_id"])
+        "failed", result["stripe_invoice_id"])
+    assert org.account()["status"] == "past_due"
+    org.q("UPDATE studio_accounts SET subscription_paid_count = 1 WHERE org_id = %s", (org.id,))
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert (result["status"], stripe.calls[-1][2]) == ("paid", f"{second}:pay:pm_customer")
+    assert [w["status"] for w in windows().values()] == ["paid", "paid"]
     assert org.account()["status"] == "active" and all(foreign[4:] not in str(c) for c in stripe.calls)
     assert billing.check_usage_turn_allowed(org.conn, org.id).reason != billing.ACCOUNT_PAST_DUE
 
 
-def test_failed_usage_window_with_open_invoice_recovers_on_the_next_pass(org):
-    # An account the missing-card bug locked: window failed, past_due, and its
-    # invoice (no payment method) still open in Stripe.
+def test_failed_usage_window_with_open_invoice_recovers_on_the_next_pass(org, caplog):
+    # A card resolved (the customer default) but Stripe answered 402
+    # "missing": the window fails and the account goes past_due at once.
     org.activate()
-    stripe = FakeStripe()
+    stripe = org.stripe
     org.usage("25.000000")
     stripe.sub_pm[org.subscription] = None
     stripe.customer_pm[org.customer] = "pm_gone"
-    invoice = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=_no_card_on_pay(stripe),
-                                                   api_key=KEY)["stripe_invoice_id"]
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=_no_card_on_pay(stripe),
+                                                  api_key=KEY)
+    invoice, window = result["stripe_invoice_id"], f"{org.id}:1"
+    assert result["status"] == "failed" and org.account()["status"] == "past_due"
     stripe.objects[invoice].update(status="open", default_payment_method=None)
     stripe.customer_pm.clear()
-    org.q("UPDATE studio_usage_invoices SET status = 'failed' WHERE org_id = %s", (org.id,))
+    run = lambda: billing.maybe_invoice_unbilled_usage(  # noqa: E731
+        org.conn, org.id, http=stripe, api_key=KEY)
+    caplog.set_level(logging.ERROR, logger=billing.__name__)
+    posts = len(stripe.calls)
+    assert run() is None and len(stripe.calls) == posts and "not retried" in caplog.text  # no card
+    # A canceled or inactive account is never recovered, by a pass or a webhook.
+    stripe.sub_pm[org.subscription] = "pm_new"
+    for status in ("canceled", "inactive"):
+        org.q("UPDATE studio_accounts SET status = %s WHERE org_id = %s", (status, org.id))
+        assert run() is None
+        assert org.webhook("customer.updated", {"id": org.customer})[1]["ignored"] is True
+    assert len(stripe.calls) == posts
     org.q("UPDATE studio_accounts SET status = 'past_due' WHERE org_id = %s", (org.id,))
-    window = f"{org.id}:1"
-    # A real decline on the retry keeps it failed and past_due.
+    # A decline keeps it failed and records the card on the invoice: that
+    # card is never tried again, even after its idempotency key expires.
     stripe.sub_pm[org.subscription] = "pm_declined"
     stripe.fail["/pay"] = 402
-    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)[
-        "status"] == "failed"
-    assert stripe.calls[-1] == (f"/v1/invoices/{invoice}/pay", {"payment_method": "pm_declined"},
+    assert run()["status"] == "failed"
+    assert stripe.calls[-2] == (f"/v1/invoices/{invoice}/pay", {"payment_method": "pm_declined"},
                                 f"{window}:pay:pm_declined")
-    assert [w["status"] for w in org.windows()] == ["failed"]
-    assert org.account()["status"] == "past_due"
-    # A new card is a new key: paid, settled, and the account unblocks.
     del stripe.fail["/pay"]
+    stripe.expire_keys()
+    posts = len(stripe.calls)
+    assert run() is None and len(stripe.calls) == posts
+    assert (org.windows()[0]["status"], org.account()["status"]) == ("failed", "past_due")
+    # A card added in the portal recovers after the webhook commits and unlocks.
     stripe.sub_pm[org.subscription] = "pm_new"
-    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
-    assert (result["status"], result["invoice_window_id"]) == ("paid", window)
+    attached = {"id": "pm_new", "object": "payment_method", "customer": org.customer}
+    assert org.webhook("payment_method.attached", attached)[1]["recovery"] is True
     assert stripe.calls[-1][2] == f"{window}:pay:pm_new"
     assert [w["status"] for w in org.windows()] == ["paid"] and org.account()["status"] == "active"
     assert billing.check_usage_turn_allowed(org.conn, org.id).allowed is True
-    posts = len(stripe.calls)
-    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
-    assert len(stripe.calls) == posts
+    assert org.webhook("payment_method.attached", attached)[1]["ignored"] is True
+    # A recovery /pay that answers open (processing) leaves the window failed;
+    # its invoice.paid settles it and unlocks with no subscription event.
+    stripe.fail["/pay"] = 402
+    org.usage("21.000000")
+    second = run()
+    assert second["status"] == "failed" and org.account()["status"] == "past_due"
+    del stripe.fail["/pay"]
+    stripe.pay_status = "open"
+    updated = {"id": org.subscription, "customer": org.customer, "status": "active"}
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
+    assert stripe.calls[-2][2] == f"{second['invoice_window_id']}:pay:pm_new"
+    assert org.account()["status"] == "past_due"
+    paid = {"id": second["stripe_invoice_id"], "customer": org.customer, "billing_reason": "manual",
+            "metadata": {"invoice_window_id": second["invoice_window_id"]}}
+    assert org.webhook("invoice.paid", paid)[1] == {
+        "received": True, "status": "active", "counted": False, "window_paid": True}
+    assert [w["status"] for w in org.windows()] == ["paid", "paid"]
+
+
+def test_recover_locked_accounts_touches_only_past_due_orgs(org, make_org, caplog):
+    stripe = org.stripe
+
+    def locked(status, invoice_status="open", meta=None):
+        org_id, tag = make_org(name=f"Studio billing {uuid.uuid4().hex[:10]}").org_id, uuid.uuid4().hex
+        window, invoice = f"{org_id}:1", f"in_{tag}"
+        org.q("INSERT INTO studio_accounts (org_id, plan, status, stripe_customer, "
+              "stripe_subscription_id, subscription_paid_count) VALUES (%s, 'studio_usage', %s, "
+              "%s, %s, 1)", (org_id, status, f"cus_{tag}", f"sub_{tag}"))
+        org.q("INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status, "
+              "stripe_invoice_id) VALUES (%s, %s, 1, 'failed', %s)", (window, org_id, invoice))
+        stripe.objects[invoice] = {"id": invoice, "customer": f"cus_{tag}", "status": invoice_status,
+                                   "created": 0, "metadata": {"invoice_window_id": meta or window}}
+        return org_id, invoice
+
+    # Payable, canceled, inactive, already paid in Stripe, invoice of another window.
+    rows = [locked("past_due"), locked("canceled"), locked("inactive"),
+            locked("past_due", "paid"), locked("past_due", meta="other")]
+    orgs = [org_id for org_id, _invoice in rows]
+    caplog.set_level(logging.ERROR, logger=billing.__name__)
+    results = billing.recover_locked_accounts(org.conn, 10, org_ids=orgs, http=stripe, api_key=KEY)
+    assert {r["org_id"]: r["status"] for r in results} == {
+        str(orgs[0]): "paid", str(orgs[3]): "paid", str(orgs[4]): None}
+    assert [p for p, _q, _k in stripe.calls] == [f"/v1/invoices/{rows[0][1]}/pay"]
+    assert [org.q("SELECT a.status, w.status AS window FROM studio_accounts a JOIN "
+                  "studio_usage_invoices w USING (org_id) WHERE org_id = %s", (o,))[0]
+            for o in orgs] == [{"status": a, "window": w} for a, w in (
+                ("active", "paid"), ("canceled", "failed"), ("inactive", "failed"),
+                ("active", "paid"), ("past_due", "failed"))]
+    assert "does not match failed window" in caplog.text
+    assert len(billing.recover_locked_accounts(org.conn, 1, org_ids=orgs, http=stripe,
+                                               api_key=KEY)) == 1  # bounded
+    with pytest.raises(ValueError):
+        billing.recover_locked_accounts(org.conn, 0, http=stripe, api_key=KEY)
 
 
 def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org, make_org):
