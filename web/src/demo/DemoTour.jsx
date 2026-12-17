@@ -169,7 +169,7 @@ export default function DemoTour({
   bannerSubtitle = 'Real drawing, real tools. Every number below is computed live.',
 }) {
   const [uncontrolled, setUncontrolled] = useState(0)
-  const index = typeof controlledIndex === 'number' ? controlledIndex : uncontrolled
+  const index = Math.min(steps.length - 1, typeof controlledIndex === 'number' ? controlledIndex : uncontrolled)
   // Phone width: the card is a collapsed coach (step, title, controls) that
   // the reader expands for the body copy. Desktop never reads this.
   const narrow = useNarrowViewport()
