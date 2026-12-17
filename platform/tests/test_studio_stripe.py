@@ -64,6 +64,9 @@ class FakeStripe:
         self.invoice_status = {}  # invoice id -> status for GET /v1/invoices/{id}; default open
         self.invoice_read_status = 200
         self.reads = []  # path of every GET
+        self.objects = {}  # id -> every invoice and invoice item created, for GET and lists
+        self.created = []  # (path, id) per object created; an idempotent replay adds none
+        self.list_status = 200
         self._replay = {}
         self._next = 0
         self._lock = threading.Lock()
@@ -78,13 +81,17 @@ class FakeStripe:
         if method == "GET" and path.startswith("/v1/invoices/") and path.endswith("/lines"):
             assert data is None and allow_redirects is False
             return self._lines(path.split("/")[3], dict(params))
+        if method == "GET" and path in ("/v1/invoices", "/v1/invoiceitems"):
+            assert data is None and allow_redirects is False
+            return self._list(path, dict(params))
         if method == "GET" and path.startswith("/v1/invoices/"):
             assert data is None and allow_redirects is False and params == {}
             if self.invoice_read_status != 200:
                 return _Response(self.invoice_read_status, {"error": {"type": "api_error"}})
             invoice = path.rsplit("/", 1)[1]
-            return _Response(200, {"id": invoice, "object": "invoice",
-                                   "status": self.invoice_status.get(invoice, "open")})
+            stored = self.objects.get(invoice, {})
+            return _Response(200, dict(stored, id=invoice, object="invoice", status=self.invoice_status.get(
+                invoice, stored.get("status", "open"))))
         if method == "GET":
             assert path.startswith("/v1/subscriptions/") and data is None
             assert allow_redirects is False and params == {"expand[]": "latest_invoice"}
@@ -109,12 +116,22 @@ class FakeStripe:
                 body = {"id": f"cus_{n}"}
             elif path == "/v1/checkout/sessions":
                 body = {"id": f"cs_test_{n}", "url": f"https://checkout.stripe.com/c/pay/cs_test_{n}"}
-            elif path == "/v1/invoices":
-                body = {"id": f"in_{n}", "status": "draft"}
-            elif path == "/v1/invoiceitems":
-                body = {"id": f"ii_{n}"}
+            elif path in ("/v1/invoices", "/v1/invoiceitems"):
+                body = {"id": f"{'in' if path == '/v1/invoices' else 'ii'}_{n}",
+                        "created": int(time.time()), "customer": params.get("customer"),
+                        "metadata": {k[9:-1]: v for k, v in params.items()
+                                     if k.startswith("metadata[")}}
+                if path == "/v1/invoices":
+                    body["status"] = "draft"
+                else:
+                    body.update(invoice=params.get("invoice"), amount=int(params["amount"]),
+                                currency=params["currency"])
+                self.objects[body["id"]] = dict(body)
+                self.created.append((path, body["id"]))
             elif path.endswith("/pay"):
                 body = {"id": path.split("/")[3], "status": self.pay_status}
+                if body["id"] in self.objects:
+                    self.objects[body["id"]]["status"] = self.pay_status
             elif path == "/v1/billing_portal/sessions":
                 body = {"id": f"bps_{n}", "url": f"https://billing.stripe.com/p/session/test_{n}"}
                 if self.portal_body is not None:
@@ -127,6 +144,31 @@ class FakeStripe:
 
     def paths(self):
         return [path for path, _params, _key in self.calls]
+
+    def creates(self, path):
+        return [oid for kind, oid in self.created if kind == path]
+
+    def expire_keys(self):
+        """Stripe prunes idempotency keys after 24 hours."""
+        self._replay.clear()
+
+    def _list(self, path, params):
+        if self.list_status != 200:
+            return _Response(self.list_status, {"error": {"type": "api_error"}})
+        allowed = {"customer", "created[gte]", "limit", "starting_after"}
+        assert params.get("limit") == 100 and set(params) <= allowed | (
+            {"invoice"} if path == "/v1/invoiceitems" else set())
+        prefix = "in_" if path == "/v1/invoices" else "ii_"
+        rows = [o for o in reversed(list(self.objects.values()))  # newest first, like Stripe
+                if o["id"].startswith(prefix)
+                and all(o.get(k) == params[k] for k in ("customer", "invoice") if k in params)
+                and o["created"] >= params.get("created[gte]", 0)]
+        start = 0
+        if "starting_after" in params:
+            start = [o["id"] for o in rows].index(params["starting_after"]) + 1
+        page = rows[start:start + self.lines_page]
+        return _Response(200, {"object": "list", "data": [dict(o) for o in page],
+                               "has_more": start + len(page) < len(rows)})
 
     def serve_lines(self, invoice, lines):
         self.invoice_lines[invoice] = [dict(line, id=f"il_{uuid.uuid4().hex}") for line in lines]
@@ -1531,12 +1573,113 @@ def test_interrupted_usage_invoice_resumes_with_same_keys(org):
           "WHERE org_id = %s", (org.id,))
     result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
     assert result["status"] == "paid" and result["invoice_window_id"] == f"{org.id}:1"
+    # The resume adopts the draft invoice and its item Stripe already holds
+    # (listed by metadata) and only pays, with the same key.
     keys = [key for _path, _params, key in stripe.calls]
-    assert keys == keys[:3] * 2
-    assert len({params.get("invoice") for path, params, _ in stripe.calls
-                if path == "/v1/invoiceitems"}) == 1
+    assert keys == keys[:3] + [f"{org.id}:1:pay"]
+    assert (len(stripe.creates("/v1/invoices")), len(stripe.creates("/v1/invoiceitems"))) == (1, 1)
     assert org.account()["subscription_paid_count"] == 1
     assert [w["status"] for w in org.windows()] == ["paid"]
+
+
+@pytest.mark.parametrize("stripe_status, expected", [
+    ("open", "pending"), ("uncollectible", "pending"), ("paid", "paid"), ("void", "forgiven"),
+    (None, "pending")])  # None: the invoice read fails
+def test_recorded_usage_invoice_past_24h_reconciles_and_never_bills_twice(org, stripe_status,
+                                                                         expected):
+    # A recorded invoice whose ACH payment still processes 25 h later, after
+    # Stripe pruned its idempotency keys, plus another $20 of usage: never a
+    # second invoice or payment, one read of the recorded invoice only.
+    org.activate()
+    stripe = FakeStripe()
+    stripe.pay_status = "open"
+    org.usage("22.000000")
+    invoice = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe,
+                                                   api_key=KEY)["stripe_invoice_id"]
+    org.q("UPDATE studio_usage_invoices SET created_at = created_at - interval '25 hours' "
+          "WHERE org_id = %s", (org.id,))
+    stripe.expire_keys()
+    org.usage("20.000000")
+    if stripe_status is None:
+        stripe.invoice_read_status = 500
+    else:
+        stripe.invoice_status[invoice] = stripe_status
+    posts, reads = len(stripe.calls), len(stripe.reads)
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert len(stripe.calls) == posts and stripe.reads[reads:] == [f"/v1/invoices/{invoice}"]
+    assert [(w["status"], w["stripe_invoice_id"]) for w in org.windows()] == [(expected, invoice)]
+    assert (org.unbilled(), org.account()["status"]) == (1, "active")
+    if expected == "pending":
+        assert result is None
+        return
+    assert (result["status"], result["invoice_window_id"]) == (expected, f"{org.id}:1")
+    # Settled: the new usage bills in its own window.
+    stripe.pay_status = "paid"
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)[
+        "invoice_window_id"] == f"{org.id}:2"
+    assert len(stripe.creates("/v1/invoices")) == 2 and org.unbilled() == 0
+
+
+@pytest.mark.parametrize("stripe_status, expected", [
+    ("draft", "paid"), ("open", "pending"), ("paid", "paid"), ("void", "forgiven"),
+    (None, "pending")])  # None: the invoice list read fails
+def test_unrecorded_usage_window_past_24h_adopts_the_stripe_invoice(org, stripe_status, expected):
+    # A crash left the window pending with no invoice id recorded; the resume
+    # comes after Stripe pruned its keys. The invoice Stripe holds for the
+    # window (metadata) is adopted, never duplicated; a draft is only paid.
+    org.activate()
+    stripe = FakeStripe()
+    stripe.fail["/pay"] = 503
+    org.usage("21.000000")
+    with pytest.raises(billing.StripeUnavailable):
+        billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    del stripe.fail["/pay"]
+    (invoice,), (item,) = stripe.creates("/v1/invoices"), stripe.creates("/v1/invoiceitems")
+    if stripe_status is None:
+        stripe.list_status = 500
+    elif stripe_status != "draft":
+        stripe.objects[invoice]["status"] = stripe_status  # Stripe finalized it before the crash
+    org.q("UPDATE studio_usage_invoices SET created_at = created_at - interval '25 hours' "
+          "WHERE org_id = %s", (org.id,))
+    stripe.expire_keys()
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert stripe.creates("/v1/invoices") == [invoice] and stripe.creates("/v1/invoiceitems") == [item]
+    pays = [path for path in stripe.paths() if path.endswith("/pay")]
+    assert pays == [f"/v1/invoices/{invoice}/pay"] * (2 if stripe_status == "draft" else 1)
+    recorded = None if stripe_status is None else invoice
+    assert [(w["status"], w["stripe_invoice_id"]) for w in org.windows()] == [(expected, recorded)]
+    assert result is None if stripe_status is None else result["status"] == expected
+    if stripe_status == "draft":
+        assert org.windows()[0]["stripe_invoice_item_id"] == item
+
+
+def test_replayed_renewal_attach_past_24h_adopts_the_item_stripe_holds(org):
+    org.activate(paid=2)
+    stripe = FakeStripe()
+    org.usage("3.000000")
+    upcoming = {"object": "invoice", "customer": org.customer, "subscription": org.subscription,
+                "period_end": 1893456000}
+    raw, header = signed(event("invoice.upcoming", upcoming, f"evt_{uuid.uuid4().hex}"))
+
+    def deliver():
+        return billing.handle_webhook_event(org.conn, raw, header, webhook_secret=WEBHOOK_SECRET,
+                                            http=stripe, api_key=KEY)
+
+    window = f"{org.id}:renewal:{org.subscription}_1893456000"
+    assert deliver() == (200, {"received": True, "attached": window})
+    (item,) = stripe.creates("/v1/invoiceitems")
+    # The stamp never landed (a crash after Stripe created the item) and the
+    # replay arrives after Stripe pruned the key: the item is adopted.
+    org.q("UPDATE studio_usage_invoices SET stripe_invoice_item_id = NULL, "
+          "created_at = created_at - interval '25 hours' WHERE org_id = %s", (org.id,))
+    stripe.expire_keys()
+    stripe.list_status = 500
+    assert deliver()[0] == 503  # a failed lookup creates nothing
+    stripe.list_status = 200
+    assert deliver() == (200, {"received": True, "attached": window})
+    assert stripe.creates("/v1/invoiceitems") == [item] and len(stripe.calls) == 1
+    assert org.windows()[0]["stripe_invoice_item_id"] == item
+    assert deliver() == (200, {"duplicate": True})
 
 
 def test_usage_invoice_paid_webhook_marks_window_once_and_never_counts(org):
