@@ -1,0 +1,1 @@
+{"name":"calc-demo","version":"1.0.0","description":"Exercises the host-free Electrical calc engine on textbook cases.","entry":"main.csx","params":{"type":"object","properties":{"xfmrKva":{"type":"integer","default":3600}}},"returns":{"type":"object"},"capabilities":["drawing.read"],"hosts":{"revit_min":2025},"timeout_ms":60000,"idempotent":true}
