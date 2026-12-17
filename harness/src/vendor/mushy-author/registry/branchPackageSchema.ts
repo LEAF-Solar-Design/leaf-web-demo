@@ -299,18 +299,20 @@ export function interactionDiagnostics(params: unknown): BranchDiagnostic[] {
   const path = `params.${UI_KEYWORD}`;
   const fail = (message: string) => errors.push({ rule: "V7", path, message });
   const ui = params[UI_KEYWORD];
-  if (!object(ui)) { fail("expected an object with action and mode"); return errors; }
+  if (!object(ui)) { fail("expected an object with action and optional mode"); return errors; }
   for (const key of Object.keys(ui)) if (!UI_KEYS.includes(key)) fail(`unknown key ${key}; allowed: ${UI_KEYS.join(", ")}`);
   if (!printableLabel(ui.action, 60)) fail("action must be 1..60 printable characters");
-  if (typeof ui.mode !== "string" || !UI_MODES.includes(ui.mode)) fail(`mode must be one of: ${UI_MODES.join(", ")}`);
+  if (Object.hasOwn(ui, "mode") && (typeof ui.mode !== "string" || !UI_MODES.includes(ui.mode))) {
+    fail(`mode must be one of: ${UI_MODES.join(", ")}`);
+  }
   if (ui.point_param !== undefined && (typeof ui.point_param !== "string" || !points.has(ui.point_param))) {
     fail(`point_param must name a params property that declares ${POINT_KEYWORD}`);
   }
   if (ui.pick_param !== undefined && (typeof ui.pick_param !== "string" || !picks.has(ui.pick_param))) {
     fail("pick_param must name a params property that declares x-leaf-pick");
   }
-  if (ui.mode === "toggle" && ui.point_param === undefined && ui.pick_param === undefined) {
-    fail("a toggle action needs point_param or pick_param so each canvas click has an input");
+  if (ui.mode === "toggle" && ui.point_param === undefined && points.size === 0) {
+    fail(`a toggle action requires a point input. Add an ${POINT_KEYWORD} input or use mode "once".`);
   }
   return errors;
 }
