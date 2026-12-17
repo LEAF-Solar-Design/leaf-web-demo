@@ -1,0 +1,138 @@
+{
+ "loadedTypes": [
+  {
+   "category": "ElectricalEquipment",
+   "family": "Generic Transformer",
+   "type": "Generic 2500kVA"
+  },
+  {
+   "category": "ElectricalEquipment",
+   "family": "Generic Transformer",
+   "type": "Giga 3600kVA 24.9kV-415Y"
+  },
+  {
+   "category": "ElectricalEquipment",
+   "family": "Generic Switchboard",
+   "type": "Generic 4000A"
+  },
+  {
+   "category": "ElectricalEquipment",
+   "family": "Generic Switchboard",
+   "type": "Giga 5000A 415V 100kA"
+  }
+ ],
+ "equipment": [
+  {
+   "uniqueId": "EQ-XFMR-1",
+   "name": "XFMR-1",
+   "family": "Generic Transformer",
+   "type": "Generic 2500kVA",
+   "points": [
+    [
+     10,
+     2
+    ],
+    [
+     12.4,
+     2
+    ],
+    [
+     12.4,
+     4.2
+    ],
+    [
+     10,
+     4.2
+    ]
+   ],
+   "level": 0,
+   "height": 2.2,
+   "parameters": {
+    "Mark": "XFMR-1"
+   }
+  },
+  {
+   "uniqueId": "EQ-SWBD-1",
+   "name": "SWBD-1",
+   "family": "Generic Switchboard",
+   "type": "Generic 4000A",
+   "points": [
+    [
+     14,
+     2
+    ],
+    [
+     18,
+     2
+    ],
+    [
+     18,
+     2.9
+    ],
+    [
+     14,
+     2.9
+    ]
+   ],
+   "level": 0,
+   "height": 2.3,
+   "parameters": {
+    "Mark": "SWBD-1"
+   }
+  },
+  {
+   "uniqueId": "EQ-RACK-1",
+   "name": "RACK-001",
+   "family": "Generic Rack",
+   "type": "600x1200",
+   "points": [
+    [
+     20,
+     10
+    ],
+    [
+     20.6,
+     10
+    ],
+    [
+     20.6,
+     11.2
+    ],
+    [
+     20,
+     11.2
+    ]
+   ],
+   "level": 0,
+   "height": 2.1,
+   "parameters": {
+    "Mark": "RACK-001"
+   }
+  }
+ ],
+ "specTable": {
+  "columns": [
+   "spec_id",
+   "kva",
+   "rated_amps",
+   "sccr_or_aic_ka",
+   "impedance_pct"
+  ],
+  "rows": [
+   {
+    "spec_id": "XFMR-3600",
+    "kva": 3600,
+    "rated_amps": 5008,
+    "sccr_or_aic_ka": null,
+    "impedance_pct": 5.75
+   },
+   {
+    "spec_id": "SWBD-5000",
+    "kva": null,
+    "rated_amps": 5000,
+    "sccr_or_aic_ka": 100,
+    "impedance_pct": null
+   }
+  ]
+ }
+}

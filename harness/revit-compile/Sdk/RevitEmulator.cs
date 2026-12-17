@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Leaf.Revit;
 
@@ -25,6 +26,12 @@ public sealed class RevitEmulator : ITransport
         public double Height { get; init; }
         public string? HostId { get; init; }
         public double Width { get; init; }
+        public string? Name { get; init; }
+        public string? Family { get; set; }
+        public string? TypeName { get; set; }
+        public string? Text { get; init; }
+        public Dictionary<string, object>? Parameters { get; set; }
+        public (int R, int G, int B)? Color { get; set; }
         public double Diameter { get; init; }
         public double Level { get; set; }
         public bool Closed { get; init; }
@@ -34,6 +41,8 @@ public sealed class RevitEmulator : ITransport
         public Element Translated(string id, double dx, double dy, double dz) => new()
         {
             UniqueId = id, Type = Type, LeafKind = LeafKind, Thickness = Thickness, Height = Height, Diameter = Diameter,
+            Width = Width, Name = Name, Family = Family, TypeName = TypeName, Text = Text, Color = Color,
+            Parameters = Parameters is null ? null : new(Parameters),
             Closed = Closed, WasSeeded = id == UniqueId && WasSeeded,
             Begin = new Pt(Begin.X + dx, Begin.Y + dy, Begin.Z + dz),
             End = new Pt(End.X + dx, End.Y + dy, End.Z + dz),
@@ -45,6 +54,10 @@ public sealed class RevitEmulator : ITransport
     private readonly List<Element> _order = new();
     private readonly Dictionary<string, Element> _byId = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _openingHosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<(string Category, string Family, string Type)> _loadedTypes = new();
+    private readonly HashSet<(string Category, string Family, string Type)> _loadedTypeSet = new();
+    private string[] _specColumns = [];
+    private readonly List<Dictionary<string, object?>> _specRows = new();
     private List<string>? _selectedIds;
     private readonly List<string> _createdIds = new(), _updatedIds = new(), _erasedIds = new();
     private readonly List<(string Code, string Message)> _fidelity = new() { ("emulated_host", "Ran against the Studio Revit emulator, not Revit.") };
@@ -67,6 +80,14 @@ public sealed class RevitEmulator : ITransport
                 "CreateWindows" => Create(command, parameters, "windowsData", "Window"),
                 "CreateConduits" => Create(command, parameters, "conduitsData", "Conduit"),
                 "CreateModelLines" => Create(command, parameters, "linesData", "ModelLine"),
+                "GetEquipment" => GetEquipment(command, parameters),
+                "ListTypes" => ListTypes(command, parameters),
+                "ChangeType" => ChangeType(command, parameters),
+                "GetSpecTable" => GetSpecTable(command, parameters),
+                "SetParameters" => SetParameters(command, parameters),
+                "GetParameters" => GetParameters(command, parameters),
+                "ColorElements" => ColorElements(command, parameters),
+                "CreateTextNotes" => Create(command, parameters, "notesData", "TextNote"),
                 "GetElementsByType" => Ids(_order.Where(e => e.Type == Str(command, parameters, "elementType")).Select(e => e.UniqueId)),
                 "GetSelectedElements" => Selection(),
                 "GetDetailsOfElements" => Details(command, parameters),
@@ -87,7 +108,8 @@ public sealed class RevitEmulator : ITransport
             var pending = new List<Element>();
             long points = 0;
             foreach (var (key, type) in new[] { ("floors", "Floor"), ("slabs", "Floor"), ("walls", "Wall"),
-                ("conduits", "Conduit"), ("modelLines", "ModelLine"), ("polylines", "ModelLine") })
+                ("conduits", "Conduit"), ("modelLines", "ModelLine"), ("polylines", "ModelLine"),
+                ("equipment", "ElectricalEquipment") })
             {
                 if (seed[key] is not JsonArray entries) continue;
                 foreach (var item in entries)
@@ -104,7 +126,57 @@ public sealed class RevitEmulator : ITransport
             foreach (var e in pending)
                 if (!known.Add(e.UniqueId)) throw Bad(cmd, "duplicate element id in drawing seed");
 
+            var pendingTypes = new List<(string Category, string Family, string Type)>();
+            if (seed.ContainsKey("loadedTypes"))
+            {
+                var entries = Arr(cmd, seed, "loadedTypes");
+                if (entries.Count > MaxElements) throw Cap();
+                foreach (var item in entries)
+                {
+                    if (item is not JsonObject obj) throw Bad(cmd, "loadedTypes entries must be objects");
+                    pendingTypes.Add((Str(cmd, obj, "category"), Str(cmd, obj, "family"), Str(cmd, obj, "type")));
+                }
+            }
+
+            string[]? pendingSpecColumns = null;
+            List<Dictionary<string, object?>>? pendingSpecRows = null;
+            if (seed.ContainsKey("specTable"))
+            {
+                if (seed["specTable"] is not JsonObject tableObj) throw Bad(cmd, "specTable must be an object");
+                var colsArr = Arr(cmd, tableObj, "columns");
+                var rowsArr = Arr(cmd, tableObj, "rows");
+                if (colsArr.Count > 64) throw Bad(cmd, "specTable has at most 64 columns");
+                if (rowsArr.Count > 5000) throw Bad(cmd, "specTable has at most 5000 rows");
+                var colNames = new string[colsArr.Count];
+                var colSeen = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < colsArr.Count; i++)
+                {
+                    var name = Text(cmd, colsArr[i]);
+                    if (!colSeen.Add(name)) throw Bad(cmd, "duplicate column in specTable");
+                    colNames[i] = name;
+                }
+                var parsedRows = new List<Dictionary<string, object?>>(rowsArr.Count);
+                foreach (var item in rowsArr)
+                {
+                    if (item is not JsonObject rowObj) throw Bad(cmd, "specTable rows must be objects");
+                    var dict = new Dictionary<string, object?>(colNames.Length);
+                    foreach (var col in colNames)
+                    {
+                        var cell = rowObj[col];
+                        if (cell is null) { dict[col] = null; continue; }
+                        if (cell is not JsonValue v) throw Bad(cmd, "specTable cells must be number, string, boolean or null");
+                        if (v.TryGetValue<string>(out var s)) dict[col] = s;
+                        else if (v.TryGetValue<bool>(out var b)) dict[col] = b;
+                        else dict[col] = Num(cmd, rowObj, col);
+                    }
+                    parsedRows.Add(dict);
+                }
+                pendingSpecColumns = colNames;
+                pendingSpecRows = parsedRows;
+            }
+
             // Validate against the complete seed before publishing any geometry or selection.
+            List<string>? pendingSelected = null;
             if (seed.ContainsKey("selectedIds"))
             {
                 var ids = Arr(cmd, seed, "selectedIds");
@@ -119,7 +191,16 @@ public sealed class RevitEmulator : ITransport
                     if (!seen.Add(canonical)) throw Bad(cmd, "duplicate element in selectedIds");
                     selected.Add(canonical);
                 }
-                _selectedIds = selected;
+                pendingSelected = selected;
+            }
+            if (pendingSelected != null) _selectedIds = pendingSelected;
+            foreach (var t in pendingTypes)
+                if (_loadedTypeSet.Add(t)) _loadedTypes.Add(t);
+            if (pendingSpecColumns != null && pendingSpecRows != null)
+            {
+                _specColumns = pendingSpecColumns;
+                _specRows.Clear();
+                _specRows.AddRange(pendingSpecRows);
             }
             foreach (var e in pending) Add(e, false);
         }
@@ -146,6 +227,7 @@ public sealed class RevitEmulator : ITransport
     private JsonNode Create(string cmd, JsonObject p, string key, string type)
     {
         var data = Arr(cmd, p, key);
+        if (type == "TextNote" && data.Count > 500) throw Bad(cmd, "at most 500 notes per call");
         var newHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pending = new List<Element>();
         long points = 0;
@@ -188,6 +270,32 @@ public sealed class RevitEmulator : ITransport
     private Element ParseElement(string cmd, JsonObject obj, string type, string id, bool seeded)
     {
         double level = obj["level"] is null ? 0 : Num(cmd, obj, "level");
+        if (type == "ElectricalEquipment")
+        {
+            var name = Text(cmd, obj["name"], 64);
+            var family = Text(cmd, obj["family"]);
+            var typeName = Text(cmd, obj["type"]);
+            var rawPts = Arr(cmd, obj, "points");
+            if (rawPts.Count > MaxPoints) throw Cap();
+            var eqPts = rawPts.Select(node => Coord(cmd, node)).ToArray();
+            if (eqPts.Length > 1 && eqPts[0] == eqPts[^1]) eqPts = eqPts[..^1];
+            if (eqPts.Length < 3 || eqPts.Distinct().Count() < 3)
+                throw Bad(cmd, "insufficient distinct points");
+            var height = Num(cmd, obj, "height");
+            if (height <= 0) throw Bad(cmd, "height must be positive");
+            var eqParams = new Dictionary<string, object>();
+            if (obj["parameters"] is JsonNode pNode)
+            {
+                if (pNode is not JsonObject fields) throw Bad(cmd, "parameters must be an object");
+                ApplyParameters(cmd, fields, eqParams);
+            }
+            return new Element { UniqueId = id, Type = type, Name = name, Family = family, TypeName = typeName,
+                Height = height, Level = level, Closed = true, Points = eqPts, Parameters = eqParams,
+                Seeded = seeded, WasSeeded = seeded };
+        }
+        if (type == "TextNote")
+            return new Element { UniqueId = id, Type = type, Text = Text(cmd, obj["text"], 256),
+                Level = level, Points = [Coord(cmd, obj)] };
         if (type == "Wall" || type == "Conduit")
         {
             var begin = Coord(cmd, obj["begin"]);
@@ -223,6 +331,152 @@ public sealed class RevitEmulator : ITransport
         return new Element { UniqueId = id, Type = type, Points = pts, LeafKind = kind, Thickness = t, Level = level,
             Closed = slab || pts.Length >= 3 && pts[0].X == pts[^1].X && pts[0].Y == pts[^1].Y,
             Seeded = seeded, WasSeeded = seeded };
+    }
+
+    private Element Target(string cmd, JsonNode? item)
+    {
+        var id = IdOf(cmd, item);
+        return _byId.TryGetValue(id, out var e) ? e : throw Bad(cmd, $"element not found: {id}");
+    }
+    private void MarkUpdated(Element e)
+    {
+        if (e.Seeded) _updatedIds.Add(e.UniqueId);
+        e.Seeded = false;
+    }
+    private static string ParameterName(string cmd, string name) =>
+        Regex.IsMatch(name, @"\A[A-Za-z][A-Za-z0-9 _-]{0,63}\z") ? name : throw Bad(cmd, "invalid parameter name");
+
+    private static void ApplyParameters(string cmd, JsonObject fields, Dictionary<string, object> values)
+    {
+        foreach (var (name, node) in fields)
+        {
+            ParameterName(cmd, name);
+            if (node is not JsonValue v) throw Bad(cmd, "expected a number, string or boolean");
+            object value;
+            if (v.TryGetValue<string>(out var s))
+                value = s.Length <= 256 ? s : throw Bad(cmd, "parameter text exceeds 256 characters");
+            else if (v.TryGetValue<bool>(out var b)) value = b;
+            else value = Num(cmd, fields, name);
+            if (values.TryGetValue(name, out var prior) && prior.GetType() != value.GetType())
+                throw Bad(cmd, "parameter value kind cannot change");
+            values[name] = value;
+            if (values.Count > 32) throw Bad(cmd, "at most 32 parameters per element");
+        }
+    }
+
+    private JsonNode GetEquipment(string cmd, JsonObject p)
+    {
+        var elements = Arr(cmd, p, "elements");
+        if (elements.Count > 2000) throw Bad(cmd, "at most 2000 elements per call");
+        var rows = new JsonArray();
+        foreach (var item in elements)
+        {
+            var e = Target(cmd, item);
+            if (e.Type != "ElectricalEquipment") throw Bad(cmd, $"element is not electrical equipment: {e.UniqueId}");
+            rows.Add(new JsonObject
+            {
+                ["elementId"] = Id(e.UniqueId),
+                ["name"] = e.Name ?? "",
+                ["family"] = e.Family ?? "",
+                ["type"] = e.TypeName ?? "",
+                ["category"] = e.Type,
+                ["level"] = R(e.Level),
+            });
+        }
+        return new JsonObject { ["equipment"] = rows };
+    }
+    private JsonNode ListTypes(string cmd, JsonObject p)
+    {
+        var category = Str(cmd, p, "category");
+        var rows = new JsonArray();
+        foreach (var t in _loadedTypes)
+            if (t.Category == category)
+                rows.Add(new JsonObject { ["category"] = t.Category, ["family"] = t.Family, ["type"] = t.Type });
+        return new JsonObject { ["types"] = rows };
+    }
+    private JsonNode ChangeType(string cmd, JsonObject p)
+    {
+        var data = Arr(cmd, p, "typeData");
+        if (data.Count > 2000) throw Bad(cmd, "at most 2000 items per call");
+        var pending = new List<(Element Element, string Family, string Type)>(data.Count);
+        foreach (var item in data)
+        {
+            var e = Target(cmd, item);
+            var family = Str(cmd, item, "family");
+            var type = Str(cmd, item, "type");
+            if (!_loadedTypeSet.Contains((e.Type, family, type)))
+                throw Bad(cmd, $"type '{family}: {type}' is not loaded for category '{e.Type}'");
+            pending.Add((e, family, type));
+        }
+        foreach (var (e, family, type) in pending)
+        {
+            e.Family = family;
+            e.TypeName = type;
+            MarkUpdated(e);
+        }
+        return new JsonObject();
+    }
+    private JsonNode GetSpecTable(string cmd, JsonObject p) => new JsonObject
+    {
+        ["columns"] = new JsonArray(_specColumns.Select(c => (JsonNode)JsonValue.Create(c)!).ToArray()),
+        ["rows"] = new JsonArray(_specRows.Select(r => JsonSerializer.SerializeToNode(r)!).ToArray()),
+    };
+
+    private JsonNode SetParameters(string cmd, JsonObject p)
+    {
+        var data = Arr(cmd, p, "parameterData");
+        if (data.Count > 2000) throw Bad(cmd, "at most 2000 parameter items per call");
+        // Stage by element so repeated IDs share the same name limit and value kinds.
+        var pending = new Dictionary<Element, Dictionary<string, object>>();
+        foreach (var item in data)
+        {
+            var e = Target(cmd, item);
+            if (item!["values"] is not JsonObject fields) throw Bad(cmd, "values must be an object");
+            if (fields.Count == 0) continue;
+            if (!pending.TryGetValue(e, out var values))
+                pending[e] = values = e.Parameters is null ? new() : new(e.Parameters);
+            ApplyParameters(cmd, fields, values);
+        }
+        foreach (var (e, values) in pending)
+        {
+            e.Parameters = values;
+            MarkUpdated(e);
+        }
+        return new JsonObject();
+    }
+    private JsonNode GetParameters(string cmd, JsonObject p)
+    {
+        var elements = Arr(cmd, p, "elements");
+        var names = Arr(cmd, p, "names");
+        if (elements.Count > 2000 || names.Count > 32) throw Bad(cmd, "at most 2000 elements and 32 names per call");
+        var keys = names.Select(n => ParameterName(cmd, Text(cmd, n))).ToArray();
+        var rows = new JsonArray();
+        foreach (var item in elements)
+        {
+            var e = Target(cmd, item);
+            var values = new Dictionary<string, object?>(keys.Length);
+            foreach (var name in keys) values[name] = e.Parameters?.GetValueOrDefault(name);
+            rows.Add(new JsonObject { ["elementId"] = Id(e.UniqueId), ["values"] = JsonSerializer.SerializeToNode(values) });
+        }
+        return new JsonObject { ["parameters"] = rows };
+    }
+    private JsonNode ColorElements(string cmd, JsonObject p)
+    {
+        int Channel(JsonNode? item, string key)
+        {
+            var value = Num(cmd, item, key);
+            return value is >= 0 and <= 255 && double.IsInteger(value) ? (int)value
+                : throw Bad(cmd, "color channels must be integers from 0 to 255");
+        }
+        var pending = new Dictionary<Element, (int R, int G, int B)>();
+        foreach (var item in Arr(cmd, p, "colorData"))
+            pending[Target(cmd, item)] = (Channel(item, "r"), Channel(item, "g"), Channel(item, "b"));
+        foreach (var (e, color) in pending)
+        {
+            e.Color = color;
+            MarkUpdated(e);
+        }
+        return new JsonObject();
     }
 
     private JsonNode Selection()
@@ -296,8 +550,8 @@ public sealed class RevitEmulator : ITransport
             else
             {
                 target.Points = moved.Points; target.Begin = moved.Begin; target.End = moved.End;
-                target.Level = moved.Level; target.Seeded = false;
-                if (target.WasSeeded && !_updatedIds.Contains(target.UniqueId)) _updatedIds.Add(target.UniqueId);
+                target.Level = moved.Level;
+                MarkUpdated(target);
             }
             results.Add(new JsonObject { ["success"] = true });
         }
@@ -325,6 +579,13 @@ public sealed class RevitEmulator : ITransport
         }
         if (e.Type is "Floor" or "Roof") obj["thickness"] = R(e.Thickness);
         if (e.Type == "Conduit") obj["diameter"] = R(e.Diameter);
+        if (e.Type == "ElectricalEquipment")
+        {
+            obj["name"] = e.Name; obj["family"] = e.Family; obj["typeName"] = e.TypeName; obj["height"] = R(e.Height);
+        }
+        if (e.Type == "TextNote") obj["text"] = e.Text;
+        if (e.Parameters != null) obj["parameters"] = JsonSerializer.SerializeToNode(e.Parameters);
+        if (e.Color is { } color) obj["color"] = new JsonArray(color.R, color.G, color.B);
         return obj;
     }
     private void Add(Element e, bool created)
@@ -341,11 +602,11 @@ public sealed class RevitEmulator : ITransport
     private static string NewId() => Guid.NewGuid().ToString().ToUpperInvariant();
     private static JsonObject Failure(int code, string message) => new() { ["succeeded"] = false,
         ["error"] = new JsonObject { ["code"] = code, ["message"] = message } };
-    private static RevitException Bad(string cmd, string message) => RevitException.ForResponse(cmd, Failure(-2, message));
+    private static RevitException Bad(string cmd, string message) => RevitException.BadArgument(cmd, message);
     private static JsonObject Id(string id) => new() { ["uniqueId"] = id };
     private static JsonObject Ids(IEnumerable<string> ids) => new() { ["elements"] = new JsonArray(ids.Select(id => (JsonNode)new JsonObject { ["elementId"] = Id(id) }).ToArray()) };
     private static JsonArray Arr(string cmd, JsonNode? obj, string key) => (obj as JsonObject)?[key] as JsonArray ?? throw Bad(cmd, $"{key} must be an array");
-    private static string Text(string cmd, JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0 && s.Length <= MaxCommandChars
+    private static string Text(string cmd, JsonNode? n, int max = MaxCommandChars) => n is JsonValue v && v.TryGetValue<string>(out var s) && s.Length > 0 && s.Length <= max
         ? s : throw Bad(cmd, "expected nonempty string");
     private static string Str(string cmd, JsonNode? obj, string key) => Text(cmd, (obj as JsonObject)?[key]);
     private static double Num(string cmd, JsonNode? obj, string key)

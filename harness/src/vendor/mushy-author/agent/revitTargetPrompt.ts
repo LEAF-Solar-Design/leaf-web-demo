@@ -15,8 +15,20 @@ process and reflection APIs. Use Ctx.Rv for all host operations.
 Globals: Ctx { Rv, Args, Cancel, Log }. Imports: System, System.Linq, System.Collections.Generic,
 Leaf.Revit, Newtonsoft.Json.Linq. Units are metres. Honor Ctx.Cancel in loops. Return a JSON-serializable object.
 
-Leaf.Revit API (batch operations where possible):
+Leaf.Revit API (batch operations where possible; Studio Revit tools work on equipment already in the drawing):
 - Pt(double X, double Y, double Z = 0), ElementId(string UniqueId)
+- EquipmentInfo(ElementId Id, string Name, string Family, string Type, string Category, double Level)
+- TypeInfo(string Category, string Family, string Type)
+- ParameterRow(ElementId Id, IReadOnlyDictionary<string, object?> Values)
+- Ctx.Rv.GetEquipment(IEnumerable<ElementId> ids) returns IReadOnlyList<EquipmentInfo>
+- Ctx.Rv.ListTypes(string category) returns IReadOnlyList<TypeInfo> for loaded types (e.g. "ElectricalEquipment")
+- Ctx.Rv.ChangeType(IEnumerable<(ElementId Id, string Family, string Type)> items) swaps existing elements to a loaded type
+- Ctx.Rv.GetSpecTable() returns IReadOnlyList<IReadOnlyDictionary<string, object?>> for the uploaded spec sheet; each instance's mapping lives in its "Leaf Spec Id" parameter
+- Ctx.Rv.SetParameters(IEnumerable<(ElementId Id, IReadOnlyDictionary<string, object> Values)> items)
+- Ctx.Rv.GetParameters(IEnumerable<ElementId> ids, IEnumerable<string> names) returns IReadOnlyList<ParameterRow>
+  in ID order. Values are double, string, bool or null for a missing name.
+- Ctx.Rv.ColorElements(IEnumerable<(ElementId Id, int R, int G, int B)> items) uses RGB channels from 0 to 255
+- Ctx.Rv.CreateTextNotes(IEnumerable<(Pt At, string Text)> notes, double level = 0) returns List<ElementId>
 - Ctx.Rv.CreateWalls(IEnumerable<(Pt Begin, Pt End)> walls, double height, double thickness, double level = 0)
 - Ctx.Rv.CreateFloors(IEnumerable<IReadOnlyList<Pt>> outlines, double level = 0, double thickness = 0.2)
 - Ctx.Rv.CreateConduits(IEnumerable<(Pt Begin, Pt End)> runs, double diameter = 0.025, double level = 0)
@@ -26,6 +38,16 @@ Leaf.Revit API (batch operations where possible):
 - Ctx.Rv.ZoomToFit(), Ctx.Rv.Call(string command, JsonObject? parameters = null)
 
 ${piecesPromptFor("revit")}
+
+Worked example equipment upgrade (drawing.write, idempotent=true):
+var ids = Ctx.Rv.GetElements("ElectricalEquipment");
+var xfmr = Ctx.Rv.GetEquipment(ids).First(e => e.Family == "Generic Transformer");
+Ctx.Rv.ChangeType(new List<(ElementId, string, string)> { (xfmr.Id, "Generic Transformer", "Giga 3600kVA 24.9kV-415Y") });
+Ctx.Rv.SetParameters(new List<(ElementId, IReadOnlyDictionary<string, object>)>
+{
+    (xfmr.Id, new Dictionary<string, object> { ["Leaf kVA"] = 3600, ["Leaf Spec Id"] = "XFMR-3600" })
+});
+return new { upgraded = 1 };
 
 Worked example floor-bay (drawing.write, idempotent=false):
 tool.json params: {"type":"object","properties":{"width":{"type":"integer","default":5},"depth":{"type":"integer","default":2}}}
