@@ -1531,7 +1531,7 @@ _REQUIRED_CONSTRAINTS = {
         "studio_usage_invoices", "CHECK", "amount_usd > 0", "amount_usd <> 'NaN'::numeric"),
     "studio_usage_invoices_status_check": _catalog_contract(
         "studio_usage_invoices", "CHECK",
-        "status = ANY (ARRAY['pending', 'paid', 'failed'])"),
+        "status = ANY (ARRAY['pending', 'paid', 'failed', 'forgiven'])"),
     "studio_usage_events_invoiced_window_fkey": _catalog_contract(
         "studio_usage_events", "FOREIGN KEY (invoiced_window_id)",
         "REFERENCES studio_usage_invoices(invoice_window_id)"),

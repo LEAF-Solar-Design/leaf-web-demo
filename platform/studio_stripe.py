@@ -1107,6 +1107,9 @@ def _find_account(cur: Any, obj: Mapping[str, Any], *, lock: bool = True,
 
 
 def _has_failed_usage_invoice(cur: Any, org: uuid.UUID) -> bool:
+    """True while a usage window of ``org`` is failed. Only 'failed' blocks:
+    'pending', 'paid' and 'forgiven' (voided in Stripe, _on_invoice_released)
+    never hold the account past_due."""
     return cur.execute("SELECT 1 FROM studio_usage_invoices WHERE org_id = %s "
                        "AND status = 'failed' LIMIT 1", (org,)).fetchone() is not None
 
@@ -1154,9 +1157,9 @@ def _set_renewal_windows(cur: Any, org: uuid.UUID, status: str,
     this one, so its usage is collected (or fails) on its own invoice and a
     paying customer is never left past_due by a window no invoice settles.
     ``invoice`` carries its complete lines (_with_renewal_lines), so a decline
-    is never passed silently. A paid window is never billed again:
-    _pending_renewal_attach and _claim_unbilled take only pending windows and
-    unstamped usage.
+    is never passed silently. A paid or forgiven window is never billed
+    again: _pending_renewal_attach and _claim_unbilled take only pending
+    windows and unstamped usage. Neither move ever touches a forgiven window.
     """
     if status not in ("paid", "failed"):
         raise ValueError("renewal window status must be paid or failed")
@@ -1321,10 +1324,12 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any], *,
         # One of our usage invoices: mark its window paid once, whichever path
         # lands first. It never counts toward the subscription tier and never
         # changes account status (it must not clear a failed renewal's past_due).
+        # A forgiven window (voided in Stripe) is terminal and stays forgiven.
         row = cur.execute(
             "UPDATE studio_usage_invoices SET status = 'paid', "
             "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), paid_at = now() "
-            "WHERE invoice_window_id = %s AND org_id = %s AND status <> 'paid' "
+            "WHERE invoice_window_id = %s AND org_id = %s "
+            "AND status IN ('pending', 'failed') "
             "RETURNING invoice_window_id",
             (_stripe_id(obj.get("id")), window, org)).fetchone()
         return _Outcome({"received": True, "status": account["status"], "counted": False,
@@ -1376,7 +1381,9 @@ def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any], *,
     uncollectible, handle_webhook_event) applies the status only and moves no
     window to failed: invoice.marked_uncollectible already released the
     window, and failing it again would restore a past_due no later paid
-    renewal clears."""
+    renewal clears. Only a pending window is ever moved to failed, so a
+    forgiven window (voided in Stripe) stays forgiven even when a decline
+    arrives late and Stripe's status read is stale."""
     account = _find_account(cur, obj)
     if account is None:
         return _ignored("unknown account")
@@ -1400,67 +1407,89 @@ _RELEASE_RENEWAL_MATCH = (
     "WHERE org_id = %s AND strpos(invoice_window_id, ':renewal:') > 0 AND status IN {} "
     "AND (stripe_invoice_item_id = ANY(%s::text[]) OR invoice_window_id = ANY(%s::text[])) "
     "RETURNING invoice_window_id")
+# The only statuses a void forgives. 'paid' is settled and 'forgiven' is
+# terminal: no path moves a forgiven window to any other status.
+_FORGIVABLE_STATUSES = "('pending', 'failed')"
 
 
 def _on_invoice_released(cur: Any, obj: Mapping[str, Any], *, voided: bool) -> _Outcome:
-    """invoice.voided (``voided``) or invoice.marked_uncollectible on a
-    subscription_cycle invoice: Stripe stopped collecting it, so a renewal
-    window it failed no longer forces past_due. Never marks uncollected usage
-    paid and never changes the account status: the account stays past_due
-    until a paid invoice (invoice.paid) or a live subscription whose latest
-    invoice is settled (customer.subscription.updated) moves it.
+    """invoice.voided (``voided``) or invoice.marked_uncollectible.
 
-    The windows table allows only pending, paid and failed (migration 0127),
-    so there is no terminal void status to use. No studio_usage_invoices row
-    is ever deleted: windows are retained financial records (offboard.py).
-    Every write is scoped to this account's org.
+    Operator decision 2026-12-16: a manual void in Stripe FORGIVES the usage
+    on that invoice, and that usage is never billed again.
 
-    * voided (final; never collected): the windows on its own complete lines
-      (_with_renewal_lines) go back to pending with their item id cleared,
-      and their usage rows are unstamped so the next renewal claim
-      (_claim_unbilled) bills that usage again; the pending row keeps its id,
-      so a replayed upcoming never re-claims it. A void in a revision chain
-      (latest_revision or from_invoice set) releases nothing: the revision
-      carries the same lines, so unstamping would bill that usage twice.
-    * marked_uncollectible (written off; Stripe may still collect it): a
-      window it failed returns to pending with its item kept and its usage
-      still stamped, so it is never billed twice and a later invoice.paid on
-      this invoice settles it to paid.
+    * voided, threshold usage invoice (its own invoice_window_id metadata):
+      the window with that id whose recorded stripe_invoice_id is this
+      invoice, pending or failed, moves to 'forgiven' (migration 0150).
+    * voided, subscription_cycle renewal invoice: the renewal windows on its
+      own complete lines (_with_renewal_lines), pending or failed, move to
+      'forgiven'.
+
+    A forgiven window keeps its usage stamped (_claim_unbilled never claims
+    it again) and keeps its Stripe item and invoice ids. No resume, re-send or
+    attach path selects it (maybe_invoice_unbilled_usage and
+    _pending_renewal_attach take only pending windows), and no path moves it
+    to another status: every status UPDATE names the statuses it moves from,
+    and none names 'forgiven'.
+
+    Account status: forgiving removes that window's failed-window block
+    (_has_failed_usage_invoice counts failed only), but the void alone never
+    activates the account. A past_due account stays past_due until the next
+    signal that passes the existing liveness rule: invoice.paid on a live
+    subscription, or customer.subscription.updated for a live subscription
+    whose latest invoice is settled.
+
+    A void in a revision chain (latest_revision or from_invoice set) is an
+    edit, not a forgive, and changes nothing: Stripe voids the original
+    itself when a revision is finalized, the revision copies its lines and
+    metadata, and the revision's own payment settles the window.
+
+    * marked_uncollectible (written off; Stripe may still collect it) is not
+      a void. A threshold window is unchanged, so a written-off threshold
+      window keeps blocking until the operator voids its invoice (which
+      forgives it). A renewal window it failed returns to pending with its
+      item kept and its usage still stamped, so it is never billed twice and
+      a later invoice.paid on this invoice settles it to paid.
+
+    No studio_usage_invoices row is ever deleted: windows are retained
+    financial records (offboard.py). Every write is scoped to this account's
+    org.
     """
-    if _own_meta(obj, "invoice_window_id") is not None:
-        # A threshold usage invoice is intentionally never acted on when it is
-        # voided or marked uncollectible: its window keeps its status and its
-        # usage stays stamped. Stripe voids a one-time invoice by itself when
-        # an operator finalizes a revision of it, and the revision copies its
-        # lines and metadata; released here, the revision's invoice.paid would
-        # find no window and the unstamped usage would be billed again (a
-        # double charge). Whether a manual void forgives or re-bills that
-        # usage is an operator decision, made by hand.
-        return _ignored("usage invoice window unchanged")
-    if obj.get("billing_reason") != "subscription_cycle":
+    window = _own_meta(obj, "invoice_window_id")
+    if window is None and obj.get("billing_reason") != "subscription_cycle":
         return _ignored("not a usage or renewal invoice")
+    if window is not None and not voided:
+        return _ignored("usage invoice window unchanged")
     if voided and (obj.get("latest_revision") or obj.get("from_invoice")):
         return _ignored("invoice revision chain")
     account = _find_account(cur, obj)
     if account is None:
         return _ignored("unknown account")
     org = account["org_id"]
+    if window is not None:
+        invoice = _stripe_id(obj.get("id"))
+        if invoice is None:
+            return _ignored("usage invoice has no id")
+        forgiven = cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'forgiven' "
+            "WHERE org_id = %s AND invoice_window_id = %s AND stripe_invoice_id = %s "
+            "AND strpos(invoice_window_id, ':renewal:') = 0 "
+            f"AND status IN {_FORGIVABLE_STATUSES} RETURNING invoice_window_id",
+            (org, window, invoice)).fetchall()
+        return _Outcome({"received": True, "status": account["status"],
+                         "forgiven": len(forgiven)})
     items, windows = _invoice_line_refs(obj)
     if voided:
-        released = [row["invoice_window_id"] for row in cur.execute(
-            "UPDATE studio_usage_invoices SET status = 'pending', "
-            "stripe_invoice_item_id = NULL "
-            + _RELEASE_RENEWAL_MATCH.format("('pending', 'failed')"),
-            (org, items, windows)).fetchall()]
-        if released:
-            cur.execute("UPDATE studio_usage_events SET invoiced_window_id = NULL "
-                        "WHERE principal_kind = 'org' AND principal_id = %s "
-                        "AND invoiced_window_id = ANY(%s::text[])", (str(org), released))
-    else:
-        released = [row["invoice_window_id"] for row in cur.execute(
-            "UPDATE studio_usage_invoices SET status = 'pending' "
-            + _RELEASE_RENEWAL_MATCH.format("('failed')"),
-            (org, items, windows)).fetchall()]
+        forgiven = cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'forgiven' "
+            + _RELEASE_RENEWAL_MATCH.format(_FORGIVABLE_STATUSES),
+            (org, items, windows)).fetchall()
+        return _Outcome({"received": True, "status": account["status"],
+                         "forgiven": len(forgiven)})
+    released = cur.execute(
+        "UPDATE studio_usage_invoices SET status = 'pending' "
+        + _RELEASE_RENEWAL_MATCH.format("('failed')"),
+        (org, items, windows)).fetchall()
     return _Outcome({"received": True, "status": account["status"], "released": len(released)})
 
 
@@ -2078,7 +2107,9 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
     failure (HTTP 402 decline, or status uncollectible/void) marks it failed and
     the account past_due at once. Any other unpaid status (for example "open",
     payment processing) leaves the window pending and the account untouched, so
-    the invoice.paid or invoice.payment_failed webhook decides it.
+    the invoice.paid or invoice.payment_failed webhook decides it. A forgiven
+    window (its invoice voided in Stripe) is never resumed or re-sent: only a
+    pending window resumes, and its usage stays stamped so no claim takes it.
     """
     org = _org_uuid(org_id)
     threshold = _positive_usd(threshold_usd, "threshold_usd")
@@ -2174,13 +2205,14 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
     with _Tx(conn) as cur:
         cur.execute("SELECT org_id FROM studio_accounts WHERE org_id = %s FOR UPDATE", (org,))
         if succeeded:
-            # A paid usage window touches neither subscription_paid_count nor status.
+            # A paid usage window touches neither subscription_paid_count nor
+            # status. A window forgiven meanwhile (voided in Stripe) stays forgiven.
             cur.execute(
                 "UPDATE studio_usage_invoices SET status = 'paid', "
                 "stripe_invoice_id = COALESCE(stripe_invoice_id, %s), "
                 "stripe_invoice_item_id = COALESCE(stripe_invoice_item_id, %s), "
                 "paid_at = COALESCE(paid_at, now()) "
-                "WHERE invoice_window_id = %s AND status <> 'paid'",
+                "WHERE invoice_window_id = %s AND status IN ('pending', 'failed')",
                 (invoice_id, item_id, window_id))
         else:
             cur.execute(
