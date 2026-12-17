@@ -67,6 +67,12 @@ class FakeStripe:
         self.objects = {}  # id -> every invoice and invoice item created, for GET and lists
         self.created = []  # (path, id) per object created; an idempotent replay adds none
         self.list_status = 200
+        # Payment methods. A subscription sub_<h> belongs to cus_<h> and carries
+        # pm_<h> unless set here (None: no card); customer_pm models
+        # invoice_settings.default_payment_method (default none), as Checkout leaves it.
+        self.sub_pm = {}
+        self.sub_customer = {}
+        self.customer_pm = {}
         self._replay = {}
         self._next = 0
         self._lock = threading.Lock()
@@ -92,13 +98,19 @@ class FakeStripe:
             stored = self.objects.get(invoice, {})
             return _Response(200, dict(stored, id=invoice, object="invoice", status=self.invoice_status.get(
                 invoice, stored.get("status", "open"))))
+        if method == "GET" and path.startswith("/v1/customers/"):
+            cus = path.rsplit("/", 1)[1]
+            return _Response(200, {"id": cus, "object": "customer", "invoice_settings": {
+                "default_payment_method": self.customer_pm.get(cus)}})
         if method == "GET":
             assert path.startswith("/v1/subscriptions/") and data is None
             assert allow_redirects is False and params == {"expand[]": "latest_invoice"}
             sub = path.rsplit("/", 1)[1]
             invoice = {"id": f"in_{sub}", "status": self.invoices.get(sub, "paid"), "amount_due": 999}
             return _Response(200, {"id": sub, "status": self.subscriptions.get(sub, "active"),
-                                   "latest_invoice": invoice})
+                                   "latest_invoice": invoice,
+                                   "customer": self.sub_customer.get(sub, "cus_" + sub[4:]),
+                                   "default_payment_method": self.sub_pm.get(sub, "pm_" + sub[4:])})
         params = dict(data)
         key = headers.get("Idempotency-Key")
         with self._lock:
@@ -109,7 +121,7 @@ class FakeStripe:
             if key is not None and key in self._replay:
                 if self._replay[key][0] != params:
                     return _Response(400, {"error": {"type": "idempotency_error"}})
-                return _Response(200, self._replay[key][1])
+                return _Response(self._replay[key][2], self._replay[key][1])
             self._next += 1
             n = f"{self._next}{uuid.uuid4().hex[:8]}"
             if path == "/v1/customers":
@@ -122,7 +134,8 @@ class FakeStripe:
                         "metadata": {k[9:-1]: v for k, v in params.items()
                                      if k.startswith("metadata[")}}
                 if path == "/v1/invoices":
-                    body["status"] = "draft"
+                    body.update(status="draft",
+                                default_payment_method=params.get("default_payment_method"))
                 else:
                     body.update(invoice=params.get("invoice"), amount=int(params["amount"]),
                                 currency=params["currency"])
@@ -130,8 +143,19 @@ class FakeStripe:
                 self.created.append((path, body["id"]))
             elif path.endswith("/pay"):
                 body = {"id": path.split("/")[3], "status": self.pay_status}
+                stored = self.objects.get(body["id"], {})
+                if not (params.get("payment_method") or stored.get("default_payment_method")
+                        or self.customer_pm.get(stored.get("customer"))):
+                    # Stripe TEST-mode probe 2026-12-16: no charge is attempted.
+                    missing = {"error": {"type": "invalid_request_error", "code": "missing"}}
+                    if key is not None:
+                        self._replay[key] = (params, missing, 402)
+                    return _Response(402, missing)
                 if body["id"] in self.objects:
                     self.objects[body["id"]]["status"] = self.pay_status
+            elif path.startswith("/v1/customers/"):
+                body = {"id": path.rsplit("/", 1)[1], "object": "customer"}
+                self.customer_pm[body["id"]] = params["invoice_settings[default_payment_method]"]
             elif path == "/v1/billing_portal/sessions":
                 body = {"id": f"bps_{n}", "url": f"https://billing.stripe.com/p/session/test_{n}"}
                 if self.portal_body is not None:
@@ -139,7 +163,7 @@ class FakeStripe:
             else:
                 raise AssertionError(f"unexpected stripe path {path}")
             if key is not None:
-                self._replay[key] = (params, body)
+                self._replay[key] = (params, body, 200)
             return _Response(200, body)
 
     def paths(self):
@@ -494,8 +518,8 @@ class Org:
         self.id = org_id
         self.connect = connect
         self.conn = connect()
-        self.customer = f"cus_{uuid.uuid4().hex}"
-        self.subscription = f"sub_{uuid.uuid4().hex}"
+        tag = uuid.uuid4().hex  # FakeStripe: sub_<h> belongs to cus_<h>
+        self.customer, self.subscription = f"cus_{tag}", f"sub_{tag}"
         self.stripe = FakeStripe()  # answers activation liveness GETs
 
     def q(self, sql, params=()):
@@ -1360,6 +1384,109 @@ def test_declined_usage_invoice_sets_past_due_and_blocks_turns(org):
     org.q("UPDATE studio_accounts SET status = 'inactive' WHERE org_id = %s", (org.id,))
     assert org.webhook("checkout.session.completed", session)[1]["status"] == "past_due"
     assert org.account()["status"] == "past_due"
+
+
+def _no_card_on_pay(stripe):
+    def http(method, url, **kwargs):
+        if url.endswith("/pay"):
+            return _Response(402, {"error": {"type": "invalid_request_error", "code": "missing"}})
+        return stripe(method, url, **kwargs)
+    return http
+
+
+def test_usage_invoice_charges_the_card_checkout_left_on_the_subscription(org, caplog):
+    # Checkout stores the card only as the SUBSCRIPTION's default payment
+    # method (Stripe TEST probe 12-16): /pay with none is 402 code "missing".
+    org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
+          (org.id, org.customer))
+    stripe, card = org.stripe, "pm_" + org.subscription[4:]
+    session = {"mode": "subscription", "customer": org.customer, "subscription": org.subscription,
+               "payment_status": "paid", "metadata": {"org_id": str(org.id), "plan": "studio_usage"}}
+    stripe.fail[f"/v1/customers/{org.customer}"] = 500  # the best-effort copy never fails it
+    assert org.webhook("checkout.session.completed", session) == (
+        200, {"received": True, "status": "active"})
+    assert stripe.customer_pm == {}
+    del stripe.fail[f"/v1/customers/{org.customer}"]
+    assert org.webhook("checkout.session.completed", session)[1]["status"] == "active"
+    assert stripe.customer_pm == {org.customer: card} and stripe.calls[-1][1] == {
+        "invoice_settings[default_payment_method]": card}
+    # Usage resolves the subscription's card itself, whatever the customer holds.
+    stripe.customer_pm.clear()
+    org.usage("25.000000")
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert result["status"] == "paid" and org.account()["status"] == "active"
+    created = [p for path, p, _k in stripe.calls if path == "/v1/invoices"]
+    assert created[-1]["default_payment_method"] == card and stripe.calls[-1][1] == {}
+    # Cross-org: a recorded subscription of another customer never lends its card.
+    foreign = f"sub_{uuid.uuid4().hex}"
+    org.q("UPDATE studio_accounts SET stripe_subscription_id = %s WHERE org_id = %s",
+          (foreign, org.id))
+    posts = len(stripe.calls)
+    org.usage("21.000000")
+    caplog.set_level(logging.ERROR, logger=billing.__name__)
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert len(stripe.calls) == posts and "does not belong" in caplog.text
+    # No card anywhere: nothing created or charged, window pending, account active.
+    org.q("UPDATE studio_accounts SET stripe_subscription_id = %s WHERE org_id = %s",
+          (org.subscription, org.id))
+    stripe.sub_pm[org.subscription] = None
+    aged = ("UPDATE studio_usage_invoices SET created_at = now() - interval '10 minutes' "
+            "WHERE org_id = %s AND status = 'pending'")
+    org.q(aged, (org.id,))
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert len(stripe.calls) == posts and "no payment method" in caplog.text
+    second = f"{org.id}:2"
+    windows = lambda: {w["invoice_window_id"]: w for w in org.windows()}  # noqa: E731
+    assert (windows()[second]["status"], windows()[second]["stripe_invoice_id"]) == ("pending", None)
+    # Customer default as the fallback; a 402 "missing" is never a decline.
+    stripe.customer_pm[org.customer] = "pm_customer"
+    org.q(aged, (org.id,))
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=_no_card_on_pay(stripe),
+                                                  api_key=KEY)
+    created = [p for path, p, _k in stripe.calls if path == "/v1/invoices"]
+    assert result["status"] == "pending" and created[-1]["default_payment_method"] == "pm_customer"
+    assert [w["status"] for w in windows().values()].count("paid") == 1
+    assert (windows()[second]["status"], windows()[second]["stripe_invoice_id"]) == (
+        "pending", result["stripe_invoice_id"])
+    assert org.account()["status"] == "active" and all(foreign[4:] not in str(c) for c in stripe.calls)
+    assert billing.check_usage_turn_allowed(org.conn, org.id).reason != billing.ACCOUNT_PAST_DUE
+
+
+def test_failed_usage_window_with_open_invoice_recovers_on_the_next_pass(org):
+    # An account the missing-card bug locked: window failed, past_due, and its
+    # invoice (no payment method) still open in Stripe.
+    org.activate()
+    stripe = FakeStripe()
+    org.usage("25.000000")
+    stripe.sub_pm[org.subscription] = None
+    stripe.customer_pm[org.customer] = "pm_gone"
+    invoice = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=_no_card_on_pay(stripe),
+                                                   api_key=KEY)["stripe_invoice_id"]
+    stripe.objects[invoice].update(status="open", default_payment_method=None)
+    stripe.customer_pm.clear()
+    org.q("UPDATE studio_usage_invoices SET status = 'failed' WHERE org_id = %s", (org.id,))
+    org.q("UPDATE studio_accounts SET status = 'past_due' WHERE org_id = %s", (org.id,))
+    window = f"{org.id}:1"
+    # A real decline on the retry keeps it failed and past_due.
+    stripe.sub_pm[org.subscription] = "pm_declined"
+    stripe.fail["/pay"] = 402
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)[
+        "status"] == "failed"
+    assert stripe.calls[-1] == (f"/v1/invoices/{invoice}/pay", {"payment_method": "pm_declined"},
+                                f"{window}:pay:pm_declined")
+    assert [w["status"] for w in org.windows()] == ["failed"]
+    assert org.account()["status"] == "past_due"
+    # A new card is a new key: paid, settled, and the account unblocks.
+    del stripe.fail["/pay"]
+    stripe.sub_pm[org.subscription] = "pm_new"
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert (result["status"], result["invoice_window_id"]) == ("paid", window)
+    assert stripe.calls[-1][2] == f"{window}:pay:pm_new"
+    assert [w["status"] for w in org.windows()] == ["paid"] and org.account()["status"] == "active"
+    assert billing.check_usage_turn_allowed(org.conn, org.id).allowed is True
+    posts = len(stripe.calls)
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    assert len(stripe.calls) == posts
 
 
 def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org, make_org):

@@ -116,6 +116,12 @@ MAX_INVOICE_EVENTS = 5000
 # A pending usage window older than this is a crashed attempt and resumes with
 # the same idempotency keys; a younger one belongs to a caller still in flight.
 RESUME_PENDING_AFTER_S = 300
+# A failed threshold window whose recorded invoice Stripe still holds draft or
+# open is retried on a maybe_invoice_unbilled_usage pass that has nothing new
+# to bill (_recover_failed_window): at most this many oldest failed windows are
+# read per pass, under one PRE_TX_READ_DEADLINE_S, and at most one is paid.
+RECOVERY_SCAN_LIMIT = 10
+_RECOVERABLE_INVOICE_STATUSES = frozenset({"draft", "open"})
 # A checkout reservation lives 35 minutes; Stripe needs expires_at at least 30
 # minutes after the session is created. An expired reservation with no session
 # in the provider history is released only after this extra clock-skew margin.
@@ -188,6 +194,13 @@ class StripeRequestError(RuntimeError):
 
 class StripeCardDeclined(StripeRequestError):
     """HTTP 402: the customer's payment method was declined."""
+
+
+class StripePaymentMethodMissing(StripeRequestError):
+    """HTTP 402 invalid_request_error (code "missing"): Stripe found no payment
+    method on the invoice or the customer and attempted no charge. A
+    configuration error, never a decline: it must never fail a usage window
+    or set an account past_due. Deliberately not a StripeCardDeclined."""
 
 
 class CheckoutValidationError(StripeRequestError):
@@ -448,6 +461,16 @@ def _stripe_post(path: str, params: Sequence[Tuple[str, str]], *, api_key: str,
         _logger.warning("studio stripe request failed: %s %s", type(exc).__name__, path)
         raise StripeUnavailable("stripe request failed") from None
     if status == 402:
+        # A decline is a card_error. A 402 invalid_request_error (Stripe's
+        # code "missing": no default_payment_method on the Customer or the
+        # Invoice) attempted no charge; an unreadable body stays a decline.
+        try:
+            error = response.json().get("error")
+        except Exception:  # noqa: BLE001 - an unreadable body stays a decline
+            error = None
+        if isinstance(error, dict) and (error.get("code") == "missing"
+                                        or error.get("type") == "invalid_request_error"):
+            raise StripePaymentMethodMissing(status)
         raise StripeCardDeclined(status)
     if status >= 500 or status in (409, 429):
         # Retryable: an in-flight idempotent twin, rate limiting or an outage.
@@ -1574,9 +1597,21 @@ def _after_forgive(cur: Any, account: Mapping[str, Any], forgiven: int,
     transaction; empty fails closed), subscription_paid_count >= 1, no checkout
     is bound unpaid to it, and no failed window remains. Any other status,
     inactive (never paid) and canceled included, is never changed here."""
+    status = _promote_if_clear(cur, account, live) if forgiven > 0 else account["status"]
+    return _Outcome({"received": True, "status": status, "forgiven": forgiven})
+
+
+def _promote_if_clear(cur: Any, account: Mapping[str, Any], live: frozenset) -> str:
+    """The liveness gate that returns a past_due ``account`` (read FOR UPDATE
+    in this transaction) to active once a usage window it failed was settled
+    (forgiven by a void, or paid by a recovery retry): the recorded
+    subscription is in ``live`` (read before this transaction; empty fails
+    closed), subscription_paid_count >= 1, no checkout is bound unpaid to it,
+    and no failed window remains. -> the account's status afterwards. Any
+    other status, inactive (never paid) and canceled included, is unchanged."""
     org, status = account["org_id"], account["status"]
     subscription = account["stripe_subscription_id"]
-    if (forgiven > 0 and status == "past_due" and subscription is not None
+    if (status == "past_due" and subscription is not None
             and subscription in live and account["subscription_paid_count"] >= 1):
         pending = cur.execute("SELECT checkout_subscription FROM studio_accounts "
                               "WHERE org_id = %s", (org,)).fetchone()
@@ -1585,7 +1620,7 @@ def _after_forgive(cur: Any, account: Mapping[str, Any], forgiven: int,
             cur.execute("UPDATE studio_accounts SET status = 'active', updated_at = now() "
                         "WHERE org_id = %s AND status = 'past_due'", (org,))
             status = "active"
-    return _Outcome({"received": True, "status": status, "forgiven": forgiven})
+    return status
 
 
 def _on_subscription_changed(cur: Any, obj: Mapping[str, Any], *, deleted: bool,
@@ -1889,6 +1924,104 @@ def _reconcile_recorded_window(conn: Any, org: uuid.UUID, window_id: str, amount
     return _settle_threshold_window(conn, org, window_id, amount, invoice, record=False)
 
 
+def _recover_failed_window(conn: Any, org: uuid.UUID, customer: str, subscription: Optional[str],
+                           failed: Sequence[Mapping[str, Any]], *, api_key: str,
+                           http: Optional[Callable[..., Any]]) -> Optional[Dict[str, Any]]:
+    """Retry a failed threshold window whose recorded invoice is still unpaid:
+    recovery for accounts a missing payment method locked (Checkout stores the
+    card only on the subscription, and a /pay with none answered 402 code
+    "missing", which older code took as a decline).
+
+    Reads the recorded invoices of ``failed`` (this org's oldest failed
+    windows, at most RECOVERY_SCAN_LIMIT) in order, under one
+    PRE_TX_READ_DEADLINE_S deadline, outside any transaction. The first that
+    is this window's invoice for this customer and is paid, draft or open is
+    acted on; nothing else is touched this pass:
+
+    * paid in Stripe (a missed webhook): the window is settled paid.
+    * draft or open: paid once with payment_method set to the resolved card
+      (_usage_payment_method) under idempotency key ``<window>:pay:<card>``.
+      Stripe keeps a key's first result (a decline included) for at least
+      24 h, so one window is charged at most once per card per key lifetime
+      however often this runs; a new card is a new key and retries at once.
+      A real decline keeps the window failed; a missing payment method, a
+      refusal or an outage changes nothing.
+
+    A paid window returns a past_due account to active only through
+    _promote_if_clear (the gate a forgiving void uses). Any other invoice
+    status (void: its invoice.voided forgives; uncollectible) is skipped."""
+    deadline = _monotonic() + PRE_TX_READ_DEADLINE_S
+    chosen: Optional[Mapping[str, Any]] = None
+    chosen_status: Optional[str] = None
+    try:
+        for row in failed:
+            invoice = _stripe_get(f"/v1/invoices/{row['stripe_invoice_id']}", api_key=api_key,
+                                  http=http, deadline=deadline)
+            if (_stripe_id(invoice.get("id")) != row["stripe_invoice_id"]
+                    or _own_meta(invoice, "invoice_window_id") != row["invoice_window_id"]
+                    or _stripe_id(invoice.get("customer")) != customer):
+                _logger.error("Studio usage invoice needs review: Stripe invoice %s does not "
+                              "match failed window %s", row["stripe_invoice_id"],
+                              row["invoice_window_id"])
+                continue
+            if invoice.get("status") == "paid" or invoice.get("status") in \
+                    _RECOVERABLE_INVOICE_STATUSES:
+                chosen, chosen_status = row, invoice.get("status")
+                break
+        if chosen is None:
+            return None
+        method, live = _usage_payment_method(customer, subscription, api_key=api_key, http=http,
+                                             deadline=deadline)
+    except StripeUnavailable:
+        _logger.warning("studio usage window recovery read failed; retrying next round")
+        return None
+    window_id, invoice_id = chosen["invoice_window_id"], chosen["stripe_invoice_id"]
+    result = {
+        "invoice_window_id": window_id,
+        "status": "failed",
+        "amount_usd": _usd_text(chosen["amount_usd"]),
+        "amount_cents": to_cents(chosen["amount_usd"]),
+        "stripe_invoice_id": invoice_id,
+    }
+    if chosen_status != "paid":
+        if method is None:
+            _logger.error("Studio usage invoice needs review: no payment method on subscription "
+                          "%s or customer %s; failed window %s not retried",
+                          subscription, customer, window_id)
+            return None
+        try:
+            paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [("payment_method", method)],
+                                api_key=api_key, idempotency_key=f"{window_id}:pay:{method}",
+                                http=http)
+        except StripeCardDeclined:
+            _logger.warning("studio usage window recovery declined: window %s stays failed",
+                            window_id)
+            return result
+        except StripePaymentMethodMissing:
+            _logger.error("Studio usage invoice needs review: Stripe found no payment method "
+                          "for invoice %s (window %s)", invoice_id, window_id)
+            return None
+        except (StripeUnavailable, StripeRequestError) as exc:
+            _logger.warning("studio usage window recovery not settled: %s %s",
+                            type(exc).__name__, window_id)
+            return None
+        if paid.get("status") != "paid":
+            # Processing: the invoice.paid or invoice.payment_failed webhook decides it.
+            return None
+    with _Tx(conn) as cur:
+        account = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
+                              "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
+        cur.execute("UPDATE studio_usage_invoices SET status = 'paid', "
+                    "paid_at = COALESCE(paid_at, now()) WHERE invoice_window_id = %s "
+                    "AND org_id = %s AND status = 'failed' AND stripe_invoice_id = %s",
+                    (window_id, org, invoice_id))
+        # Stripe confirmed payment: even when the webhook settled the window
+        # first, the account is unblocked once nothing else holds it.
+        if account is not None:
+            _promote_if_clear(cur, account, live)
+    return dict(result, status="paid")
+
+
 def _adopt_threshold_invoice(customer: str, window_id: str, cents: int, since: int, *,
                              api_key: str, http: Optional[Callable[..., Any]]
                              ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -2012,9 +2145,10 @@ def _invoice_settled(invoice: Any) -> bool:
 def _subscription_state(subscription: str, *,
                         http: Optional[Callable[..., Any]],
                         api_key: Optional[str],
-                        deadline: Optional[float] = None) -> Tuple[str, bool]:
+                        deadline: Optional[float] = None) -> Tuple[str, bool, Dict[str, Any]]:
     """-> (Stripe's current status for ``subscription``, "" when not a string;
-    whether its latest invoice is settled). Callers compare the status with
+    whether its latest invoice is settled; the subscription body, for
+    _subscription_payment_method). Callers compare the status with
     _LIVE_SUBSCRIPTION_STATUSES and _ENDED_SUBSCRIPTION_STATUSES only, and
     treat a live status as live for activation only when the invoice is
     settled: Stripe reports a subscription active while its first ACH debit
@@ -2034,7 +2168,56 @@ def _subscription_state(subscription: str, *,
         raise StripeUnavailable("stripe subscription response is incomplete")
     status = body.get("status")
     return (status if isinstance(status, str) else "",
-            _invoice_settled(body.get("latest_invoice")))
+            _invoice_settled(body.get("latest_invoice")), body)
+
+
+def _subscription_payment_method(subscription: Mapping[str, Any],
+                                 customer: Optional[str]) -> Optional[str]:
+    """The id of ``subscription``'s default_payment_method (an id string or an
+    expanded object), only when Stripe reports the subscription owned by
+    ``customer``; else None. A subscription of another customer (another
+    org) never lends its payment method."""
+    if customer is None or _stripe_id(subscription.get("customer")) != customer:
+        return None
+    return _stripe_id(subscription.get("default_payment_method"))
+
+
+def _usage_payment_method(customer: str, subscription: Optional[str], *, api_key: str,
+                          http: Optional[Callable[..., Any]],
+                          deadline: float) -> Tuple[Optional[str], frozenset]:
+    """-> (the payment method a usage invoice is charged to, or None; the
+    subscriptions Stripe reports live, as handle_webhook_event computes them).
+
+    Stripe Checkout in subscription mode stores the card only as the
+    SUBSCRIPTION's default_payment_method; customer.invoice_settings stays
+    empty, and /pay on a one-off invoice without a payment method answers 402
+    code "missing" (Stripe TEST-mode probe 2026-12-16). So: the account's
+    recorded subscription's default_payment_method (only if that subscription
+    belongs to ``customer``), else the customer's
+    invoice_settings.default_payment_method, else None. Read-only GETs under
+    ``deadline``, never inside a database transaction; any read failure or a
+    body that is not the object asked for raises StripeUnavailable."""
+    live: frozenset = frozenset()
+    if subscription is not None:
+        state, settled, body = _subscription_state(subscription, http=http, api_key=api_key,
+                                                   deadline=deadline)
+        method = _subscription_payment_method(body, customer)
+        if _stripe_id(body.get("customer")) != customer:
+            _logger.error("Studio usage billing needs review: subscription %s does not belong "
+                          "to customer %s; its payment method is never used",
+                          subscription, customer)
+        elif state in _LIVE_SUBSCRIPTION_STATUSES and settled:
+            live = frozenset({subscription})
+        if method is not None:
+            return method, live
+    found = _stripe_get(f"/v1/customers/{customer}", api_key=api_key, http=http,
+                        deadline=deadline)
+    if _stripe_id(found.get("id")) != customer:
+        raise StripeUnavailable("stripe customer response is incomplete")
+    settings = found.get("invoice_settings")
+    method = _stripe_id(settings.get("default_payment_method")) \
+        if isinstance(settings, dict) and found.get("deleted") is not True else None
+    return method, live
 
 
 _RENEWAL_LINE_EVENTS = frozenset({"invoice.paid", "invoice.payment_failed", "invoice.voided",
@@ -2184,15 +2367,21 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
     deadline = _monotonic() + PRE_TX_READ_DEADLINE_S
     live: frozenset = frozenset()
     ended: frozenset = frozenset()
+    # A paid subscription checkout's card, to copy to the customer's
+    # invoice_settings once the event commits (_sync_customer_payment_method).
+    checkout_method: Optional[str] = None
     try:
         candidate = _activation_subscription(event_type, obj) or forgive_candidate
         if candidate is not None:
-            state, invoice_paid = _subscription_state(candidate, http=http, api_key=api_key,
-                                                      deadline=deadline)
+            state, invoice_paid, body = _subscription_state(candidate, http=http,
+                                                            api_key=api_key, deadline=deadline)
             if state in _LIVE_SUBSCRIPTION_STATUSES and invoice_paid:
                 live = frozenset({candidate})
             elif state in _ENDED_SUBSCRIPTION_STATUSES:
                 ended = frozenset({candidate})
+            if event_type in _CHECKOUT_PAID_EVENTS:
+                checkout_method = _subscription_payment_method(body,
+                                                               _stripe_id(obj.get("customer")))
         # A decline Stripe has since collected or voided is moot (recorded as
         # ignored); one it has since marked uncollectible sets past_due but
         # moves no window; otherwise a renewal invoice's windows move only by
@@ -2236,7 +2425,32 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
         return _recorded_reply(conn, event_type, obj, same, http=http, api_key=api_key)
     if outcome.attach is not None:
         return _attach_renewal(conn, outcome.attach, http=http, api_key=api_key)
+    if checkout_method is not None and not outcome.body.get("ignored"):
+        _sync_customer_payment_method(_stripe_id(obj.get("customer")), checkout_method,
+                                      http=http, api_key=api_key)
     return 200, outcome.body
+
+
+def _sync_customer_payment_method(customer: Optional[str], method: str, *,
+                                  http: Optional[Callable[..., Any]],
+                                  api_key: Optional[str]) -> None:
+    """Best effort, after the checkout event committed (no transaction open):
+    set the customer's invoice_settings.default_payment_method to the
+    subscription's card, so the Customer Portal and one-off invoices see the
+    card Checkout stored only on the subscription. Idempotent (deterministic
+    key per customer and method). Never fails the webhook: any failure is
+    logged with ids only, and usage invoices resolve the subscription's card
+    themselves (_usage_payment_method)."""
+    if customer is None:
+        return
+    try:
+        _stripe_post(f"/v1/customers/{customer}",
+                     [("invoice_settings[default_payment_method]", method)],
+                     api_key=resolve_api_key(api_key),
+                     idempotency_key=f"{customer}:invoice-default-pm:{method}", http=http)
+    except Exception as exc:  # noqa: BLE001 - best effort; the webhook already applied
+        _logger.warning("studio stripe customer default payment method not set: %s %s",
+                        type(exc).__name__, customer)
 
 
 def _recorded_reply(conn: Any, event_type: str, obj: Mapping[str, Any], same: bool, *,
@@ -2383,11 +2597,25 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
       listing with none found creates the invoice; a read failure or an
       ambiguous listing creates nothing this round.
 
+    The invoice is created with default_payment_method set to the account's own
+    subscription card, else the customer's invoice default
+    (_usage_payment_method): Checkout stores the card only on the subscription,
+    and a /pay with no payment method answers 402 code "missing". With no card
+    found nothing is created or charged and the window stays pending.
+
+    A pass with nothing new to claim retries a failed threshold window whose
+    recorded invoice is still unpaid (_recover_failed_window). In product this
+    runs only when the caller invokes it (server/studio_paid_turns.py calls it
+    once $20 of new usage is unbilled, which a past_due account cannot reach);
+    an account already locked recovers on an explicit call.
+
     No database lock is held across any Stripe call: state is read and
     committed, Stripe is called, then one short transaction compares and sets.
     Transport errors propagate and leave the window pending; an explicit payment
-    failure (HTTP 402 decline, or status uncollectible/void) marks it failed and
-    the account past_due at once. Any other unpaid status (for example "open",
+    failure (HTTP 402 card decline, or status uncollectible/void) marks it failed
+    and the account past_due at once. A 402 "missing" (no payment method; no
+    charge attempted) is never a decline: the window stays pending, logged for
+    review. Any other unpaid status (for example "open",
     payment processing) leaves the window pending and the account untouched, so
     the invoice.paid or invoice.payment_failed webhook decides it. A forgiven
     window (its invoice voided in Stripe) is never resumed or re-sent: only a
@@ -2410,6 +2638,7 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
             (RESUME_PENDING_AFTER_S, org)).fetchone()
         recorded: Optional[str] = None
         resumed_since: Optional[int] = None
+        failed: List[Dict[str, Any]] = []
         if pending is not None:
             if not pending["stale"]:
                 return None
@@ -2427,18 +2656,34 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
                     rows >= MAX_INVOICE_EVENTS and to_cents(total) >= STRIPE_MIN_CHARGE_CENTS),
                 skip_existing=False)
             if amount is None:
-                return None
-            cur.execute("UPDATE studio_accounts SET next_invoice_window_seq = "
-                        "next_invoice_window_seq + 1, updated_at = now() WHERE org_id = %s",
-                        (org,))
+                # Nothing new to bill: retry the oldest failed threshold
+                # windows whose invoice is recorded (_recover_failed_window).
+                failed = cur.execute(
+                    "SELECT invoice_window_id, amount_usd, stripe_invoice_id "
+                    "FROM studio_usage_invoices WHERE org_id = %s AND status = 'failed' "
+                    "AND stripe_invoice_id IS NOT NULL "
+                    "AND strpos(invoice_window_id, ':renewal:') = 0 "
+                    "ORDER BY created_at, invoice_window_id LIMIT %s",
+                    (org, RECOVERY_SCAN_LIMIT)).fetchall()
+                if not failed:
+                    return None
+            else:
+                cur.execute("UPDATE studio_accounts SET next_invoice_window_seq = "
+                            "next_invoice_window_seq + 1, updated_at = now() WHERE org_id = %s",
+                            (org,))
         customer = account["stripe_customer"]
+        subscription = account["stripe_subscription_id"]
 
+    if failed:
+        return _recover_failed_window(conn, org, customer, subscription, failed,
+                                      api_key=key, http=http)
     if recorded is not None:
         return _reconcile_recorded_window(conn, org, window_id, amount, recorded,
                                           api_key=key, http=http)
     cents = to_cents(amount)
     invoice_id: Optional[str] = None
     item_id: Optional[str] = None
+    adopted: Optional[Dict[str, Any]] = None
     if resumed_since is not None:
         try:
             adopted, item_id = _adopt_threshold_invoice(
@@ -2453,11 +2698,27 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
                 return _settle_threshold_window(conn, org, window_id, amount, adopted,
                                                 record=True)
             invoice_id = _stripe_id(adopted.get("id"))
+    # The card to charge: an adopted draft that already names one keeps it;
+    # anything else resolves the account's own subscription card (Checkout
+    # stores it only there), then the customer's invoice default. None found
+    # is a misconfiguration, not a decline: nothing is created or charged,
+    # the window stays pending (it resumes later) and the account untouched.
+    method: Optional[str] = None
+    if invoice_id is None or _stripe_id(adopted.get("default_payment_method")) is None:
+        method, _live = _usage_payment_method(customer, subscription, api_key=key, http=http,
+                                              deadline=_monotonic() + PRE_TX_READ_DEADLINE_S)
+        if method is None:
+            _logger.error("Studio usage invoice needs review: no payment method on subscription "
+                          "%s or customer %s; window %s stays pending",
+                          subscription, customer, window_id)
+            return None
+    pay_method = method if invoice_id is not None else None
     if invoice_id is None:
         invoice = _stripe_post("/v1/invoices", [
             ("customer", customer),
             ("collection_method", "charge_automatically"),
             ("auto_advance", "false"),
+            ("default_payment_method", method),
             # The item below is attached by id, so pending renewal items stay on
             # the subscription's own invoice.
             ("pending_invoice_items_behavior", "exclude"),
@@ -2479,9 +2740,14 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
         item_id = _stripe_id(item.get("id"))
         if item_id is None:
             raise StripeUnavailable("stripe invoice item response has no id")
+    # An invoice created here carries the card (default_payment_method) and is
+    # paid with no parameters under the original key; an adopted draft created
+    # without one is paid with payment_method under a key bound to that card.
+    pay_params = [] if pay_method is None else [("payment_method", pay_method)]
+    pay_key = f"{window_id}:pay" if pay_method is None else f"{window_id}:pay:{pay_method}"
     try:
-        paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [], api_key=key,
-                            idempotency_key=f"{window_id}:pay", http=http)
+        paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", pay_params, api_key=key,
+                            idempotency_key=pay_key, http=http)
         pay_status = paid.get("status")
         if pay_status == "paid":
             outcome = "paid"
@@ -2489,6 +2755,13 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
             outcome = "failed"
         else:
             outcome = "pending"
+    except StripePaymentMethodMissing:
+        # No charge was attempted: a configuration error, never a decline.
+        # The window stays pending (ids recorded) and the account untouched.
+        _logger.error("Studio usage invoice needs review: Stripe found no payment method for "
+                      "invoice %s (window %s, customer %s); window stays pending",
+                      invoice_id, window_id, customer)
+        outcome = "pending"
     except StripeCardDeclined:
         outcome = "failed"
 
