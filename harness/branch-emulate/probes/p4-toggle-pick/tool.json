@@ -1,0 +1,29 @@
+{
+  "name": "p4-toggle-pick",
+  "version": "1.0.0",
+  "description": "Parity probe P4: a toggle action whose only input is an x-leaf-pick curve. Expected to be refused under rule M3 (a toggle needs a point input); its sequence asserts the refusal, not a run.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "curve": {
+        "type": "string",
+        "x-leaf-pick": { "prompt": "Pick a curve", "dxf": ["LWPOLYLINE", "LINE", "ARC", "CIRCLE"] }
+      }
+    },
+    "required": ["curve"],
+    "x-leaf-ui": { "action": "Pick", "mode": "toggle", "pick_param": "curve" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 2 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "cadpar-P1-probes",
+    "created": "2026-12-16T00:00:00Z",
+    "modified": "2026-12-16T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}

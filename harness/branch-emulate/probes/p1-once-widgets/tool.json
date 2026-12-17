@@ -1,0 +1,33 @@
+{
+  "name": "p1-once-widgets",
+  "version": "1.0.0",
+  "description": "Parity probe P1: one field per form widget, no x-leaf-order. Draws one line on LEAF-PROBE whose length is the number field and returns every arg echoed.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "length": { "type": "number", "default": 10, "description": "Line length (plain number widget)." },
+      "slider": { "type": "number", "minimum": 0, "maximum": 100, "default": 25, "x-leaf-widget": "slider" },
+      "count": { "type": "integer", "default": 3 },
+      "enabled": { "type": "boolean", "default": true },
+      "style": { "type": "string", "enum": ["solid", "dashed", "dotted"], "default": "solid" },
+      "label": { "type": "string", "default": "probe" },
+      "target_layer": { "type": "string", "default": "LEAF-PROBE", "x-leaf-widget": "layer" },
+      "color": { "type": "integer", "minimum": 0, "maximum": 256, "default": 256, "x-leaf-widget": "color" },
+      "linetype": { "type": "string", "default": "Continuous", "x-leaf-widget": "linetype" }
+    },
+    "x-leaf-ui": { "action": "Run P1", "mode": "once" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "cadpar-P1-probes",
+    "created": "2026-12-16T00:00:00Z",
+    "modified": "2026-12-16T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}

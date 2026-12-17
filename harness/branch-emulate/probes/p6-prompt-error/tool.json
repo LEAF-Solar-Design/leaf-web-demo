@@ -1,0 +1,31 @@
+{
+  "name": "p6-prompt-error",
+  "version": "1.0.0",
+  "description": "Parity probe P6: mode once. The shape keyword is required with no default, so the host must prompt for it. With fail true the tool throws a known message instead of drawing, so the error code and diagnostics show.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "shape": {
+        "type": "string",
+        "enum": ["Line", "Circle"],
+        "description": "Keyword the host prompts for at run time (required, no default)."
+      },
+      "fail": { "type": "boolean", "default": false }
+    },
+    "required": ["shape"],
+    "x-leaf-ui": { "action": "Run P6", "mode": "once" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "cadpar-P1-probes",
+    "created": "2026-12-16T00:00:00Z",
+    "modified": "2026-12-16T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}

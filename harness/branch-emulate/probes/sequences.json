@@ -1,0 +1,148 @@
+{
+  "schema": "leaf.cad-parity.probe-sequences/v1",
+  "program": "cad-parity-20261216",
+  "layer": "LEAF-PROBE",
+  "vocabulary": {
+    "run": "{\"op\": \"run\", \"args\": {...}, \"prompts\"?: {param: answer}} merges args into the form and runs the tool once; appends a result",
+    "toggle_start": "{\"op\": \"toggle_start\", \"args\": {...}} merges args into the form and arms the toggle action (rule M3: needs x-leaf-ui.point_param naming an x-leaf-point input)",
+    "click": "{\"op\": \"click\", \"point\": [x, y] | [x, y, z]} runs the armed toggle with point_param set to the point; appends a result",
+    "args": "{\"op\": \"args\", \"values\": {...}} merges values into the form; if there is a live target, re-runs it in place with the new values",
+    "toggle_stop": "{\"op\": \"toggle_stop\"} disarms the toggle; the last result stays the live target",
+    "undo": "{\"op\": \"undo\"} removes the latest result's entities (all of its live re-runs); the previous result becomes the live target"
+  },
+  "expect_keys": {
+    "after_event": "event index (0-based) or \"last\"; the check reads the receipt written after that event",
+    "status": "receipt status: ok | error | rejected | prompt_required | armed | disarmed | noop",
+    "code_in": "receipt code must be one of these",
+    "message_contains": "receipt message must contain this text",
+    "count": "exact entity count per type (CIRCLE, LINE, LWPOLYLINE, POINT) on LEAF-PROBE",
+    "total": "exact total entity count on LEAF-PROBE",
+    "radii": "sorted CIRCLE radii",
+    "line_lengths": "sorted LINE lengths",
+    "point_z": "sorted POINT z values",
+    "undo_depth": "exact undo stack depth"
+  },
+  "probes": [
+    {
+      "probe": "p1-once-widgets",
+      "package": "p1-once-widgets",
+      "check": "pass",
+      "exercises": ["widgets", "default field order"],
+      "events": [
+        {
+          "op": "run",
+          "args": {
+            "length": 42,
+            "slider": 30,
+            "count": 4,
+            "enabled": false,
+            "style": "dashed",
+            "label": "hello probe",
+            "target_layer": "LEAF-PROBE",
+            "color": 3,
+            "linetype": "Continuous"
+          }
+        }
+      ],
+      "expect": [
+        { "after_event": 0, "status": "ok", "count": { "LINE": 1 }, "total": 1, "line_lengths": [42], "undo_depth": 1 }
+      ]
+    },
+    {
+      "probe": "p2-once-points",
+      "package": "p2-once-points",
+      "check": "pass",
+      "exercises": ["x-leaf-point shapes", "z"],
+      "events": [
+        {
+          "op": "run",
+          "args": {
+            "point_xy": [1, 2],
+            "point_xyz": [3, 4, 5],
+            "point_obj": { "x": 6, "y": 7, "z": 8 }
+          }
+        }
+      ],
+      "expect": [
+        { "after_event": 0, "status": "ok", "count": { "POINT": 3 }, "total": 3, "point_z": [0, 5, 8] }
+      ]
+    },
+    {
+      "probe": "p3-toggle-circle",
+      "package": "p3-toggle-circle",
+      "check": "pass",
+      "exercises": ["L3", "L4", "L5", "L8"],
+      "events": [
+        { "op": "toggle_start", "args": { "radius": 3 } },
+        { "op": "click", "point": [0, 0] },
+        { "op": "args", "values": { "radius": 5 } },
+        { "op": "click", "point": [20, 0] },
+        { "op": "args", "values": { "radius": 7 } },
+        { "op": "toggle_stop" },
+        { "op": "args", "values": { "radius": 9 } },
+        { "op": "undo" },
+        { "op": "undo" }
+      ],
+      "expect": [
+        { "after_event": 0, "status": "armed", "total": 0 },
+        { "after_event": 1, "status": "ok", "count": { "CIRCLE": 1 }, "radii": [3] },
+        { "after_event": 2, "status": "ok", "count": { "CIRCLE": 1 }, "radii": [5] },
+        { "after_event": 3, "status": "ok", "count": { "CIRCLE": 2 }, "radii": [5, 5] },
+        { "after_event": 4, "status": "ok", "count": { "CIRCLE": 2 }, "radii": [5, 7] },
+        { "after_event": 5, "status": "disarmed", "count": { "CIRCLE": 2 }, "radii": [5, 7] },
+        { "after_event": 6, "status": "ok", "count": { "CIRCLE": 2 }, "total": 2, "radii": [5, 9], "undo_depth": 2 },
+        { "after_event": 7, "status": "ok", "count": { "CIRCLE": 1 }, "radii": [5], "undo_depth": 1 },
+        { "after_event": 8, "status": "ok", "count": { "CIRCLE": 0 }, "total": 0, "undo_depth": 0 }
+      ]
+    },
+    {
+      "probe": "p4-toggle-pick",
+      "package": "p4-toggle-pick",
+      "check": "pass_or_reject",
+      "exercises": ["M3"],
+      "events": [
+        { "op": "toggle_start", "args": {} },
+        { "op": "click", "point": [0, 0] },
+        { "op": "toggle_stop" }
+      ],
+      "expect": [
+        { "after_event": 0, "status": "rejected", "code_in": ["toggle_requires_point", "V7", "V18"], "total": 0 },
+        { "after_event": "last", "total": 0, "undo_depth": 0 }
+      ]
+    },
+    {
+      "probe": "p5-live-slider",
+      "package": "p5-live-slider",
+      "check": "pass",
+      "exercises": ["L1", "L2", "L8"],
+      "events": [
+        { "op": "run", "args": { "width": 10, "height": 5 } },
+        { "op": "args", "values": { "width": 12 } },
+        { "op": "args", "values": { "height": 6 } },
+        { "op": "run", "args": { "width": 8, "height": 4 } },
+        { "op": "args", "values": { "width": 20 } },
+        { "op": "undo" }
+      ],
+      "expect": [
+        { "after_event": 0, "status": "ok", "count": { "LWPOLYLINE": 1 } },
+        { "after_event": 2, "status": "ok", "count": { "LWPOLYLINE": 1 }, "undo_depth": 1 },
+        { "after_event": 4, "status": "ok", "count": { "LWPOLYLINE": 2 }, "total": 2, "undo_depth": 2 },
+        { "after_event": 5, "status": "ok", "count": { "LWPOLYLINE": 1 }, "total": 1, "undo_depth": 1 }
+      ]
+    },
+    {
+      "probe": "p6-prompt-error",
+      "package": "p6-prompt-error",
+      "check": "pass",
+      "exercises": ["prompt_required", "error code", "diagnostics"],
+      "events": [
+        { "op": "run", "args": { "fail": false }, "prompts": { "shape": "Line" } },
+        { "op": "run", "args": { "fail": true }, "prompts": { "shape": "Line" } }
+      ],
+      "expect": [
+        { "after_event": 0, "status": "ok", "count": { "LINE": 1 }, "line_lengths": [10] },
+        { "after_event": 1, "status": "error", "code_in": ["script_error"], "message_contains": "probe-p6: fail requested", "count": { "LINE": 1 } }
+      ]
+    }
+  ]
+}
