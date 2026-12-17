@@ -1,0 +1,26 @@
+{
+  "name": "p5-live-slider",
+  "version": "1.0.0",
+  "description": "Parity probe P5: mode once with width and height sliders. Each call draws one closed width x height rectangle polyline on LEAF-PROBE with its lower-left corner at the origin.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "width": { "type": "number", "minimum": 1, "maximum": 100, "default": 10, "x-leaf-widget": "slider" },
+      "height": { "type": "number", "minimum": 1, "maximum": 100, "default": 5, "x-leaf-widget": "slider" }
+    },
+    "x-leaf-ui": { "action": "Run P5", "mode": "once" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "cadpar-P1-probes",
+    "created": "2026-12-16T00:00:00Z",
+    "modified": "2026-12-16T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}

@@ -1,0 +1,39 @@
+{
+  "name": "p3-toggle-circle",
+  "version": "1.0.0",
+  "description": "Parity probe P3 (the operator's case): a toggle Place action. Each canvas click at center draws one circle of the current radius on LEAF-PROBE.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "center": {
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": 3,
+        "x-leaf-point": { "prompt": "Click circle center" }
+      },
+      "radius": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "maximum": 100,
+        "default": 5,
+        "description": "Circle radius. The spec asks for minimum 0.1; V15 refuses non-integer numbers anywhere in tool.json, so the bound is exclusiveMinimum 0."
+      }
+    },
+    "required": ["center"],
+    "x-leaf-ui": { "action": "Place", "mode": "toggle", "point_param": "center" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "cadpar-P1-probes",
+    "created": "2026-12-16T00:00:00Z",
+    "modified": "2026-12-16T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}

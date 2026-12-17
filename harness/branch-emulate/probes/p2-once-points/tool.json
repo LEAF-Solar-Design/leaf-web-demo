@@ -1,0 +1,49 @@
+{
+  "name": "p2-once-points",
+  "version": "1.0.0",
+  "description": "Parity probe P2: three x-leaf-point inputs (2-item array, 3-item array, {x,y,z} object). Draws one point entity per input on LEAF-PROBE, z included, and returns the three 3D positions.",
+  "entry": "main.csx",
+  "params": {
+    "type": "object",
+    "properties": {
+      "point_xy": {
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": 2,
+        "x-leaf-point": { "prompt": "Click point A (x, y)" }
+      },
+      "point_xyz": {
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 3,
+        "maxItems": 3,
+        "x-leaf-point": { "prompt": "Click point B (x, y, z)" }
+      },
+      "point_obj": {
+        "type": "object",
+        "properties": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        },
+        "required": ["x", "y", "z"],
+        "x-leaf-point": { "prompt": "Click point C ({x, y, z})" }
+      }
+    },
+    "required": ["point_xy", "point_xyz", "point_obj"],
+    "x-leaf-ui": { "action": "Run P2", "mode": "once" }
+  },
+  "returns": { "type": "object" },
+  "capabilities": ["drawing.read", "drawing.write"],
+  "hosts": { "min_release": 2023, "min_host_api": 1 },
+  "timeout_ms": 10000,
+  "idempotent": false,
+  "provenance": {
+    "author": "agent",
+    "session": "cadpar-P1-probes",
+    "created": "2026-12-16T00:00:00Z",
+    "modified": "2026-12-16T00:00:00Z"
+  },
+  "review": { "status": "unreviewed" }
+}
