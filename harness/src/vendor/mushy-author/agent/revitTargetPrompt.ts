@@ -15,12 +15,15 @@ process and reflection APIs. Use Ctx.Rv for all host operations.
 Globals: Ctx { Rv, Args, Cancel, Log }. Imports: System, System.Linq, System.Collections.Generic,
 Leaf.Revit, Newtonsoft.Json.Linq. Units are metres. Honor Ctx.Cancel in loops. Return a JSON-serializable object.
 
-Leaf.Revit API (batch operations where possible):
+Leaf.Revit API (batch operations where possible; Studio Revit tools work on equipment already in the drawing):
 - Pt(double X, double Y, double Z = 0), ElementId(string UniqueId)
-- EquipmentBox(string Name, Pt Origin, double Width, double Depth, double Height, double RotationDeg = 0, double Level = 0)
-  Origin is the base centre. Rotation is counterclockwise about Z in degrees.
+- EquipmentInfo(ElementId Id, string Name, string Family, string Type, string Category, double Level)
+- TypeInfo(string Category, string Family, string Type)
 - ParameterRow(ElementId Id, IReadOnlyDictionary<string, object?> Values)
-- Ctx.Rv.PlaceEquipment(IEnumerable<EquipmentBox> boxes) returns List<ElementId> of type "ElectricalEquipment"
+- Ctx.Rv.GetEquipment(IEnumerable<ElementId> ids) returns IReadOnlyList<EquipmentInfo>
+- Ctx.Rv.ListTypes(string category) returns IReadOnlyList<TypeInfo> for loaded types (e.g. "ElectricalEquipment")
+- Ctx.Rv.ChangeType(IEnumerable<(ElementId Id, string Family, string Type)> items) swaps existing elements to a loaded type
+- Ctx.Rv.GetSpecTable() returns IReadOnlyList<IReadOnlyDictionary<string, object?>> for the uploaded spec sheet; each instance's mapping lives in its "Leaf Spec Id" parameter
 - Ctx.Rv.SetParameters(IEnumerable<(ElementId Id, IReadOnlyDictionary<string, object> Values)> items)
 - Ctx.Rv.GetParameters(IEnumerable<ElementId> ids, IEnumerable<string> names) returns IReadOnlyList<ParameterRow>
   in ID order. Values are double, string, bool or null for a missing name.
@@ -36,13 +39,15 @@ Leaf.Revit API (batch operations where possible):
 
 ${piecesPromptFor("revit")}
 
-Worked example equipment (drawing.write, idempotent=false):
-var ids = Ctx.Rv.PlaceEquipment(new[] { new EquipmentBox("SWBD-A", new Pt(3, 2), 4, 0.9, 2.3) });
+Worked example equipment upgrade (drawing.write, idempotent=true):
+var ids = Ctx.Rv.GetElements("ElectricalEquipment");
+var xfmr = Ctx.Rv.GetEquipment(ids).First(e => e.Family == "Generic Transformer");
+Ctx.Rv.ChangeType(new List<(ElementId, string, string)> { (xfmr.Id, "Generic Transformer", "Giga 3600kVA 24.9kV-415Y") });
 Ctx.Rv.SetParameters(new List<(ElementId, IReadOnlyDictionary<string, object>)>
 {
-    (ids[0], new Dictionary<string, object> { ["Rated Amps"] = 5000, ["Fed From"] = "XFMR-A" })
+    (xfmr.Id, new Dictionary<string, object> { ["Leaf kVA"] = 3600, ["Leaf Spec Id"] = "XFMR-3600" })
 });
-return new { placed = ids.Count };
+return new { upgraded = 1 };
 
 Worked example floor-bay (drawing.write, idempotent=false):
 tool.json params: {"type":"object","properties":{"width":{"type":"integer","default":5},"depth":{"type":"integer","default":2}}}

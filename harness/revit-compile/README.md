@@ -13,7 +13,10 @@ The harness image builds the checker from `deploy/Dockerfile.harness` using lock
 
 ## Equipment and annotations in Ctx.Rv
 
-- `PlaceEquipment` places up to 2000 boxes per call. Names have 1 to 64 characters. Width, depth and height each range from 0.05 to 50 m. The origin is the base centre. Rotation must be finite and runs counterclockwise about Z in degrees.
+- `GetEquipment` reads up to 2000 existing electrical equipment instances per call (`Id`, `Name`, `Family`, `Type`, `Category`, `Level`). Studio tools work on equipment already in the drawing (no placement).
+- `ListTypes` lists loaded family types for a category (for example `"ElectricalEquipment"`).
+- `ChangeType` swaps up to 2000 existing elements per call to a loaded `(Family, Type)` pair; any unloaded type fails closed (`not loaded`) before any change.
+- `GetSpecTable` reads the uploaded spec table (at most 64 columns and 5000 rows; empty table returns no rows).
 - `SetParameters` and `GetParameters` accept up to 2000 items per call and 32 names per element. Names match `^[A-Za-z][A-Za-z0-9 _-]{0,63}$`. Each parameter keeps its original kind, a finite number, a string of up to 256 characters or a boolean. Reads return rows in input order with `null` for missing names.
 - `ColorElements` sets the view color of existing elements using integer RGB channels from 0 to 255.
 - `CreateTextNotes` places up to 500 notes per call with 1 to 256 characters each.

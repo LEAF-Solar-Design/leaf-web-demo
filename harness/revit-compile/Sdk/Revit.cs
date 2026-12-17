@@ -5,7 +5,8 @@ namespace Leaf.Revit;
 
 public readonly record struct Pt(double X, double Y, double Z = 0);
 public readonly record struct ElementId(string UniqueId);
-public sealed record EquipmentBox(string Name, Pt Origin, double Width, double Depth, double Height, double RotationDeg = 0, double Level = 0);
+public sealed record EquipmentInfo(ElementId Id, string Name, string Family, string Type, string Category, double Level);
+public sealed record TypeInfo(string Category, string Family, string Type);
 public sealed record ParameterRow(ElementId Id, IReadOnlyDictionary<string, object?> Values);
 
 public sealed class RevitException(string message) : Exception(message)
@@ -84,18 +85,70 @@ public sealed class Revit : IDisposable
             ["end"] = Coord(r.End), ["diameter"] = diameter, ["level"] = level }).ToArray());
         return data.Count == 0 ? new() : Ids(Call("CreateConduits", new JsonObject { ["conduitsData"] = data }));
     }
-    public List<ElementId> PlaceEquipment(IEnumerable<EquipmentBox> boxes)
+    public IReadOnlyList<EquipmentInfo> GetEquipment(IEnumerable<ElementId> ids)
+    {
+        var elements = IdsArg(ids);
+        if (elements.Count == 0) return [];
+        var response = Call("GetEquipment", new JsonObject { ["elements"] = elements });
+        if (response["equipment"] is not JsonArray rows || rows.Count != elements.Count)
+            throw new RevitException("Malformed GetEquipment response.");
+        var result = new List<EquipmentInfo>(rows.Count);
+        foreach (var row in rows)
+        {
+            var id = new ElementId(row!["elementId"]!["uniqueId"]!.GetValue<string>());
+            result.Add(new EquipmentInfo(id, row["name"]!.GetValue<string>(), row["family"]!.GetValue<string>(),
+                row["type"]!.GetValue<string>(), row["category"]!.GetValue<string>(), row["level"]!.Deserialize<double>()));
+        }
+        return result;
+    }
+    public IReadOnlyList<TypeInfo> ListTypes(string category)
+    {
+        var response = Call("ListTypes", new JsonObject { ["category"] = category });
+        if (response["types"] is not JsonArray rows)
+            throw new RevitException("Malformed ListTypes response.");
+        var result = new List<TypeInfo>(rows.Count);
+        foreach (var row in rows)
+            result.Add(new TypeInfo(row!["category"]!.GetValue<string>(), row["family"]!.GetValue<string>(),
+                row["type"]!.GetValue<string>()));
+        return result;
+    }
+    public void ChangeType(IEnumerable<(ElementId Id, string Family, string Type)> items)
     {
         var data = new JsonArray();
-        foreach (var box in boxes)
+        foreach (var (id, family, type) in items)
         {
-            if (box is null) throw RevitException.BadArgument("PlaceEquipment", "expected an equipment box");
-            var entry = Coord(box.Origin);
-            entry["name"] = box.Name; entry["width"] = box.Width; entry["depth"] = box.Depth;
-            entry["height"] = box.Height; entry["rotation"] = box.RotationDeg; entry["level"] = box.Level;
+            var entry = Id(id);
+            entry["family"] = family; entry["type"] = type;
             data.Add(entry);
         }
-        return data.Count == 0 ? new() : Ids(Call("PlaceEquipment", new JsonObject { ["equipmentData"] = data }));
+        ExecuteBatch("ChangeType", "typeData", data, false);
+    }
+    public IReadOnlyList<IReadOnlyDictionary<string, object?>> GetSpecTable()
+    {
+        var response = Call("GetSpecTable");
+        if (response["columns"] is not JsonArray cols || response["rows"] is not JsonArray rows)
+            throw new RevitException("Malformed GetSpecTable response.");
+        var keys = cols.Select(c => c!.GetValue<string>()).ToArray();
+        var result = new List<IReadOnlyDictionary<string, object?>>(rows.Count);
+        foreach (var row in rows)
+        {
+            var fields = row!.AsObject();
+            var values = new Dictionary<string, object?>(keys.Length);
+            foreach (var key in keys)
+            {
+                var value = fields[key];
+                values[key] = value?.GetValueKind() switch
+                {
+                    null or JsonValueKind.Null => null,
+                    JsonValueKind.Number => value.Deserialize<double>(),
+                    JsonValueKind.String => value.GetValue<string>(),
+                    JsonValueKind.True or JsonValueKind.False => value.GetValue<bool>(),
+                    _ => throw new RevitException("Malformed GetSpecTable value."),
+                };
+            }
+            result.Add(values);
+        }
+        return result;
     }
     public void SetParameters(IEnumerable<(ElementId Id, IReadOnlyDictionary<string, object> Values)> items)
     {
