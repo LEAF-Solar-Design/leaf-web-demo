@@ -1369,19 +1369,26 @@ def _on_invoice_paid(cur: Any, obj: Mapping[str, Any], *,
     return _Outcome({"received": True, "status": status, "counted": True})
 
 
-def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any]) -> _Outcome:
+def _on_invoice_payment_failed(cur: Any, obj: Mapping[str, Any], *,
+                               fail_windows: bool = True) -> _Outcome:
+    """A decline sets past_due (canceled stays canceled). ``fail_windows``
+    False (a decline Stripe reports on an invoice it has since marked
+    uncollectible, handle_webhook_event) applies the status only and moves no
+    window to failed: invoice.marked_uncollectible already released the
+    window, and failing it again would restore a past_due no later paid
+    renewal clears."""
     account = _find_account(cur, obj)
     if account is None:
         return _ignored("unknown account")
     org = account["org_id"]
     window = _own_meta(obj, "invoice_window_id")
-    if window is not None:
+    if fail_windows and window is not None:
         cur.execute(
             "UPDATE studio_usage_invoices SET status = 'failed', "
             "stripe_invoice_id = COALESCE(stripe_invoice_id, %s) "
             "WHERE invoice_window_id = %s AND org_id = %s AND status = 'pending'",
             (_stripe_id(obj.get("id")), window, org))
-    elif obj.get("billing_reason") == "subscription_cycle":
+    elif fail_windows and obj.get("billing_reason") == "subscription_cycle":
         _set_renewal_windows(cur, org, "failed", obj)
     status = "canceled" if account["status"] == "canceled" else "past_due"
     cur.execute("UPDATE studio_accounts SET status = %s, updated_at = now() WHERE org_id = %s",
@@ -1396,71 +1403,64 @@ _RELEASE_RENEWAL_MATCH = (
 
 
 def _on_invoice_released(cur: Any, obj: Mapping[str, Any], *, voided: bool) -> _Outcome:
-    """invoice.voided (``voided``) or invoice.marked_uncollectible: Stripe
-    stopped collecting this invoice, so a usage window it failed no longer
-    forces past_due. Never marks uncollected usage paid and never changes the
-    account status: with the window released, the next live-subscription
-    signal (invoice.paid, customer.subscription.updated) sets it as usual.
+    """invoice.voided (``voided``) or invoice.marked_uncollectible on a
+    subscription_cycle invoice: Stripe stopped collecting it, so a renewal
+    window it failed no longer forces past_due. Never marks uncollected usage
+    paid and never changes the account status: the account stays past_due
+    until a paid invoice (invoice.paid) or a live subscription whose latest
+    invoice is settled (customer.subscription.updated) moves it.
 
     The windows table allows only pending, paid and failed (migration 0127),
-    so there is no terminal void status to use:
+    so there is no terminal void status to use. No studio_usage_invoices row
+    is ever deleted: windows are retained financial records (offboard.py).
+    Every write is scoped to this account's org.
 
-    * voided (final; never collected): a subscription_cycle invoice's
-      windows on its own complete lines (_with_renewal_lines) go back to
-      pending with their item id cleared, and their usage rows are unstamped
-      so the next renewal claim (_claim_unbilled) bills that usage again; the
-      pending row keeps its id, so a replayed upcoming never re-claims it. A
-      threshold window (own invoice_window_id metadata) whose recorded
-      invoice is this one has its usage unstamped and its row deleted: left
-      pending, the resume path would re-drive the void invoice under the same
-      idempotency keys and block every later threshold invoice.
+    * voided (final; never collected): the windows on its own complete lines
+      (_with_renewal_lines) go back to pending with their item id cleared,
+      and their usage rows are unstamped so the next renewal claim
+      (_claim_unbilled) bills that usage again; the pending row keeps its id,
+      so a replayed upcoming never re-claims it. A void in a revision chain
+      (latest_revision or from_invoice set) releases nothing: the revision
+      carries the same lines, so unstamping would bill that usage twice.
     * marked_uncollectible (written off; Stripe may still collect it): a
-      renewal window it failed returns to pending with its item kept and its
-      usage still stamped, so it is never billed twice and a later
-      invoice.paid on this invoice settles it to paid. A threshold window
-      stays failed: re-billing it risks a double charge if Stripe later
-      collects the invoice, and a pending one would be re-driven by the
-      resume path.
+      window it failed returns to pending with its item kept and its usage
+      still stamped, so it is never billed twice and a later invoice.paid on
+      this invoice settles it to paid.
     """
+    if _own_meta(obj, "invoice_window_id") is not None:
+        # A threshold usage invoice is intentionally never acted on when it is
+        # voided or marked uncollectible: its window keeps its status and its
+        # usage stays stamped. Stripe voids a one-time invoice by itself when
+        # an operator finalizes a revision of it, and the revision copies its
+        # lines and metadata; released here, the revision's invoice.paid would
+        # find no window and the unstamped usage would be billed again (a
+        # double charge). Whether a manual void forgives or re-bills that
+        # usage is an operator decision, made by hand.
+        return _ignored("usage invoice window unchanged")
+    if obj.get("billing_reason") != "subscription_cycle":
+        return _ignored("not a usage or renewal invoice")
+    if voided and (obj.get("latest_revision") or obj.get("from_invoice")):
+        return _ignored("invoice revision chain")
     account = _find_account(cur, obj)
     if account is None:
         return _ignored("unknown account")
     org = account["org_id"]
-    window = _own_meta(obj, "invoice_window_id")
-    released: List[str] = []
-    if window is not None:
-        invoice = _stripe_id(obj.get("id"))
-        if not voided or invoice is None:
-            return _ignored("usage invoice window stays failed")
-        row = cur.execute(
-            "SELECT invoice_window_id FROM studio_usage_invoices WHERE invoice_window_id = %s "
-            "AND org_id = %s AND stripe_invoice_id = %s AND status IN ('pending', 'failed') "
-            "AND strpos(invoice_window_id, ':renewal:') = 0 FOR UPDATE",
-            (window, org, invoice)).fetchone()
-        if row is not None:
+    items, windows = _invoice_line_refs(obj)
+    if voided:
+        released = [row["invoice_window_id"] for row in cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'pending', "
+            "stripe_invoice_item_id = NULL "
+            + _RELEASE_RENEWAL_MATCH.format("('pending', 'failed')"),
+            (org, items, windows)).fetchall()]
+        if released:
             cur.execute("UPDATE studio_usage_events SET invoiced_window_id = NULL "
-                        "WHERE invoiced_window_id = %s", (window,))
-            cur.execute("DELETE FROM studio_usage_invoices WHERE invoice_window_id = %s",
-                        (window,))
-            released.append(window)
-    elif obj.get("billing_reason") == "subscription_cycle":
-        items, windows = _invoice_line_refs(obj)
-        if voided:
-            released = [row["invoice_window_id"] for row in cur.execute(
-                "UPDATE studio_usage_invoices SET status = 'pending', "
-                "stripe_invoice_item_id = NULL "
-                + _RELEASE_RENEWAL_MATCH.format("('pending', 'failed')"),
-                (org, items, windows)).fetchall()]
-            if released:
-                cur.execute("UPDATE studio_usage_events SET invoiced_window_id = NULL "
-                            "WHERE invoiced_window_id = ANY(%s::text[])", (released,))
-        else:
-            released = [row["invoice_window_id"] for row in cur.execute(
-                "UPDATE studio_usage_invoices SET status = 'pending' "
-                + _RELEASE_RENEWAL_MATCH.format("('failed')"),
-                (org, items, windows)).fetchall()]
+                        "WHERE principal_kind = 'org' AND principal_id = %s "
+                        "AND invoiced_window_id = ANY(%s::text[])", (str(org), released))
     else:
-        return _ignored("not a usage or renewal invoice")
+        released = [row["invoice_window_id"] for row in cur.execute(
+            "UPDATE studio_usage_invoices SET status = 'pending' "
+            + _RELEASE_RENEWAL_MATCH.format("('failed')"),
+            (org, items, windows)).fetchall()]
     return _Outcome({"received": True, "status": account["status"], "released": len(released)})
 
 
@@ -1748,17 +1748,20 @@ _RENEWAL_LINE_EVENTS = frozenset({"invoice.paid", "invoice.payment_failed", "inv
 # Invoice statuses that make a delivered decline moot: Stripe already
 # collected the invoice, or voided it (final, never collectible).
 _DECLINE_MOOT_STATUSES = frozenset({"paid", "void"})
+# A decline on an invoice Stripe has since written off still sets past_due
+# but moves no window (_on_invoice_payment_failed, fail_windows False).
+_DECLINE_WRITTEN_OFF_STATUS = "uncollectible"
 
 
-def _decline_moot(event_type: str, obj: Mapping[str, Any], *,
-                  http: Optional[Callable[..., Any]], api_key: Optional[str],
-                  deadline: Optional[float]) -> Optional[str]:
-    """For invoice.payment_failed: an ignore reason when Stripe now reports
-    the invoice paid or void (a decline redelivered after the invoice was
-    collected or voided), else None. One bounded GET of the invoice's current
-    status, never inside a database transaction. Any read failure or an
+def _declined_invoice_status(event_type: str, obj: Mapping[str, Any], *,
+                             http: Optional[Callable[..., Any]], api_key: Optional[str],
+                             deadline: Optional[float]) -> Optional[str]:
+    """For invoice.payment_failed: Stripe's current status of the declined
+    invoice (a decline can be delivered after the invoice was collected,
+    voided or marked uncollectible), else None. One bounded GET of the
+    invoice, never inside a database transaction. Any read failure or an
     incomplete body raises StripeUnavailable (503, redelivered). A payload
-    with no invoice id cannot be read and applies as a decline."""
+    with no invoice id cannot be read and applies as a decline (None)."""
     if event_type != "invoice.payment_failed":
         return None
     invoice = _stripe_id(obj.get("id"))
@@ -1769,7 +1772,7 @@ def _decline_moot(event_type: str, obj: Mapping[str, Any], *,
     status = body.get("status")
     if _stripe_id(body.get("id")) != invoice or not isinstance(status, str):
         raise StripeUnavailable("stripe invoice response is incomplete")
-    return f"invoice already {status}" if status in _DECLINE_MOOT_STATUSES else None
+    return status
 
 
 def _embedded_lines_complete(invoice: Mapping[str, Any]) -> bool:
@@ -1895,10 +1898,14 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
             elif state in _ENDED_SUBSCRIPTION_STATUSES:
                 ended = frozenset({candidate})
         # A decline Stripe has since collected or voided is moot (recorded as
-        # ignored); otherwise a renewal invoice's windows move only by its
-        # complete lines.
-        moot = _decline_moot(event_type, obj, http=http, api_key=api_key, deadline=deadline)
-        if moot is None:
+        # ignored); one it has since marked uncollectible sets past_due but
+        # moves no window; otherwise a renewal invoice's windows move only by
+        # its complete lines.
+        declined = _declined_invoice_status(event_type, obj, http=http, api_key=api_key,
+                                            deadline=deadline)
+        moot = f"invoice already {declined}" if declined in _DECLINE_MOOT_STATUSES else None
+        written_off = declined == _DECLINE_WRITTEN_OFF_STATUS
+        if moot is None and not written_off:
             obj = _with_renewal_lines(event_type, obj, http=http, api_key=api_key,
                                       deadline=deadline)
     except (StripeUnavailable, StripeRequestError):
@@ -1920,6 +1927,8 @@ def handle_webhook_event(conn: Any, raw_body: bytes, sig_header: Optional[str], 
                 outcome = _ignored("unhandled type")
             elif moot is not None:
                 outcome = _ignored(moot)
+            elif written_off:
+                outcome = _on_invoice_payment_failed(cur, obj, fail_windows=False)
             elif event_type in _CHECKOUT_PAID_EVENTS:
                 outcome = handler(cur, obj, live=live, ended=ended)
             elif event_type in _ACTIVATING_EVENTS:
