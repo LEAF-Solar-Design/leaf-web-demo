@@ -1363,6 +1363,49 @@ def test_studio_ticket_intake_prioritizes_faults():
         assert exc.value.status_code == 422
 
 
+def test_studio_ticket_rate_limit_counts_rejected_attempts(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import studio_ticket_store as store
+
+    class _FakeDB:
+        def execute(self, sql, params=None):
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+    @contextmanager
+    def _fake_tx():
+        yield _FakeDB()
+
+    store._ATTEMPTS.clear()
+    monkeypatch.setattr(store, "transaction", _fake_tx)
+    monkeypatch.setattr(store, "_MAX_ATTEMPTS_PER_WINDOW", 3)
+    try:
+        for _ in range(3):
+            with pytest.raises(HTTPException) as exc:
+                store.create(
+                    "owner-a",
+                    SimpleNamespace(request_id=uuid4(), report="studio bug"),
+                )
+            assert exc.value.status_code == 422
+        with pytest.raises(HTTPException) as exc:
+            store.create(
+                "owner-a",
+                SimpleNamespace(request_id=uuid4(), report="DWG export freezes"),
+            )
+        assert exc.value.status_code == 429
+        # Different owner is unaffected.
+        with pytest.raises(HTTPException) as exc:
+            store.create(
+                "owner-b",
+                SimpleNamespace(request_id=uuid4(), report="studio bug"),
+            )
+        assert exc.value.status_code == 422
+    finally:
+        store._ATTEMPTS.clear()
+
+
 def test_identity_terms_status_is_per_binding_and_fails_closed(monkeypatch):
     """Studio Lite go-live: /api/session/identity reports Terms acceptance for
     THIS binding in THIS org, fails closed, and omits terms for non-org callers.
