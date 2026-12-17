@@ -25,12 +25,12 @@ FAULT = re.compile(
 )
 ASK = re.compile(
     r"\b(add|build|implement|support|integrate|create|replace|rewrite|redesign|"
-    r"allow|enable|introduce|include|wish|need|want|should|could|would like|"
-    r"can we|can you|please|feature request|make|let us|let me|"
+    r"allow|enable|introduce|include|wish|need|want|should|would like|"
+    r"can we|feature request|make|let us|let me|"
     r"please provide|port|develop|automate)\b"
 )
 LARGE = re.compile(
-    r"\b(entire|whole|all file formats|every|from scratch|full(?:y)?|complete|"
+    r"\b(entire|whole|all file formats|from scratch|complete|"
     r"new (?:app|platform|engine|system)|mobile app|multiplayer|real.time collaboration|"
     r"rewrite|redesign|integration with|end.to.end)\b"
 )
@@ -67,12 +67,9 @@ def classify(report):
     }:
         raise HTTPException(422, "Tell us which Studio action failed")
     if TOPIC.search(text) and not SPAM.search(text) and len(words) >= 2:
-        ask = ASK.search(text)
-        if LARGE.search(text) and len(words) >= 4 and (ask or not FAULT.search(text)):
-            return "goal"
         if FAULT.search(text):
             return "open"
-        if ask and len(words) >= 4:
+        if len(words) >= 4 and (ASK.search(text) or LARGE.search(text)):
             return "goal"
     raise HTTPException(
         422, "Describe a Studio action, what happened and what you expected"

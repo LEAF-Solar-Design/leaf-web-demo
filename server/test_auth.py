@@ -1339,6 +1339,30 @@ def test_studio_ticket_account_and_roles(monkeypatch):
         assert "no-store" in response.headers["Cache-Control"]
 
 
+def test_studio_ticket_intake_prioritizes_faults():
+    from studio_ticket_intake import classify
+
+    assert classify("Please fix this, Studio freezes every time I save a DWG") == "open"
+    assert (
+        classify(
+            "Can you look at this? The export crashes every time I use the complete drawing"
+        )
+        == "open"
+    )
+    assert (
+        classify("The tool fails when I upload a whole DWG, please help") == "open"
+    )
+    assert classify("Build a complete mobile app for Studio") == "goal"
+    for junk in (
+        "buy now Studio export fails",
+        "studio bug",
+        "make me a sandwich",
+    ):
+        with pytest.raises(HTTPException) as exc:
+            classify(junk)
+        assert exc.value.status_code == 422
+
+
 def test_identity_terms_status_is_per_binding_and_fails_closed(monkeypatch):
     """Studio Lite go-live: /api/session/identity reports Terms acceptance for
     THIS binding in THIS org, fails closed, and omits terms for non-org callers.
