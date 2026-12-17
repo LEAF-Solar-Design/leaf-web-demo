@@ -61,6 +61,9 @@ class FakeStripe:
         self.lines_page = 100  # lines per page served (Stripe may page below limit)
         self.lines_status = 200
         self.line_reads = []  # (invoice id, params) per GET .../lines
+        self.invoice_status = {}  # invoice id -> status for GET /v1/invoices/{id}; default open
+        self.invoice_read_status = 200
+        self.reads = []  # path of every GET
         self._replay = {}
         self._next = 0
         self._lock = threading.Lock()
@@ -70,9 +73,18 @@ class FakeStripe:
         assert method in ("POST", "GET") and url.startswith("https://api.stripe.com/v1/")
         assert headers["Authorization"] == f"Bearer {KEY}" and timeout
         path = url[len("https://api.stripe.com"):]
+        if method == "GET":
+            self.reads.append(path)
         if method == "GET" and path.startswith("/v1/invoices/") and path.endswith("/lines"):
             assert data is None and allow_redirects is False
             return self._lines(path.split("/")[3], dict(params))
+        if method == "GET" and path.startswith("/v1/invoices/"):
+            assert data is None and allow_redirects is False and params == {}
+            if self.invoice_read_status != 200:
+                return _Response(self.invoice_read_status, {"error": {"type": "api_error"}})
+            invoice = path.rsplit("/", 1)[1]
+            return _Response(200, {"id": invoice, "object": "invoice",
+                                   "status": self.invoice_status.get(invoice, "open")})
         if method == "GET":
             assert path.startswith("/v1/subscriptions/") and data is None
             assert allow_redirects is False and params == {"expand[]": "latest_invoice"}
@@ -245,13 +257,15 @@ def test_ceiling_cents_and_checkout_preflight_fail_closed(monkeypatch):
         2000, 2001, 0, 2000]
     with pytest.raises(ValueError):
         billing.to_cents(20.0)
-    # Activation liveness: only an expanded invoice that is paid, or owes an
-    # integer 0, is settled; anything else fails closed.
+    # Activation liveness: only an expanded invoice that is paid or void
+    # (forgiven, never collected), or owes an integer 0, is settled; anything
+    # else, a write-off (uncollectible) included, fails closed.
     assert [billing._invoice_settled(v) for v in (
         {"status": "paid", "amount_due": 999}, {"status": "open", "amount_due": 999},
         {"status": "draft", "amount_due": 0}, {"status": "open", "amount_due": 0.0},
-        "in_123", None, {"status": "open"}, {})] == [
-        True, False, True, False, False, False, False, False]
+        "in_123", None, {"status": "open"}, {}, {"status": "void", "amount_due": 999},
+        {"status": "uncollectible", "amount_due": 999})] == [
+        True, False, True, False, False, False, False, False, True, False]
 
     monkeypatch.delenv(billing.ALLOWED_ORIGINS_ENV, raising=False)
     monkeypatch.setenv(billing.PRICE_ENV["studio_byok"], "price_byok_test")
@@ -1053,7 +1067,7 @@ def test_new_subscription_deleted_before_completion_never_activates(org):
             "canceled" if binds else "inactive", bound)
 
 
-def test_liveness_read_failure_answers_503_and_redelivery_activates(org):
+def test_liveness_read_failure_answers_503_and_redelivery_activates(org, monkeypatch):
     org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
           (org.id, org.customer))
     paid = {"customer": org.customer, "subscription": org.subscription,
@@ -1076,6 +1090,30 @@ def test_liveness_read_failure_answers_503_and_redelivery_activates(org):
     renewed = f"sub_{uuid.uuid4().hex}"
     assert org.webhook("invoice.paid", dict(paid, subscription=renewed))[1]["status"] == "active"
     assert org.account()["stripe_subscription_id"] == renewed
+    # A recorded event is answered before any Stripe read.
+    reads = len(org.stripe.reads)
+    assert org.webhook("invoice.paid", paid, event_id=evt) == (200, {"duplicate": True})
+    assert len(org.stripe.reads) == reads
+    # One deadline bounds every pre-transaction read: each read's timeouts
+    # shrink to the time left, and past it the event answers 503 unrecorded.
+    clock, seen = [1000.0], []
+
+    def slow(method, url, **kwargs):
+        seen.append(kwargs["timeout"])
+        clock[0] += 6.0
+        return org.stripe(method, url, **kwargs)
+
+    monkeypatch.setattr(billing, "_monotonic", lambda: clock[0])
+    cycle = dict(paid, subscription=renewed, id=f"in_{uuid.uuid4().hex}",
+                 billing_reason="subscription_cycle", lines={"data": [], "has_more": True})
+    org.stripe.lines_page = 1
+    org.stripe.serve_lines(cycle["id"], [{"invoice_item": f"ii_{n}"} for n in range(5)])
+    late = f"evt_{uuid.uuid4().hex}"
+    before = org.account()
+    assert org.webhook("invoice.paid", cycle, event_id=late, http=slow)[0] == 503
+    assert seen == [(3.05, 10.0), (3.05, 9.0), (3.0, 3.0)]
+    assert org.q("SELECT 1 FROM stripe_events WHERE event_id = %s", (late,)) == []
+    assert org.account() == before
 
 
 def test_usage_gate_blocks_until_paid_caps_month_one_and_raises_after_second_invoice(org):
@@ -1282,7 +1320,7 @@ def test_declined_usage_invoice_sets_past_due_and_blocks_turns(org):
     assert org.account()["status"] == "past_due"
 
 
-def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org):
+def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org, make_org):
     org.activate()
     stripe = FakeStripe()
     stripe.pay_status = "open"
@@ -1311,6 +1349,166 @@ def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org):
         assert (result["status"], result["invoice_window_id"]) == ("failed", f"{org.id}:{seq}")
         assert [w["status"] for w in org.windows()] == ["failed"] * seq
         assert org.account()["status"] == "past_due"
+
+    # A threshold invoice marked uncollectible is a write-off, not a void:
+    # every window stays failed with its usage stamped, and the account stays
+    # past_due until the operator voids the invoice (which forgives it).
+    rows = org.windows()
+    usage_invoice = {"customer": org.customer, "billing_reason": "manual"}
+    for row in rows:
+        meta = {"invoice_window_id": row["invoice_window_id"]}
+        assert org.webhook("invoice.marked_uncollectible", dict(
+            usage_invoice, id=row["stripe_invoice_id"], metadata=meta))[1]["ignored"] is True
+    assert [w["status"] for w in org.windows()] == ["failed"] * 3 and org.unbilled() == 0
+    assert org.account()["status"] == "past_due"
+    # A void in a revision chain is an edit, not a forgive: it changes nothing.
+    # Stripe voids the original itself when a revision is finalized; the
+    # revision's payment settles the same window and its usage is billed once.
+    revision = f"in_{uuid.uuid4().hex}"
+    original = dict(usage_invoice, id=rows[0]["stripe_invoice_id"], latest_revision=revision,
+                    metadata={"invoice_window_id": rows[0]["invoice_window_id"]})
+    assert org.webhook("invoice.voided", original)[1]["ignored"] is True
+    assert [w["status"] for w in org.windows()] == ["failed"] * 3
+    revised = dict(original, id=revision, latest_revision=None,
+                   from_invoice={"action": "revision", "invoice": original["id"]})
+    assert org.webhook("invoice.paid", revised)[1]["window_paid"] is True
+    assert [w["status"] for w in org.windows()] == ["paid", "failed", "failed"]
+    assert org.unbilled() == 0
+
+    # Operator decision 2026-12-16: a manual void FORGIVES the window (never
+    # re-billed). The window is matched by its id and this org, never by the
+    # recorded invoice id: another org's window and invoice forgive nothing.
+    other = make_org(name=f"Studio billing {uuid.uuid4().hex[:10]}").org_id
+    foreign, foreign_invoice = f"{other}:1", f"in_{uuid.uuid4().hex}"
+    org.q("INSERT INTO studio_accounts (org_id, stripe_customer) VALUES (%s, %s)",
+          (other, f"cus_{uuid.uuid4().hex}"))
+    org.q("INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status, "
+          "stripe_invoice_id) VALUES (%s, %s, 1, 'failed', %s)", (foreign, other, foreign_invoice))
+    cross = dict(usage_invoice, id=foreign_invoice, metadata={"invoice_window_id": foreign})
+    assert org.webhook("invoice.voided", cross)[1]["forgiven"] == 0
+    assert org.q("SELECT status FROM studio_usage_invoices WHERE invoice_window_id = %s",
+                 (foreign,)) == [{"status": "failed"}]
+    w1, w2 = rows[1], rows[2]
+    updated = {"id": org.subscription, "customer": org.customer, "status": "active"}
+
+    def void(row):
+        return dict(usage_invoice, id=row["stripe_invoice_id"],
+                    metadata={"invoice_window_id": row["invoice_window_id"]})
+
+    # Voiding a revision R of W1's invoice (from_invoice set, latest_revision
+    # null: the live end of its chain) is the operator forgiving W1, though
+    # W1 still records the original invoice id. A window still failed keeps
+    # past_due, and an update cannot clear it.
+    w1_revision = dict(void(w1), id=f"in_{uuid.uuid4().hex}",
+                       from_invoice={"action": "revision", "invoice": w1["stripe_invoice_id"]})
+    assert org.webhook("invoice.voided", w1_revision)[1] == {
+        "received": True, "status": "past_due", "forgiven": 1}
+    assert org.account()["status"] == "past_due"
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
+    # A forgiving void that clears the last failed window runs the liveness
+    # gate itself: Stripe reports the subscription not live, or live with its
+    # latest invoice unsettled, or the subscription read fails (503,
+    # unrecorded): the account stays past_due. No subscription.updated is
+    # ever needed to unlock it.
+    org.stripe.subscriptions[org.subscription] = "past_due"
+    assert org.webhook("invoice.voided", void(w2))[1] == {
+        "received": True, "status": "past_due", "forgiven": 1}
+    org.stripe.subscriptions[org.subscription] = "active"
+    org.q("UPDATE studio_usage_invoices SET status = 'failed' WHERE invoice_window_id = %s",
+          (w2["invoice_window_id"],))
+    org.stripe.invoices[org.subscription] = "open"
+    assert org.webhook("invoice.voided", void(w2))[1] == {
+        "received": True, "status": "past_due", "forgiven": 1}
+    org.stripe.invoices[org.subscription] = "paid"
+    org.q("UPDATE studio_usage_invoices SET status = 'failed' WHERE invoice_window_id = %s",
+          (w2["invoice_window_id"],))
+
+    def subscription_read_down(method, url, **kwargs):
+        if method == "GET" and "/v1/subscriptions/" in url:
+            return _Response(500, {"error": {"type": "api_error"}})
+        return org.stripe(method, url, **kwargs)
+
+    evt = f"evt_{uuid.uuid4().hex}"
+    assert org.webhook("invoice.voided", void(w2), event_id=evt,
+                       http=subscription_read_down)[0] == 503
+    assert org.q("SELECT 1 FROM stripe_events WHERE event_id = %s", (evt,)) == []
+    assert [w["status"] for w in org.windows()] == ["paid", "forgiven", "failed"]
+    # Live, latest invoice settled, paid before, no failed window left: the
+    # forgiving void itself returns past_due to active.
+    assert org.webhook("invoice.voided", void(w2), event_id=evt)[1] == {
+        "received": True, "status": "active", "forgiven": 1}
+    assert org.webhook("invoice.voided", void(w2))[1]["forgiven"] == 0  # replayed void
+    assert org.account()["status"] == "active"
+    assert [w["status"] for w in org.windows()] == ["paid", "forgiven", "forgiven"]
+    assert [(w["stripe_invoice_id"], w["stripe_invoice_item_id"]) for w in org.windows()] == [
+        (r["stripe_invoice_id"], r["stripe_invoice_item_id"]) for r in rows]
+    stamped = org.q("SELECT invoiced_window_id AS w, count(*) AS n FROM studio_usage_events "
+                    "WHERE principal_id = %s GROUP BY 1 ORDER BY 1", (str(org.id),))
+    assert stamped == [{"w": r["invoice_window_id"], "n": 1} for r in rows]
+    assert org.unbilled() == 0
+    assert billing.check_usage_turn_allowed(org.conn, org.id).reason != billing.ACCOUNT_PAST_DUE
+
+    # The next threshold invoice bills only new usage, the next renewal bills
+    # nothing, and a forgiven window is never resumed or re-sent, even past
+    # the resume age.
+    stripe.pay_status = "paid"
+    org.usage("24.000000")
+    result = billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY)
+    assert (result["status"], result["amount_usd"], result["invoice_window_id"]) == (
+        "paid", "24.000000", f"{org.id}:4")
+    org.q("UPDATE studio_usage_invoices SET created_at = created_at - interval '25 hours' "
+          "WHERE org_id = %s", (org.id,))
+    sent = len(stripe.calls)
+    assert billing.maybe_invoice_unbilled_usage(org.conn, org.id, http=stripe, api_key=KEY) is None
+    upcoming = {"object": "invoice", "customer": org.customer, "subscription": org.subscription,
+                "period_end": 1893456000}
+    assert org.webhook("invoice.upcoming", upcoming, http=stripe) == (
+        200, {"received": True, "attached": False})
+    assert len(stripe.calls) == sent
+    assert [w["status"] for w in org.windows()] == ["paid", "forgiven", "forgiven", "paid"]
+    # A forgiven window is terminal: a late decline for the void invoice is
+    # moot, a paid event never settles it, and even a decline whose Stripe
+    # read is stale (open) leaves it forgiven.
+    org.stripe.invoice_status[w1["stripe_invoice_id"]] = "void"
+    decline = dict(void(w1))
+    assert org.webhook("invoice.payment_failed", decline)[1] == {
+        "received": True, "ignored": True, "reason": "invoice already void"}
+    assert org.account()["status"] == "active"
+    assert org.webhook("invoice.paid", void(w1))[1]["window_paid"] is False
+    org.stripe.invoice_status[w1["stripe_invoice_id"]] = "open"
+    assert org.webhook("invoice.payment_failed", decline)[1]["status"] == "past_due"
+    assert [w["status"] for w in org.windows()] == ["paid", "forgiven", "forgiven", "paid"]
+    assert org.q("SELECT status FROM studio_usage_invoices WHERE invoice_window_id = %s",
+                 (foreign,)) == [{"status": "failed"}]
+    # A forgiving void on a live subscription never activates an account that
+    # never paid a subscription invoice (past_due after a failed first
+    # payment), nor an inactive or canceled one.
+    for seq, (status, paid_count) in enumerate(
+            (("past_due", 0), ("inactive", 0), ("canceled", 1)), start=90):
+        org.q("UPDATE studio_accounts SET status = %s, subscription_paid_count = %s "
+              "WHERE org_id = %s", (status, paid_count, org.id))
+        window, invoice = f"{org.id}:{seq}", f"in_{uuid.uuid4().hex}"
+        org.q("INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, "
+              "status, stripe_invoice_id) VALUES (%s, %s, 1, 'failed', %s)",
+              (window, org.id, invoice))
+        assert org.webhook("invoice.voided", dict(
+            usage_invoice, id=invoice, metadata={"invoice_window_id": window}))[1] == {
+            "received": True, "status": status, "forgiven": 1}
+        assert org.account()["status"] == status
+    # Readiness pins this CHECK by token membership, so the pin holds on the
+    # live (post-0150) constraint and on the pre-0150 one: a widening never
+    # makes a running image fail assert_schema_current at startup.
+    from leaf_platform import db
+
+    contract = db._REQUIRED_CONSTRAINTS["studio_usage_invoices_status_check"]
+    live_def = org.q("SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint "
+                     "WHERE conname = 'studio_usage_invoices_status_check' "
+                     "AND conrelid = 'studio_usage_invoices'::regclass")[0]["d"]
+    narrow_def = live_def.replace(", 'forgiven'::text", "")
+    assert "'forgiven'" in live_def and "'forgiven'" not in narrow_def
+    for definition in (live_def, narrow_def):
+        assert all(db._catalog_fragment_matches(fragment, definition)
+                   for fragment in contract["definition_fragments"]), definition
 
 
 def test_interrupted_usage_invoice_resumes_with_same_keys(org):
@@ -1592,6 +1790,148 @@ def test_invoice_upcoming_attaches_remainder_once_and_retries_failed_attach(org,
                  lines={"data": [{"invoice_item": "ii_unrelated"}]})
     assert org.webhook("invoice.paid", other)[1]["status"] == "past_due"
     assert [w["status"] for w in org.windows()] == ["paid"] * 5 + ["pending", "paid", "failed"]
+    # A voided invoice forgives the window it failed (forgiven, item kept,
+    # usage stamped), never paid. Its subscription's latest invoice is now
+    # void, which is settled (forgiven, never collected), and no failed window
+    # remains, so the void itself returns past_due to active through the
+    # liveness gate: no subscription.updated is needed to unlock a paying
+    # customer, and a later update keeps active.
+    org.stripe.lines_page = 100
+    stale = org.windows()[-1]
+    void = dict(cycle, id=f"in_{uuid.uuid4().hex}",
+                lines={"data": [{"invoice_item": stale["stripe_invoice_item_id"]}]})
+    org.stripe.invoices[org.subscription] = "void"
+    assert org.webhook("invoice.voided", void)[1] == {
+        "received": True, "status": "active", "forgiven": 1}
+    assert [(w["status"], w["stripe_invoice_item_id"]) for w in org.windows()][-1] == (
+        "forgiven", stale["stripe_invoice_item_id"])
+    updated = {"id": org.subscription, "customer": org.customer, "status": "active"}
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "active"
+    # Forgiven usage stays stamped and is never billed again: the next renewal
+    # bills only new usage, and a replayed upcoming never re-attaches it.
+    w8 = attach(1893456008)
+    r8 = dict(cycle, id=f"in_{uuid.uuid4().hex}",
+              lines={"data": [{"invoice_item": w8["stripe_invoice_item_id"]}]})
+    assert org.webhook("invoice.payment_failed", r8)[1]["status"] == "past_due"
+    assert org.webhook("invoice.voided", r8)[1] == {
+        "received": True, "status": "active", "forgiven": 1}
+    assert (org.windows()[-1]["status"], org.windows()[-1]["stripe_invoice_item_id"],
+            org.unbilled()) == ("forgiven", w8["stripe_invoice_item_id"], 0)
+    sent = len(stripe.calls)
+    assert org.webhook("invoice.upcoming", dict(upcoming, period_end=1893456008),
+                       http=stripe) == (200, {"received": True, "attached": False})
+    assert len(stripe.calls) == sent
+    w9 = attach(1893456009)
+    assert (w9["amount_usd"], org.unbilled()) == (D("2.000000"), 0)
+    # invoice.paid whose lines read fails answers 503 unrecorded; its
+    # redelivery settles W9 and leaves past_due (R9 is the latest, paid).
+    org.stripe.invoices[org.subscription] = "paid"
+    r9 = dict(cycle, id=f"in_{uuid.uuid4().hex}", lines={"data": [], "has_more": True})
+    org.stripe.serve_lines(r9["id"], [{"invoice_item": w9["stripe_invoice_item_id"]}])
+    evt9 = f"evt_{uuid.uuid4().hex}"
+    org.stripe.lines_status = 500
+    assert org.webhook("invoice.paid", r9, event_id=evt9)[0] == 503
+    assert org.q("SELECT 1 FROM stripe_events WHERE event_id = %s", (evt9,)) == []
+    org.stripe.lines_status = 200
+    assert org.webhook("invoice.paid", r9, event_id=evt9)[1]["status"] == "active"
+    assert org.windows()[-1]["status"] == "paid"
+    # A decline redelivered after Stripe collected or voided the invoice is
+    # recorded as ignored; an unreadable invoice status answers 503 unrecorded.
+    for later in ("paid", "void"):
+        org.stripe.invoice_status[r9["id"]] = later
+        assert org.webhook("invoice.payment_failed", r9)[1] == {
+            "received": True, "ignored": True, "reason": f"invoice already {later}"}
+        assert (org.account()["status"], org.windows()[-1]["status"]) == ("active", "paid")
+    org.stripe.invoice_read_status = 500
+    evt = f"evt_{uuid.uuid4().hex}"
+    assert org.webhook("invoice.payment_failed", r9, event_id=evt)[0] == 503
+    assert org.q("SELECT 1 FROM stripe_events WHERE event_id = %s", (evt,)) == []
+    assert org.account()["status"] == "active"
+    org.stripe.invoice_read_status = 200
+    # Marked uncollectible: released to pending with its item kept and usage
+    # still stamped (never billed twice); Stripe collecting it later settles it.
+    w10 = attach(1893456010)
+    r10 = dict(cycle, id=f"in_{uuid.uuid4().hex}",
+               lines={"data": [{"invoice_item": w10["stripe_invoice_item_id"]}]})
+    assert org.webhook("invoice.payment_failed", r10)[1]["status"] == "past_due"
+    assert org.webhook("invoice.marked_uncollectible", r10)[1]["released"] == 1
+    assert (org.windows()[-1]["status"], org.windows()[-1]["stripe_invoice_item_id"],
+            org.unbilled()) == ("pending", w10["stripe_invoice_item_id"], 0)
+    org.stripe.invoices[org.subscription] = "uncollectible"
+    assert org.webhook("customer.subscription.updated", updated)[1]["status"] == "past_due"
+    # A decline delivered after the write-off (Stripe reads R10 uncollectible)
+    # keeps past_due but never re-fails W10, so the next paid renewal R11
+    # ends active with no lingering failed window.
+    org.stripe.invoice_status[r10["id"]] = "uncollectible"
+    assert org.webhook("invoice.payment_failed", r10)[1]["status"] == "past_due"
+    failed = "SELECT 1 FROM studio_usage_invoices WHERE org_id = %s AND status = 'failed'"
+    assert org.windows()[-1]["status"] == "pending" and org.q(failed, (org.id,)) == []
+    org.stripe.invoices[org.subscription] = "paid"
+    r11 = dict(cycle, id=f"in_{uuid.uuid4().hex}", lines={"data": [], "has_more": False})
+    assert org.webhook("invoice.paid", r11)[1]["status"] == "active"
+    assert org.q(failed, (org.id,)) == []
+    # Stripe collecting R10 later settles W10.
+    assert org.webhook("invoice.paid", r10)[1]["status"] == "active"
+    assert org.windows()[-1]["status"] == "paid"
+    # Releases are org-scoped: a void or write-off on this org's lines never
+    # touches another org's window named there, nor another org's usage
+    # stamped with a window this org releases.
+    w12 = attach(1893456012)
+
+    from leaf_platform import studio_credits
+
+    studio_credits.ensure_account(org.conn, ("org", str(other_org)), granted_usd=D("0"))
+
+    def foreign_usage(window_id):
+        org.q("INSERT INTO studio_usage_events (event_id, principal_kind, principal_id, "
+              "turn_ref, usd, source, payer, invoiced_window_id) VALUES (%s, 'org', %s, %s, 1, "
+              "'turn_usage', 'leaf_usage', %s)",
+              (uuid.uuid4(), str(other_org), f"t-{uuid.uuid4().hex}", window_id))
+
+    foreign_usage(foreign)
+    foreign_usage(w12["invoice_window_id"])
+    r12 = dict(cycle, id=f"in_{uuid.uuid4().hex}", lines={"data": [
+        {"invoice_item": w12["stripe_invoice_item_id"]},
+        {"metadata": {"invoice_window_id": foreign}}]})
+    foreign_row = org.q("SELECT status, stripe_invoice_item_id FROM studio_usage_invoices "
+                        "WHERE invoice_window_id = %s", (foreign,))
+    assert foreign_row[0]["status"] == "failed"
+    assert org.webhook("invoice.payment_failed", r12)[1]["status"] == "past_due"
+    assert org.webhook("invoice.marked_uncollectible", r12)[1]["released"] == 1
+    assert org.webhook("invoice.voided", r12)[1]["forgiven"] == 1
+    assert (org.windows()[-1]["status"], org.windows()[-1]["stripe_invoice_item_id"],
+            org.unbilled()) == ("forgiven", w12["stripe_invoice_item_id"], 0)
+    # A late decline for the void renewal is moot; one whose Stripe read is
+    # stale (open) sets past_due but never moves the forgiven window.
+    for late in ("void", "open"):
+        org.stripe.invoice_status[r12["id"]] = late
+        org.webhook("invoice.payment_failed", r12)
+        assert org.windows()[-1]["status"] == "forgiven"
+    assert org.q("SELECT status, stripe_invoice_item_id FROM studio_usage_invoices "
+                 "WHERE invoice_window_id = %s", (foreign,)) == foreign_row
+    assert {r["invoiced_window_id"] for r in org.q(
+        "SELECT invoiced_window_id FROM studio_usage_events WHERE principal_id = %s",
+        (str(other_org),))} == {foreign, w12["invoice_window_id"]}
+    # A void of a revised invoice (latest_revision set) changes nothing. A void
+    # of a revision with no later revision (from_invoice set, latest_revision
+    # null) is the live end of the chain: it forgives the windows on its own
+    # lines and, with no failed window left, returns past_due to active.
+    w13 = attach(1893456013)
+    r13 = dict(cycle, id=f"in_{uuid.uuid4().hex}",
+               lines={"data": [{"invoice_item": w13["stripe_invoice_item_id"]}]})
+    assert org.webhook("invoice.payment_failed", r13)[1]["status"] == "past_due"
+    unbilled = org.unbilled()
+    revised = dict(r13, latest_revision=f"in_{uuid.uuid4().hex}")
+    assert org.webhook("invoice.voided", revised)[1]["ignored"] is True
+    assert (org.windows()[-1]["status"], org.windows()[-1]["stripe_invoice_item_id"],
+            org.unbilled(), org.account()["status"]) == (
+        "failed", w13["stripe_invoice_item_id"], unbilled, "past_due")
+    tail = dict(r13, id=f"in_{uuid.uuid4().hex}",
+                from_invoice={"action": "revision", "invoice": r13["id"]})
+    assert org.webhook("invoice.voided", tail)[1] == {
+        "received": True, "status": "active", "forgiven": 1}
+    assert (org.windows()[-1]["status"], org.windows()[-1]["stripe_invoice_item_id"],
+            org.unbilled()) == ("forgiven", w13["stripe_invoice_item_id"], unbilled)
 
 
 def test_portal_uses_only_the_stored_customer_and_never_creates_one(

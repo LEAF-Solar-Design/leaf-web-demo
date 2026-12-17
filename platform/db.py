@@ -1529,9 +1529,10 @@ _REQUIRED_CONSTRAINTS = {
         "studio_usage_invoices", "UNIQUE (stripe_invoice_item_id)"),
     "studio_usage_invoices_amount_check": _catalog_contract(
         "studio_usage_invoices", "CHECK", "amount_usd > 0", "amount_usd <> 'NaN'::numeric"),
-    # Token membership, not the exact value array: an expand-only widening of
-    # this CHECK (a later migration adds a status) must not fail readiness for
-    # an image that is still running during the deploy overlap.
+    # Token membership, not the exact value array: a later expand-only
+    # widening of this CHECK (0150 added 'forgiven') must never fail readiness
+    # for an image that is still running. 'forgiven' is not pinned here because
+    # this image's migration ledger check already requires 0150.
     "studio_usage_invoices_status_check": _catalog_contract(
         "studio_usage_invoices", "CHECK", "status", "'pending'", "'paid'", "'failed'"),
     "studio_usage_events_invoiced_window_fkey": _catalog_contract(
