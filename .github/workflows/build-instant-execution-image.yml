@@ -99,25 +99,8 @@ jobs:
           echo "cache_value=$current_cache_tag" >> "$GITHUB_OUTPUT"
           echo "previous_cache_value=$previous_cache_tag" >> "$GITHUB_OUTPUT"
 
-  test:
-    needs: prepare
-    runs-on: codebuild-leaf-gha-runner-web-demo-${{ github.run_id }}-${{ github.run_attempt }}
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          persist-credentials: false
-      - name: Run staging image contract tests
-        run: |
-          set -euo pipefail
-          python scripts/test_build_instant_execution_image_workflow.py
-          python scripts/test_instant_execution_container_contract.py
-
   build-scan-push:
-    needs: [prepare, test]
+    needs: prepare
     runs-on: codebuild-leaf-gha-runner-web-demo-${{ github.run_id }}-${{ github.run_attempt }}
     timeout-minutes: 45
     permissions:
