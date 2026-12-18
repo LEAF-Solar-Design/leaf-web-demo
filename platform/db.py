@@ -678,7 +678,7 @@ _AUTHORITY_REQUIRED_COLUMNS = {
             "session_id", "tenant_id", "drawing_id", "status", "created_at",
             "updated_at", "last_seq", "active_turn_id", "turn_started_at",
             "active_turn_tier", "active_turn_subject", "model", "org_id",
-            "project_id",
+            "project_id", "deleted_at",
             # 0053: the conversation scope envelope, the listed title, and the
             # incrementally-maintained turn count (standardization slice 6b,
             # server/session_store.py list_sessions; review finding 3).

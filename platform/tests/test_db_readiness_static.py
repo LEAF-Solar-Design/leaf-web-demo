@@ -20,6 +20,12 @@ _SPEC.loader.exec_module(db)
 _THIS_FILE = "platform/tests/test_db_readiness_static.py"
 
 
+def test_session_soft_delete_readiness():
+    sql = (db._PKG_DIR / "migrations" / "0157_session_soft_delete.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE app_sessions ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;" in sql
+    assert "deleted_at" in db._AUTHORITY_REQUIRED_COLUMNS["sessions"]["app_sessions"]
+
+
 def test_view_records_readiness():
     sql = (db._PKG_DIR / "migrations" / "0156_view_records.sql").read_text(encoding="utf-8")
     assert "ALTER TABLE" not in sql.upper()

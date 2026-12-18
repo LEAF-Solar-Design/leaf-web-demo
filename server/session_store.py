@@ -238,6 +238,8 @@ def _db() -> sqlite3.Connection:
             _conn.execute(
                 "ALTER TABLE sessions ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 0"
             )
+        if "deleted_at" not in session_cols:
+            _conn.execute("ALTER TABLE sessions ADD COLUMN deleted_at REAL")
         _conn.commit()
     return _conn
 
@@ -331,6 +333,7 @@ def ensure_started() -> None:
 # --------------------------------------------------------------------------- #
 def _row_to_session(row: sqlite3.Row) -> Dict[str, Any]:
     return {
+        **({"deleted_at": row["deleted_at"]} if row["deleted_at"] is not None else {}),
         "session_id": row["session_id"],
         "tenant_id": row["tenant_id"],
         "drawing_id": row["drawing_id"],
@@ -424,13 +427,13 @@ def get_or_create_session(
             # Reflect an explicit model onto the (possibly pre-existing) row.
             conn.execute(
                 "UPDATE sessions SET model = ?, updated_at = ?"
-                " WHERE tenant_id = ? AND drawing_id = ?",
+                " WHERE tenant_id = ? AND drawing_id = ? AND deleted_at IS NULL",
                 (model, now, tenant_id, drawing_id),
             )
         if scope_kind is not None:
             conn.execute(
                 "UPDATE sessions SET scope_kind = ?, scope_handle = ?"
-                " WHERE tenant_id = ? AND drawing_id = ?"
+                " WHERE tenant_id = ? AND drawing_id = ? AND deleted_at IS NULL"
                 " AND (scope_kind IS NOT ? OR scope_handle IS NOT ?)",
                 (scope_kind, scope_handle, tenant_id, drawing_id,
                  scope_kind, scope_handle),
@@ -521,6 +524,7 @@ def list_sessions(
         cursor_args = (after_updated, after_updated, after_id)
     rows = _query(
         "SELECT s.* FROM sessions s WHERE s.tenant_id = ?"
+        " AND s.deleted_at IS NULL"
         f"{filter_sql}{cursor_sql}"
         " ORDER BY s.updated_at DESC, s.session_id DESC LIMIT ?",
         (tenant_id, *filter_args, *cursor_args, bounded + 1),
@@ -764,14 +768,14 @@ def try_begin_turn(session_id: str, turn_id: str, stale_after_s: float,
         is_stale = (not is_free) and (started is None or (now - started) > holder_window)
         if not (is_free or is_stale):
             return False
-        conn.execute(
+        updated = conn.execute(
             "UPDATE sessions SET active_turn_id = ?, turn_started_at = ?,"
             " active_turn_tier = ?, active_turn_subject = ?, updated_at = ?"
-            " WHERE session_id = ?",
+            " WHERE session_id = ? AND deleted_at IS NULL",
             (turn_id, now, tier, subject, now, session_id),
         )
         conn.commit()
-        return True
+        return updated.rowcount == 1
 
 
 def active_turn_tier(session_id: str, turn_id: str,
@@ -1153,6 +1157,8 @@ def _pg_session(row: Dict[str, Any]) -> Dict[str, Any]:
     }
     # Keep legacy and unscoped PostgreSQL responses byte-compatible.  The
     # project keys appear only for a project-bound durable conversation.
+    if row.get("deleted_at") is not None:
+        session["deleted_at"] = row["deleted_at"].timestamp()
     if project_scoped:
         session["org_id"] = str(row["org_id"])
         session["project_id"] = str(row["project_id"])
@@ -1274,7 +1280,7 @@ def _pg_get_or_create_session(
             if model is not None:
                 conn.execute(
                     "UPDATE app_sessions SET model = %s, updated_at = %s"
-                    " WHERE org_id = %s AND project_id = %s",
+                    " WHERE org_id = %s AND project_id = %s AND deleted_at IS NULL",
                     (model, now, canonical_org, canonical_project),
                 )
             if scope_kind is not None:
@@ -1282,7 +1288,7 @@ def _pg_get_or_create_session(
                 # legacy twin's docstring).
                 conn.execute(
                     "UPDATE app_sessions SET scope_kind = %s, scope_handle = %s"
-                    " WHERE org_id = %s AND project_id = %s"
+                    " WHERE org_id = %s AND project_id = %s AND deleted_at IS NULL"
                     " AND (scope_kind IS DISTINCT FROM %s"
                     "      OR scope_handle IS DISTINCT FROM %s)",
                     (scope_kind, scope_handle, canonical_org, canonical_project,
@@ -1305,13 +1311,13 @@ def _pg_get_or_create_session(
             if model is not None:
                 conn.execute(
                     "UPDATE app_sessions SET model = %s, updated_at = %s"
-                    " WHERE tenant_id = %s AND drawing_id = %s",
+                    " WHERE tenant_id = %s AND drawing_id = %s AND deleted_at IS NULL",
                     (model, now, tenant_id, drawing_id),
                 )
             if scope_kind is not None:
                 conn.execute(
                     "UPDATE app_sessions SET scope_kind = %s, scope_handle = %s"
-                    " WHERE tenant_id = %s AND drawing_id = %s"
+                    " WHERE tenant_id = %s AND drawing_id = %s AND deleted_at IS NULL"
                     " AND (scope_kind IS DISTINCT FROM %s"
                     "      OR scope_handle IS DISTINCT FROM %s)",
                     (scope_kind, scope_handle, tenant_id, drawing_id,
@@ -1382,6 +1388,7 @@ def _pg_list_sessions(
         cursor_args = (after_updated, after_updated, after_id)
     tenant_branch = (
         "SELECT s.* FROM app_sessions s WHERE s.tenant_id = %s"
+        " AND s.deleted_at IS NULL"
         f"{filter_sql}{cursor_sql}"
         " ORDER BY s.updated_at DESC, s.session_id DESC LIMIT %s"
     )
@@ -1389,6 +1396,7 @@ def _pg_list_sessions(
     if _looks_like_uuid(tenant_id):
         org_branch = (
             "SELECT s.* FROM app_sessions s WHERE s.org_id = %s::uuid"
+            " AND s.deleted_at IS NULL"
             f"{filter_sql}{cursor_sql}"
             " ORDER BY s.updated_at DESC, s.session_id DESC LIMIT %s"
         )
@@ -1795,7 +1803,7 @@ def pg_try_begin_turn_in_transaction(
     now = started_at if started_at is not None else time.time()
     row = conn.execute(
         "SELECT active_turn_id, turn_started_at FROM app_sessions"
-        " WHERE session_id=%s FOR UPDATE",
+        " WHERE session_id=%s AND deleted_at IS NULL FOR UPDATE",
         (session_id,),
     ).fetchone()
     if row is None:
@@ -2079,14 +2087,50 @@ def get_or_create_session(
     return legacy
 
 
-def get_session(session_id: str) -> Optional[Dict[str, Any]]:
+def get_session(session_id: str, *, include_deleted: bool = False) -> Optional[Dict[str, Any]]:
     mode = _store_mode()
     if mode == "postgres":
-        return _pg_get_session(session_id)
-    legacy = _legacy_get_session(session_id)
-    if mode in _SHADOW_READ_MODES:
-        _shadow_equal("session", legacy, _pg_get_session(session_id))
-    return legacy
+        session = _pg_get_session(session_id)
+    else:
+        session = _legacy_get_session(session_id)
+        if mode in _SHADOW_READ_MODES:
+            _shadow_equal("session", session, _pg_get_session(session_id))
+    if session and not include_deleted and session.get("deleted_at") is not None:
+        return None
+    return session
+
+
+def soft_delete_session(session: Dict[str, Any]) -> bool:
+    """Mark an authorized session deleted only while its turn fence is free."""
+    mode = _store_mode()
+    sid, tenant = session["session_id"], session["tenant_id"]
+    now = round(time.time(), 6)
+
+    def delete_postgres():
+        with _platform_db().transaction() as conn:
+            row = conn.execute(
+                "UPDATE app_sessions SET deleted_at = COALESCE(deleted_at, to_timestamp(%s))"
+                " WHERE session_id = %s AND active_turn_id IS NULL"
+                " AND COALESCE(org_id::text, tenant_id) = %s"
+                " AND project_id IS NOT DISTINCT FROM %s RETURNING session_id",
+                (now, sid, tenant, session.get("project_id")),
+            ).fetchone()
+            return row is not None
+
+    if mode == "postgres":
+        return delete_postgres()
+    with _lock, _db() as conn:
+        updated = conn.execute(
+            "UPDATE sessions SET deleted_at = COALESCE(deleted_at, ?)"
+            " WHERE session_id = ? AND tenant_id = ? AND active_turn_id IS NULL",
+            (now, sid, tenant),
+        )
+        if updated.rowcount != 1:
+            return False
+        if mode in _DUAL_WRITE_MODES and not delete_postgres():
+            conn.rollback()
+            return False
+        return True
 
 
 def list_sessions(

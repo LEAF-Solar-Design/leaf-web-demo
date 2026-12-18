@@ -1085,3 +1085,92 @@ def test_session_variants_preserve_history_and_journal(fork_client, monkeypatch)
         assert without_variants(transcript()) == before
     finally:
         db.close()
+
+
+@pytest.fixture
+def conversation_client(monkeypatch, tmp_path):
+    from routers import sessions
+
+    store = sessions.session_store
+    monkeypatch.setenv("LEAF_SESSIONS_STORE", "legacy")
+    monkeypatch.setenv("STUDIO_SESSION_DELETE", "true")
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "sessions.db")
+    monkeypatch.setattr(store, "_conn", None)
+    app = FastAPI()
+    app.include_router(sessions.router)
+    app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: "owner"
+    try:
+        sid = store.get_or_create_session("owner", "drawing")["session_id"]
+        with TestClient(app) as client:
+            yield client, sessions, sid
+    finally:
+        if store._conn is not None:
+            store._conn.close()
+
+
+def test_delete_hides_only_owned_conversation(conversation_client):
+    client, sessions, sid = conversation_client
+    store = sessions.session_store
+    other = store.get_or_create_session("owner", "other")["session_id"]
+    path = f"/api/sessions/{sid}"
+
+    def listed():
+        return {row["id"] for row in client.get("/api/sessions").json()["sessions"]}
+
+    assert listed() == {sid, other}
+    assert client.delete(path).status_code == 204
+    assert listed() == {other}
+    assert client.get(path + "/transcript").status_code == 404
+    assert client.get(path + "/stream").status_code == 404
+    assert not store.try_begin_turn(sid, "late", stale_after_s=60)
+    deleted_at = store.get_session(sid, include_deleted=True)["deleted_at"]
+    assert client.delete(path).status_code == 204
+    assert store.get_session(sid, include_deleted=True)["deleted_at"] == deleted_at
+
+
+def test_delete_hides_foreign_and_missing_conversations(conversation_client):
+    client, sessions, sid = conversation_client
+    auth = sessions.deps.require_active_tenant
+    path = f"/api/sessions/{sid}"
+    client.app.dependency_overrides[auth] = lambda: "foreign"
+    assert client.delete(path).status_code == 404
+    assert client.delete("/api/sessions/missing").status_code == 404
+    assert sessions.session_store.get_session(sid) is not None
+    client.app.dependency_overrides[auth] = lambda: "owner"
+    assert client.delete(path).status_code == 204
+    client.app.dependency_overrides[auth] = lambda: "foreign"
+    assert client.delete(path).status_code == 404
+
+
+def test_delete_refuses_active_turn(conversation_client):
+    client, sessions, sid = conversation_client
+    store = sessions.session_store
+    assert store.try_begin_turn(sid, "running", stale_after_s=60)
+    response = client.delete(f"/api/sessions/{sid}")
+    assert response.status_code == 409
+    assert response.json()["error"]["error_code"] == "TURN_ACTIVE"
+    assert store.get_session(sid)["active_turn_id"] == "running"
+
+
+def test_delete_closed_before_auth(conversation_client, monkeypatch):
+    client, sessions, sid = conversation_client
+    monkeypatch.delenv("STUDIO_SESSION_DELETE")
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: pytest.fail("auth reached")
+    assert client.delete(f"/api/sessions/{sid}").status_code == 404
+    assert sessions.session_store.get_session(sid) is not None
+
+
+def test_repeat_delete_rechecks_project_write_access(conversation_client, monkeypatch):
+    client, sessions, sid = conversation_client
+    org, project = str(uuid.uuid4()), str(uuid.uuid4())
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: org
+    deleted = dict(session_id=sid, tenant_id=org, org_id=org, project_id=project, deleted_at=1)
+    monkeypatch.setattr(sessions.session_store, "get_session",
+                        lambda key, *, include_deleted: deleted if include_deleted else None)
+
+    def revoked(tenant, project_id, *, write):
+        assert (tenant, project_id, write) == (org, project, True)
+        raise sessions.platform_link.ProjectSessionForbidden()
+
+    monkeypatch.setattr(sessions.platform_link, "require_project_access", revoked)
+    assert client.delete(f"/api/sessions/{sid}").status_code == 404
