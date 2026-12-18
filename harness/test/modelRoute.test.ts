@@ -4,7 +4,7 @@ import { FsTenantRepo } from "../src/vendor/mushy-author/agent/tools/fsTenantRep
 import { Ajv } from "ajv";
 import { GLASS_REQUEST, SLEEVE_REQUEST } from "../src/agent/archicadConstruction.js";
 import { runHostRun } from "../src/hostRun/archicadHostRun.js";
-import { selectionBuild, storeyBuild, clashBuild, compactRecipeBuild } from "../src/agent/converseLoop.js";
+import { selectionBuild, storeyBuild, clashBuild, compactRecipeBuild, ConverseLoop, type ConversePorts } from "../src/agent/converseLoop.js";
 import { repositoryReader } from "../src/agent/repositoryReader.js";
 import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../src/agent/archicadRecipes.js";
 import { prepareBoundBranchPackage, submitBranchToolProposal } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
@@ -34,6 +34,7 @@ import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { createHarness } from "../src/server.js";
 import { FakeAgentRunner } from "../src/ports/fakes/fakeAgentRunner.js";
 import { FakeAppRunClient } from "../src/ports/fakes/fakeAppRunClient.js";
+import { FakeConverseRunner } from "../src/ports/fakes/fakeConverseRunner.js";
 import { FakeBrokerApsClient } from "../src/ports/fakes/fakeBrokerApsClient.js";
 import { FakeGateClient } from "../src/ports/fakes/fakeGateClient.js";
 import { FakeOAuthGrantProvider } from "../src/ports/fakes/fakeOAuthGrant.js";
@@ -2425,6 +2426,225 @@ describe("local_device route per (tenant, subject)", () => {
     expect(await runners.localTurn!("acme", "user-b")).toBeNull();
     expect(await runners("acme", grant, { subject: "user-b" })).toBeNull();
     expect(await runners("acme", grant)).toBeNull();
+  });
+
+  it("route_kind: a local_device turn runs only on the relay, a hosted turn never on it, and the gate still applies", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const runners = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership,
+      gate: new LocalTurnGate(), broker: { enqueue: () => { throw new LocalRelayError("local_model_unavailable"); } } } });
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); } },
+      appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor: runners,
+    });
+    type Opts = Parameters<typeof adapter.runTurn>[1];
+    const turn = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "rooftop_demo", text: "hi", messages: [] };
+    const errorOf = async (opts: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const events: HarnessTurnEvent[] = [];
+      for await (const event of adapter.runTurn({ ...turn, ...extra } as typeof turn, opts as unknown as Opts)) events.push(event);
+      return events.find(e => e.type === "error")?.data.error;
+    };
+    const mismatch = { error_code: "route_mismatch", message: expect.stringContaining("Send it again") };
+    // Marked hosted while the user's route is local: refused before any model, and the slot is freed.
+    expect(await errorOf({ subject: "user-a", routeKind: "hosted" })).toEqual(mismatch);
+    expect(await errorOf({ subject: "user-a" }, { route_kind: "hosted" })).toEqual(mismatch);
+    // Marked local without a local route (switched away, or no subject): never a hosted model.
+    expect(await errorOf({ subject: "user-b", routeKind: "local_device" })).toEqual(mismatch);
+    expect(await errorOf({ routeKind: "local_device" })).toEqual(mismatch);
+    // Marked local on the local route: it reaches the relay, and its budget ceiling is moot ($0).
+    expect(await errorOf({ subject: "user-a", routeKind: "local_device" }, { budget_usd: 0.5 }))
+      .toMatchObject({ error_code: "local_model_unavailable" });
+    // Unmarked turns keep the old refusal of a budget on a tenant runner.
+    await expect(errorOf({ subject: "user-a" }, { budget_usd: 0.5 })).rejects.toThrow("converse_turn_budget_unsupported_provider");
+    await expect(errorOf({ subject: "user-a", routeKind: "free" })).rejects.toThrow("converse_turn_route_kind_invalid");
+    // The one-local-turn cap (S3) still applies to a turn marked local.
+    const held = await runners.localTurn!("acme", "user-a");
+    expect(await errorOf({ subject: "user-a", routeKind: "local_device" })).toMatchObject({ error_code: "local_turn_busy" });
+    held!.local.release();
+    const again = await runners.localTurn!("acme", "user-a");
+    expect(again).not.toBeNull();
+    again!.local.release();
+  });
+
+  it("route_kind reaches the adapter over POST /turn and fails closed on a mismatch", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const enqueue = vi.fn(() => { throw new LocalRelayError("local_model_unavailable"); });
+    const getGrant = vi.fn(async (): Promise<AgentGrant> => { throw new Error("unexpected Claude grant"); });
+    const adapter = new SpineTurnAdapter({
+      oauth: { getGrant }, appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); },
+      tenantRunnerFor: createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV,
+        localDevice: { ownership, gate: new LocalTurnGate(), broker: { enqueue } } }),
+    });
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), converseRunner: adapter }).listen(0);
+    const turn = { tenant_id: "acme", session_id: "s1", turn_id: "t1", drawing_id: "rooftop_demo", text: "hi", messages: [] };
+    const post = async (subject: string, extra: Record<string, unknown>) => fetch(
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}/turn`, { method: "POST",
+        headers: { "content-type": "application/json", "x-leaf-subject": subject }, body: JSON.stringify({ ...turn, ...extra }) });
+    const errorOf = async (subject: string, extra: Record<string, unknown>) => {
+      const r = await post(subject, extra);
+      expect(r.status).toBe(200);
+      const events = (await r.text()).trim().split("\n").map(l => JSON.parse(l) as HarnessTurnEvent);
+      return events.find(e => e.type === "error")?.data.error;
+    };
+    const mismatch = { error_code: "route_mismatch", message: expect.stringContaining("Send it again") };
+    try {
+      // Marked hosted (a hold was reserved) while the user's route is local: no relay call.
+      expect(await errorOf("user-a", { route_kind: "hosted" })).toEqual(mismatch);
+      // Marked local (no hold) while the user's route is hosted: no grant, no provider call.
+      expect(await errorOf("user-b", { route_kind: "local_device" })).toEqual(mismatch);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(getGrant).not.toHaveBeenCalled();
+      const bad = await post("user-a", { route_kind: "free" });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: { message: "converse_turn_route_kind_invalid" } });
+      // A local turn reaches the relay; a stray budget_usd on it is moot, never budget_unsupported.
+      expect(await errorOf("user-a", { route_kind: "local_device", budget_usd: 0.5 }))
+        .toMatchObject({ error_code: "local_model_unavailable" });
+      // The runner retries one transport failure, so count turns, not attempts.
+      const afterLocal = enqueue.mock.calls.length;
+      expect(afterLocal).toBeGreaterThan(0);
+      // Unmarked (no hold was ever skipped): the local route still runs local.
+      expect(await errorOf("user-a", {})).toMatchObject({ error_code: "local_model_unavailable" });
+      expect(enqueue.mock.calls.length).toBeGreaterThan(afterLocal);
+      expect(getGrant).not.toHaveBeenCalled();
+    } finally { await close(server); }
+  });
+
+  it("S5d: a local_device turn's author_tool is refused over POST /turn and no author request is sent", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const real = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership,
+      gate: new LocalTurnGate(), broker: { enqueue: () => { throw new LocalRelayError("local_model_unavailable"); } } } });
+    // The relay's model, scripted: it calls author_tool (AUTHOR:<description>).
+    const model = new FakeConverseRunner();
+    const runners = Object.assign((...args: Parameters<typeof real>) => real(...args), {
+      localTurn: async (tenantId: string, subject: string, signal?: AbortSignal) => {
+        const route = await real.localTurn!(tenantId, subject, signal);
+        return route && { ...route, runner: model };
+      },
+    });
+    const appRun = new FakeAppRunClient();
+    const authorTool = vi.spyOn(appRun, "authorTool");
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); } },
+      appRun, gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor: runners,
+    });
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), converseRunner: adapter }).listen(0);
+    const events = async (turnId: string, routeKind: string) => {
+      const r = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/turn`, { method: "POST",
+        headers: { "content-type": "application/json", "x-leaf-subject": "user-a" },
+        body: JSON.stringify({ tenant_id: "acme", session_id: "s1", turn_id: turnId, drawing_id: "rooftop_demo",
+          text: "AUTHOR:box", messages: [], route_kind: routeKind }) });
+      expect(r.status).toBe(200);
+      return (await r.text()).trim().split("\n").map(l => JSON.parse(l) as HarnessTurnEvent);
+    };
+    try {
+      const local = await events("t1", "local_device");
+      const text = local.filter(e => e.type === "text_delta").map(e => String(e.data.text)).join("");
+      expect(text).toContain("local_turn_no_hosted_build");
+      expect(text).toContain("Builds run on Leaf Automation's hosted models. Switch this turn to the credit model to build.");
+      expect(model.runs).toHaveLength(1);
+      expect(authorTool).not.toHaveBeenCalled();
+      // The same user's subject on a hosted-marked turn: refused route_mismatch before any model or build.
+      const hosted = await events("t2", "hosted");
+      expect(hosted.find(e => e.type === "error")?.data.error).toMatchObject({ error_code: "route_mismatch" });
+      expect(model.runs).toHaveLength(1);
+      expect(authorTool).not.toHaveBeenCalled();
+    } finally { await close(server); }
+  });
+
+  it("S5d: an approved build plan on a local turn never auto-calls author_tool", async () => {
+    for (const localTurn of [true, false]) {
+      const store = new FakeSessionStore();
+      const appRun = new FakeAppRunClient();
+      const authorToolFromPlan = vi.fn(async () => ({
+        contract: "leaf.customization-stage-job.v1", status: "queued", tool_target: "archicad",
+        change_set_id: "e37919b5-5ccc-4731-8a1c-7f381d5d0954",
+      }));
+      Object.assign(appRun, { authorToolFromPlan });
+      const check: ConversePorts["gate"]["check"] = async action => action === "propose_build_plan"
+        ? { decision: "awaiting_approval", confirmation_id: "local-plan" } : { decision: "allow" };
+      let proposing = true;
+      const runner: ConversePorts["runner"] = {
+        async *run(request) {
+          if (proposing) {
+            await request.tools.execute("propose_plan", { plan: {
+              schema: "leaf.build-plan.v1", target: "archicad", change_kind: "create", tool_name: "test-archicad",
+              title: "Archicad tally", summary: "Count the current selection", behavior: ["Read the current selection"],
+              inputs: [], output: "Element count", capabilities: ["drawing.read"], undo: "",
+              assumptions: [], acceptance: [], answers: {},
+            } });
+          }
+          yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+        },
+      };
+      // The adapter sets localTurn for every turn on the relay (local_device).
+      const loop = new ConverseLoop({ store, appRun, runner, gate: { check }, ...(localTurn ? { localTurn } : {}) });
+      const session = await loop.createOrGetSession("demo-tenant", "rooftop_demo");
+      const base = { sessionId: session.session_id, tenantId: "demo-tenant", authoritySessionId: "app-local",
+        contextPacket: { inline_authoring: { plan_mode: true } } };
+      await (await loop.handleMessage({ ...base, text: "Build a tally", authorityTurnId: "proposal" })).done;
+      proposing = false;
+      const confirm = await loop.handleMessage({ ...base, authorityTurnId: "confirmation",
+        confirm: { confirmationId: "local-plan", approved: true } });
+      await confirm.done;
+      const events = (await store.eventsAfter(session.session_id, 0)).filter(e => e.turn_id === confirm.turnId);
+      expect(authorToolFromPlan).toHaveBeenCalledTimes(localTurn ? 0 : 1);
+      if (localTurn) {
+        expect(events.find(e => e.type === "error")?.data).toMatchObject({ error: {
+          error_code: "local_turn_no_hosted_build",
+          message: "Builds run on Leaf Automation's hosted models. Switch this turn to the credit model to build." } });
+        expect(events.find(e => e.type === "turn_complete")?.data).toMatchObject({ stop_reason: "error" });
+      }
+    }
+  });
+
+  it("S5e: a local turn over POST /turn refuses customize_platform and takes no Claude pool lease", async () => {
+    await new LocalDeviceRouteStore(dir).put("acme", "user-a", { provider: "local_device", device_id: DEV, model: "qwen3-coder:30b" });
+    const real = createTenantRunnerFor({ grantsDir: dir, env: AVAILABLE_ENV, localDevice: { ownership,
+      gate: new LocalTurnGate(), broker: { enqueue: () => { throw new LocalRelayError("local_model_unavailable"); } } } });
+    const model = new FakeConverseRunner();
+    const runners = Object.assign((...args: Parameters<typeof real>) => real(...args), {
+      localTurn: async (tenantId: string, subject: string, signal?: AbortSignal) => {
+        const route = await real.localTurn!(tenantId, subject, signal);
+        return route && { ...route, runner: model };
+      },
+    });
+    const appRun = new FakeAppRunClient();
+    // A full Claude pool: any lease attempt fails.
+    const acquireGrant = vi.fn(async (): Promise<GrantLease> => { throw new Error("claude pool full"); });
+    const settleGrant = vi.fn(async () => {});
+    const adapter = new SpineTurnAdapter({
+      oauth: { async getGrant() { throw new Error("unexpected Claude grant"); }, acquireGrant, settleGrant },
+      appRun, gate: new FakeGateClient(), store: new FakeSessionStore(),
+      runnerFor: () => { throw new Error("unexpected Claude runner"); }, tenantRunnerFor: runners,
+      standardServicesResolver: {} as never,
+    });
+    const server = createHarness({ oauth: new FakeOAuthGrantProvider(), tenantRepo: new FakeTenantRepoProvider(FIXTURE),
+      broker: new FakeBrokerApsClient(), agentRunner: new FakeAgentRunner(), converseRunner: adapter }).listen(0);
+    const post = (subject: string, turnId: string, extra: Record<string, unknown>) => fetch(
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}/turn`, { method: "POST",
+        headers: { "content-type": "application/json", "x-leaf-subject": subject },
+        body: JSON.stringify({ tenant_id: "acme", session_id: "s1", turn_id: turnId, drawing_id: "rooftop_demo",
+          text: "CUSTOMIZE_LIST:5", messages: [], ...extra }) });
+    try {
+      const r = await post("user-a", "t1", { route_kind: "local_device" });
+      expect(r.status).toBe(200);
+      const events = (await r.text()).trim().split("\n").map(l => JSON.parse(l) as HarnessTurnEvent);
+      const text = events.filter(e => e.type === "text_delta").map(e => String(e.data.text)).join("");
+      expect(text).toContain("local_turn_no_hosted_build");
+      expect(model.runs).toHaveLength(1);
+      expect(appRun.methodLog.filter(m => m.startsWith("customize"))).toEqual([]);
+      // No lease taken or settled: a full pool never refuses a free local turn.
+      expect(acquireGrant).not.toHaveBeenCalled();
+      expect(settleGrant).not.toHaveBeenCalled();
+      // Control: a hosted user's turn on the same adapter does ask the pool.
+      await (await post("user-b", "t2", {})).text();
+      expect(acquireGrant).toHaveBeenCalledTimes(1);
+    } finally { await close(server); }
   });
 });
 

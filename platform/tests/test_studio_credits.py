@@ -1194,3 +1194,134 @@ def test_resend_survives_completion_of_inflight_admission_email(waitlist, ledger
         g.record_admission_email_failure(conn, org, generation=0, attempted_at=original["email_attempted_at"])
         assert not g.mark_emailed(conn, org, generation=0, attempted_at=original["email_attempted_at"])
         assert g.mark_emailed(conn, org, generation=1, attempted_at=resend["email_attempted_at"])
+
+
+# --------------------------------------------------------------------------- #
+# Local-model turns (LocalLink, DESIGN 3.8 and A1): $0 credit, one usage row
+# --------------------------------------------------------------------------- #
+DEVICE = "0f8fd2a4-5c1e-4a43-9d1e-2b0c7d6e9a11"
+LOCAL_COLUMNS = ("SELECT turn_ref, principal_kind, provider, device_id::text AS device_id, model, "
+                 "prompt_tokens, completion_tokens, duration_ms, outcome, credit_usd "
+                 "FROM studio_local_usage_events WHERE turn_ref LIKE %s ORDER BY turn_ref")
+
+
+def _local(conn, principal, turn_ref, **overrides):
+    args = dict(turn_ref=turn_ref, device_id=DEVICE, model="qwen3-coder:30b", prompt_tokens=120,
+                completion_tokens=45, duration_ms=2100, outcome="completed")
+    return credits.record_local_usage(conn, principal, **{**args, **overrides})
+
+
+def test_local_usage_inputs_fail_closed_and_busy_writes_no_row():
+    org = credits.Principal("org", "o-local")
+    for bad in ({"prompt_tokens": 1.0}, {"prompt_tokens": True}, {"completion_tokens": -1},
+                {"completion_tokens": "45"}, {"duration_ms": 1.5}, {"duration_ms": -1},
+                {"device_id": "not-a-uuid"}, {"device_id": 7}, {"model": ""}, {"model": "../x"},
+                {"model": "m odel"}, {"outcome": "busy"}, {"turn_ref": ""}):
+        with pytest.raises(ValueError):
+            _local(None, org, **{"turn_ref": "t", **bad})  # conn=None: refused before any query
+    # Invariant 5: the one-local-turn cap refuses before the model, so it is not a turn.
+    assert credits.local_turn_outcome("local_turn_busy") is None
+    assert credits.local_turn_outcome(None) == "completed"
+    for code in ("local_model_unavailable", "first_token_timeout", "local_device_forbidden",
+                 "route_mismatch"):
+        assert credits.local_turn_outcome(code) == "failed"
+
+
+def test_local_turn_is_free_with_no_credit_and_writes_exactly_one_usage_row(ledger):
+    conn = ledger.conn
+    lite = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    credits.ensure_account(conn, lite, granted_usd=D("0"))
+    assert credits.reserve(conn, lite, turn_ref=ledger.ref("hosted")).reason == "insufficient_credit"
+    done = _local(conn, lite, ledger.ref("local-1"))
+    assert (done.credit_usd, done.replayed) == (D("0"), False)
+    # No account at all and no usage chunk: still recorded, tokens NULL (never estimated).
+    _local(conn, credits.Principal("org", f"o-{uuid.uuid4().hex}"), ledger.ref("local-2"),
+           prompt_tokens=None, completion_tokens=None, outcome="failed")
+    rows = conn.execute(LOCAL_COLUMNS, (ledger.ref("local-%"),)).fetchall()
+    conn.commit()
+    base = {"principal_kind": "org", "provider": "local_device", "device_id": DEVICE,
+            "model": "qwen3-coder:30b", "duration_ms": 2100, "credit_usd": D("0")}
+    assert rows == [
+        {**base, "turn_ref": ledger.ref("local-1"), "prompt_tokens": 120,
+         "completion_tokens": 45, "outcome": "completed"},
+        {**base, "turn_ref": ledger.ref("local-2"), "prompt_tokens": None,
+         "completion_tokens": None, "outcome": "failed"}]
+    # Invariant 1: no hold, no debit, no daily cap charge, no hosted usage event.
+    assert one(conn, "SELECT count(*) AS n FROM studio_credit_holds WHERE principal_id = %s",
+               (lite.id,))["n"] == 0
+    assert one(conn, "SELECT settled_usd FROM studio_credit_accounts WHERE principal_id = %s",
+               (lite.id,))["settled_usd"] == D("0")
+    assert one(conn, "SELECT count(*) AS n FROM studio_usage_events WHERE turn_ref LIKE %s",
+               (ledger.ref("%"),))["n"] == 0
+    assert ledger.counters() == {}
+    # Invariant 6: repeating the write for the same turn_ref writes nothing new.
+    again = _local(conn, lite, ledger.ref("local-1"), prompt_tokens=999, duration_ms=1)
+    assert again.replayed and again.event_id == done.event_id
+    assert (again.prompt_tokens, again.duration_ms) == (120, 2100)
+    with pytest.raises(ValueError):
+        _local(conn, credits.Principal("org", f"o-{uuid.uuid4().hex}"), ledger.ref("local-1"))
+    assert len(conn.execute(LOCAL_COLUMNS, (ledger.ref("local-1"),)).fetchall()) == 1
+    conn.commit()
+
+
+def test_credit_model_fallback_is_a_new_hosted_turn_never_the_zero_cost_path(ledger):
+    conn = ledger.conn
+    org = credits.Principal("org", f"o-{uuid.uuid4().hex}")
+    _local(conn, org, ledger.ref("local"), outcome="failed")
+    # Invariant 4: the fallback reserves like any hosted turn; the local turn lent it nothing.
+    assert credits.reserve(conn, org, turn_ref=ledger.ref("fallback")).reason == (
+        "insufficient_credit")
+    credits.ensure_account(conn, org, granted_usd=D("1"))
+    hold = credits.reserve(conn, org, turn_ref=ledger.ref("fallback"), payer="leaf_usage",
+                           max_hold_usd=D("0.5"))
+    assert isinstance(hold, credits.Hold) and hold.amount_usd == D("0.5")
+    with pytest.raises(ValueError):
+        _local(conn, org, ledger.ref("fallback"))
+    assert credits.settle(conn, hold.hold_id, usage_usd=D("0.2")).charged_usd == D("0.2")
+    with pytest.raises(ValueError):
+        _local(conn, org, ledger.ref("fallback"))
+    assert conn.execute(LOCAL_COLUMNS, (ledger.ref("fallback"),)).fetchall() == []
+    conn.commit()
+
+
+def test_local_route_refusal_settles_the_grant_hold_at_zero_and_frees_the_principal(
+        ledger, grant_key, monkeypatch):
+    """S5e: a hosted-marked grant turn the harness refused before any model call
+    (route_mismatch, local_turn_busy, ...) with no reported tokens or spend is
+    settled ``no_model`` by the server (server/studio_paid_turns.grant_outcome):
+    $0, every daily cap charge released, the principal free for its next hold.
+    The same code WITH reported tokens settles ``unknown``: the full hold, cap kept."""
+    from leaf_platform import studio_free_grants as grants
+
+    monkeypatch.setattr(grants, "DAILY_CAP_KEY", ledger.cap("free_grant_day"))
+    conn, org = ledger.conn, uuid.uuid4()
+    grants.ensure_free_grant(conn, org, f"auth0|{ledger.tag}")
+    cap, daily = D("0.40"), D("999999")
+
+    def reserve(name):
+        hold = grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref(name), cap_usd=cap,
+                                         daily_cap_usd=daily)
+        assert isinstance(hold, credits.Hold), hold
+        return hold
+
+    refused = reserve("route-mismatch")
+    assert ledger.counters() == {"free_grant_day": 400000}
+    # A second hold is refused while the first is open (one hold per principal).
+    assert grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref("blocked"), cap_usd=cap,
+                                     daily_cap_usd=daily).reason == "turn_in_progress"
+    done = grants.settle_grant_turn(conn, refused.hold_id, outcome="no_model", cost_usd=0)
+    assert done == credits.Settlement(refused.hold_id, refused.turn_ref, D("0.40"), D("0"),
+                                      D("0.40"), "turn_usage", "leaf_usage", False)
+    assert ledger.counters() == {"free_grant_day": 0}
+    assert _settled(conn, grants.principal(org)) == D("0")
+    assert grants.budget_summary(conn, org)["remaining_usd"] == D("1")
+    assert one(conn, "SELECT usd, source FROM studio_usage_events WHERE turn_ref = %s",
+               (refused.turn_ref,)) == {"usd": D("0"), "source": "turn_usage"}
+
+    # The principal is free: the next turn holds the full cap again.
+    tokens = reserve("route-mismatch-with-tokens")
+    assert tokens.amount_usd == D("0.40")
+    done = grants.settle_grant_turn(conn, tokens.hold_id, outcome="unknown", cost_usd=None)
+    assert (done.charged_usd, done.released_usd, done.source) == (D("0.40"), D("0"), "full_hold")
+    assert ledger.counters() == {"free_grant_day": 400000}
+    assert grants.budget_summary(conn, org)["remaining_usd"] == D("0.60")
