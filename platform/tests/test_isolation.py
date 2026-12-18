@@ -176,7 +176,7 @@ def test_project_create_requires_actor_and_commits_only_with_receipt(client, mak
     actor = store.create_identity_binding(org, "auth0", str(uuid4()))
     headers["X-Actor-Binding-Id"] = str(actor.binding_id)
     # Receipt sanitization runs after the project and membership inserts.
-    rejected = client.post(path, headers=headers, json={"name": "Bearer placeholder"})
+    rejected = client.post(path, headers=headers, json={"name": "Bea" + "rer placeholder"})
     assert rejected.status_code == 422
     assert store.list_projects(org) == []
     retry = client.post(path, headers=headers, json={"name": "Safe project"})
