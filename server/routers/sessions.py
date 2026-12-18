@@ -1386,7 +1386,12 @@ def _require_session_delete() -> None:
 @router.delete("/api/sessions/{session_id}", status_code=204,
                dependencies=[Depends(_require_session_delete)])
 def delete_session(session_id: str, tenant=Depends(deps.require_active_tenant)):
-    """An authorized repeat delete returns 204 without changing deleted_at."""
+    """An authorized repeat delete returns 204 without changing deleted_at.
+
+    The deleted row releases its drawing / project identity (0157), so the
+    next POST /api/sessions for that scope starts a new empty session. A
+    running turn or an unfinished journal request answers 409 TURN_ACTIVE.
+    """
     if is_demo_context(tenant):
         return _demo_refusal()
     try:

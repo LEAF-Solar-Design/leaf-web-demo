@@ -22,8 +22,20 @@ _THIS_FILE = "platform/tests/test_db_readiness_static.py"
 
 def test_session_soft_delete_readiness():
     sql = (db._PKG_DIR / "migrations" / "0157_session_soft_delete.sql").read_text(encoding="utf-8")
-    assert "ALTER TABLE app_sessions ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;" in sql
-    assert "deleted_at" in db._AUTHORITY_REQUIRED_COLUMNS["sessions"]["app_sessions"]
+    columns = {"deleted_at": "TIMESTAMPTZ", "deleted_tenant_id": "TEXT",
+               "deleted_org_id": "UUID", "deleted_project_id": "UUID"}
+    for column, kind in columns.items():
+        assert f"ADD COLUMN IF NOT EXISTS {column} {kind}" in sql
+        assert column in db._AUTHORITY_REQUIRED_COLUMNS["sessions"]["app_sessions"]
+    # Expand-only: the identity keys the previous image relies on stay intact;
+    # a deleted row leaves them instead of the keys being narrowed.
+    assert "DROP INDEX" not in sql.upper() and "DROP CONSTRAINT" not in sql.upper()
+    assert "ALTER TABLE app_session_turn_variants ALTER COLUMN project_id DROP NOT NULL;" in sql
+    check = db._AUTHORITY_REQUIRED_CONSTRAINTS["sessions"]["app_sessions_deleted_shape_check"]
+    assert check["relation"] == "app_sessions"
+    assert all(db._catalog_fragment_matches(fragment, sql) for fragment in check["definition_fragments"])
+    indexes = db._AUTHORITY_REQUIRED_INDEXES["sessions"]
+    assert "idx_app_sessions_one_project" in indexes
 
 
 def test_view_records_readiness():

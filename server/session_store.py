@@ -240,6 +240,10 @@ def _db() -> sqlite3.Connection:
             )
         if "deleted_at" not in session_cols:
             _conn.execute("ALTER TABLE sessions ADD COLUMN deleted_at REAL")
+        # The owner of a deleted row; its tenant_id becomes a per-row
+        # tombstone so UNIQUE(tenant_id, drawing_id) is free again (0157).
+        if "deleted_tenant_id" not in session_cols:
+            _conn.execute("ALTER TABLE sessions ADD COLUMN deleted_tenant_id TEXT")
         _conn.commit()
     return _conn
 
@@ -332,10 +336,12 @@ def ensure_started() -> None:
 # row -> dict projections
 # --------------------------------------------------------------------------- #
 def _row_to_session(row: sqlite3.Row) -> Dict[str, Any]:
+    deleted = row["deleted_at"] is not None
     return {
-        **({"deleted_at": row["deleted_at"]} if row["deleted_at"] is not None else {}),
+        **({"deleted_at": row["deleted_at"]} if deleted else {}),
         "session_id": row["session_id"],
-        "tenant_id": row["tenant_id"],
+        # A deleted row stores a tombstone tenant; project its real owner.
+        "tenant_id": row["deleted_tenant_id"] if deleted else row["tenant_id"],
         "drawing_id": row["drawing_id"],
         "status": row["status"],
         "created_at": row["created_at"],
@@ -1133,13 +1139,19 @@ def _json_value(value: Any) -> Any:
 
 
 def _pg_session(row: Dict[str, Any]) -> Dict[str, Any]:
-    project_scoped = row.get("project_id") is not None
+    # A deleted row has left both identity keys (0157): its tenant_id is a
+    # per-row tombstone and its org/project columns are NULL. Project the real
+    # owner it kept so authorization of a repeat DELETE still sees it.
+    deleted = row.get("deleted_at") is not None
+    owner = "deleted_" if deleted else ""
+    org_id, project_id = row.get(owner + "org_id"), row.get(owner + "project_id")
+    project_scoped = project_id is not None
     session = {
         "session_id": row["session_id"],
         # Project rows use a reserved storage tenant so a previous image fails
         # its legacy tenant ownership check. The current image returns the
         # canonical organization identity to every caller.
-        "tenant_id": str(row["org_id"]) if project_scoped else row["tenant_id"],
+        "tenant_id": str(org_id) if project_scoped else row[owner + "tenant_id"],
         "drawing_id": row["drawing_id"],
         "status": row["status"],
         "created_at": row["created_at"],
@@ -1157,11 +1169,11 @@ def _pg_session(row: Dict[str, Any]) -> Dict[str, Any]:
     }
     # Keep legacy and unscoped PostgreSQL responses byte-compatible.  The
     # project keys appear only for a project-bound durable conversation.
-    if row.get("deleted_at") is not None:
+    if deleted:
         session["deleted_at"] = row["deleted_at"].timestamp()
     if project_scoped:
-        session["org_id"] = str(row["org_id"])
-        session["project_id"] = str(row["project_id"])
+        session["org_id"] = str(org_id)
+        session["project_id"] = str(project_id)
     return session
 
 
@@ -2100,33 +2112,78 @@ def get_session(session_id: str, *, include_deleted: bool = False) -> Optional[D
     return session
 
 
+#: Tombstone tenant of a deleted row (0157 app_sessions_deleted_shape_check).
+#: Unique per row, so the deleted row frees UNIQUE(tenant_id, drawing_id), and
+#: never equal to a caller's tenant, so no tenant-keyed read can reach it.
+_DELETED_TENANT_SQL = "'deleted:' || session_id"
+
+
 def soft_delete_session(session: Dict[str, Any]) -> bool:
-    """Mark an authorized session deleted only while its turn fence is free."""
+    """Mark an authorized session deleted only while no turn or request is open.
+
+    The row, its session_id and its children stay, but it leaves every key a
+    new conversation is created under: the tenant becomes a per-row tombstone
+    and project scope is cleared, with the real owner kept in the deleted_*
+    columns. A later POST /api/sessions for the same drawing or project
+    therefore inserts a fresh session instead of finding this one. An already
+    deleted row of the same owner reports success and is left unchanged.
+    """
     mode = _store_mode()
     sid, tenant = session["session_id"], session["tenant_id"]
+    project = session.get("project_id")
     now = round(time.time(), 6)
 
     def delete_postgres():
         with _platform_db().transaction() as conn:
             row = conn.execute(
-                "UPDATE app_sessions SET deleted_at = COALESCE(deleted_at, to_timestamp(%s))"
-                " WHERE session_id = %s AND active_turn_id IS NULL"
-                " AND COALESCE(org_id::text, tenant_id) = %s"
-                " AND project_id IS NOT DISTINCT FROM %s RETURNING session_id",
-                (now, sid, tenant, session.get("project_id")),
+                "SELECT * FROM app_sessions WHERE session_id = %s FOR UPDATE", (sid,),
             ).fetchone()
-            return row is not None
+            current = _pg_session(row) if row else None
+            if (current is None or current["tenant_id"] != tenant
+                    or current.get("project_id") != project):
+                return False
+            if current.get("deleted_at") is not None:
+                return True
+            if row["active_turn_id"] is not None or conn.execute(
+                "SELECT 1 FROM app_session_requests WHERE session_id = %s"
+                " AND state IN ('admitted','queued','executing') LIMIT 1", (sid,),
+            ).fetchone():
+                return False
+            # Release the (session_id, org_id, project_id) references first so
+            # the row can leave the project key; session_id still binds them.
+            conn.execute(
+                "UPDATE app_session_requests SET org_id = NULL, project_id = NULL"
+                " WHERE session_id = %s AND project_id IS NOT NULL", (sid,),
+            )
+            conn.execute(
+                "UPDATE app_session_turn_variants SET project_id = NULL"
+                " WHERE session_id = %s AND project_id IS NOT NULL", (sid,),
+            )
+            conn.execute(
+                "UPDATE app_sessions SET deleted_at = to_timestamp(%s),"
+                " deleted_tenant_id = tenant_id, deleted_org_id = org_id,"
+                " deleted_project_id = project_id,"
+                f" tenant_id = {_DELETED_TENANT_SQL}, org_id = NULL, project_id = NULL"
+                " WHERE session_id = %s",
+                (now, sid),
+            )
+            return True
 
     if mode == "postgres":
         return delete_postgres()
     with _lock, _db() as conn:
         updated = conn.execute(
-            "UPDATE sessions SET deleted_at = COALESCE(deleted_at, ?)"
-            " WHERE session_id = ? AND tenant_id = ? AND active_turn_id IS NULL",
+            "UPDATE sessions SET deleted_at = ?, deleted_tenant_id = tenant_id,"
+            f" tenant_id = {_DELETED_TENANT_SQL}"
+            " WHERE session_id = ? AND tenant_id = ? AND active_turn_id IS NULL"
+            " AND deleted_at IS NULL",
             (now, sid, tenant),
         )
         if updated.rowcount != 1:
-            return False
+            return conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ? AND deleted_tenant_id = ?"
+                " AND deleted_at IS NOT NULL", (sid, tenant),
+            ).fetchone() is not None
         if mode in _DUAL_WRITE_MODES and not delete_postgres():
             conn.rollback()
             return False

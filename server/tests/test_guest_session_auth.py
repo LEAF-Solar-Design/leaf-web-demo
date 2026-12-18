@@ -1174,3 +1174,57 @@ def test_repeat_delete_rechecks_project_write_access(conversation_client, monkey
 
     monkeypatch.setattr(sessions.platform_link, "require_project_access", revoked)
     assert client.delete(f"/api/sessions/{sid}").status_code == 404
+
+
+def test_delete_then_recreate_starts_fresh_isolated_conversation(conversation_client, monkeypatch):
+    # A deleted conversation must release its (tenant, drawing) identity: the
+    # next create is a new empty session, never the deleted row (0157).
+    client, sessions, old = conversation_client
+    store, auth = sessions.session_store, sessions.deps.require_active_tenant
+    monkeypatch.setattr(sessions.drawing_access, "standalone_drawing_readable", lambda *_: True)
+    monkeypatch.setattr(sessions.instant_execution, "prepare_session",
+                        lambda *_: {"ready": False, "reason": "test"})
+
+    def act_as(tenant):
+        client.app.dependency_overrides[auth] = lambda: tenant
+
+    def create():
+        response = client.post("/api/sessions", json={"drawing_id": "drawing"})
+        assert response.status_code == 200
+        return response.json()["session_id"]
+
+    def listed():
+        return {row["id"] for row in client.get("/api/sessions").json()["sessions"]}
+
+    store.append_event(old, "t1", "turn_started", {"text": "deleted words"})
+    assert create() == old
+    act_as("foreign")
+    foreign = create()
+    assert foreign != old
+    act_as("owner")
+    assert client.delete(f"/api/sessions/{old}").status_code == 204
+    deleted_at = store.get_session(old, include_deleted=True)["deleted_at"]
+
+    new = create()
+    assert new not in (old, foreign)
+    assert create() == new
+    assert client.get(f"/api/sessions/{new}/transcript").json()["events"] == []
+    assert store.get_session(new)["last_seq"] == 0
+    assert listed() == {new}
+    for suffix in ("/transcript", "/stream"):
+        assert client.get(f"/api/sessions/{old}{suffix}").status_code == 404
+    assert store.get_session(old) is None
+    assert client.delete(f"/api/sessions/{old}").status_code == 204
+    assert store.get_session(old, include_deleted=True)["deleted_at"] == deleted_at
+    assert store.get_session(old, include_deleted=True)["tenant_id"] == "owner"
+
+    act_as("foreign")
+    assert listed() == {foreign}
+    for sid in (old, new):
+        assert client.delete(f"/api/sessions/{sid}").status_code == 404
+    assert create() == foreign
+    assert client.delete(f"/api/sessions/{foreign}").status_code == 204
+    assert create() not in (old, new, foreign)
+    act_as("owner")
+    assert listed() == {new}
+    assert store.get_session(new) is not None

@@ -384,14 +384,17 @@ def _delete_sessions(cur: Any, where: str, params: Dict[str, Any], *,
                      tenant_scoped: bool) -> int:
     """Sessions matching ``where`` (events and requests cascade) plus the rows keyed
     to them without a foreign key. Runs before the project delete, which would
-    cascade project sessions away and orphan those rows."""
+    cascade project sessions away and orphan those rows. A deleted session's
+    turn variants no longer carry its project (0157), so they are removed here
+    by session rather than by the composite cascade."""
     if not _table_exists(cur, "app_sessions"):
         return 0
     scope = f"session_id IN (SELECT session_id FROM app_sessions WHERE {where})"
     if tenant_scoped:
         scope += " OR tenant_id = %(tenant)s"
     count = 0
-    for table in ("app_approvals", "app_session_checkpoints", "app_session_policies"):
+    for table in ("app_approvals", "app_session_checkpoints", "app_session_policies",
+                  "app_session_turn_variants"):
         count += _delete(cur, table, scope, params)
     return count + _delete(cur, "app_sessions", where, params)
 
@@ -696,8 +699,11 @@ def offboard_org(org_id: uuid.UUID, *,
             byok = _delete(cur, "studio_byok_keys", "org_id = %(org_id)s", params)
             workspace_credentials = _delete_workspace_credentials(cur, params)
             trial = _delete_linked_trial(cur, org_id)
+            # A deleted conversation (0157) left the tenant and project keys and
+            # keeps its owner in deleted_tenant_id / deleted_org_id.
             sessions = _delete_sessions(
-                cur, "tenant_id = %(tenant)s OR org_id = %(org_id)s", params,
+                cur, "tenant_id = %(tenant)s OR org_id = %(org_id)s"
+                " OR deleted_tenant_id = %(tenant)s OR deleted_org_id = %(org_id)s", params,
                 tenant_scoped=True)
             deleted_projects = _delete_projects(cur, "org_id = %(org_id)s", params)
             drawings = _delete_drawing_store(cur, params)
