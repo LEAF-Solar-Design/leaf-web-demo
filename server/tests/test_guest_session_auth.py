@@ -1449,3 +1449,86 @@ def test_revit_session_scope_and_packet_invariants(monkeypatch, tmp_path):
         ) is None
     finally:
         session_store.clear_session_revit_contexts()
+
+
+def test_project_scoped_session_binds_active_drawing_and_preserves_tenancy(conversation_client, monkeypatch):
+    client, sessions, _ = conversation_client
+    org_id, other_org = str(uuid.uuid4()), str(uuid.uuid4())
+    pid_tpl, pid_empty = str(uuid.uuid4()), str(uuid.uuid4())
+    dwg_id, ver_id = str(uuid.uuid4()), str(uuid.uuid4())
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: org_id
+    monkeypatch.setattr(sessions.request_journal, "enabled", lambda: True)
+    monkeypatch.setattr(sessions.request_journal, "active_counts", lambda *a, **kw: {"executing": 0, "queued": 0})
+    monkeypatch.setattr(sessions.request_journal, "admit_request", lambda **kw: ({"state": "admitted"}, True))
+    monkeypatch.setattr(sessions.instant_execution, "prepare_session", lambda *_: {"ready": False, "reason": "test"})
+    monkeypatch.setattr(sessions.session_policy, "get_policy", lambda *_: "confirm_all")
+
+    def require_access(tenant, project_id, *, write=False):
+        if str(tenant) != org_id or project_id not in (pid_tpl, pid_empty):
+            raise sessions.platform_link.ProjectSessionForbidden()
+        return org_id
+
+    monkeypatch.setattr(sessions.platform_link, "require_project_access", require_access)
+    stored: dict[str, dict] = {}
+
+    def fake_get_or_create(tenant_id, drawing_id, model=None, *, org_id=None, project_id=None, **kw):
+        row = stored.setdefault(project_id, {
+            "session_id": f"sess-{project_id[:8]}", "tenant_id": tenant_id, "drawing_id": drawing_id,
+            "status": "active", "created_at": 1.0, "model": model, "org_id": org_id, "project_id": project_id,
+            "scope_kind": kw.get("scope_kind"), "scope_handle": kw.get("scope_handle"), "deleted_at": None,
+        })
+        return row
+
+    monkeypatch.setattr(sessions.session_store, "get_or_create_session", fake_get_or_create)
+    monkeypatch.setattr(sessions.session_store, "get_session", lambda sid, **kw: next(
+        (r for r in stored.values() if r["session_id"] == sid), None))
+    monkeypatch.setattr(sessions.platform_link, "require_project_session_access",
+                        lambda sess, tenant, *, write=False: sess if sess and sess["org_id"] == str(tenant) else None)
+
+    class _FakeCur:
+        def __init__(self): self.row = None
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params):
+            o, p = str(params[0]), str(params[1])
+            self.row = {"drawing_id": dwg_id, "version_id": ver_id} if (o, p) == (org_id, pid_tpl) else None
+        def fetchone(self): return self.row
+
+    class _FakeDb:
+        def run_transaction(self, fn, **kw):
+            return fn(type("C", (), {"cursor": lambda self: _FakeCur()})())
+
+    monkeypatch.setattr(sessions.platform_link, "platform_db", lambda: _FakeDb())
+
+    # 1. Template project binds its active drawing_id (!= "default") on project-scoped attach.
+    r_tpl = client.post("/api/sessions", json={"project_id": pid_tpl, "scope": {"kind": "project", "handle": pid_tpl}})
+    assert r_tpl.status_code == 200
+    sid_tpl = r_tpl.json()["session_id"]
+    assert stored[pid_tpl]["drawing_id"] == dwg_id
+    assert stored[pid_tpl]["drawing_id"] != sessions.DEFAULT_SCOPE_DRAWING_ID
+
+    # 2. Empty project keeps DEFAULT_SCOPE_DRAWING_ID cleanly.
+    r_empty = client.post("/api/sessions", json={"project_id": pid_empty, "scope": {"kind": "project", "handle": pid_empty}})
+    assert r_empty.status_code == 200
+    assert stored[pid_empty]["drawing_id"] == sessions.DEFAULT_SCOPE_DRAWING_ID
+
+    # 3. Fail-closed tenancy: foreign org never resolves template project's drawing.
+    assert sessions._project_head_drawing(other_org, pid_tpl) is None
+
+    # 4. First message without project_context auto-freezes the project's head drawing for drawing_state.
+    expected_binding = {
+        "schema": sessions.project_execution_context.SCHEMA, "organization_id": org_id,
+        "project_id": pid_tpl, "drawing_id": dwg_id, "input_version_id": ver_id, "intake_sha256": "a" * 64,
+    }
+    monkeypatch.setattr(sessions.project_execution_context, "freeze",
+                        lambda t, s, req, **kw: expected_binding if req == {"project_id": pid_tpl, "input_version_id": ver_id} else None)
+    monkeypatch.setattr(sessions.request_journal, "enabled", lambda: False)
+    monkeypatch.setattr(sessions.entitlements, "resolve_studio_tier", lambda *_: "lite")
+    monkeypatch.setattr(sessions.entitlements, "resolve_roles", lambda *_: ((), False))
+    monkeypatch.setattr(sessions.entitlements, "entitlements_for", lambda *a, **kw: {"converse": True})
+    captured: dict = {}
+    monkeypatch.setattr(sessions.turn_runner, "start_turn",
+                        lambda *a, **kw: captured.update(kw) or "turn-tpl-1")
+    r_msg = client.post(f"/api/sessions/{sid_tpl}/messages", json={"text": "summarize this drawing"})
+    assert r_msg.status_code == 202, r_msg.text
+    assert captured.get("project_execution_context") == expected_binding

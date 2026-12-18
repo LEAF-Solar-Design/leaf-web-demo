@@ -1211,6 +1211,61 @@ def _response_content(response: JSONResponse) -> Dict[str, Any]:
     return body if isinstance(body, dict) else {"status": "failed"}
 
 
+def _project_head_drawing(
+    org_id: str,
+    project_id: str,
+    preferred_drawing_id: Optional[str] = None,
+) -> Optional[tuple[str, str]]:
+    """Return ``(drawing_id, version_id)`` for the project's latest active drawing.
+
+    Strictly tenant- and project-scoped; returns None when the project has no
+    active published drawing or when the platform database is unavailable.
+    """
+    try:
+        org_uuid = uuid.UUID(str(org_id))
+        project_uuid = uuid.UUID(str(project_id))
+    except (ValueError, TypeError):
+        return None
+    preferred_uuid: Optional[uuid.UUID] = None
+    if isinstance(preferred_drawing_id, str) and preferred_drawing_id != DEFAULT_SCOPE_DRAWING_ID:
+        try:
+            preferred_uuid = uuid.UUID(preferred_drawing_id)
+        except ValueError:
+            preferred_uuid = None
+
+    def lookup(conn):
+        with conn.cursor() as cur:
+            if preferred_uuid is not None:
+                cur.execute(
+                    "SELECT a.drawing_id, v.version_id FROM drawing_artifacts a "
+                    "JOIN drawing_versions v ON v.org_id = a.org_id "
+                    "AND v.project_id = a.project_id AND v.drawing_id = a.drawing_id "
+                    "WHERE a.org_id = %s AND a.project_id = %s AND a.drawing_id = %s "
+                    "AND a.status = 'active' AND v.deleted_at IS NULL "
+                    "ORDER BY v.seq DESC, v.created_at DESC LIMIT 1",
+                    (org_uuid, project_uuid, preferred_uuid),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    return str(row["drawing_id"]), str(row["version_id"])
+            cur.execute(
+                "SELECT a.drawing_id, v.version_id FROM drawing_artifacts a "
+                "JOIN drawing_versions v ON v.org_id = a.org_id "
+                "AND v.project_id = a.project_id AND v.drawing_id = a.drawing_id "
+                "WHERE a.org_id = %s AND a.project_id = %s "
+                "AND a.status = 'active' AND v.deleted_at IS NULL "
+                "ORDER BY v.seq DESC, v.created_at DESC, a.drawing_id ASC LIMIT 1",
+                (org_uuid, project_uuid),
+            )
+            row = cur.fetchone()
+            return (str(row["drawing_id"]), str(row["version_id"])) if row is not None else None
+
+    try:
+        return platform_link.platform_db().run_transaction(lookup, read_only=True)
+    except Exception:  # noqa: BLE001 - fail closed to no resolved drawing
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # POST /api/sessions
 # --------------------------------------------------------------------------- #
@@ -1284,9 +1339,14 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
     if req.scope is not None:
         handle = project_id if req.scope.kind == "project" else req.scope.handle
         scope_kw = {"scope_kind": req.scope.kind, "scope_handle": handle}
+    session_drawing_id = req.drawing_id
     if project_id is not None:
+        if revit_ctx is None and session_drawing_id == DEFAULT_SCOPE_DRAWING_ID:
+            head = _project_head_drawing(org_id, project_id)
+            if head is not None:
+                session_drawing_id = head[0]
         sess = session_store.get_or_create_session(
-            str(tenant), req.drawing_id, req.model,
+            str(tenant), session_drawing_id, req.model,
             org_id=org_id, project_id=project_id, **scope_kw,
         )
     else:
@@ -1308,7 +1368,7 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
         {"ready": False, "reason": "revit_session"}
         if revit_ctx is not None
         else instant_execution.prepare_session(
-            str(tenant), sess["session_id"], req.drawing_id,
+            str(tenant), sess["session_id"], session_drawing_id,
         )
     )
     return deps.tenant_echo(
@@ -1738,6 +1798,28 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
         except project_execution_context.ContextError as exc:
             return error_response(ErrorCode.BAD_PARAMS, str(exc), retryable=False,
                                   status_code=exc.status_code)
+    elif (
+        not has_confirm
+        and not is_revit
+        and revit_ctx is None
+        and not supplied_scope
+        and session.get("org_id") is not None
+        and session.get("project_id") is not None
+    ):
+        head = _project_head_drawing(
+            str(session["org_id"]),
+            str(session["project_id"]),
+            preferred_drawing_id=session.get("drawing_id"),
+        )
+        if head is not None:
+            try:
+                frozen_project_context = project_execution_context.freeze(
+                    tenant,
+                    session,
+                    {"project_id": str(session["project_id"]), "input_version_id": head[1]},
+                )
+            except project_execution_context.ContextError:
+                frozen_project_context = None
 
     # P5a admission is deliberately narrow: plain-text messages only. Those
     # are the requests that may enter the queue and can be safely recovered
