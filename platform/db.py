@@ -583,6 +583,7 @@ _REQUIRED_COLUMNS = {
         "acceptance_id", "principal_kind", "principal_id", "actor_binding_id",
         "terms_version", "privacy_version", "context", "auto_renew_accepted",
         "stripe_checkout_session_id", "ip_hash", "accepted_at",
+        "disclaimer_version", "signed_name", "signed_at",
     },
     # Full Studio COL-02 drawing comment pins (0148, platform/drawing_comments.py).
     "drawing_comment_pins": {
@@ -1730,6 +1731,10 @@ _REQUIRED_INDEXES = {
     # 0130: the current-acceptance lookup per principal.
     "studio_terms_acceptances_principal_idx": _catalog_contract(
         "studio_terms_acceptances", "(principal_kind, principal_id, accepted_at DESC)"),
+    "studio_disclaimer_receipt_idx": _catalog_contract(
+        "studio_terms_acceptances", "CREATE UNIQUE INDEX",
+        "(principal_kind, principal_id, actor_binding_id, terms_version, privacy_version, disclaimer_version)",
+        "WHERE disclaimer_version IS NOT NULL"),
 }
 
 _REQUIRED_TRIGGERS = {

@@ -996,6 +996,41 @@ def test_checkout_needs_terms_or_a_current_signup_acceptance_and_always_auto_ren
     assert response.status_code == 409 and len(stripe.calls) == calls
 
 
+def test_disclaimer_receipt_is_bound_to_signer_and_org_and_replays_once(org, client):
+    accept = "/api/studio/legal/accept"
+    status = "/api/studio/legal/status"
+    headers = {"X-Org-Id": str(org.id), "X-Actor-Binding-Id": str(uuid.uuid4())}
+    signature = {"version": "trial-v1", "signed_name": "Taylor Lee",
+                 "signed_at": "2026-12-14T12:00:00Z"}
+    body = {"terms_accepted": True, "disclaimer": signature}
+    assert client.post(accept, json=body, headers={"X-Org-Id": str(org.id)}).status_code == 400
+    response = client.post(accept, json=body, headers=headers)
+    assert response.status_code == 201, response.text
+    record = response.json()
+    receipt = record["receipt"]
+    assert receipt == {"terms_version": VERSION, "disclaimer_version": "trial-v1",
+                       "signed_name": "Taylor Lee", "accepted_at": record["accepted_at"],
+                       "receipt_id": record["acceptance_id"]}
+    assert client.post(accept, json=body, headers=headers).json() == record
+    assert len(org.acceptances()) == 1
+    assert org.q("SELECT signed_at FROM studio_terms_acceptances WHERE acceptance_id = %s",
+                 (receipt["receipt_id"],))[0]["signed_at"] == datetime(
+                     2026, 12, 14, 12, tzinfo=timezone.utc)
+
+    plain = client.post(accept, json={"terms_accepted": True}, headers=headers)
+    assert plain.status_code == 201 and "receipt" not in plain.json()
+    assert plain.json()["acceptance_id"] != receipt["receipt_id"]
+    fresh = TestClient(client.app)
+    restored = fresh.get(status, headers=headers)
+    assert restored.headers["cache-control"] == "no-store"
+    assert restored.json()["receipt"] == receipt
+    assert restored.json()["needs_acceptance"] is False
+    for key in headers:
+        other = {**headers, key: str(uuid.uuid4())}
+        result = fresh.get(status, headers=other).json()
+        assert result["receipt"] is None and result["needs_acceptance"] is True
+
+
 def test_terms_acceptance_table_refuses_checkout_without_auto_renew(org):
     from psycopg.errors import CheckViolation
 
