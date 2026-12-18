@@ -111,6 +111,14 @@ def platform_db():
     return db
 
 
+def platform_example_templates():
+    """Return the server-owned example templates module through the collision-safe alias."""
+    _ensure_platform_package()
+    import leaf_platform.example_templates as templates  # noqa: PLC0415
+
+    return templates
+
+
 def unit_economics_store():
     """Return the fleet unit-economics store through the canonical package alias."""
     _ensure_platform_package()

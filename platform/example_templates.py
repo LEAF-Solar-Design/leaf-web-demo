@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -78,3 +79,53 @@ def get(template_id: str) -> dict[str, Any] | None:
     """Return an independent snapshot so callers cannot change future copies."""
     bundle = _BUNDLES.get(template_id)
     return bundle.model_dump(mode="json") if bundle is not None else None
+
+
+TEMPLATE_STAGE_RELEASE_PREFIX = "example-template:"
+
+
+def stage_release_id(template_id: str, version: int) -> str:
+    """Server-owned release marker identifying a template-seeded customization stage."""
+    return f"{TEMPLATE_STAGE_RELEASE_PREFIX}{template_id}:v{version}"
+
+
+def stage_digests(files: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """Deterministic ``(staged_commit[40], catalog_digest[64])`` over a template build."""
+    normalized = sorted((str(file["path"]), str(file["sha256"])) for file in files)
+    digest = hashlib.sha256(
+        json.dumps(normalized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return digest[:40], digest
+
+
+def resolve_template_stage(
+    desired_platform_release: str | None,
+    staged_commit: str | None,
+    catalog_digest: str | None,
+    tool_target: str | None,
+) -> tuple[str, dict[str, bytes]] | None:
+    """Return ``(tool_name, files)`` iff release, target and digests match an immutable template."""
+    if (
+        not isinstance(desired_platform_release, str)
+        or not desired_platform_release.startswith(TEMPLATE_STAGE_RELEASE_PREFIX)
+        or not isinstance(staged_commit, str)
+        or not isinstance(catalog_digest, str)
+    ):
+        return None
+    rest = desired_platform_release[len(TEMPLATE_STAGE_RELEASE_PREFIX):]
+    template_id, sep, ver_part = rest.rpartition(":v")
+    if not sep or not template_id or not ver_part.isdigit():
+        return None
+    bundle = get(template_id)
+    if bundle is None or bundle["version"] != int(ver_part):
+        return None
+    build = bundle["build"]
+    if build is None or build["manifest"].get("target") != tool_target:
+        return None
+    expected_commit, expected_digest = stage_digests(build["files"])
+    if staged_commit != expected_commit or catalog_digest != expected_digest:
+        return None
+    files = {file["path"]: file["text"].encode("utf-8") for file in build["files"]}
+    if "tool.json" not in files or "main.csx" not in files:
+        return None
+    return str(build["name"]), files
