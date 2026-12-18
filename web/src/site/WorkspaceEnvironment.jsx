@@ -26,7 +26,7 @@ export const ENVIRONMENT_OCCLUDERS = Object.freeze([
 
 // Session memory belongs to this mounted authority scope, never to storage.
 export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', profiles = [], onSelect,
-  panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, chooseRequest = 0, projectRequest, onEnter, onDescribe, onSignIn,
+  panel = 'none', onPanel, hasContent = false, activation = 0, sampleEntry, tourActive = false, chooseRequest = 0, projectRequest, onEnter, onDescribe, onSignIn,
   mock = true, canApplyLayout = false, children }) {
   const contract = useSurfaceContract(profile, mock)
   const env = availabilityEnv()
@@ -54,7 +54,7 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
   useEscapeOwner('workspace-layout', activeLayout.open, closeLayout, { layer: 'sheet' })
   const [memory, setMemory] = useState(() => ({ scopeKey, entered: {} }))
   if (memory.scopeKey !== scopeKey) setMemory({ scopeKey, entered: {} })
-  const entered = memory.scopeKey === scopeKey && memory.entered[profile] === true
+  const entered = tourActive || (memory.scopeKey === scopeKey && memory.entered[profile] === true)
   const projectToggle = useRef(null)
   const studioToggle = useRef(null)
   const viewport = useRef(null)
@@ -91,11 +91,17 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
     if (focusChooser) chooser.current?.querySelector('button')?.focus()
   }, [focusChooser])
   useLayoutEffect(() => {
-    if (!chooseRequest) return
+    if (!chooseRequest || tourActive) return
     setMemory(current => ({ ...current, entered: { ...current.entered, [profile]: false } }))
     onPanel('none')
     setFocusChooser(value => value + 1)
-  }, [chooseRequest])
+  }, [chooseRequest, tourActive])
+  useLayoutEffect(() => {
+    if (!tourActive) return
+    setMemory(current => (current.scopeKey === scopeKey && current.entered[profile] === true
+      ? current
+      : { scopeKey, entered: { ...(current.scopeKey === scopeKey ? current.entered : {}), [profile]: true } }))
+  }, [tourActive, profile, scopeKey])
   // Focus drawing: the drawing profiles can collapse every side panel. Turning it
   // on closes the open sidebar and remembers it; turning it off (the button, the
   // shortcut or a typed message) reopens that sidebar; opening any sidebar ends it.
@@ -168,6 +174,7 @@ export default function WorkspaceEnvironment({ scopeKey, profile = 'browser', pr
   }, [entered, panel, profile])
   return <>
     <section className="workspace-environment" data-profile={profile} data-workspace-header={effectiveHeader} data-entered={entered ? 'true' : 'false'}
+      data-tour-active={tourActive ? 'true' : undefined}
       data-canvas-focus={canvasFocus ? 'on' : undefined} aria-label={`${profile} environment`}>
       <div ref={viewport} tabIndex={-1} role="region" className="environment-focus" aria-label={`${profile} workspace`} />
       <div className="environment-backdrop" aria-hidden="true">{profile === 'ios' && <div className="environment-phone" />}</div>

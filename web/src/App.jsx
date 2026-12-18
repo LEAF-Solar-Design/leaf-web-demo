@@ -1091,8 +1091,8 @@ export default function App() {
   })
   const committedSurfaceRef = useRef(activeSurface)
   committedSurfaceRef.current = activeSurface
-  // Explicit sample opens enter once, only after the fenced intake load succeeds.
-  const sampleEntryPending = useRef(new URLSearchParams(window.location.search).get('demo') === '1')
+  // Explicit sample opens and guided tours enter once, after the fenced intake load succeeds.
+  const sampleEntryPending = useRef(shouldStartTour(window.location.search))
   const [sampleEntry, setSampleEntry] = useState(null)
   const onCommit = useCallback((requested) => {
     // A surface the authoring demo profile hides commits as the default, so it
@@ -7329,6 +7329,7 @@ export default function App() {
             onDescribe={() => { setTimeout(() => barInputRef.current?.focus(), 0) }}
             onEnterWorkspace={returnToDrawing}
             sampleEntry={sampleEntry}
+            tourActive={mock && tourOn}
             projectRequest={projectAdoption}
             surface={activeSurface}
             boardVisible={boardVisible}
