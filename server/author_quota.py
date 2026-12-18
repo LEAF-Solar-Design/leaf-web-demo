@@ -475,30 +475,6 @@ def exempt_tenants() -> frozenset[str]:
     return frozenset(tenants[:32])
 
 
-# Approved staging test allocation. Fingerprints identify the workspace and
-# its three Studio conversations. Each entry shares the SAME daily counter.
-# There is no entitlement change and no quota exemption.
-_STAGING_CAD_DAY = "2026-12-14"
-_STAGING_CAD_TENANT = "6c4744ed573fa6c89d170e7ff4b0d2263c4227cef5c90054ea0ff0e794bcab16"
-_STAGING_CAD_SESSIONS = {
-    "54ae0c41e4dccfa4cc4a4ac6420ceb1671e2ba6bc0d42c3fb60bc22feb58c9e2": "archicad",
-    "04db806ab6962a305fd7fd44793ec5a9e72f2ff768aadd3387e9b2a41b662ce6": "branch",
-    "7a64a0f7df68662530e31e2e79fdf161fbff1f44b76b7a4266c69855bf420e75": "archicad",
-}
-
-
-def _cad_limit(tenant_id: str, day: str, limit: int, session: str | None,
-               target: str | None) -> int:
-    if (day != _STAGING_CAD_DAY or limit != 10
-            or os.environ.get("LEAF_RUNTIME_ENV") != "staging"
-            or not session or target not in ("archicad", "branch")):
-        return limit
-    if (hashlib.sha256(tenant_id.encode()).hexdigest() == _STAGING_CAD_TENANT
-            and _STAGING_CAD_SESSIONS.get(hashlib.sha256(session.encode()).hexdigest()) == target):
-        return limit + 10
-    return limit
-
-
 def enforce(
     tenant_id: str, tier: str, *, now_ts: Optional[float] = None,
     idempotency_key: str | None = None,
@@ -537,7 +513,6 @@ def enforce(
     if limit is None:
         return  # no quota configured -> prior behavior, no store touched
     day = usage.author_quota_day(now_ts)
-    limit = _cad_limit(tenant_id, day, limit, authority_session_id, tool_target)
     decision = charge(
         tenant_id, day, limit, require_durable=durable,
         idempotency_key=idempotency_key, tier=tier, return_decision=True,
