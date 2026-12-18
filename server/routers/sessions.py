@@ -1685,6 +1685,8 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 "request_id is already bound to another message",
                 retryable=False, status_code=409,
             )
+        except request_journal.SessionDeletedError:
+            return _session_not_found(session_id)
         if not inserted and journal_row["state"] != "admitted":
             return _journal_response(journal_row, tenant)
 

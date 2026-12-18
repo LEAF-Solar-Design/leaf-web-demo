@@ -1228,3 +1228,77 @@ def test_delete_then_recreate_starts_fresh_isolated_conversation(conversation_cl
     act_as("owner")
     assert listed() == {new}
     assert store.get_session(new) is not None
+
+
+def test_deleted_session_refuses_admission_and_never_stalls_queue_recovery(conversation_client, monkeypatch):
+    # B1: a DELETE that commits between the route's session read and journal
+    # admission must not leave a queued row, and an older queued row on a
+    # deleted session must not stop recovery for another org's live session.
+    import sqlite3
+    from contextlib import contextmanager
+    from psycopg.types.json import Jsonb
+
+    client, sessions, sid = conversation_client
+    journal = sessions.request_journal
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.executescript("""
+        CREATE TABLE app_sessions(session_id TEXT PRIMARY KEY, deleted_at, active_turn_id,
+            turn_started_at, active_turn_tier, active_turn_subject, updated_at);
+        CREATE TABLE app_session_requests(request_id TEXT PRIMARY KEY, tenant_id, drawing_id,
+            session_id, principal_key, payload_digest, org_id, project_id, state, created_at,
+            updated_at, terminal_at, response_status, response_json, recoverable_json,
+            turn_id, lease_owner, lease_expires_at);
+    """)
+    db.executemany("INSERT INTO app_sessions(session_id, deleted_at) VALUES (?, ?)",
+                   [(sid, 1.0), ("live", None)])
+    db.commit()
+    db.row_factory = lambda cursor, row: {
+        col[0]: value for col, value in zip(cursor.description, row)}
+
+    def execute(sql, args=()):
+        for clause in (" FOR KEY SHARE", " FOR UPDATE OF queued SKIP LOCKED", " FOR UPDATE"):
+            sql = sql.replace(clause, "")
+        return db.execute(sql.replace("%s", "?"), tuple(
+            json.dumps(arg.obj) if isinstance(arg, Jsonb) else arg for arg in args))
+
+    @contextmanager
+    def transaction():
+        with db:
+            yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(journal, "enabled", lambda: True)
+    monkeypatch.setattr(journal, "platform_db", lambda: SimpleNamespace(transaction=transaction))
+    monkeypatch.setattr(sessions.drawing_access, "standalone_drawing_readable", lambda *_: True)
+    try:
+        # (a) The route still sees the session; the journal authority does not.
+        response = client.post(f"/api/sessions/{sid}/messages", json={
+            "text": "hello", "queue": True, "request_id": str(uuid.uuid4())})
+        assert response.status_code == 404
+        assert response.json()["error"]["error_code"] == ErrorCode.SESSION_NOT_FOUND
+        assert db.execute("SELECT COUNT(*) AS n FROM app_session_requests").fetchone()["n"] == 0
+        with pytest.raises(journal.SessionDeletedError):
+            journal.admit_request(request_id=str(uuid.uuid4()), tenant_id="owner", drawing_id="drawing",
+                                  session_id=sid, principal_key="", digest="0" * 64)
+        assert db.execute("SELECT COUNT(*) AS n FROM app_session_requests").fetchone()["n"] == 0
+
+        # (b) The oldest queued row belongs to the deleted session of org A.
+        db.executemany(
+            "INSERT INTO app_session_requests(request_id, tenant_id, drawing_id, session_id,"
+            " principal_key, state, created_at, recoverable_json) VALUES (?,?,?,?,'','queued',?,?)",
+            [("orphan", "org-a", "drawing", sid, 1.0, '{"text":"stale"}'),
+             ("waiting", "org-b", "drawing", "live", 2.0, '{"text":"next"}')])
+        db.commit()
+        claimed = journal.claim_next_queued_and_turn(lease_seconds=60, stale_after_s=60)
+        assert claimed is not None
+        assert (claimed["request_id"], claimed["tenant_id"], claimed["state"]) == ("waiting", "org-b", "executing")
+        assert claimed["recoverable_json"] == {"text": "next"}
+        live = db.execute("SELECT active_turn_id FROM app_sessions WHERE session_id='live'").fetchone()
+        assert live["active_turn_id"] == claimed["turn_id"]
+        orphan = db.execute("SELECT * FROM app_session_requests WHERE request_id='orphan'").fetchone()
+        assert (orphan["state"], orphan["response_status"], orphan["recoverable_json"]) == ("failed", 404, None)
+        assert json.loads(orphan["response_json"])["error"]["error_code"] == "session_deleted"
+        assert db.execute("SELECT active_turn_id FROM app_sessions WHERE session_id=?",
+                          (sid,)).fetchone()["active_turn_id"] is None
+        assert journal.claim_next_queued_and_turn(lease_seconds=60, stale_after_s=60) is None
+    finally:
+        db.close()
