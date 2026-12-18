@@ -77,6 +77,11 @@ class CreateOrgBody(BaseModel):
     external_authority: str = Field(default="auth0", min_length=1, max_length=100)
 
 
+class CreateFromTemplateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    template_id: str
+
+
 class CreateProjectBody(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
@@ -927,6 +932,29 @@ def create_project(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     return {"project": project.to_dict(), "created": created}
+
+
+@router.post("/projects/from-template")
+def create_project_from_template(
+    body: CreateFromTemplateBody,
+    actor: platform_deps.WriteActor = Depends(platform_deps.get_write_actor),
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+):
+    from . import example_templates
+
+    if actor.binding_id is None:
+        raise HTTPException(status_code=400, detail="missing X-Actor-Binding-Id")
+    bundle = example_templates.get(body.template_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="template not found")
+    import write_loop
+
+    if write_loop.drawing_mutations_refusal() is not None:
+        raise HTTPException(status_code=503, detail="drawing mutations temporarily unavailable")
+    return _lifecycle_response(lambda: project_lifecycle.create_canonical_project(
+        actor.org_id, actor.binding_id, name=bundle["name"], idempotency_key=idempotency_key,
+        template=bundle,
+    ))
 
 
 @router.post("/projects/{project_id}/arlo-examples/{example_id}/inputs", status_code=201)

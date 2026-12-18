@@ -193,3 +193,134 @@ def test_project_create_without_key_keeps_name_lookup(client, make_org, monkeypa
     assert first["created"] is True
     again = client.post("/api/projects", headers=headers, json=body).json()
     assert again == {**first, "created": False}
+
+
+@pytest.fixture
+def template_workspace(make_org, monkeypatch):
+    import write_loop
+
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    monkeypatch.setenv("LEAF_DRAWING_MUTATIONS_ENABLED", "1")
+    monkeypatch.delenv("LEAF_DRAWING_MUTATIONS_FENCE_FILE", raising=False)
+    blobs = {}
+
+    class Backend:
+        def __init__(self, org):
+            self.org = org
+
+        def put_if_absent_or_verify(self, key, data):
+            assert key.startswith(f"tenants/{self.org}/projects/")
+            assert key not in blobs
+            blobs[key] = data
+
+    monkeypatch.setattr(write_loop, "upload_backend_for_tenant", Backend)
+
+    def headers():
+        org = make_org().org_id
+        actor = store.create_identity_binding(org, "auth0", str(uuid4()))
+        return {"X-Org-Id": str(org), "X-Actor-Binding-Id": str(actor.binding_id),
+                "Idempotency-Key": "copy-once"}
+
+    return headers, blobs
+
+
+def test_template_receipt_and_drawing_are_org_scoped(client, template_workspace):
+    headers, blobs = template_workspace
+    own, other = headers(), headers()
+    path = "/api/projects/from-template"
+    body = {"template_id": "example-place-blocks"}
+    assert client.post(path, headers=own, json={"template_id": "../unknown"}).status_code == 404
+    first = client.post(path, headers=own, json=body)
+    assert first.status_code == 200
+    result = first.json()
+    project = result["project"]
+    assert project["name"] == "Example: Place blocks"
+    assert client.post(path, headers=own, json=body).json() == {**result, "replayed": True}
+    assert client.post(path, headers=own, json={"template_id": "example-draft-supply"}).status_code == 409
+    assert client.post("/api/projects", headers=own, json={"name": project["name"]}).status_code == 409
+    assert len(blobs) == 2
+    assert len(store.list_projects(UUID(own["X-Org-Id"]))) == 1
+
+    separate = client.post(path, headers=other, json=body).json()["project"]
+    assert separate["project_id"] != project["project_id"]
+    assert separate["name"] == project["name"]
+    assert separate["org_id"] == other["X-Org-Id"]
+    with db.connection() as conn:
+        for copy in (project, separate):
+            rows = conn.execute(
+                "SELECT seq, oss_object, intake_ref FROM drawing_versions WHERE org_id=%s AND project_id=%s",
+                (UUID(copy["org_id"]), UUID(copy["project_id"])),
+            ).fetchall()
+            version, = rows
+            assert version["seq"] == 1
+            assert f"/projects/{copy['project_id']}/" in version["oss_object"]
+            assert b"$INSUNITS\r\n70\r\n4\r\n" in blobs[version["oss_object"]]
+            assert b"S-GRID" in blobs[version["intake_ref"]]
+    for suffix in (2, 3):
+        response = client.post(path, headers={**own, "Idempotency-Key": f"copy-{suffix}"}, json=body)
+        assert response.json()["project"]["name"] == f"Example: Place blocks ({suffix})"
+
+
+@pytest.fixture
+def template_with_build(monkeypatch):
+    import hashlib
+    import json
+
+    from leaf_platform import example_templates
+
+    bundle = example_templates.get("example-draft-supply")
+    text = "fixture source"
+    summary = "Fixture checks passed"
+    bundle["build"] = {
+        "name": "Supply", "manifest": {"target": "autocad"},
+        "files": [{"path": "source.txt", "text": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}],
+        "test_evidence": {"status": "passed", "summary": summary,
+                          "sha256": hashlib.sha256(summary.encode()).hexdigest()},
+    }
+    validated = example_templates._Bundle.model_validate_json(json.dumps(bundle))
+    monkeypatch.setitem(example_templates._BUNDLES, bundle["template_id"], validated)
+    return bundle
+
+
+def test_template_build_is_active_and_copied_once(client, template_workspace, template_with_build):
+    headers, blobs = template_workspace
+    own = headers()
+    body = {"template_id": template_with_build["template_id"]}
+    path = "/api/projects/from-template"
+    result = client.post(path, headers=own, json=body).json()
+    assert client.post(path, headers=own, json=body).json() == {**result, "replayed": True}
+    project_id = result["project"]["project_id"]
+    tools = f"/api/projects/{project_id}/built-tools"
+    assert client.get(tools, headers=headers()).status_code == 404
+    listing = client.get(tools, headers=own).json()
+    tool, = listing["built_tools"]
+    assert tool["tool_id"] == listing["active_tool_id"]
+    assert tool["version"] == "v1"
+    assert tool["manifest"] == {"target": "autocad", "from_template": True,
+                                "test_evidence": template_with_build["build"]["test_evidence"]}
+    saved = lifecycle.get_project_file_by_path(
+        UUID(own["X-Org-Id"]), UUID(project_id), UUID(own["X-Actor-Binding-Id"]), path="source.txt",
+    )["file"]
+    assert saved["revision"] == 1 and saved["content"] == "fixture source"
+    assert any(b"$INSUNITS\r\n70\r\n6\r\n" in data for data in blobs.values())
+
+
+def test_template_copy_rolls_back_before_receipt(client, template_workspace, template_with_build, monkeypatch):
+    headers, _ = template_workspace
+    own = headers()
+    path = "/api/projects/from-template"
+    body = {"template_id": template_with_build["template_id"]}
+    write = lifecycle._write_receipt
+
+    def fail_create(cur, org, project, actor, action, *args):
+        if action == "project_created":
+            raise ValueError("failed after copying drawing and build")
+        return write(cur, org, project, actor, action, *args)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(lifecycle, "_write_receipt", fail_create)
+        response = client.post(path, headers=own, json=body)
+        assert response.status_code == 422
+        assert response.json()["detail"] == "failed after copying drawing and build"
+    assert store.list_projects(UUID(own["X-Org-Id"])) == []
+    assert client.post(path, headers=own, json=body).json()["created"] is True

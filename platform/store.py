@@ -1492,6 +1492,7 @@ def record_project_built_tool(
     source_ref: Optional[str] = None,
     provenance: Optional[Dict[str, Any]] = None,
     activate: bool = True,
+    conn: Optional[Any] = None,
 ) -> tuple[BuiltTool, bool]:
     """Idempotently record a project plugin version and optionally activate it.
 
@@ -1562,7 +1563,7 @@ def record_project_built_tool(
                 )
             return BuiltTool.from_row(row), True
 
-    return run_transaction(operation)
+    return operation(conn) if conn is not None else run_transaction(operation)
 
 
 def activate_built_tool(
