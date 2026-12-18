@@ -1577,6 +1577,39 @@ def test_recover_locked_accounts_touches_only_past_due_orgs(org, make_org, caplo
         billing.recover_locked_accounts(org.conn, 0, http=stripe, api_key=KEY)
 
 
+def test_one_recovery_trigger_settles_every_failed_window_and_unlocks_after_the_last(org):
+    org.activate()
+    stripe, card, ids = org.stripe, "pm_" + org.subscription[4:], {}
+    inv = lambda n: f"in_{org.subscription[4:]}{n}"  # noqa: E731
+    for n, invoice_status in ((1, "open"), (2, "open"), (3, "draft")):
+        window = ids[n] = f"{org.id}:{n}"
+        stripe.objects[inv(n)] = {"customer": org.customer, "status": invoice_status,
+                                  "metadata": {"invoice_window_id": window}}
+        org.q("INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status, "
+              "stripe_invoice_id) VALUES (%s, %s, 5, 'failed', %s)", (window, org.id, inv(n)))
+    org.q("UPDATE studio_accounts SET status = 'past_due' WHERE org_id = %s", (org.id,))
+    state = lambda: ([w["status"] for w in org.windows()], org.account()["status"])  # noqa: E731
+    pays = lambda: [k for p, _q, k in stripe.calls if p.endswith("/pay")]  # noqa: E731
+    # Backfill: window 1 pays, window 2 declines; the bad card is never charged
+    # on window 3 (recorded there instead) and the account stays locked.
+    stripe.fail[f"{inv(2)}/pay"] = 402
+    assert billing.recover_locked_accounts(org.conn, 1, org_ids=[org.id], http=stripe, api_key=KEY
+                                           ) == [{"org_id": str(org.id), "status": "failed"}]
+    assert pays() == [f"{ids[1]}:pay:{card}", f"{ids[2]}:pay:{card}"]
+    assert state() == (["paid", "failed", "failed"], "past_due")
+    assert stripe.objects[inv(3)]["metadata"][billing._TRIED_METHODS_META] == card
+    del stripe.fail[f"{inv(2)}/pay"]
+    calls = len(stripe.calls)  # the same card again: nothing charged, still locked
+    assert org.webhook("customer.updated", {"id": org.customer})[1]["recovery"] is True
+    assert len(stripe.calls) == calls and state()[1] == "past_due"
+    # A new card: ONE trigger pays windows 2 and 3, window 1 never again, then unlocks.
+    stripe.sub_pm[org.subscription] = "pm_new"
+    attached = {"id": "pm_new", "object": "payment_method", "customer": org.customer}
+    assert org.webhook("payment_method.attached", attached)[1]["recovery"] is True
+    assert pays()[2:] == [f"{ids[2]}:pay:pm_new", f"{ids[3]}:pay:pm_new"]
+    assert state() == (["paid", "paid", "paid"], "active")
+
+
 def test_open_usage_invoice_stays_pending_until_the_webhook_settles_it(org, make_org):
     org.activate()
     stripe = FakeStripe()

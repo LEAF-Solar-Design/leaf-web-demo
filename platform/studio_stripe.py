@@ -121,7 +121,7 @@ RESUME_PENDING_AFTER_S = 300
 # maybe_invoice_unbilled_usage pass with nothing new to bill, after a
 # subscription, customer or payment method webhook commits, and by
 # recover_locked_accounts: at most this many oldest failed windows are read
-# per pass, under one PRE_TX_READ_DEADLINE_S, and at most one is paid.
+# per pass, under one PRE_TX_READ_DEADLINE_S, and every one payable is paid.
 RECOVERY_SCAN_LIMIT = 10
 _RECOVERABLE_INVOICE_STATUSES = frozenset({"draft", "open"})
 # A checkout reservation lives 35 minutes; Stripe needs expires_at at least 30
@@ -2030,18 +2030,19 @@ def _record_tried_method(invoice_id: str, invoice: Mapping[str, Any], method: st
 def _recover_failed_window(conn: Any, org: uuid.UUID, customer: str, subscription: Optional[str],
                            failed: Sequence[Mapping[str, Any]], *, api_key: str,
                            http: Optional[Callable[..., Any]]) -> Optional[Dict[str, Any]]:
-    """Retry a failed threshold window whose recorded invoice is still unpaid.
-    Callers pass only a past_due account (_needs_recovery): recovery never
-    runs for an active, inactive or canceled one.
+    """Retry every failed threshold window in ``failed`` whose recorded
+    invoice is still unpaid, in one pass. Callers pass only a past_due
+    account (_needs_recovery): recovery never runs for an active, inactive or
+    canceled one.
 
     Resolves the card (_usage_payment_method: the subscription's card, else
     the customer's invoice default) and the subscription's liveness, then
     reads the recorded invoices of ``failed`` (this org's oldest failed
-    windows, at most RECOVERY_SCAN_LIMIT) in order, all under one
-    PRE_TX_READ_DEADLINE_S deadline, outside any transaction. A body that is
-    not this window's invoice for this customer is skipped (logged for
-    review). The first window that can move is acted on; nothing else is
-    touched this pass:
+    windows, at most RECOVERY_SCAN_LIMIT), all under one
+    PRE_TX_READ_DEADLINE_S deadline, outside any transaction; a read failure
+    stops the reads and only the invoices already read are acted on. A body
+    that is not this window's invoice for this customer is skipped (logged
+    for review). Then each window, oldest first:
 
     * paid in Stripe (a missed webhook): the window is settled paid.
     * draft or open, with a card resolved that recovery has not tried on this
@@ -2049,91 +2050,114 @@ def _recover_failed_window(conn: Any, org: uuid.UUID, customer: str, subscriptio
       idempotency key ``<window>:pay:<card>``. A card that did not pay at
       once (a decline, a 402 "missing", or processing) is recorded on the
       invoice (_record_tried_method) and never tried there again; a new card
-      retries at once. A processing payment is settled by its invoice.paid
-      (_on_invoice_paid promotes) or invoice.payment_failed webhook.
+      retries at once. After a decline or "missing" the card is not charged
+      again this pass: it is recorded on every later unpaid invoice instead,
+      so the same bad card never retries until the card changes. A
+      processing payment is settled by its invoice.paid (_on_invoice_paid
+      promotes) or invoice.payment_failed webhook.
     * no card resolved: nothing is charged (logged for review).
 
-    A paid window returns a past_due account to active only through
-    _promote_if_clear (the gate a forgiving void uses). Any other invoice
-    status (void: its invoice.voided forgives; uncollectible) is skipped."""
+    Each paid window commits in its own short transaction and returns a
+    past_due account to active only through _promote_if_clear (the gate a
+    forgiving void uses), so the account unlocks when its last failed window
+    settles and never while one remains. Any other invoice status (void: its
+    invoice.voided forgives; uncollectible) is skipped. An outage on /pay
+    stops the pass. -> None when no window moved, else the last window acted
+    on with ``windows`` ({window id: "paid" | "failed"}); its status is
+    "failed" exactly when this pass saw a decline."""
     deadline = _monotonic() + PRE_TX_READ_DEADLINE_S
-    chosen: Optional[Mapping[str, Any]] = None
-    invoice: Dict[str, Any] = {}
-    no_card = False
     try:
         method, live = _usage_payment_method(customer, subscription, api_key=api_key, http=http,
                                              deadline=deadline)
-        for row in failed:
+    except StripeUnavailable:
+        _logger.warning("studio usage window recovery read failed; retrying next round")
+        return None
+    read: List[Tuple[Mapping[str, Any], Dict[str, Any]]] = []
+    for row in failed:
+        try:
             invoice = _stripe_get(f"/v1/invoices/{row['stripe_invoice_id']}", api_key=api_key,
                                   http=http, deadline=deadline)
-            if (_stripe_id(invoice.get("id")) != row["stripe_invoice_id"]
-                    or _own_meta(invoice, "invoice_window_id") != row["invoice_window_id"]
-                    or _stripe_id(invoice.get("customer")) != customer):
-                _logger.error("Studio usage invoice needs review: Stripe invoice %s does not "
-                              "match failed window %s", row["stripe_invoice_id"],
-                              row["invoice_window_id"])
-                continue
-            if invoice.get("status") == "paid":
-                chosen = row
-                break
+        except StripeUnavailable:
+            _logger.warning("studio usage window recovery read failed; the rest retry next round")
+            break
+        if (_stripe_id(invoice.get("id")) != row["stripe_invoice_id"]
+                or _own_meta(invoice, "invoice_window_id") != row["invoice_window_id"]
+                or _stripe_id(invoice.get("customer")) != customer):
+            _logger.error("Studio usage invoice needs review: Stripe invoice %s does not "
+                          "match failed window %s", row["stripe_invoice_id"],
+                          row["invoice_window_id"])
+            continue
+        read.append((row, invoice))
+    results: List[Dict[str, Any]] = []
+    no_card = declined = False
+    for row, invoice in read:
+        window_id, invoice_id = row["invoice_window_id"], row["stripe_invoice_id"]
+        result = {
+            "invoice_window_id": window_id,
+            "status": "failed",
+            "amount_usd": _usd_text(row["amount_usd"]),
+            "amount_cents": to_cents(row["amount_usd"]),
+            "stripe_invoice_id": invoice_id,
+        }
+        if invoice.get("status") != "paid":
             if invoice.get("status") not in _RECOVERABLE_INVOICE_STATUSES:
                 continue
             if method is None:
                 no_card = True
-            elif method in _tried_methods(invoice):
+                continue
+            if method in _tried_methods(invoice):
                 _logger.warning("studio usage recovery skips window %s: card already tried",
-                                row["invoice_window_id"])
-            else:
-                chosen = row
+                                window_id)
+                continue
+            if declined:
+                # This card was just declined on an older window: never charged
+                # again this pass, and recorded so no later trigger retries it.
+                _record_tried_method(invoice_id, invoice, method, api_key=api_key, http=http)
+                continue
+            try:
+                paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [("payment_method", method)],
+                                    api_key=api_key, idempotency_key=f"{window_id}:pay:{method}",
+                                    http=http)
+            except (StripeCardDeclined, StripePaymentMethodMissing) as exc:
+                # A card was resolved, so "missing" is a collection failure too.
+                _logger.warning("studio usage window recovery not collected (%s): window %s "
+                                "stays failed", type(exc).__name__, window_id)
+                _record_tried_method(invoice_id, invoice, method, api_key=api_key, http=http)
+                declined = True
+                results.append(result)
+                continue
+            except StripeUnavailable:
+                _logger.warning("studio usage window recovery not settled: StripeUnavailable %s",
+                                window_id)
                 break
-    except StripeUnavailable:
-        _logger.warning("studio usage window recovery read failed; retrying next round")
+            except StripeRequestError as exc:
+                _logger.warning("studio usage window recovery not settled: %s %s",
+                                type(exc).__name__, window_id)
+                continue
+            if paid.get("status") != "paid":
+                # Processing: the invoice.paid or invoice.payment_failed webhook decides it.
+                _record_tried_method(invoice_id, invoice, method, api_key=api_key, http=http)
+                continue
+        with _Tx(conn) as cur:
+            account = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
+                                  "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
+            cur.execute("UPDATE studio_usage_invoices SET status = 'paid', "
+                        "paid_at = COALESCE(paid_at, now()) WHERE invoice_window_id = %s "
+                        "AND org_id = %s AND status = 'failed' AND stripe_invoice_id = %s",
+                        (window_id, org, invoice_id))
+            # Stripe confirmed payment: even when the webhook settled the window
+            # first, the account is unblocked once nothing else holds it.
+            if account is not None:
+                _promote_if_clear(cur, account, live)
+        results.append(dict(result, status="paid"))
+    if no_card:
+        _logger.error("Studio usage invoice needs review: no payment method on subscription "
+                      "%s or customer %s; failed windows of org %s not retried",
+                      subscription, customer, org)
+    if not results:
         return None
-    if chosen is None:
-        if no_card:
-            _logger.error("Studio usage invoice needs review: no payment method on subscription "
-                          "%s or customer %s; failed windows of org %s not retried",
-                          subscription, customer, org)
-        return None
-    window_id, invoice_id = chosen["invoice_window_id"], chosen["stripe_invoice_id"]
-    result = {
-        "invoice_window_id": window_id,
-        "status": "failed",
-        "amount_usd": _usd_text(chosen["amount_usd"]),
-        "amount_cents": to_cents(chosen["amount_usd"]),
-        "stripe_invoice_id": invoice_id,
-    }
-    if invoice.get("status") != "paid":
-        try:
-            paid = _stripe_post(f"/v1/invoices/{invoice_id}/pay", [("payment_method", method)],
-                                api_key=api_key, idempotency_key=f"{window_id}:pay:{method}",
-                                http=http)
-        except (StripeCardDeclined, StripePaymentMethodMissing) as exc:
-            # A card was resolved, so "missing" is a collection failure too.
-            _logger.warning("studio usage window recovery not collected (%s): window %s "
-                            "stays failed", type(exc).__name__, window_id)
-            _record_tried_method(invoice_id, invoice, method, api_key=api_key, http=http)
-            return result
-        except (StripeUnavailable, StripeRequestError) as exc:
-            _logger.warning("studio usage window recovery not settled: %s %s",
-                            type(exc).__name__, window_id)
-            return None
-        if paid.get("status") != "paid":
-            # Processing: the invoice.paid or invoice.payment_failed webhook decides it.
-            _record_tried_method(invoice_id, invoice, method, api_key=api_key, http=http)
-            return None
-    with _Tx(conn) as cur:
-        account = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
-                              "WHERE org_id = %s FOR UPDATE", (org,)).fetchone()
-        cur.execute("UPDATE studio_usage_invoices SET status = 'paid', "
-                    "paid_at = COALESCE(paid_at, now()) WHERE invoice_window_id = %s "
-                    "AND org_id = %s AND status = 'failed' AND stripe_invoice_id = %s",
-                    (window_id, org, invoice_id))
-        # Stripe confirmed payment: even when the webhook settled the window
-        # first, the account is unblocked once nothing else holds it.
-        if account is not None:
-            _promote_if_clear(cur, account, live)
-    return dict(result, status="paid")
+    head = next((r for r in results if r["status"] == "failed"), results[-1])
+    return dict(head, windows={r["invoice_window_id"]: r["status"] for r in results})
 
 
 def _recover_account(conn: Any, org: uuid.UUID, *, api_key: str,
@@ -2813,9 +2837,9 @@ def maybe_invoice_unbilled_usage(conn: Any, org_id: Any, *,
     found nothing is created or charged and the window stays pending (a later
     pass resumes it once a card resolves).
 
-    A pass with nothing new to claim, on a past_due account only, retries a
-    failed threshold window whose recorded invoice is still unpaid
-    (_recover_failed_window). A locked account cannot run turns, so its
+    A pass with nothing new to claim, on a past_due account only, retries
+    every failed threshold window (up to RECOVERY_SCAN_LIMIT) whose recorded
+    invoice is still unpaid (_recover_failed_window). A locked account cannot run turns, so its
     recovery is driven by webhooks: customer.subscription.updated,
     customer.updated and payment_method.attached run it after they commit
     (_recover_after_commit); recover_locked_accounts is the ops backfill.
