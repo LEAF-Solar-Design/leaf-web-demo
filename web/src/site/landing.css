@@ -322,6 +322,7 @@
   .tc-product-cad-link:hover { background: #3f3f46; }
 }
 .tc-solve { display: inline-flex; align-items: center; gap: 7px; font-size: var(--leaf-size-caption); color: var(--leaf-accent); }
+.tc-solve .tc-sign-in { min-width: 52px; min-height: 44px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
 .tc-solve .dot { background: var(--leaf-accent); }
 .tc-back { border: 0; background: none; padding: 0; font-size: var(--leaf-size-caption); color: var(--leaf-accent); cursor: pointer; }
 @media (hover: hover) and (pointer: fine) {
