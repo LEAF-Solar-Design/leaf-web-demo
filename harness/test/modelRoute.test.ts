@@ -2652,7 +2652,7 @@ describe("Revit pieces registry invariant", () => {
   it("represents every implemented public Ctx.Rv method with hosts.revit.status === implemented", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const sdk = readFileSync(join(here, "../revit-compile/Sdk/Revit.cs"), "utf8");
-    const classStart = sdk.indexOf("public sealed class Revit");
+    const classStart = sdk.indexOf("public sealed class Revit :");
     expect(classStart).toBeGreaterThan(-1);
     const body = sdk.slice(classStart);
     const skip = new Set(["Revit", "Log", "Call", "Dispose"]);
