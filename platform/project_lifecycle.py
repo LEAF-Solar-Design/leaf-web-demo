@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional
 
 from psycopg.types.json import Jsonb
 
-from .db import run_transaction
+from .db import run_transaction, use_store_connection
 from .models import new_uuid
 
 
@@ -510,6 +510,42 @@ def _member_dict(row: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": row["created_at"].isoformat(),
         "revoked_at": row["revoked_at"].isoformat() if row["revoked_at"] else None,
     }
+
+
+def create_canonical_project(
+    org_id: uuid.UUID, actor_binding_id: uuid.UUID, *, name: str, idempotency_key: str,
+) -> Dict[str, Any]:
+    from . import store
+
+    key = _validate_idempotency_key(idempotency_key)
+    digest = _canonical_digest({"name": name, "profile": "postgres_canonical"})
+
+    def operation(conn: Any) -> Dict[str, Any]:
+        with conn.cursor() as cur:
+            if _actor_tenant_role(cur, org_id, actor_binding_id) not in WRITE_ROLES:
+                raise LifecycleForbidden("tenant role does not permit project creation")
+            _lock_idempotency(cur, org_id, "project_created", key)
+            replay = _receipt_replay(cur, org_id, None, "project_created", key, digest)
+            if replay is not None:
+                return replay
+            # Commit the project and creator membership with the receipt.
+            with use_store_connection(conn):
+                try:
+                    project, created = store.get_or_create_project(
+                        org_id, name, authority_mode="postgres_canonical",
+                        creator_binding_id=actor_binding_id,
+                    )
+                except ValueError as exc:
+                    raise LifecycleConflict(str(exc)) from exc
+                except PermissionError as exc:
+                    raise LifecycleForbidden(str(exc)) from exc
+            return _write_receipt(
+                cur, org_id, project.project_id, actor_binding_id, "project_created",
+                key, digest, {"project": project.to_dict(), "created": created},
+            )
+
+    # A waiter must see the winning transaction's receipt after acquiring the lock.
+    return run_transaction(operation, isolation="read committed")
 
 
 def create_blank_project(

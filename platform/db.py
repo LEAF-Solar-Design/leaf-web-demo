@@ -22,6 +22,7 @@ import threading
 import time
 from hashlib import sha256
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, TypeVar
 from urllib.parse import urlsplit
@@ -2676,9 +2677,28 @@ def reset_pool() -> None:
         _pool = None
 
 
+_store_connection: ContextVar[Optional[psycopg.Connection]] = ContextVar(
+    "store_connection", default=None,
+)
+
+
+@contextmanager
+def use_store_connection(conn: psycopg.Connection) -> Iterator[None]:
+    """Let synchronous store calls using connection() join the caller's transaction."""
+    token = _store_connection.set(conn)
+    try:
+        yield
+    finally:
+        _store_connection.reset(token)
+
+
 @contextmanager
 def connection() -> Iterator[psycopg.Connection]:
     """A pooled connection. Commits on clean exit, rolls back on exception."""
+    shared = _store_connection.get()
+    if shared is not None:
+        yield shared
+        return
     with get_pool().connection() as conn:
         yield conn
 

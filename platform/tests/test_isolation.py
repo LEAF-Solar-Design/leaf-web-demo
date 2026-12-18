@@ -137,3 +137,59 @@ def test_retained_plugin_history(monkeypatch):
             )["file"]
             assert saved["revision"] == before["revision"] + offset + 1
         assert read()["prior_revisions"] == before["prior_revisions"]
+
+
+def test_project_create_receipt_is_org_scoped(client, make_org, monkeypatch):
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+
+    def headers(org_id):
+        actor = store.create_identity_binding(org_id, "auth0", str(uuid4()))
+        return {"X-Org-Id": str(org_id), "X-Actor-Binding-Id": str(actor.binding_id),
+                "Idempotency-Key": "create-once"}
+
+    org = make_org().org_id
+    own = headers(org)
+    other = headers(make_org().org_id)
+    path = "/api/projects"
+    body = {"name": "New project"}
+    first = client.post(path, headers=own, json=body)
+    assert first.status_code == 200
+    result = first.json()
+    assert result["created"] is True and result["replayed"] is False
+    assert client.post(path, headers=own, json=body).json() == {**result, "replayed": True}
+    assert client.post(path, headers=own, json={"name": "Changed"}).status_code == 409
+    assert [str(p.project_id) for p in store.list_projects(org)] == [result["project"]["project_id"]]
+
+    separate = client.post(path, headers=other, json=body).json()
+    assert separate["replayed"] is False
+    assert separate["project"]["org_id"] == other["X-Org-Id"]
+    assert separate["project"]["project_id"] != result["project"]["project_id"]
+
+
+def test_project_create_requires_actor_and_commits_only_with_receipt(client, make_org, monkeypatch):
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    org = make_org().org_id
+    headers = {"X-Org-Id": str(org), "Idempotency-Key": "atomic-create"}
+    path = "/api/projects"
+    assert client.post(path, headers=headers, json={"name": "Unbound"}).status_code == 400
+
+    actor = store.create_identity_binding(org, "auth0", str(uuid4()))
+    headers["X-Actor-Binding-Id"] = str(actor.binding_id)
+    # Receipt sanitization runs after the project and membership inserts.
+    rejected = client.post(path, headers=headers, json={"name": "Bea" + "rer placeholder"})
+    assert rejected.status_code == 422
+    assert store.list_projects(org) == []
+    retry = client.post(path, headers=headers, json={"name": "Safe project"})
+    assert retry.status_code == 200
+    assert retry.json()["created"] is True
+
+
+def test_project_create_without_key_keeps_name_lookup(client, make_org, monkeypatch):
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    headers = {"X-Org-Id": str(make_org().org_id)}
+    body = {"name": "Existing project"}
+    first = client.post("/api/projects", headers=headers, json=body).json()
+    assert set(first) == {"project", "created"}
+    assert first["created"] is True
+    again = client.post("/api/projects", headers=headers, json=body).json()
+    assert again == {**first, "created": False}
