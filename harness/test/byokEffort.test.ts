@@ -1266,3 +1266,88 @@ it("caps catalog searches at three per turn and serves repeats from the turn cac
   expect(await execute("catalog_search", { query: "sdk:autocad:draw.circle" })).toEqual({ content: CATALOG_SEARCH_BUDGET_SPENT });
   expect(ran).toEqual(["sdk:autocad", "check Studio library references", "circle radius"]);
 });
+
+import { revitTargetPrompt } from "../src/vendor/mushy-author/agent/revitTargetPrompt.js";
+import { operationReference } from "../src/agent/operationReference.js";
+import { composeOperations } from "../src/agent/composeOperations.js";
+import { revitSessionContext } from "../src/agent/converseLoop.js";
+
+describe("Giga Gap 3 (Revit session scope) and Gap 4 (Electrical API prompt & registry)", () => {
+  it("documents Leaf.Revit.Electrical in revitTargetPrompt and exposes Revit electrical verbs", () => {
+    const prompt = revitTargetPrompt();
+    for (const symbol of [
+      "Leaf.Revit.Electrical",
+      "Electrical.RollUp",
+      "Electrical.CheckSingleFailure",
+      "Electrical.FaultCurrentKa",
+      "Electrical.KvaToAmps3Ph",
+      "Electrical.KwToAmps3Ph",
+    ]) {
+      expect(prompt).toContain(symbol);
+    }
+    for (const verb of [
+      "electrical.roll_up",
+      "electrical.check_single_failure",
+      "electrical.fault_current_ka",
+      "electrical.kva_to_amps",
+      "electrical.kw_to_amps",
+    ]) {
+      const ref = operationReference("sdk:revit:" + verb) as Record<string, unknown>;
+      expect(ref.name).toBe(verb);
+      expect(ref.host).toBe("revit");
+      expect((ref.binding as Record<string, unknown>).status).toBe("implemented");
+    }
+  });
+
+  it("defaults sdk:find and sdk:compose to revit when active host is revit and surfaces Revit scope in drawing_state", async () => {
+    const found = operationReference("sdk:find:fault current", "revit") as Record<string, unknown>;
+    expect(found.host).toBe("revit");
+    expect(JSON.stringify(found.results)).toContain("sdk:revit:electrical.fault_current_ka");
+
+    const composed = composeOperations(JSON.stringify({
+      version: 1,
+      units: "drawing",
+      permissions: [],
+      nodes: [{
+        id: "fc",
+        op: "electrical.fault_current_ka",
+        args: { kva: 3600, secondary_volts: 415, impedance_pct: 5.75 },
+      }],
+    }), "revit") as Record<string, unknown>;
+    expect(composed.valid).toBe(true);
+    expect(composed.host).toBe("revit");
+    expect(composed.required_permissions).toEqual([]);
+
+    const store = new FakeSessionStore();
+    const gate = new FakeGateClient();
+    const appRun = new FakeAppRunClient();
+    let drawingStateCalled = false;
+    appRun.getDrawingState = async () => { drawingStateCalled = true; return { drawing: "rooftop_demo" }; };
+    const loop = new ConverseLoop({ store, gate, appRun, runner: {} as never });
+    const revitContext = revitSessionContext({
+      target: "revit",
+      revit_context: {
+        target: "revit",
+        model_digest: { model_id: "giga-dc-01", equipment_count: 14 },
+        spec_table: { columns: ["SpecId", "kVA"], rows: [["XFMR-3600", 3600]] },
+        spec_mapper_state: { mapped: 12, unmapped: 2 },
+      },
+    });
+    const tools = loop["buildExecutor"](
+      { tenant_id: "tenant-revit", session_id: "sess-revit", drawing_id: "revit:giga-dc-01" } as never,
+      "turn-1", {} as never, async () => {},
+      { planMode: false, planApproved: false, projectWithoutDrawing: false, revitContext },
+    );
+    const ds = await tools.execute("drawing_state", {});
+    const cs = await tools.execute("catalog_search", { query: "sdk:find:fault current" });
+    expect(drawingStateCalled).toBe(false);
+    const parsedState = JSON.parse(ds.content);
+    expect(parsedState.target).toBe("revit");
+    expect(parsedState.model_digest.model_id).toBe("giga-dc-01");
+    expect(parsedState.spec_table.rows[0][0]).toBe("XFMR-3600");
+    expect(parsedState.spec_mapper_state.unmapped).toBe(2);
+    const parsedSearch = JSON.parse(cs.content);
+    expect(parsedSearch.host).toBe("revit");
+    expect(JSON.stringify(parsedSearch.results)).toContain("sdk:revit:electrical.fault_current_ka");
+  });
+});

@@ -21,7 +21,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "draw.lwpolyline": {
       "drawing": "add",
@@ -61,7 +61,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "draw.line": {
       "drawing": "add",
@@ -89,7 +89,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "draw.circle": {
       "drawing": "add",
@@ -114,7 +114,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "draw.arc": {
       "drawing": "add",
@@ -140,7 +140,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "draw.text": {
       "drawing": "add",
@@ -166,7 +166,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "draw.region": {
       "drawing": "add",
@@ -205,10 +205,10 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "place.insert": {
-      "version": "1.0.2",
+      "version": "1.0.3",
       "examples": [
         {
           "args": {
@@ -245,7 +245,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "select.by_kind": {
       "drawing": "read",
@@ -267,7 +267,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "select.picked": {
       "drawing": "read",
@@ -285,7 +285,7 @@
           "args": {}
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "entity.props": {
       "drawing": "read",
@@ -309,10 +309,10 @@
           "note": "Replace <selected-id> with a verified selection ID."
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "entity.set": {
-      "version": "1.0.2",
+      "version": "1.0.3",
       "examples": [
         {
           "args": {
@@ -355,7 +355,7 @@
           "note": "Replace <selected-id> with a verified selection ID."
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "entity.delete": {
       "drawing": "delete",
@@ -378,7 +378,7 @@
           "note": "Replace <selected-id> with a verified selection ID."
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "geom.grid": {
       "drawing": "none",
@@ -408,7 +408,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "geom.offset": {
       "drawing": "none",
@@ -448,7 +448,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "geom.area": {
       "drawing": "none",
@@ -489,7 +489,7 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "geom.center": {
       "drawing": "none",
@@ -527,10 +527,10 @@
           }
         }
       ],
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     "archicad.slab.create": {
-      "version": "1.0.2",
+      "version": "1.0.3",
       "examples": [
         {
           "args": {
@@ -563,7 +563,7 @@
       ]
     },
     "archicad.wall.create": {
-      "version": "1.0.2",
+      "version": "1.0.3",
       "examples": [
         {
           "args": {
@@ -587,7 +587,7 @@
       ]
     },
     "revit.floor.create": {
-      "version": "1.0.2",
+      "version": "1.0.3",
       "examples": [
         {
           "args": {
@@ -651,7 +651,8 @@
             "level": 0
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "model.create_floors": {
       "drawing": "add",
@@ -695,7 +696,8 @@
             "thickness": 0.2
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "model.create_flat_roofs": {
       "drawing": "add",
@@ -739,7 +741,8 @@
             "thickness": 0.2
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "model.create_doors": {
       "drawing": "add",
@@ -765,7 +768,8 @@
           },
           "note": "Replace <wall-id> with a verified wall ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "model.create_windows": {
       "drawing": "add",
@@ -793,7 +797,8 @@
           },
           "note": "Replace <wall-id> with a verified wall ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "model.create_conduits": {
       "drawing": "add",
@@ -828,7 +833,8 @@
             "level": 0
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "model.create_model_lines": {
       "drawing": "add",
@@ -863,7 +869,8 @@
             "level": 0
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "equipment.get": {
       "drawing": "read",
@@ -887,7 +894,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "type.list": {
       "drawing": "read",
@@ -908,7 +916,8 @@
             "category": "Walls"
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "type.change": {
       "drawing": "modify",
@@ -936,7 +945,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "spec.get_table": {
       "drawing": "read",
@@ -955,7 +965,8 @@
         {
           "args": {}
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "param.set": {
       "drawing": "modify",
@@ -984,7 +995,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "param.get": {
       "drawing": "read",
@@ -1011,7 +1023,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "element.color": {
       "drawing": "modify",
@@ -1036,7 +1049,8 @@
             ]
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "annotate.create_text_notes": {
       "drawing": "add",
@@ -1064,7 +1078,8 @@
             ]
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "element.get": {
       "drawing": "read",
@@ -1082,7 +1097,8 @@
             "element_type": "sample"
           }
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "element.get_selection": {
       "drawing": "read",
@@ -1099,7 +1115,8 @@
         {
           "args": {}
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "element.get_details": {
       "drawing": "read",
@@ -1122,7 +1139,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "element.delete": {
       "drawing": "delete",
@@ -1145,7 +1163,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "element.move": {
       "drawing": "modify",
@@ -1172,7 +1191,8 @@
           },
           "note": "Replace <element-id> with a verified ElementId."
         }
-      ]
+      ],
+      "version": "1.0.1"
     },
     "view.zoom_to_fit": {
       "drawing": "none",
@@ -1189,6 +1209,164 @@
       "examples": [
         {
           "args": {}
+        }
+      ],
+      "version": "1.0.1"
+    },
+    "electrical.kva_to_amps": {
+      "drawing": "none",
+      "avoid_when": [
+        "The load is single-phase or real power in kW with a non-unity power factor; use electrical.kw_to_amps for kW."
+      ],
+      "keywords": [
+        "electrical",
+        "kva",
+        "amps",
+        "current",
+        "three",
+        "phase",
+        "apparent"
+      ],
+      "examples": [
+        {
+          "args": {
+            "kva": 2500,
+            "volts": 415
+          }
+        }
+      ]
+    },
+    "electrical.kw_to_amps": {
+      "drawing": "none",
+      "avoid_when": [
+        "The load is single-phase or already expressed in apparent power kVA."
+      ],
+      "keywords": [
+        "electrical",
+        "kw",
+        "amps",
+        "current",
+        "power",
+        "factor"
+      ],
+      "examples": [
+        {
+          "args": {
+            "kw": 1200,
+            "volts": 415,
+            "pf": 0.95
+          }
+        }
+      ]
+    },
+    "electrical.fault_current_ka": {
+      "drawing": "none",
+      "avoid_when": [
+        "A full multi-bus short-circuit study with cable impedances or motor contribution is required."
+      ],
+      "keywords": [
+        "electrical",
+        "fault",
+        "short",
+        "circuit",
+        "transformer",
+        "impedance",
+        "ka"
+      ],
+      "examples": [
+        {
+          "args": {
+            "kva": 3600,
+            "secondary_volts": 415,
+            "impedance_pct": 5.75
+          }
+        }
+      ]
+    },
+    "electrical.roll_up": {
+      "drawing": "none",
+      "avoid_when": [
+        "The distribution graph contains cycles or requires unequal load split across parallel feeds."
+      ],
+      "keywords": [
+        "electrical",
+        "rollup",
+        "distribution",
+        "feeder",
+        "load",
+        "switchboard",
+        "rating"
+      ],
+      "examples": [
+        {
+          "args": {
+            "nodes": [
+              {
+                "id": "TX-1",
+                "fed_from": [],
+                "load_kw": 0,
+                "rating_kva": 3600,
+                "volts": 415,
+                "power_factor": 0.95
+              },
+              {
+                "id": "PDU-1",
+                "fed_from": [
+                  "TX-1"
+                ],
+                "load_kw": 800,
+                "rating_amps": 1600,
+                "volts": 415,
+                "power_factor": 0.95
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "electrical.check_single_failure": {
+      "drawing": "none",
+      "avoid_when": [
+        "Simultaneous multi-source failures (N-2) or automatic transfer switching constraints must be modeled."
+      ],
+      "keywords": [
+        "electrical",
+        "redundancy",
+        "failure",
+        "contingency",
+        "distribution",
+        "failover"
+      ],
+      "examples": [
+        {
+          "args": {
+            "nodes": [
+              {
+                "id": "TX-A",
+                "fed_from": [],
+                "load_kw": 0,
+                "rating_kva": 3600
+              },
+              {
+                "id": "TX-B",
+                "fed_from": [],
+                "load_kw": 0,
+                "rating_kva": 3600
+              },
+              {
+                "id": "RACK-1",
+                "fed_from": [
+                  "TX-A",
+                  "TX-B"
+                ],
+                "load_kw": 2000
+              }
+            ],
+            "source_ids": [
+              "TX-A",
+              "TX-B"
+            ]
+          }
         }
       ]
     }

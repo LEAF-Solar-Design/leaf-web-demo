@@ -108,10 +108,12 @@ export function taskReference(host: "archicad" | "autocad" | "revit", text: stri
 }
 
 /** Static authoring documentation only. Never register these verbs as executable tools. */
-export function operationReference(query: string) {
+export function operationReference(query: string, defaultHost?: "autocad" | "archicad" | "revit") {
   const key = query.trim().toLowerCase();
   if (!key.startsWith("sdk:")) return undefined;
-  const [, host, verb, ...extra] = key.split(":");
+  const [, rawHost, rawVerb, ...extra] = key.split(":");
+  let host = rawHost;
+  let verb = rawVerb;
   const meta = { reference_only: true, registryVersion: registry.registryVersion, sha256: PIECES_REGISTRY_SHA256 };
   if (host === "recipe") {
     const entry = takeoffs.find(e => recipeQuery(e.id) === key);
@@ -129,10 +131,21 @@ export function operationReference(query: string) {
       ports, verification, hosts, usage: "Read-only author_tool description format. Use only supplied values. Ask for missing dimensions. Never omit extra requirements." };
   }
   if (host === "find") {
-    const task = extra.join(":").trim();
-    if ((verb !== "autocad" && verb !== "archicad" && verb !== "revit") || !task || task.length > 256)
+    const explicitHost = verb === "autocad" || verb === "archicad" || verb === "revit";
+    const resolvedHost = explicitHost ? verb : defaultHost;
+    const task = (explicitHost ? extra : [verb ?? "", ...extra]).join(":").trim();
+    if (!resolvedHost || !task || task.length > 256)
       return { ...meta, error: "Use sdk:find:<autocad|archicad|revit>:<task up to 256 characters>." };
-    return { ...meta, host: verb, results: findReferences(verb, task) };
+    return { ...meta, host: resolvedHost, results: findReferences(resolvedHost, task) };
+  }
+  if (defaultHost && host !== "autocad" && host !== "archicad" && host !== "revit" && !extra.length && verb === undefined) {
+    if (!host) {
+      host = defaultHost;
+      verb = undefined;
+    } else if (host.includes(".")) {
+      verb = host;
+      host = defaultHost;
+    }
   }
   if ((host !== "autocad" && host !== "archicad" && host !== "revit") || extra.length || verb === "") {
     return { ...meta, error: "Use sdk:<autocad|archicad|revit> optionally followed by :<operation>." };

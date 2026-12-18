@@ -79,12 +79,24 @@ SAMPLE_DRAWING_BRANCH_REFUSAL = (
 )
 
 
+def _is_revit_session(session: Any) -> bool:
+    if not isinstance(session, dict):
+        return False
+    sid = session.get("session_id")
+    tid = session.get("tenant_id")
+    if isinstance(sid, str) and isinstance(tid, str):
+        if session_store.get_session_revit_context(sid, tid) is not None:
+            return True
+    return False
+
+
 def sample_drawing_plan_refusal(action, args, session, *, project_bound: bool = False) -> Optional[str]:
     """Refuse to plan a Branch tool against the built-in sample drawing; fails closed on a sample alias, never on a missing session.
 
-    A turn bound to the user's own project drawing (project_bound) is never the sample,
-    even when the session still carries the sample's app-level drawing_id."""
-    if project_bound:
+    A turn bound to the user's own project drawing (project_bound) or scoped to a
+    Revit session is never the 2D sample drawing, even when the session still
+    carries the sample's app-level drawing_id."""
+    if project_bound or _is_revit_session(session):
         return None
     if (
         action == "propose_build_plan"
@@ -313,9 +325,9 @@ def internal_gate(req: GateRequest,
             )
     elif session is not None and (
         str(session.get("tenant_id")) != req.tenant_id
-        or not drawing_access.standalone_drawing_readable(
+        or (not _is_revit_session(session) and not drawing_access.standalone_drawing_readable(
             session.get("tenant_id"), session.get("drawing_id"),
-        )
+        ))
     ):
         return error_response(
             ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {authority_session_id!r}",

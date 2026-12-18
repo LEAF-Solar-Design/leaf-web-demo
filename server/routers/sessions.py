@@ -592,12 +592,31 @@ class CreateSessionRequest(BaseModel):
     # with them where they overlap, or the body is refused rather than one
     # field silently winning.
     scope: Optional[SessionScope] = None
+    # Additive Revit session scope (Giga Studio Gap 3). Optional and bounded;
+    # absent leaves legacy POST /api/sessions payloads byte-identical.
+    target: Optional[str] = None
+    model_digest: Optional[Dict[str, Any]] = None
+    spec_table: Optional[Any] = None
+    spec_mapper_state: Optional[Dict[str, Any]] = None
+    revit_context: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="after")
     def _scope_agrees_with_identity(self) -> "CreateSessionRequest":
+        is_revit = (
+            self.target == "revit"
+            or self.model_digest is not None
+            or self.spec_table is not None
+            or self.spec_mapper_state is not None
+            or self.revit_context is not None
+        )
         scope = self.scope
         if scope is None:
             if self.drawing_id is None:
+                if is_revit:
+                    self.drawing_id = _revit_default_drawing_id(
+                        self.model_digest, self.revit_context,
+                    )
+                    return self
                 raise ValueError("drawing_id is required when scope is absent")
             return self
         if scope.kind == "drawing":
@@ -611,11 +630,34 @@ class CreateSessionRequest(BaseModel):
             elif self.project_id != scope.handle:
                 raise ValueError("scope.handle must equal project_id for a project scope")
             if self.drawing_id is None:
-                self.drawing_id = DEFAULT_SCOPE_DRAWING_ID
+                self.drawing_id = (
+                    _revit_default_drawing_id(self.model_digest, self.revit_context)
+                    if is_revit else DEFAULT_SCOPE_DRAWING_ID
+                )
         else:  # entity: the handle names an entity INSIDE a drawing
             if self.drawing_id is None:
                 raise ValueError("an entity scope requires drawing_id")
         return self
+
+
+def _revit_default_drawing_id(
+    model_digest: Optional[Dict[str, Any]],
+    revit_context: Optional[Dict[str, Any]],
+) -> str:
+    """Derive a clean Revit scope drawing_id sentinel so Revit sessions never fall back to rooftop_demo."""
+    digest = model_digest
+    if digest is None and isinstance(revit_context, dict):
+        candidate = revit_context.get("model_digest")
+        if isinstance(candidate, dict):
+            digest = candidate
+    if isinstance(digest, dict):
+        for key in ("model_id", "id"):
+            raw = digest.get(key)
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned and _SCOPE_HANDLE_RE.fullmatch(f"revit:{cleaned}"):
+                    return f"revit:{cleaned}"
+    return "revit"
 
 
 def _scope_of(sess: Dict[str, Any]) -> Dict[str, Any]:
@@ -764,6 +806,12 @@ class MessageRequest(BaseModel):
     # default), a busy session answers exactly the 409 it always has. Text-only:
     # a confirm or a credential_grant with queue=true is a 400, never queued.
     queue: Optional[bool] = False
+    # Additive Revit turn context updates (Giga Studio Gap 3).
+    target: Optional[str] = None
+    model_digest: Optional[Dict[str, Any]] = None
+    spec_table: Optional[Any] = None
+    spec_mapper_state: Optional[Dict[str, Any]] = None
+    revit_context: Optional[Dict[str, Any]] = None
 
 
 _IMAGE_MEDIA_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
@@ -1183,6 +1231,18 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
             "policy 'studio_direct' requires a project-scoped session",
             retryable=False, status_code=400,
         )
+    try:
+        revit_ctx = session_store.normalize_revit_context(
+            target=req.target,
+            model_digest=req.model_digest,
+            spec_table=req.spec_table,
+            spec_mapper_state=req.spec_mapper_state,
+            revit_context=req.revit_context,
+        )
+    except ValueError as exc:
+        return error_response(
+            ErrorCode.BAD_PARAMS, str(exc), retryable=False, status_code=400,
+        )
     org_id = None
     project_id = None
     if req.project_id is not None:
@@ -1220,7 +1280,7 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
             org_id=org_id, project_id=project_id, **scope_kw,
         )
     else:
-        if not drawing_access.standalone_drawing_readable(tenant, req.drawing_id):
+        if revit_ctx is None and not drawing_access.standalone_drawing_readable(tenant, req.drawing_id):
             return _session_not_found("drawing")
         # Preserve the legacy call contract for existing adapters and tests.
         sess = session_store.get_or_create_session(
@@ -1228,10 +1288,18 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
         )
     if sess.get("deleted_at") is not None:
         return _session_not_found(sess["session_id"])
+    if revit_ctx is not None:
+        revit_ctx = session_store.set_session_revit_context(
+            sess["session_id"], str(tenant), revit_ctx,
+        )
     if req.policy is not None:
         session_policy.set_policy(sess["session_id"], str(tenant), req.policy)
-    instant = instant_execution.prepare_session(
-        str(tenant), sess["session_id"], req.drawing_id,
+    instant = (
+        {"ready": False, "reason": "revit_session"}
+        if revit_ctx is not None
+        else instant_execution.prepare_session(
+            str(tenant), sess["session_id"], req.drawing_id,
+        )
     )
     return deps.tenant_echo(
         with_envelope_fields({
@@ -1246,6 +1314,11 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
             **(
                 {"project_id": sess["project_id"]}
                 if sess.get("project_id") is not None
+                else {}
+            ),
+            **(
+                {"target": "revit", "revit_context": revit_ctx}
+                if revit_ctx is not None
                 else {}
             ),
             "policy": session_policy.get_policy(sess["session_id"], str(tenant)),
@@ -1431,10 +1504,38 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
     if session is None:
         return _session_not_found(session_id)
 
-    if session.get("project_id") is None and not drawing_access.standalone_drawing_readable(
+    revit_ctx = session_store.get_session_revit_context(session_id, str(tenant))
+    if session.get("project_id") is None and revit_ctx is None and not drawing_access.standalone_drawing_readable(
         tenant, session.get("drawing_id"),
     ):
         return _session_not_found(session_id)
+
+    supplied_revit_update = any(
+        field in req.model_fields_set
+        for field in ("target", "model_digest", "spec_table", "spec_mapper_state", "revit_context")
+    )
+    if supplied_revit_update:
+        if req.confirm is not None:
+            return error_response(
+                ErrorCode.BAD_PARAMS, "confirm turns cannot supply revit context",
+                retryable=False, status_code=400,
+            )
+        try:
+            revit_patch = session_store.normalize_revit_context(
+                target=req.target,
+                model_digest=req.model_digest,
+                spec_table=req.spec_table,
+                spec_mapper_state=req.spec_mapper_state,
+                revit_context=req.revit_context,
+            )
+            if revit_patch is not None:
+                revit_ctx = session_store.update_session_revit_context(
+                    session_id, str(tenant), revit_patch,
+                )
+        except ValueError as exc:
+            return error_response(
+                ErrorCode.BAD_PARAMS, str(exc), retryable=False, status_code=400,
+            )
 
     if turn_runner.is_stage_authority_hint(req.classifier_hint) and (
         req.confirm is not None or req.images or req.answers is not None or req.credential_grant is not None
