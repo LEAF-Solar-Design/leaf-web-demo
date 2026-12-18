@@ -1066,6 +1066,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     tenant_id = str(tenant_id)
     sess = _require_session(tenant_id, session_id)
     if (sess.get("org_id") is None and sess.get("project_id") is None
+            and not session_store.is_standalone_revit_exemption(sess)
             and not drawing_access.standalone_drawing_readable(
                 sess["tenant_id"], sess.get("drawing_id"),
             )):

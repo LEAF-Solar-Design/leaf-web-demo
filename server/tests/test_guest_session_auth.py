@@ -1532,3 +1532,106 @@ def test_project_scoped_session_binds_active_drawing_and_preserves_tenancy(conve
     r_msg = client.post(f"/api/sessions/{sid_tpl}/messages", json={"text": "summarize this drawing"})
     assert r_msg.status_code == 202, r_msg.text
     assert captured.get("project_execution_context") == expected_binding
+
+
+def test_standalone_revit_durable_target_and_gate_invariants(monkeypatch, tmp_path):
+    """T-03 V2: durable `target='revit'` + `revit:` drawing_id governs every
+    standalone_drawing_readable gate across restart; spoofed `revit:*` and
+    non-`revit:` standalone requests fail closed."""
+    from types import SimpleNamespace
+    import build_stage_authority
+    import drawing_access
+    import session_store
+    import turn_runner
+    from routers import agent as agent_router
+
+    monkeypatch.delenv("LEAF_AUTH_ENFORCED", raising=False)
+    monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "revit_gate.db")
+    monkeypatch.setattr(session_store, "_conn", None)
+    dispatch_token = "unit-test-dispatch-token"
+    monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", dispatch_token)
+    monkeypatch.setenv("LEAF_CONVERSE_HARNESS_URL", "http://harness.test")
+    monkeypatch.setattr(agent_router.agent_gate, "read_pending_strict", lambda _cid: (None, "missing"))
+    monkeypatch.setattr(
+        turn_runner.requests, "post",
+        lambda *_a, **_k: SimpleNamespace(status_code=200, iter_lines=lambda **_kw: iter([]), close=lambda: None),
+    )
+    session_store.clear_session_revit_contexts()
+    try:
+        client = TestClient(app_module.app)
+
+        # 1. Genuine standalone Revit session persists target='revit' and survives restart.
+        created = client.post("/api/sessions", json={
+            "target": "revit",
+            "model_digest": {"model_id": "giga-gate-01"},
+            "spec_table": {"columns": ["SpecId"], "rows": [["SWBD-1"]]},
+            "spec_mapper_state": {"mapped": 1},
+        })
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+        sess = session_store.get_session(sid)
+        assert sess is not None and sess["target"] == "revit"
+        assert sess["drawing_id"] == "revit:giga-gate-01"
+        assert drawing_access.standalone_drawing_readable(sess["tenant_id"], sess["drawing_id"]) is False
+        assert session_store._pg_session({**sess, "deleted_at": None})["target"] == "revit"
+        assert session_store._pg_session({**sess, "target": None, "deleted_at": None})["target"] is None
+
+        # Simulate container restart (in-memory _revit_contexts cleared).
+        session_store.clear_session_revit_contexts()
+        msg = client.post(f"/api/sessions/{sid}/messages", json={"text": "audit panels"})
+        assert msg.status_code in (200, 202), msg.text
+
+        gate_ok = client.post(
+            "/internal/agent/gate",
+            headers={"X-Dispatch-Secret": dispatch_token},
+            json={"tenant_id": sess["tenant_id"], "session_id": sid, "turn_id": "t-revit", "action": "read_drawing"},
+        )
+        assert gate_ok.status_code != 404, gate_ok.text
+
+        revit_cid = "conf-revit-plan"
+        session_store.create_approval(
+            revit_cid, sid, sess["tenant_id"], "t-revit", "propose_build_plan",
+            {}, "write", "plan", "propose_build_plan", {}, 300,
+        )
+        approve_ok = client.post(f"/api/agent/approvals/{revit_cid}", json={"approved": True})
+        assert approve_ok.status_code == 200, approve_ok.text
+
+        build_stage_authority._require_drawing_access(SimpleNamespace(authority_session_id=sid))
+
+        # 2. Spoofed non-Revit standalone session with drawing_id='revit:spoof' (target=None) fails closed at every gate.
+        spoof = session_store.get_or_create_session(sess["tenant_id"], "revit:spoof")
+        assert spoof["target"] is None
+        assert session_store.is_revit_session_row(spoof) is False
+        assert session_store.is_standalone_revit_exemption(spoof) is False
+
+        assert client.post(f"/api/sessions/{spoof['session_id']}/messages", json={"text": "spoof"}).status_code == 404
+        with pytest.raises(turn_runner.TurnRejected) as exc_info:
+            turn_runner.start_turn(sess["tenant_id"], spoof["session_id"], text="spoof")
+        assert exc_info.value.status_code == 404
+
+        gate_spoof = client.post(
+            "/internal/agent/gate",
+            headers={"X-Dispatch-Secret": dispatch_token},
+            json={"tenant_id": sess["tenant_id"], "session_id": spoof["session_id"], "turn_id": "t-spoof", "action": "read_drawing"},
+        )
+        assert gate_spoof.status_code == 404
+
+        spoof_cid = "conf-spoof-plan"
+        session_store.create_approval(
+            spoof_cid, spoof["session_id"], sess["tenant_id"], "t-spoof", "propose_build_plan",
+            {}, "write", "plan", "propose_build_plan", {}, 300,
+        )
+        assert client.post(f"/api/agent/approvals/{spoof_cid}", json={"approved": True}).status_code == 404
+        with pytest.raises(build_stage_authority.BuildAuthorityDenied, match="drawing_unreadable"):
+            build_stage_authority._require_drawing_access(SimpleNamespace(authority_session_id=spoof["session_id"]))
+
+        # 3. Standalone Revit request targeting a non-revit: drawing_id is NOT exempted.
+        bypass = client.post("/api/sessions", json={
+            "target": "revit",
+            "drawing_id": "other-drawing-123",
+            "model_digest": {"model_id": "giga-bypass"},
+        })
+        assert bypass.status_code == 404
+        assert session_store.is_standalone_revit_exemption({"target": "revit", "drawing_id": "other-drawing-123"}) is False
+    finally:
+        session_store.clear_session_revit_contexts()
