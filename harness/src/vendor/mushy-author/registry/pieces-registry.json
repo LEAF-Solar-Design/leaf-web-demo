@@ -722,7 +722,7 @@
       "args": {
         "type": "object",
         "properties": {
-          "outlines": { "type": "array", "items": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3 }, "minItems": 1 },
+          "outlines": { "type": "array", "items": { "type": "object", "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3 } }, "required": ["points"], "additionalProperties": false }, "minItems": 1 },
           "level": { "type": "number", "default": 0, "x-leaf-unit": "m" },
           "thickness": { "type": "number", "exclusiveMinimum": 0, "default": 0.2, "x-leaf-unit": "m" }
         },
@@ -749,7 +749,7 @@
       "args": {
         "type": "object",
         "properties": {
-          "outlines": { "type": "array", "items": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3 }, "minItems": 1 },
+          "outlines": { "type": "array", "items": { "type": "object", "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3 } }, "required": ["points"], "additionalProperties": false }, "minItems": 1 },
           "level": { "type": "number", "x-leaf-unit": "m" },
           "thickness": { "type": "number", "exclusiveMinimum": 0, "default": 0.2, "x-leaf-unit": "m" }
         },
@@ -858,7 +858,7 @@
       "args": {
         "type": "object",
         "properties": {
-          "lines": { "type": "array", "items": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 2 }, "minItems": 1 },
+          "lines": { "type": "array", "items": { "type": "object", "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 2 } }, "required": ["points"], "additionalProperties": false }, "minItems": 1 },
           "level": { "type": "number", "default": 0, "x-leaf-unit": "m" }
         },
         "required": ["lines"],
