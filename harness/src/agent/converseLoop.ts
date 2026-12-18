@@ -1466,7 +1466,6 @@ export class ConverseLoop {
       /** The turn's shared USD meter (P4-S2c), or null when unbudgeted. */
       budgetMeter?: UsdBudgetMeter | null;
       planMode: boolean;
-      revitContext?: RevitSessionContext;
       planApproved: boolean;
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
