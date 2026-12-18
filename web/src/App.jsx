@@ -1938,7 +1938,6 @@ export default function App() {
   // entitlement-AND-availability rule: a tier may hold `build` while the R5
   // authoring stage is off, and Generate must not render enabled then.
   const canBuild = entitlementAllowed(entitlements, 'build')
-  const demoSteps = tourStepsForBuildAccess(canBuild && !notYetAvailable('shared.author-tool'))
   // Agent tier gate: LIVE only (mock has no harness — behavior stays exactly
   // today's), and only when the plan doesn't explicitly exclude `converse`
   // (unknown/undeployed policy resolves permissive, like every other gate).
@@ -2336,6 +2335,12 @@ export default function App() {
     ? projectSolar.ready && projectSolar.checkout.ownsCheckout : heldByUs
   const cadReview = reviewFirst && (coarsePhone || editingDocument !== cadDocument || !ownsDrawing
     || !!previewing || localCadActive || knownGuest)
+  // Keep the same read-only tour if the phone rotates before the last step.
+  const [phoneTour, setPhoneTour] = useState(false)
+  useEffect(() => {
+    if (!tourOn || coarsePhone) setPhoneTour(tourOn && coarsePhone)
+  }, [tourOn, coarsePhone])
+  const demoSteps = tourStepsForBuildAccess(canBuild && !notYetAvailable('shared.author-tool'), coarsePhone || phoneTour)
   const drawingMutationsBlocked = versionMutationsBlocked || cadReview || coarsePhone
   const writeLocked = lock.writeLocked || drawingMutationsBlocked
 
@@ -4574,7 +4579,7 @@ export default function App() {
     // Leaving the tour keeps you exactly where you are — in mock, on the same
     // drawing, with your last real result on screen.
     track('tour.exited', {
-      at_step: demoSteps[tourStepRef.current]?.id,
+      at_step: demoSteps[Math.min(tourStepRef.current, demoSteps.length - 1)]?.id,
       completed: tourStepRef.current >= demoSteps.length - 1,
     })
     setTourStep(null)

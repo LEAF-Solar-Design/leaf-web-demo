@@ -137,7 +137,22 @@ const comparisonSteps = TOUR_STEPS.map(step => step.action === 'author' ? {
   tool: 'highlight-panels-near-edge',
 } : step)
 
-export function tourStepsForBuildAccess(available) {
+// Phone review uses the same drawing and read-only tools. Never arm a blocked edit.
+const phoneSteps = comparisonSteps.filter(step => !['version', 'undo'].includes(step.id)).map(step => {
+  if (step.id === 'welcome') return {
+    ...step,
+    body: 'Review a sample rooftop on your phone. Studio counts panels, measures the array and compares two distances from the edge. The drawing stays unchanged.',
+  }
+  if (step.id === 'exit') return {
+    ...step,
+    title: 'Explore the drawing',
+    body: 'Select a panel to inspect it. To try an edit and undo it, open the sample on a computer.',
+  }
+  return step
+})
+
+export function tourStepsForBuildAccess(available, phoneReview = false) {
+  if (phoneReview) return phoneSteps
   return available ? TOUR_STEPS : comparisonSteps
 }
 

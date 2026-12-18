@@ -48,6 +48,17 @@ assert(versionSteps.length >= 1, "expected a version beat (action:'version' or t
 assert(byAction('exit').length === 1, `expected exactly one action:'exit' step (got ${byAction('exit').length})`)
 assert(TOUR_STEPS[TOUR_STEPS.length - 1].action === 'exit', 'the last step must be the exit beat')
 
+const phone = tourStepsForBuildAccess(false, true)
+assert(phone === tourStepsForBuildAccess(true, true), 'phone review stays read-only with build access')
+assert(phone.map(s => s.id).join(',') === TOUR_STEPS.slice(0, 5).map(s => s.id).join(',') + ',edge24,exit',
+  'phone tour must end after the 24-inch comparison')
+assert(phone.at(-1).action === 'exit', 'phone visitors must reach the account and exit controls')
+for (const step of phone.filter(s => s.prompt)) {
+  const r = matchPrompt(step.prompt, tools)
+  const tool = tools.find(t => t.name === r.tool)
+  assert(step.action === 'run' && r.lane === 'run' && tool && !tool.capabilities.includes('drawing.write'),
+    'phone step must use a read-only tool: ' + step.id)
+}
 const comparison = tourStepsForBuildAccess(false)
 assert(tourStepsForBuildAccess(true) === TOUR_STEPS, 'enabled authoring must keep the original tour')
 assert(comparison.length === TOUR_STEPS.length, 'comparison preserves tour length')
