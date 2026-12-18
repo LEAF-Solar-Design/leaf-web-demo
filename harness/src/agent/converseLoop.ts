@@ -244,6 +244,28 @@ export function projectWithoutDrawing(contextPacket: Record<string, unknown>): b
   return contextPacket.project_drawing === "none" && contextPacket.drawing_id === null;
 }
 
+export interface RevitSessionContext {
+  target: "revit";
+  model_digest?: Record<string, unknown> | null;
+  spec_table?: unknown;
+  spec_mapper_state?: Record<string, unknown> | null;
+}
+
+export function revitSessionContext(contextPacket: Record<string, unknown>): RevitSessionContext | undefined {
+  const raw = contextPacket.revit_context;
+  const hasRecord = typeof raw === "object" && raw !== null && !Array.isArray(raw);
+  if (contextPacket.target !== "revit" && !hasRecord) return undefined;
+  const rec = hasRecord ? (raw as Record<string, unknown>) : {};
+  return {
+    target: "revit",
+    ...(rec.model_digest !== undefined ? { model_digest: rec.model_digest as Record<string, unknown> | null } : {}),
+    ...(rec.spec_table !== undefined ? { spec_table: rec.spec_table } : {}),
+    ...(rec.spec_mapper_state !== undefined
+      ? { spec_mapper_state: rec.spec_mapper_state as Record<string, unknown> | null }
+      : {}),
+  };
+}
+
 export function isStudioDirect(contextPacket: Record<string, unknown>): boolean {
   const inline = contextPacket.inline_authoring;
   return typeof inline === "object" && inline !== null && !Array.isArray(inline)
@@ -930,7 +952,9 @@ export class ConverseLoop {
     // Optional hints may use only spare budget. Thus the same history still
     // fits on both initial and resumed turns, even during the binary search.
     if (!recipe && !confirmation && !input.standardServicesContext && input.text) {
-      const target = (input.contextPacket.classifier_hint as Record<string, unknown> | undefined)?.target;
+      const target = revitSessionContext(input.contextPacket)
+        ? "revit"
+        : (input.contextPacket.classifier_hint as Record<string, unknown> | undefined)?.target;
       if ((target === "branch" || target === "archicad" || target === "revit" || target === "studio") && standaloneBuild(input, target)) {
         const host = studioLookup(input) ? "studio" : target === "branch" ? "autocad" : target;
         const hint = (host === "studio" ? "" : taskReference(host, input.text)) || libraryHint(host, input.text);
@@ -1060,6 +1084,7 @@ export class ConverseLoop {
         planApproved,
         approvedPlanId,
         projectWithoutDrawing: projectWithoutDrawing(input.contextPacket),
+        revitContext: revitSessionContext(input.contextPacket),
         studioDirect: isStudioDirect(input.contextPacket),
         selectionBuild: !planMode && compactRecipeBuild(input),
         selectionRequest: input.text ?? undefined,
@@ -1444,6 +1469,7 @@ export class ConverseLoop {
       planApproved: boolean;
       approvedPlanId?: string;
       projectWithoutDrawing: boolean;
+      revitContext?: RevitSessionContext;
       studioDirect?: boolean;
       selectionBuild?: boolean;
       selectionRequest?: string;
@@ -2223,6 +2249,7 @@ export class ConverseLoop {
       /** The turn's shared USD meter (P4-S2c), or null when unbudgeted. */
       budgetMeter?: UsdBudgetMeter | null;
       planMode: boolean;
+      revitContext?: RevitSessionContext;
       studioDirect?: boolean;
       instantAssignment?: InstantSessionAssignment;
       instantDrawingContext?: InstantDrawingContext;
@@ -2307,10 +2334,11 @@ export class ConverseLoop {
             : undefined;
           return ok(await libraryQuery(query, tenantId, access, ctx.turnState, ctx.selectionRequest));
         }
+        const defaultHost = ctx.revitContext ? "revit" as const : undefined;
         if (query.startsWith("sdk:groups:")) return ok(JSON.stringify(groupPreview(query.slice(11))));
         if (query.startsWith("sdk:clashes:")) return ok(JSON.stringify(clashPreview(query.slice(12))));
-        if (query.startsWith("sdk:compose:")) return ok(JSON.stringify(composeOperations(query.slice(12))));
-        const reference = operationReference(query);
+        if (query.startsWith("sdk:compose:")) return ok(JSON.stringify(composeOperations(query.slice(12), defaultHost)));
+        const reference = operationReference(query, defaultHost);
         if (reference) return ok(JSON.stringify(reference));
         const k = clampInt(args.k, 1, 20, 5);
         const ranked = rankCatalog(await ctx.catalogFor(), query).slice(0, k);
@@ -2323,12 +2351,29 @@ export class ConverseLoop {
         }));
         // Models often ask in ordinary words even when shown an inspect reference.
         // Keep public suggestions outside the executable tenant matches.
-        const referenceHint = ctx.studioDirect && !query.includes(":") && !/^drawing\.(read|write)$/i.test(query.trim())
-          ? libraryHint("studio", query, "search") : "";
-        return ok(JSON.stringify({ matches, ...(referenceHint ? { library_reference: referenceHint } : {}) }));
+        const hintHost = ctx.revitContext ? "revit" : "studio";
+        const referenceHint = (ctx.studioDirect || ctx.revitContext) && !query.includes(":") && !/^drawing\.(read|write)$/i.test(query.trim())
+          ? libraryHint(hintHost, query, "search") : "";
+        return ok(JSON.stringify({
+          ...(ctx.revitContext ? { host: "revit" } : {}),
+          matches,
+          ...(referenceHint ? { library_reference: referenceHint } : {}),
+        }));
       }
 
       case "drawing_state": {
+        if (ctx.revitContext) {
+          const what = args.what === "versions" || args.what === "checkout" ? args.what : "summary";
+          return ok(JSON.stringify({
+            target: "revit",
+            drawing_id: ctx.session.drawing_id,
+            model_digest: ctx.revitContext.model_digest ?? null,
+            spec_table: ctx.revitContext.spec_table ?? null,
+            spec_mapper_state: ctx.revitContext.spec_mapper_state ?? null,
+            ...(what === "versions" ? { versions: [] } : {}),
+            ...(what === "checkout" ? { checkout: { held_by: null, expires_at: null } } : {}),
+          }));
+        }
         if (args.what === "inspect" && typeof appRun.inspectDrawing === "function") {
           const validOps = new Set(["layers", "blocks", "texts", "entities", "tables"]);
           const rawOp = typeof args.op === "string" && validOps.has(args.op) ? args.op : "layers";

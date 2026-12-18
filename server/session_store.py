@@ -2620,3 +2620,203 @@ def unconsume_approval(
         _shadow_equal("approval consumption release", legacy, postgres)
         return legacy
     return _legacy_unconsume_approval(confirmation_id, session_id, tenant_id)
+
+
+# --------------------------------------------------------------------------- #
+# Bounded, migration-free Revit session scope store
+# --------------------------------------------------------------------------- #
+from collections import OrderedDict
+from copy import deepcopy
+
+SESSION_TARGETS = frozenset({"revit", "branch", "archicad", "studio"})
+MAX_SESSION_CONTEXT_ENTRIES = 2048
+MAX_REVIT_CONTEXT_BYTES = 32 * 1024
+MAX_REVIT_CONTEXT_DEPTH = 12
+
+_revit_contexts_lock = threading.Lock()
+_revit_contexts: "OrderedDict[tuple[str, str], Dict[str, Any]]" = OrderedDict()
+
+
+def _json_depth(value: Any, limit: int) -> int:
+    maximum = 0
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if not isinstance(current, (dict, list)):
+            continue
+        if depth > limit:
+            return depth
+        if depth > maximum:
+            maximum = depth
+        children = current.values() if isinstance(current, dict) else current
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth + 1))
+    return maximum
+
+
+def _validate_revit_payload_bounds(ctx: Dict[str, Any]) -> None:
+    if _json_depth(ctx, MAX_REVIT_CONTEXT_DEPTH) > MAX_REVIT_CONTEXT_DEPTH:
+        raise ValueError(f"revit context nesting exceeds depth {MAX_REVIT_CONTEXT_DEPTH}")
+    try:
+        raw = json.dumps(ctx, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("revit context must be finite JSON") from exc
+    if len(raw) > MAX_REVIT_CONTEXT_BYTES:
+        raise ValueError(
+            f"revit context exceeds the {MAX_REVIT_CONTEXT_BYTES} byte limit"
+        )
+
+
+def normalize_revit_context(
+    *,
+    target: Optional[str] = None,
+    model_digest: Any = None,
+    spec_table: Any = None,
+    spec_mapper_state: Any = None,
+    revit_context: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate and normalize optional Revit session scope fields.
+
+    Returns None when the caller did not request a Revit scope. Raises ValueError
+    on unknown target, invalid field types, excessive nesting, or oversized JSON.
+    """
+    if target is not None and (not isinstance(target, str) or target not in SESSION_TARGETS):
+        allowed = ", ".join(sorted(SESSION_TARGETS))
+        raise ValueError(f"target {target!r} is not allowed; choose one of: {allowed}")
+
+    nested: Dict[str, Any] = {}
+    if revit_context is not None:
+        if not isinstance(revit_context, dict):
+            raise ValueError("revit_context must be a JSON object")
+        allowed_keys = {"target", "model_digest", "spec_table", "spec_mapper_state"}
+        extra = sorted(set(revit_context.keys()) - allowed_keys)
+        if extra:
+            raise ValueError(f"revit_context has unsupported keys: {', '.join(extra)}")
+        nested = revit_context
+        nested_target = nested.get("target")
+        if nested_target is not None:
+            if not isinstance(nested_target, str) or nested_target not in SESSION_TARGETS:
+                allowed = ", ".join(sorted(SESSION_TARGETS))
+                raise ValueError(f"revit_context.target must be one of: {allowed}")
+            if target is not None and target != nested_target:
+                raise ValueError("target must agree with revit_context.target")
+            target = nested_target
+
+    eff_digest = model_digest if model_digest is not None else nested.get("model_digest")
+    eff_spec = spec_table if spec_table is not None else nested.get("spec_table")
+    eff_mapper = (
+        spec_mapper_state if spec_mapper_state is not None else nested.get("spec_mapper_state")
+    )
+    has_revit_fields = (
+        revit_context is not None
+        or eff_digest is not None
+        or eff_spec is not None
+        or eff_mapper is not None
+    )
+    if target != "revit" and not has_revit_fields:
+        return None
+    if target is not None and target != "revit":
+        raise ValueError("model_digest, spec_table, and spec_mapper_state require target 'revit'")
+
+    if eff_digest is not None and not isinstance(eff_digest, dict):
+        raise ValueError("model_digest must be a JSON object")
+    if eff_spec is not None and not isinstance(eff_spec, (dict, list)):
+        raise ValueError("spec_table must be a JSON object or array")
+    if eff_mapper is not None and not isinstance(eff_mapper, dict):
+        raise ValueError("spec_mapper_state must be a JSON object")
+
+    out: Dict[str, Any] = {"target": "revit"}
+    if eff_digest is not None:
+        out["model_digest"] = deepcopy(eff_digest)
+    if eff_spec is not None:
+        out["spec_table"] = deepcopy(eff_spec)
+    if eff_mapper is not None:
+        out["spec_mapper_state"] = deepcopy(eff_mapper)
+    _validate_revit_payload_bounds(out)
+    return out
+
+
+def set_session_revit_context(
+    session_id: str, tenant_id: str, ctx: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Store bounded Revit scope for (tenant_id, session_id)."""
+    _validate_revit_payload_bounds(ctx)
+    key = (str(tenant_id), str(session_id))
+    stored = deepcopy(ctx)
+    with _revit_contexts_lock:
+        _revit_contexts.pop(key, None)
+        _revit_contexts[key] = stored
+        while len(_revit_contexts) > MAX_SESSION_CONTEXT_ENTRIES:
+            _revit_contexts.popitem(last=False)
+    return deepcopy(stored)
+
+
+def update_session_revit_context(
+    session_id: str, tenant_id: str, patch: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge updated Revit scope fields into the session's stored context."""
+    key = (str(tenant_id), str(session_id))
+    with _revit_contexts_lock:
+        existing = _revit_contexts.get(key)
+        merged: Dict[str, Any] = deepcopy(existing) if existing is not None else {"target": "revit"}
+        for field in ("target", "model_digest", "spec_table", "spec_mapper_state"):
+            if field in patch:
+                merged[field] = deepcopy(patch[field])
+        _validate_revit_payload_bounds(merged)
+        _revit_contexts.pop(key, None)
+        _revit_contexts[key] = merged
+        while len(_revit_contexts) > MAX_SESSION_CONTEXT_ENTRIES:
+            _revit_contexts.popitem(last=False)
+    return deepcopy(merged)
+
+
+def is_revit_session_row(sess: Any) -> bool:
+    """Return True when a persisted session row is scoped to Revit.
+
+    Checks durable DB fields (`scope_kind` / `drawing_id`) so Revit session
+    detection survives restarts, worker switches, and in-memory LRU evictions.
+    """
+    if not isinstance(sess, dict):
+        return False
+    if sess.get("scope_kind") == "revit":
+        return True
+    drawing_id = str(sess.get("drawing_id") or "")
+    return drawing_id == "revit" or drawing_id.startswith("revit:")
+
+
+def get_session_revit_context(
+    session_id: str, tenant_id: str, sess: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read tenant-scoped Revit context for a session, or None when absent.
+
+    When the in-memory detail cache is empty (e.g. after a restart, worker switch,
+    or LRU eviction) and `sess` is a persisted Revit session row belonging to
+    `tenant_id`, returns a baseline persisted context so `target: "revit"` is
+    never lost.
+    """
+    if not session_id or not tenant_id:
+        return None
+    key = (str(tenant_id), str(session_id))
+    with _revit_contexts_lock:
+        existing = _revit_contexts.get(key)
+        if existing is not None:
+            _revit_contexts.move_to_end(key)
+            return deepcopy(existing)
+    if (
+        sess is not None
+        and is_revit_session_row(sess)
+        and str(sess.get("tenant_id") or "") == str(tenant_id)
+        and (sess.get("session_id") is None or str(sess.get("session_id")) == str(session_id))
+    ):
+        return {
+            "target": "revit",
+            "scope_handle": sess.get("scope_handle") or sess.get("drawing_id"),
+        }
+    return None
+
+
+def clear_session_revit_contexts() -> None:
+    """Clear in-memory Revit session contexts (used by tests)."""
+    with _revit_contexts_lock:
+        _revit_contexts.clear()

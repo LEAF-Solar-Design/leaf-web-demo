@@ -37,6 +37,16 @@ Leaf.Revit API (batch operations where possible; Studio Revit tools work on equi
 - Ctx.Rv.Delete(IEnumerable<ElementId> ids), Ctx.Rv.Move(ids, dx, dy, dz = 0, copy = false)
 - Ctx.Rv.ZoomToFit(), Ctx.Rv.Call(string command, JsonObject? parameters = null)
 
+Shared Leaf.Revit.Electrical API (already imported via Leaf.Revit; call directly instead of vendoring lib/electrical.csx):
+- Electrical.Node(string Id, IReadOnlyList<string> FedFrom, double LoadKw, double? RatingAmps = null, double? RatingKva = null, double Volts = 415, double PowerFactor = 0.95)
+- Electrical.NodeLoad(string Id, double Kw, double Amps, double? PctOfRating)
+- Electrical.RedundancyCase(string FailedId, string WorstId, double WorstPct, bool Pass)
+- Electrical.KvaToAmps3Ph(double kva, double volts) -> double (line current in A)
+- Electrical.KwToAmps3Ph(double kw, double volts, double pf = 1.0) -> double (line current in A)
+- Electrical.FaultCurrentKa(double kva, double secondaryVolts, double impedancePct, double utilityShortCircuitMva = double.PositiveInfinity) -> double (3-phase secondary fault current in kA)
+- Electrical.RollUp(IEnumerable<Electrical.Node> nodes) -> IReadOnlyList<Electrical.NodeLoad> (topological load roll-up in input order)
+- Electrical.CheckSingleFailure(IEnumerable<Electrical.Node> nodes, IEnumerable<string> sourceIds) -> IReadOnlyList<Electrical.RedundancyCase> (N-1 redundancy check per failed source id)
+
 ${piecesPromptFor("revit")}
 
 Worked example equipment upgrade (drawing.write, idempotent=true):

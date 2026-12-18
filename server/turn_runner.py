@@ -1357,6 +1357,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
 
     try:
         packet_plan_mode = False if current_policy == "studio_direct" else plan_mode
+        revit_context = session_store.get_session_revit_context(session_id, tenant_id, sess=sess)
         # Project turns ground on their bound drawing or explicitly have no drawing.
         payload["context_packet"] = context_packet.build_packet(
             tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,
@@ -1371,6 +1372,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
             grant_timeout_s=CONTEXT_PACKET_GRANT_TIMEOUT_S,
             project_principal=project_principal, session_id=session_id,
             turn_id=turn_id, turn_max_age_s=max_s,
+            **({"revit_context": revit_context} if revit_context is not None else {}),
         )
     except Exception as exc:  # noqa: BLE001 - advisory grounding must not fail a turn
         print(f"[leaf-agent] context packet omitted: {type(exc).__name__}", file=sys.stderr)

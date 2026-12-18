@@ -43,6 +43,7 @@ import customization_flags
 import deps
 import entitlements
 import jobs
+import session_store
 import write_loop
 
 # Wire-contract §4 size disciplines.
@@ -59,6 +60,47 @@ MAX_CONTEXT_PACKET_DEPTH = 32
 # One-liner descriptions only — a long docstring must not eat the packet budget.
 DESCRIPTION_CAP = 140
 PROJECT_MATERIAL_CONTEXT_CHARS = 2400
+REVIT_CONTEXT_CHARS = 3500
+
+
+def _compact_revit_context(revit_context: Dict[str, Any], max_chars: int = REVIT_CONTEXT_CHARS) -> Dict[str, Any]:
+    """Bound Revit session context for the advisory ContextPacket without dropping target."""
+    from copy import deepcopy
+
+    out: Dict[str, Any] = {"target": "revit"}
+    for key in ("scope_handle", "model_digest", "spec_table", "spec_mapper_state"):
+        if key in revit_context and revit_context[key] is not None:
+            out[key] = deepcopy(revit_context[key])
+    if len(_serialize(out)) <= max_chars:
+        return out
+    # Trim list fields deterministically (spec_table rows first, then mapper/digest lists).
+    for section_key in ("spec_table", "spec_mapper_state", "model_digest"):
+        section = out.get(section_key)
+        if isinstance(section, list):
+            kept = list(section)
+            omitted = 0
+            while kept and len(_serialize(out)) > max_chars:
+                kept.pop()
+                omitted += 1
+                out[section_key] = {"rows": kept, "omitted_count": omitted, "truncated": True}
+        elif isinstance(section, dict):
+            for k, v in list(section.items()):
+                if isinstance(v, list) and len(_serialize(out)) > max_chars:
+                    kept = list(v)
+                    omitted = 0
+                    while kept and len(_serialize(out)) > max_chars:
+                        kept.pop()
+                        omitted += 1
+                        section[k] = kept
+                        section["truncated"] = True
+                        section["omitted_count"] = omitted
+        if len(_serialize(out)) <= max_chars:
+            return out
+    # Last resort: drop heaviest sections in order while preserving target.
+    for section_key in ("spec_table", "spec_mapper_state", "model_digest"):
+        if section_key in out and len(_serialize(out)) > max_chars:
+            out[section_key] = {"truncated": True}
+    return out
 
 
 def _project_material_context(tenant: Any, session_id: str, turn_id: str,
@@ -426,7 +468,8 @@ def build_packet(tenant_id: Any, drawing_id: str,
                  turn_max_age_s: float = 300.0,
                  project_bound: bool = False,
                  project_without_drawing: bool = False,
-                 studio_direct: bool = False) -> Dict[str, Any]:
+                 studio_direct: bool = False,
+                 revit_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Assemble the §4 ContextPacket for one turn. Pure reads; no writes.
 
     `tenant_id` may be the plain str or the TenantContext (it IS its tenant_id
@@ -461,7 +504,17 @@ def build_packet(tenant_id: Any, drawing_id: str,
         "grant": _grant_status(str(tenant_id), grant_timeout_s=grant_timeout_s),
         "classifier_hint": classifier_hint,
     }
-    if project_bound:
+    if revit_context is None and session_store.is_revit_session_row({"drawing_id": drawing_id}):
+        revit_context = {"target": "revit", "scope_handle": drawing_id}
+    if revit_context is not None:
+        packet.update({
+            "target": "revit",
+            "revit_context": _compact_revit_context(revit_context),
+            "drawing": None,
+            "versions": [],
+            "checkout": {"held_by": None, "expires_at": None},
+        })
+    elif project_bound:
         packet.update({"drawing": _empty_drawing(drawing_id), "versions": [],
                        "checkout": {"held_by": None, "expires_at": None}})
     elif project_without_drawing:
@@ -509,6 +562,12 @@ def build_packet(tenant_id: Any, drawing_id: str,
     if len(raw) >= MAX_PACKET_CHARS and "project_material_context" in packet:
         del packet["project_material_context"]
         raw = _serialize(packet)
+    if len(raw) >= MAX_PACKET_CHARS and "revit_context" in packet:
+        packet["revit_context"] = _compact_revit_context(packet["revit_context"], max_chars=512)
+        raw = _serialize(packet)
+        if len(raw) >= MAX_PACKET_CHARS:
+            packet["revit_context"] = {"target": "revit", "truncated": True}
+            raw = _serialize(packet)
     layers = packet["drawing"]["layers"] if packet["drawing"] is not None else []
     omitted = 0
     if layers and "more" in layers[-1]:

@@ -45,7 +45,7 @@ function reject(path: string, error: string) {
 
 /** Static preflight. Declarations are requirements, never caller authority.
  * A host must still authorize execution and validate resolved values at runtime. */
-export function composeOperations(raw: string) {
+export function composeOperations(raw: string, defaultHost?: "autocad" | "archicad" | "revit") {
   if (Buffer.byteLength(raw) > 32768) return reject("graph", "Limit the proposal to 32 KiB.");
   let data: unknown;
   try {
@@ -55,6 +55,9 @@ export function composeOperations(raw: string) {
       return value;
     });
   } catch { return reject("graph", "Expected a JSON object with finite numbers and safe keys."); }
+  if (defaultHost && data && typeof data === "object" && !Array.isArray(data) && !("host" in data)) {
+    data = { ...(data as Record<string, unknown>), host: defaultHost };
+  }
   const result = graph.safeParse(data);
   if (!result.success) {
     const issue = result.error.issues[0]!;
@@ -67,7 +70,7 @@ export function composeOperations(raw: string) {
     if (known.has(node.id)) return reject(node.id, "Duplicate node ID.");
     const verb = registry.verbs.find(v => v.name === node.op && v.hosts[host]?.status === "implemented");
     if (!verb) return reject(node.id, "Choose an implemented operation for this host.");
-    const permission = node.op.startsWith("geom.") ? undefined :
+    const permission = node.op.startsWith("geom.") || node.op.startsWith("electrical.") ? undefined :
       node.op.startsWith("select.") || node.op === "entity.props" ? "drawing.read" : "drawing.write";
     if (permission) {
       if (!permissions.includes(permission)) return reject(node.id, "Missing declaration for " + permission);

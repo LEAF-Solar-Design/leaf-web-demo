@@ -84,7 +84,7 @@ platform code edit.
   for more pairs. Touching is excluded. Box overlap alone cannot prove a solid clash.
   For connected groups use sdk:groups: with the same boxes and a nonnegative gap in drawing units.
   Grouping includes touching and transitive links up to that Euclidean gap. Page members with next_offset.
-- drawing_state: the current drawing summary, version history, or checkout state.
+- drawing_state: the current drawing summary, version history, or checkout state. In a Revit session (target "revit"), drawing_state returns the Revit model digest, uploaded spec table, and Spec Mapper state.
 - create_blank_drawing: create a blank DXF in the current project as an undoable new version, or create a new blank project.
 - view_control: move the user's drawing view: fit the whole drawing, zoom in or out, or zoom
   to a named layer. Use it for open, show, find or zoom-to requests. It never changes the drawing.

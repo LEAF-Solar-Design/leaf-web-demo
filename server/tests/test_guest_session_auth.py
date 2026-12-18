@@ -1302,3 +1302,150 @@ def test_deleted_session_refuses_admission_and_never_stalls_queue_recovery(conve
         assert journal.claim_next_queued_and_turn(lease_seconds=60, stale_after_s=60) is None
     finally:
         db.close()
+
+
+def test_revit_session_scope_and_packet_invariants(monkeypatch, tmp_path):
+    """Giga Gap 3: Revit session scope avoids rooftop_demo fallback, stays tenant-isolated,
+    is bounded in size, bypasses sample_drawing_branch_refused, and feeds ContextPacket."""
+    import context_packet
+    from routers import agent as agent_router
+    import session_store
+
+    monkeypatch.delenv("LEAF_AUTH_ENFORCED", raising=False)
+    monkeypatch.setattr(session_store, "DB_PATH", tmp_path / "revit_sessions.db")
+    monkeypatch.setattr(session_store, "_conn", None)
+    session_store.clear_session_revit_contexts()
+    try:
+        client = TestClient(app_module.app)
+        # 1. Legacy payload stays backward-compatible (no revit_context/target added).
+        legacy = client.post("/api/sessions", json={"drawing_id": "rooftop_demo"})
+        assert legacy.status_code == 200
+        legacy_body = legacy.json()
+        assert "revit_context" not in legacy_body
+        assert "target" not in legacy_body
+
+        # 2. Revit session scope works without drawing_id and does not fall back to rooftop_demo.
+        payload = {
+            "target": "revit",
+            "model_digest": {"model_id": "giga-dc-01", "levels": ["L1", "L2"], "equipment_count": 14},
+            "spec_table": {"columns": ["SpecId", "kVA"], "rows": [["XFMR-3600", 3600]]},
+            "spec_mapper_state": {"mapped": 12, "unmapped": 2},
+        }
+        res = client.post("/api/sessions", json=payload)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["target"] == "revit"
+        assert body["scope"]["handle"] == "revit:giga-dc-01"
+        assert body["revit_context"]["model_digest"]["model_id"] == "giga-dc-01"
+        assert body["revit_context"]["spec_table"]["rows"][0][0] == "XFMR-3600"
+        assert body["revit_context"]["spec_mapper_state"]["unmapped"] == 2
+
+        # 3. Tenant isolation on stored Revit context + sample_drawing_branch_refused exemption.
+        sid = body["session_id"]
+        sess = session_store.get_session(sid)
+        assert sess is not None
+        assert session_store.get_session_revit_context(sid, sess["tenant_id"]) is not None
+        assert session_store.get_session_revit_context(sid, "other-tenant") is None
+        fake_sample_revit = {**sess, "drawing_id": "rooftop_demo"}
+        assert agent_router.sample_drawing_plan_refusal(
+            "propose_build_plan", {"plan": {"target": "branch"}}, fake_sample_revit,
+        ) is None
+        assert agent_router.sample_drawing_plan_refusal(
+            "propose_build_plan", {"plan": {"target": "branch"}},
+            {"session_id": "non-revit", "tenant_id": sess["tenant_id"], "drawing_id": "rooftop_demo"},
+        ) == agent_router.SAMPLE_DRAWING_BRANCH_REFUSAL
+
+        # 4. Oversized or invalid Revit payloads fail closed with 400.
+        bad_target = client.post("/api/sessions", json={"drawing_id": "rooftop_demo", "target": "invalid"})
+        assert bad_target.status_code == 400
+        oversized = client.post("/api/sessions", json={
+            "target": "revit",
+            "model_digest": {"blob": "x" * (session_store.MAX_REVIT_CONTEXT_BYTES + 1024)},
+        })
+        assert oversized.status_code == 400
+
+        # 5. ContextPacket surfaces Revit scope without reading 2D DXF storage.
+        pkt = context_packet.build_packet(
+            sess["tenant_id"], sess["drawing_id"],
+            revit_context=session_store.get_session_revit_context(sid, sess["tenant_id"]),
+            grant_timeout_s=0.05,
+        )
+        assert pkt["target"] == "revit"
+        assert pkt["drawing"] is None
+        assert pkt["revit_context"]["spec_mapper_state"]["mapped"] == 12
+
+        # 6. Restart/eviction survival: clearing in-memory _revit_contexts preserves Revit scope.
+        from routers import sessions as sessions_router
+        import turn_runner
+
+        session_store.clear_session_revit_contexts()
+        assert session_store.is_revit_session_row(sess) is True
+        assert session_store.is_revit_session_row({"drawing_id": "rooftop_demo"}) is False
+        baseline = session_store.get_session_revit_context(sid, sess["tenant_id"], sess=sess)
+        assert baseline == {"target": "revit", "scope_handle": "revit:giga-dc-01"}
+        assert session_store.get_session_revit_context(sid, "other-tenant", sess=sess) is None
+        assert agent_router._is_revit_session(sess) is True
+        assert agent_router.sample_drawing_plan_refusal(
+            "propose_build_plan", {"plan": {"target": "branch"}}, sess,
+        ) is None
+        pkt_after_restart = context_packet.build_packet(
+            sess["tenant_id"], sess["drawing_id"],
+            revit_context=None,
+            grant_timeout_s=0.05,
+        )
+        assert pkt_after_restart["target"] == "revit"
+        assert pkt_after_restart["drawing"] is None
+        assert pkt_after_restart["revit_context"]["scope_handle"] == "revit:giga-dc-01"
+
+        monkeypatch.setattr(turn_runner, "start_turn", lambda *a, **kw: "turn-revit-restart")
+        msg_after_restart = client.post(
+            f"/api/sessions/{sid}/messages",
+            json={"text": "inspect revit panels"},
+        )
+        assert msg_after_restart.status_code in (200, 202), msg_after_restart.text
+
+        # 7. Two Revit sessions without model_id get distinct revit:session:... handles and never collide.
+        r1 = client.post("/api/sessions", json={
+            "target": "revit",
+            "spec_table": {"columns": ["SpecId"], "rows": [["PANEL-A"]]},
+        })
+        r2 = client.post("/api/sessions", json={
+            "target": "revit",
+            "spec_table": {"columns": ["SpecId"], "rows": [["PANEL-B"]]},
+        })
+        assert r1.status_code == 200 and r2.status_code == 200
+        b1, b2 = r1.json(), r2.json()
+        assert b1["session_id"] != b2["session_id"]
+        assert b1["scope"]["handle"].startswith("revit:session:")
+        assert b2["scope"]["handle"].startswith("revit:session:")
+        assert b1["scope"]["handle"] != b2["scope"]["handle"]
+        s1 = session_store.get_session(b1["session_id"])
+        s2 = session_store.get_session(b2["session_id"])
+        assert s1["drawing_id"] != s2["drawing_id"]
+        ctx1 = session_store.get_session_revit_context(b1["session_id"], s1["tenant_id"], sess=s1)
+        ctx2 = session_store.get_session_revit_context(b2["session_id"], s2["tenant_id"], sess=s2)
+        assert ctx1["spec_table"]["rows"] == [["PANEL-A"]]
+        assert ctx2["spec_table"]["rows"] == [["PANEL-B"]]
+        assert sessions_router._revit_default_drawing_id(
+            None, None, project_id="11111111-1111-1111-1111-111111111111",
+        ) == "revit:project:11111111-1111-1111-1111-111111111111"
+
+        # 8. Sending target="revit" / revit_context in post_message to a non-Revit session fails closed.
+        legacy_sid = legacy_body["session_id"]
+        legacy_sess = session_store.get_session(legacy_sid)
+        assert legacy_sess is not None
+        hijack = client.post(
+            f"/api/sessions/{legacy_sid}/messages",
+            json={
+                "text": "try to mutate 2d session",
+                "target": "revit",
+                "revit_context": {"spec_table": {"rows": [["BAD"]]}},
+            },
+        )
+        assert hijack.status_code == 400
+        assert session_store.is_revit_session_row(session_store.get_session(legacy_sid)) is False
+        assert session_store.get_session_revit_context(
+            legacy_sid, legacy_sess["tenant_id"], sess=legacy_sess,
+        ) is None
+    finally:
+        session_store.clear_session_revit_contexts()

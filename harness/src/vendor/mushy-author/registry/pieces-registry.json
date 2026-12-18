@@ -1217,6 +1217,215 @@
         "archicad": null,
         "revit": { "status": "implemented", "impl": "Ctx.Rv.ZoomToFit", "notes": "() -> void" }
       }
+    },
+    {
+      "name": "electrical.kva_to_amps",
+      "summary": "Convert three-phase apparent power in kVA to line current in amps at line-to-line voltage (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "kva": { "type": "number", "minimum": 0, "description": "Apparent power in kVA." },
+          "volts": { "type": "number", "exclusiveMinimum": 0, "description": "Line-to-line voltage in V." }
+        },
+        "required": ["kva", "volts"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "amps": { "type": "number", "minimum": 0, "description": "Three-phase line current in A." }
+        },
+        "required": ["amps"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Electrical.KvaToAmps3Ph", "notes": "(double kva, double volts) -> double" }
+      }
+    },
+    {
+      "name": "electrical.kw_to_amps",
+      "summary": "Convert three-phase real power in kW to line current in amps at line-to-line voltage and power factor (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "kw": { "type": "number", "minimum": 0, "description": "Real power in kW." },
+          "volts": { "type": "number", "exclusiveMinimum": 0, "description": "Line-to-line voltage in V." },
+          "pf": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 1, "description": "Power factor in (0, 1]." }
+        },
+        "required": ["kw", "volts"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "amps": { "type": "number", "minimum": 0, "description": "Three-phase line current in A." }
+        },
+        "required": ["amps"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Electrical.KwToAmps3Ph", "notes": "(double kw, double volts, double pf = 1.0) -> double" }
+      }
+    },
+    {
+      "name": "electrical.fault_current_ka",
+      "summary": "Compute symmetrical three-phase fault current in kA at a transformer secondary (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "kva": { "type": "number", "exclusiveMinimum": 0, "description": "Transformer rating in kVA." },
+          "secondary_volts": { "type": "number", "exclusiveMinimum": 0, "description": "Secondary line-to-line voltage in V." },
+          "impedance_pct": { "type": "number", "exclusiveMinimum": 0, "description": "Transformer percent impedance." },
+          "utility_short_circuit_mva": { "type": "number", "exclusiveMinimum": 0, "description": "Optional utility short-circuit level in MVA; omit for infinite bus." }
+        },
+        "required": ["kva", "secondary_volts", "impedance_pct"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "fault_ka": { "type": "number", "exclusiveMinimum": 0, "description": "Symmetrical three-phase fault current in kA." }
+        },
+        "required": ["fault_ka"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Electrical.FaultCurrentKa", "notes": "(double kva, double secondaryVolts, double impedancePct, double utilityShortCircuitMva = double.PositiveInfinity) -> double" }
+      }
+    },
+    {
+      "name": "electrical.roll_up",
+      "summary": "Roll connected kW loads up an acyclic distribution tree to compute kW, amps, and percent of rating per node (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100000,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 255 },
+                "fed_from": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 255 } },
+                "load_kw": { "type": "number", "minimum": 0 },
+                "rating_amps": { "type": "number", "exclusiveMinimum": 0 },
+                "rating_kva": { "type": "number", "exclusiveMinimum": 0 },
+                "volts": { "type": "number", "exclusiveMinimum": 0, "default": 415 },
+                "power_factor": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.95 }
+              },
+              "required": ["id", "fed_from", "load_kw"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["nodes"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "loads": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "kw": { "type": "number", "minimum": 0 },
+                "amps": { "type": "number", "minimum": 0 },
+                "pct_of_rating": { "type": "number", "minimum": 0 }
+              },
+              "required": ["id", "kw", "amps"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["loads"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Electrical.RollUp", "notes": "(IEnumerable<Electrical.Node> nodes) -> IReadOnlyList<Electrical.NodeLoad>" }
+      }
+    },
+    {
+      "name": "electrical.check_single_failure",
+      "summary": "Evaluate N-1 single-source failure redundancy across a distribution graph and report worst loading per failed source (host-free).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100000,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 255 },
+                "fed_from": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 255 } },
+                "load_kw": { "type": "number", "minimum": 0 },
+                "rating_amps": { "type": "number", "exclusiveMinimum": 0 },
+                "rating_kva": { "type": "number", "exclusiveMinimum": 0 },
+                "volts": { "type": "number", "exclusiveMinimum": 0, "default": 415 },
+                "power_factor": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.95 }
+              },
+              "required": ["id", "fed_from", "load_kw"],
+              "additionalProperties": false
+            }
+          },
+          "source_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100000,
+            "items": { "type": "string", "minLength": 1, "maxLength": 255 }
+          }
+        },
+        "required": ["nodes", "source_ids"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "failed_id": { "type": "string" },
+                "worst_id": { "type": "string" },
+                "worst_pct": { "type": "number", "minimum": 0 },
+                "pass": { "type": "boolean" }
+              },
+              "required": ["failed_id", "worst_id", "worst_pct", "pass"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["cases"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Electrical.CheckSingleFailure", "notes": "(IEnumerable<Electrical.Node> nodes, IEnumerable<string> sourceIds) -> IReadOnlyList<Electrical.RedundancyCase>" }
+      }
     }
   ]
 }
