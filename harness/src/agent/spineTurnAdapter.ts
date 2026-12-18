@@ -205,6 +205,23 @@ function localDeviceError(code: string, route: LocalRouteFacts | undefined, fall
   };
 }
 
+/** The server's one per-turn local/hosted billing decision, sent with the dispatch. */
+export type TurnRouteKind = "local_device" | "hosted";
+
+/** The dispatch's route_kind (in-process option first, then the body), or undefined when unmarked.
+ *  Anything else fails closed before any route, grant or stream. */
+export function turnRouteKind(input: ConverseTurnInput, opts?: { routeKind?: unknown }): TurnRouteKind | undefined {
+  const raw = opts?.routeKind ?? (input as ConverseTurnInput & { route_kind?: unknown }).route_kind;
+  if (raw === undefined) return undefined;
+  if (raw !== "local_device" && raw !== "hosted") throw new Error("converse_turn_route_kind_invalid");
+  return raw;
+}
+
+const ROUTE_MISMATCH_ERROR = {
+  error_code: "route_mismatch",
+  message: "Your model choice changed while this message was being sent. Send it again.",
+};
+
 export class SpineTurnAdapter implements ConverseRunner {
   constructor(
     private readonly ports: SpineTurnAdapterPorts,
@@ -215,10 +232,12 @@ export class SpineTurnAdapter implements ConverseRunner {
    * `subject` is the turn user's verified subject (in-process only, never from the wire body). With
    * it, the user's own local_device route applies before any tenant route. A local turn holds the
    * user's one local turn slot until this generator ends, by completion, abort or error.
+   * `routeKind` is the server's billing decision for this turn: a turn marked local_device runs only
+   * on the relay and a turn marked hosted never runs on it (`route_mismatch`, nothing spent).
    */
   async *runTurn(
     input: ConverseTurnInput,
-    opts?: ConverseRunOptions & { projectExecution?: "canonical-read"; subject?: string },
+    opts?: ConverseRunOptions & { projectExecution?: "canonical-read"; subject?: string; routeKind?: TurnRouteKind },
   ): AsyncGenerator<HarnessTurnEvent> {
     const held: { local?: LocalRoute } = {};
     try {
@@ -230,9 +249,10 @@ export class SpineTurnAdapter implements ConverseRunner {
 
   private async *runTurnRouted(
     input: ConverseTurnInput,
-    opts: (ConverseRunOptions & { projectExecution?: "canonical-read"; subject?: string }) | undefined,
+    opts: (ConverseRunOptions & { projectExecution?: "canonical-read"; subject?: string; routeKind?: TurnRouteKind }) | undefined,
     held: { local?: LocalRoute },
   ): AsyncGenerator<HarnessTurnEvent> {
+    const routeKind = turnRouteKind(input, opts);
     // Optional per-turn USD budget (P4-S2), shape-checked at the HTTP boundary. A
     // malformed value here fails closed before any grant or stream; absent = no budget.
     const budgetUsd = (input as ConverseTurnInput & { budget_usd?: unknown }).budget_usd;
@@ -256,12 +276,20 @@ export class SpineTurnAdapter implements ConverseRunner {
       }
       held.local = local?.local;
     }
+    // The billing decision and the route must agree: never a free turn on a hosted model, never a
+    // hosted-billed turn on the relay. runTurn's finally releases a held local slot.
+    if ((routeKind === "local_device" && !local) || (routeKind === "hosted" && local)) {
+      yield { type: "error", data: { error: { ...ROUTE_MISMATCH_ERROR }, stop_reason: "error" } };
+      return;
+    }
     // Resolve chat before any Claude lease. Keep the services mount requirement
     // when configured, but never attribute Responses usage to its Claude account.
     const direct = local ? null : await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
       JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
     // A per-turn gateway key covers chat. Keep an available Claude lease for the services mount.
-    const skipClaude = (!!direct || !!local) && !this.ports.standardServicesResolver;
+    // A local_device turn never takes a Claude pool lease (money path, S5e): it spends nothing,
+    // so it must not burn pool quota or be refused by a full pool.
+    const skipClaude = !!local || (!!direct && !this.ports.standardServicesResolver);
     const keyedGateway = !!this.ports.standardServicesResolver
       && direct?.spend.identity.provider === "gateway" && hasRequestGatewayKey();
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
@@ -300,7 +328,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       }
       throw err;
     }
-    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway) {
+    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway && !local) {
       throw new Error("standard_services_subscription_mount_missing");
     }
     const tenantRunner = local ?? direct ?? (this.ports.tenantRunnerFor
@@ -316,7 +344,8 @@ export class SpineTurnAdapter implements ConverseRunner {
     const byokModel = byokEffort !== undefined ? (input.model ?? this.opts.model) : undefined;
     // A budgeted turn needs the metered SDK runner; a tenant provider runner cannot
     // enforce budget_usd, so refuse before any loop or event (fails closed, S2b-5).
-    if (budgetUsd !== undefined && !direct && tenantRunner !== null) {
+    // A turn the server marked local_device spends no money, so its budget ceiling is moot.
+    if (budgetUsd !== undefined && !direct && tenantRunner !== null && !(local && routeKind === "local_device")) {
       throw new Error("converse_turn_budget_unsupported_provider");
     }
 
@@ -423,6 +452,8 @@ export class SpineTurnAdapter implements ConverseRunner {
         instantExecutor: this.ports.instantExecutor,
         // A keyed gateway turn without a Claude lease can author Branch tools only.
         ...(keyedGateway && !lease && !input.credential_grant ? { branchOnlyAuthoring: true } : {}),
+        // Money path (S5d): a local turn has no reservation, so it never builds on a hosted model.
+        ...(local || routeKind === "local_device" ? { localTurn: true } : {}),
         ...(this.ports.intentFor && !tenantRunner ? { intent: this.ports.intentFor(grant) } : {}),
       },
       {
@@ -575,7 +606,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       projectExecution: opts?.projectExecution,
       authoritySessionId: input.session_id,
       authorityTurnId: input.turn_id,
-      ...(!direct && budgetUsd !== undefined ? { budgetUsd } : {}),
+      ...(!direct && !local && budgetUsd !== undefined ? { budgetUsd } : {}),
       ...(byokEffort !== undefined ? { effort: byokEffort } : {}),
       ...(this.ports.standardServicesResolver && lease
         ? {
