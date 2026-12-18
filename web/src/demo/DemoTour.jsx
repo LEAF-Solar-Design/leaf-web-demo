@@ -402,9 +402,23 @@ export default function DemoTour({
       // The confirmation must stay clear. Let the coach cover inactive
       // toolbar rows on short phones while the sample edit is pending.
       const confirming = step.action === 'version' && decisionVisible && !landed
-      const ceiling = (confirming ? 0 : chromeBottom) + NARROW_INSET
+      let ceiling = (confirming ? 0 : chromeBottom) + NARROW_INSET
       let floor = (chromeTop === null ? vh - NARROW_BOTTOM_RESERVE : chromeTop) - NARROW_INSET
       if (confirming && rect) floor = Math.min(floor, rect.top - MARGIN)
+      // On short phones the toolbar can leave less than one button of space.
+      // Borrow its inactive rows, keeping the live Undo or History target clear.
+      if (!confirming && floor - ceiling < Math.min(H, cap)) {
+        let minTop = NARROW_INSET
+        if (step.id === 'undo' && rect) {
+          const below = rect.top + rect.height + MARGIN
+          if (rect.top - MARGIN - NARROW_INSET > floor - below) {
+            floor = Math.min(floor, rect.top - MARGIN)
+          } else {
+            minTop = Math.max(minTop, below)
+          }
+        }
+        ceiling = Math.max(minTop, floor - cap)
+      }
       const box = Math.max(0, Math.min(H, cap, floor - ceiling))
       if (rect && rect.top - MARGIN < floor && rect.top + rect.height > floor - box
         && rect.top - MARGIN - ceiling >= box) {
