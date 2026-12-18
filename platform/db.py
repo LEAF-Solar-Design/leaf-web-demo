@@ -687,6 +687,10 @@ _AUTHORITY_REQUIRED_COLUMNS = {
             "params_json", "capability", "rationale", "kind", "payload_json",
             "decided", "approved", "decided_by", "created_at", "expires_at", "consumed",
         },
+        "app_session_turn_variants": {
+            "session_id", "tenant_id", "org_id", "project_id", "group_id",
+            "turn_index", "variant_index", "branch_json", "active", "created_at",
+        },
         "app_session_requests": {
             "request_id", "tenant_id", "drawing_id", "session_id",
             "principal_key", "payload_digest", "recoverable_json", "state",
@@ -1985,6 +1989,15 @@ _AUTHORITY_REQUIRED_CONSTRAINTS = {
             "FOREIGN KEY (session_id) REFERENCES app_sessions(session_id) ON DELETE CASCADE"),
         "app_approvals_pkey": _catalog_contract(
             "app_approvals", "PRIMARY KEY (confirmation_id)"),
+        "app_session_turn_variants_pkey": _catalog_contract(
+            "app_session_turn_variants", "PRIMARY KEY (session_id, group_id, variant_index)"),
+        "app_session_turn_variants_scope": _catalog_contract(
+            "app_session_turn_variants", "FOREIGN KEY (session_id, org_id, project_id)",
+            "REFERENCES app_sessions(session_id, org_id, project_id)", "ON DELETE CASCADE"),
+        "app_session_turn_variants_tenant": _catalog_contract(
+            "app_session_turn_variants", "CHECK", "tenant_id = org_id::text"),
+        "app_session_turn_variants_position": _catalog_contract(
+            "app_session_turn_variants", "CHECK", "turn_index > 0", "variant_index > 0"),
         "app_session_requests_pkey": _catalog_contract(
             "app_session_requests", "PRIMARY KEY (request_id)"),
         "app_session_requests_session_id_fkey": _catalog_contract(
@@ -2403,6 +2416,8 @@ _AUTHORITY_REQUIRED_INDEXES = {
         "idx_app_session_requests_scope": _catalog_contract(
             "app_session_requests",
             "(tenant_id, drawing_id, session_id, created_at DESC)"),
+        "idx_app_session_turn_variants_active": _catalog_contract(
+            "app_session_turn_variants", "CREATE UNIQUE INDEX", "(session_id, turn_index)", "WHERE active"),
         "idx_app_session_requests_project_scope": _catalog_contract(
             "app_session_requests",
             "(org_id, project_id, session_id, created_at DESC)",

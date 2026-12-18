@@ -2076,8 +2076,121 @@ async def stream_session(session_id: str, after_seq: int = 0,
 
 
 # --------------------------------------------------------------------------- #
-# GET /api/sessions/{id}/transcript
+# Session turn variants and transcript
 # --------------------------------------------------------------------------- #
+def _require_session_fork() -> None:
+    if not session_store.session_fork_enabled():
+        raise HTTPException(404, "Not Found")
+
+
+class VariantRequest(BaseModel):
+    edited_text: Optional[str] = Field(default=None, min_length=1)
+    request_id: Optional[str] = None
+
+
+def _variant_session(session_id, tenant):
+    try:
+        source = _require_owned_session(session_id, tenant, write=True)
+    except (LookupError, platform_link.ProjectSessionForbidden):
+        source = None
+    if source is None:
+        raise HTTPException(404, "Session not found")
+    if not source.get("project_id") or not request_journal.enabled():
+        raise HTTPException(409, "Variants require a PostgreSQL project session")
+    return source
+
+
+def _switch_variant(conn, source, turn_index, **options):
+    row = conn.execute(
+        "SELECT last_seq, active_turn_id FROM app_sessions WHERE session_id=%s"
+        " AND org_id=%s AND project_id=%s FOR NO KEY UPDATE",
+        (source["session_id"], source["org_id"], source["project_id"]),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Session not found")
+    if row["active_turn_id"] or conn.execute(
+        "SELECT request_id FROM app_session_requests WHERE session_id=%s"
+        " AND state IN ('admitted','queued','executing') LIMIT 1", (source["session_id"],),
+    ).fetchone():
+        raise HTTPException(409, "Session has an unfinished turn")
+    try:
+        return session_store.change_variant(conn, source, row["last_seq"], turn_index, **options)
+    except session_store.VariantNotFound as exc:
+        raise HTTPException(404, "Variant not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+_VARIANTS = "/api/sessions/{session_id}/turns/{turn_index}/variants"
+
+
+@router.post(_VARIANTS, dependencies=[Depends(_require_session_fork)])
+def create_variant(session_id: str, turn_index: int, req: VariantRequest,
+                   tenant=Depends(deps.require_active_tenant),
+                   idempotency_key: Optional[str] = Header(default=None)):
+    if is_demo_context(tenant):
+        return _demo_refusal()
+    source = _variant_session(session_id, tenant)
+    if not idempotency_key and not req.request_id:
+        raise HTTPException(400, "Operation ID required")
+    if idempotency_key is not None and req.request_id not in (None, idempotency_key):
+        raise HTTPException(400, "Conflicting operation IDs")
+    try:
+        operation = request_journal.canonical_request_id(
+            idempotency_key if idempotency_key is not None else req.request_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    digest = request_journal.payload_digest({
+        "action": "create_variant", "turn_index": turn_index, "edited_text": req.edited_text,
+    })
+    binding = (operation, str(tenant), source["drawing_id"], session_id,
+               str(getattr(tenant, "subject", None) or ""), digest,
+               source["org_id"], source["project_id"])
+    receipt = {"session_id": session_id, "turn_index": turn_index, "request_id": operation}
+    now = time.time()
+    with request_journal.platform_db().transaction() as conn:
+        # Publish the terminal receipt and branch together. A competing retry
+        # waits on the journal key. No request ever enters turn recovery.
+        inserted = conn.execute(
+            "INSERT INTO app_session_requests"
+            " (request_id, tenant_id, drawing_id, session_id, principal_key, payload_digest,"
+            " org_id, project_id, state, created_at, updated_at, terminal_at,"
+            " response_status, response_json)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'completed',%s,%s,%s,200,%s::jsonb)"
+            " ON CONFLICT (request_id) DO NOTHING RETURNING request_id",
+            (*binding, now, now, now, json.dumps(receipt)),
+        ).fetchone()
+        if not inserted:
+            replay = conn.execute(
+                "SELECT response_json FROM app_session_requests WHERE request_id=%s"
+                " AND tenant_id=%s AND drawing_id=%s AND session_id=%s AND principal_key=%s"
+                " AND payload_digest=%s AND org_id=%s AND project_id=%s AND state='completed'",
+                binding,
+            ).fetchone()
+            if replay is None:
+                raise HTTPException(409, "Operation ID already in use")
+            return with_envelope_fields(dict(replay["response_json"]))
+
+        receipt.update(_switch_variant(conn, source, turn_index, edited_text=req.edited_text))
+        conn.execute(
+            "UPDATE app_session_requests SET response_json=%s::jsonb WHERE request_id=%s",
+            (json.dumps(receipt), operation),
+        )
+    return with_envelope_fields(receipt)
+
+
+@router.post(_VARIANTS + "/{n}/activate", dependencies=[Depends(_require_session_fork)])
+def activate_variant(session_id: str, turn_index: int, n: int,
+                     tenant=Depends(deps.require_active_tenant)):
+    if is_demo_context(tenant):
+        return _demo_refusal()
+    source = _variant_session(session_id, tenant)
+    with request_journal.platform_db().transaction() as conn:
+        fields = _switch_variant(conn, source, turn_index, number=n)
+    return with_envelope_fields({"session_id": session_id, "turn_index": turn_index, **fields})
+
+
 @router.get("/api/sessions/{session_id}/transcript")
 def get_transcript(session_id: str, limit: int = TRANSCRIPT_DEFAULT_LIMIT,
                    tenant=Depends(deps.require_active_tenant)):
@@ -2094,5 +2207,9 @@ def get_transcript(session_id: str, limit: int = TRANSCRIPT_DEFAULT_LIMIT,
         return _session_not_found(session_id)
 
     clamped = max(1, min(int(limit), TRANSCRIPT_MAX_LIMIT))
-    events = session_store.recent_events(session_id, clamped)
+    if session_store.session_fork_enabled() and request_journal.enabled() and owned.get("project_id"):
+        with request_journal.platform_db().transaction() as conn:
+            events = session_store.branch_events(conn, session_id, clamped, include_pending=True)
+    else:
+        events = session_store.recent_events(session_id, clamped)
     return with_envelope_fields({"events": events})

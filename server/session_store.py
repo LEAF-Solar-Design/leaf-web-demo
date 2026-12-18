@@ -1563,11 +1563,189 @@ def _pg_append_confirmation_resolved_once(
         return seq, True
 
 
+def session_fork_enabled() -> bool:
+    return os.getenv("STUDIO_SESSION_FORK", "").strip().lower() in ("1", "true")
+
+
+def _branch_snapshot(conn, session_id, last_seq):
+    # Each saved path references immutable, inclusive event ranges. Only the
+    # deepest visible variant inherits events appended since the last switch.
+    row = conn.execute(
+        "SELECT branch_json FROM app_session_turn_variants WHERE session_id=%s"
+        " AND active ORDER BY turn_index DESC LIMIT 1", (session_id,),
+    ).fetchone()
+    branch = _json_value(row["branch_json"]) if row else {
+        "ranges": [], "path": [], "through": 0, "pending": None,
+    }
+    first = branch["through"] + 1
+    if first <= last_seq:
+        ranges = branch["ranges"]
+        if ranges and ranges[-1][1] == first - 1:
+            ranges[-1][1] = last_seq
+        else:
+            ranges.append([first, last_seq])
+        branch["through"] = last_seq
+        # A normal send supplies the real user event and turn identity.
+        if branch["pending"] is not None:
+            start = conn.execute(
+                "SELECT seq FROM app_session_events WHERE session_id=%s"
+                " AND seq BETWEEN %s AND %s AND type='turn_started' ORDER BY seq LIMIT 1",
+                (session_id, first, last_seq),
+            ).fetchone()
+            if start:
+                branch["pending"] = None
+                branch["path"][-1]["seq"] = start["seq"]
+    return branch
+
+
+def _branch_filter(branch):
+    ranges = branch["ranges"]
+    return (" OR ".join("seq BETWEEN %s AND %s" for _ in ranges) or "FALSE",
+            [bound for pair in ranges for bound in pair])
+
+
+def _variant_fields(entry, count):
+    return {"variant_group_id": entry["group"], "variant_index": entry["number"],
+            "variant_count": count}
+
+
+def branch_events(conn, session_id, limit, *, after_seq=None, include_pending=False):
+    session = conn.execute(
+        "SELECT last_seq FROM app_sessions WHERE session_id=%s FOR SHARE", (session_id,),
+    ).fetchone()
+    if not session:
+        return []
+    branch = _branch_snapshot(conn, session_id, session["last_seq"])
+    predicate, bounds = _branch_filter(branch)
+    order = "DESC" if after_seq is None else "ASC"
+    rows = conn.execute(
+        "SELECT * FROM app_session_events WHERE session_id=%s AND seq > %s AND ("
+        + predicate + ") ORDER BY seq " + order + " LIMIT %s",
+        (session_id, after_seq or 0, *bounds, limit),
+    ).fetchall()
+    events = [_pg_envelope(row) for row in rows]
+    if after_seq is None:
+        events.reverse()
+    if not branch["path"]:
+        return events
+    counts = {row["group_id"]: row["total"] for row in conn.execute(
+        "SELECT group_id, COUNT(*) AS total FROM app_session_turn_variants"
+        " WHERE session_id=%s GROUP BY group_id", (session_id,),
+    ).fetchall()}
+    if include_pending and branch["pending"] is not None:
+        # A preview only. Never advance a stream cursor or feed this to a runner.
+        events.append({"v": 1, "session_id": session_id, "seq": session["last_seq"] + 1,
+                       "turn_id": None, "type": "turn_started", "pending": True,
+                       "data": branch["pending"]})
+        events = events[-limit:]
+    by_seq = {item["seq"]: item for item in branch["path"]}
+    for event in events:
+        entry = by_seq.get(None if event.get("pending") else event["seq"])
+        if entry:
+            event.update(_variant_fields(entry, counts[entry["group"]]))
+    return events
+
+
+class VariantNotFound(LookupError):
+    pass
+
+
+def change_variant(conn, session, last_seq, position, *, number=None, edited_text=None):
+    """Caller holds the session row lock and owns the journal transaction."""
+    sid = session["session_id"]
+    branch = _branch_snapshot(conn, sid, last_seq)
+    path = branch["path"]
+    current = next((item for item in path if item["position"] == position), None)
+    group = current["group"] if current else str(uuid.uuid4())
+    count = conn.execute(
+        "SELECT COUNT(*) AS total FROM app_session_turn_variants"
+        " WHERE session_id=%s AND group_id=%s", (sid, group),
+    ).fetchone()["total"] if current else 0
+
+    def insert(index, snapshot):
+        conn.execute(
+            "INSERT INTO app_session_turn_variants"
+            " (session_id,tenant_id,org_id,project_id,group_id,turn_index,variant_index,branch_json,active)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,FALSE)",
+            (sid, session["org_id"], session["org_id"], session["project_id"],
+             group, position, index, json.dumps(snapshot)),
+        )
+
+    if number is not None:
+        if not current or not 1 <= number <= count:
+            raise VariantNotFound("Unknown variant")
+        if current["number"] == number:
+            return _variant_fields(current, count)
+        target = conn.execute(
+            "SELECT branch_json FROM app_session_turn_variants"
+            " WHERE session_id=%s AND group_id=%s AND variant_index=%s", (sid, group, number),
+        ).fetchone()
+        selected = _json_value(target["branch_json"])
+    else:
+        if position < 1 or position > last_seq + 1:
+            raise ValueError("Turn out of range")
+        predicate, bounds = _branch_filter(branch)
+        start = conn.execute(
+            "SELECT seq, data_json FROM app_session_events WHERE session_id=%s"
+            " AND type='turn_started' AND (" + predicate + ") ORDER BY seq LIMIT 1 OFFSET %s",
+            (sid, *bounds, position - 1),
+        ).fetchone()
+        if start:
+            seq, data = start["seq"], _json_value(start["data_json"])
+        elif current and current["seq"] is None:
+            seq, data = last_seq + 1, branch["pending"]
+        else:
+            raise ValueError("Turn out of range")
+        prompt = {key: data[key] for key in ("text", "images") if key in data}
+        if edited_text is not None:
+            prompt = {"text": edited_text}
+        if not prompt or data.get("confirm"):
+            raise ValueError("Expected a user turn")
+        prefix = [item for item in path if item["position"] < position]
+        if not current:
+            original = {"group": group, "position": position, "number": 1, "seq": seq}
+            branch["path"] = prefix + [original] + [item for item in path if item["position"] > position]
+            insert(1, branch)
+            count = 1
+        count += 1
+        number = count
+        entry = {"group": group, "position": position, "number": number, "seq": None}
+        selected = {"ranges": [[lo, min(hi, seq - 1)] for lo, hi in branch["ranges"] if lo < seq],
+                    "path": prefix + [entry], "through": last_seq, "pending": prompt}
+        insert(number, selected)
+
+    # Freeze the outgoing suffix, including any nested version selections.
+    if current:
+        conn.execute(
+            "UPDATE app_session_turn_variants SET branch_json=%s::jsonb"
+            " WHERE session_id=%s AND group_id=%s AND variant_index=%s",
+            (json.dumps(branch), sid, group, current["number"]),
+        )
+    conn.execute("UPDATE app_session_turn_variants SET active=FALSE WHERE session_id=%s AND active", (sid,))
+    selected["through"] = last_seq
+    for item in selected["path"]:
+        conn.execute(
+            "UPDATE app_session_turn_variants SET active=TRUE WHERE session_id=%s"
+            " AND group_id=%s AND variant_index=%s", (sid, item["group"], item["number"]),
+        )
+    leaf = selected["path"][-1]
+    conn.execute(
+        "UPDATE app_session_turn_variants SET branch_json=%s::jsonb"
+        " WHERE session_id=%s AND group_id=%s AND variant_index=%s",
+        (json.dumps(selected), sid, leaf["group"], leaf["number"]),
+    )
+    return _variant_fields({"group": group, "number": number}, count)
+
+
+
 def _pg_events_after(
     session_id: str, after_seq: int, limit: int = 500,
 ) -> List[Dict[str, Any]]:
     limit = max(1, min(int(limit), 10000))
     db = _platform_db()
+    if session_fork_enabled():
+        with db.transaction() as conn:
+            return branch_events(conn, session_id, limit, after_seq=int(after_seq))
     with db.cursor() as cur:
         cur.execute(
             "SELECT * FROM app_session_events WHERE session_id = %s AND seq > %s"
@@ -1581,6 +1759,9 @@ def _pg_events_after(
 def _pg_recent_events(session_id: str, limit: int) -> List[Dict[str, Any]]:
     limit = max(1, min(int(limit), 10000))
     db = _platform_db()
+    if session_fork_enabled():
+        with db.transaction() as conn:
+            return branch_events(conn, session_id, limit)
     with db.cursor() as cur:
         cur.execute(
             "SELECT * FROM app_session_events WHERE session_id = %s"

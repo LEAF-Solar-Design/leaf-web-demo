@@ -927,3 +927,161 @@ def test_unauthenticated_matrix_has_exact_status_code_and_no_echo(case, capsys, 
     )
     if sensitive:
         assert sensitive not in observable
+
+
+@pytest.fixture
+def fork_client(monkeypatch):
+    from routers import sessions
+
+    org, project = str(uuid.uuid4()), str(uuid.uuid4())
+    source = dict(session_id="original", tenant_id=org, drawing_id="drawing",
+                  org_id=org, project_id=project)
+    app = FastAPI()
+    app.include_router(sessions.router)
+    app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: org
+    monkeypatch.setenv("STUDIO_SESSION_FORK", "true")
+    monkeypatch.setattr(sessions.session_store, "get_session", lambda sid: source if sid == "original" else None)
+    monkeypatch.setattr(sessions.request_journal, "enabled", lambda: True)
+    return TestClient(app), sessions, source
+
+
+@pytest.mark.parametrize("flag", [None, "0", "false"])
+def test_session_fork_closed_before_auth(fork_client, monkeypatch, flag):
+    client, sessions, _ = fork_client
+    if flag is None:
+        monkeypatch.delenv("STUDIO_SESSION_FORK")
+    else:
+        monkeypatch.setenv("STUDIO_SESSION_FORK", flag)
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: pytest.fail("auth reached")
+    assert client.post("/api/sessions/original/turns/1/variants", json={}).status_code == 404
+    assert client.post("/api/sessions/original/turns/1/variants/1/activate").status_code == 404
+
+
+def test_session_fork_hides_foreign_project(fork_client):
+    client, sessions, _ = fork_client
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: str(uuid.uuid4())
+    assert client.post("/api/sessions/original/turns/1/variants", json={}).status_code == 404
+    assert client.post("/api/sessions/original/turns/1/variants/1/activate").status_code == 404
+
+
+def test_session_variants_preserve_history_and_journal(fork_client, monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+
+    client, sessions, source = fork_client
+    org, project = source["org_id"], source["project_id"]
+
+    def authorize(tenant, project_id, *, write):
+        assert (tenant, project_id) == (org, project)
+        return org
+
+    monkeypatch.setattr(platform_link, "require_project_access", authorize)
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.executescript("""
+        CREATE TABLE app_sessions(session_id TEXT PRIMARY KEY, tenant_id, drawing_id, status,
+            created_at, updated_at, last_seq, active_turn_id, model, org_id, project_id, scope_kind,
+            scope_handle, title, turn_count);
+        CREATE TABLE app_session_turn_variants(session_id, tenant_id, org_id, project_id,
+            group_id, turn_index, variant_index, branch_json, active,
+            PRIMARY KEY(session_id, group_id, variant_index));
+        CREATE UNIQUE INDEX active_variant ON app_session_turn_variants(session_id, turn_index) WHERE active;
+        CREATE TABLE app_session_events(session_id, seq, turn_id, type, data_json, created_at,
+            PRIMARY KEY(session_id, seq));
+        CREATE TABLE app_session_requests(request_id TEXT PRIMARY KEY, tenant_id, drawing_id,
+            session_id, principal_key, payload_digest, org_id, project_id, state, created_at,
+            updated_at, terminal_at, response_status, response_json);
+    """)
+    db.execute("CREATE UNIQUE INDEX one_project ON app_sessions(org_id, project_id)")
+    db.execute("CREATE UNIQUE INDEX one_drawing ON app_sessions(tenant_id, drawing_id)")
+    db.execute("INSERT INTO app_sessions(session_id, tenant_id, drawing_id, org_id, project_id, last_seq)"
+               " VALUES ('original', ?, 'drawing', ?, ?, 6)", (f"project:{org}:{project}", org, project))
+    db.executemany("INSERT INTO app_session_events VALUES ('original', ?, ?, ?, ?, 1)", [
+        (1, "a", "turn_started", '{"text":"first"}'), (2, "a", "turn_complete", '{}'),
+        (3, "b", "turn_started", '{"text":"second"}'), (4, "b", "turn_complete", '{}'),
+        (5, "c", "turn_started", '{"text":"third"}'), (6, "c", "turn_complete", '{}'),
+    ])
+    db.commit()
+
+    def decode(cursor, row):
+        return {col[0]: json.loads(value) if col[0].endswith("_json") else value
+                for col, value in zip(cursor.description, row)}
+
+    db.row_factory = decode
+
+    @contextmanager
+    def transaction():
+        with db:
+            yield SimpleNamespace(execute=lambda sql, args: db.execute(
+                sql.replace("%s", "?").replace("::jsonb", "")
+                .replace(" FOR NO KEY UPDATE", "").replace(" FOR SHARE", ""), args))
+
+    monkeypatch.setattr(sessions.request_journal, "platform_db", lambda: SimpleNamespace(transaction=transaction))
+
+    path = "/api/sessions/original/turns/2/variants"
+    body = {"request_id": str(uuid.uuid4())}
+
+    def transcript():
+        response = client.get("/api/sessions/original/transcript")
+        assert response.status_code == 200
+        return response.json()["events"]
+
+    def without_variants(events):
+        fields = {"variant_group_id", "variant_index", "variant_count"}
+        return [{k: v for k, v in event.items() if k not in fields} for event in events]
+
+    try:
+        session = db.execute("SELECT * FROM app_sessions").fetchone()
+        before = transcript()
+        assert client.post(path.replace("/2/", "/4/"), json=body).status_code == 400
+        response = client.post(path, json=body)
+        assert response.status_code == 200
+        group = response.json()["variant_group_id"]
+        regenerated = transcript()
+        assert regenerated[:-1] == before[:2]
+        prompt = regenerated[-1]
+        assert prompt["data"] == {"text": "second"}
+        assert (prompt["variant_index"], prompt["variant_count"], prompt["variant_group_id"]) == (2, 2, group)
+        assert client.post(path, json=body).json()["variant_group_id"] == group
+        assert client.post(path, json={**body, "edited_text": "different"}).status_code == 409
+        assert transcript() == regenerated
+        for _ in range(2):
+            assert client.post(path + "/1/activate").status_code == 200
+            restored = transcript()
+            prompt = restored[2]
+            assert (prompt["variant_index"], prompt["variant_count"], prompt["variant_group_id"]) == (1, 2, group)
+            assert without_variants(restored) == before
+        assert client.post(path, json=body).status_code == 200
+        assert without_variants(transcript()) == before
+        assert db.execute("SELECT COUNT(*) AS n FROM app_session_turn_variants").fetchone()["n"] == 2
+
+        edit = {"request_id": str(uuid.uuid4()), "edited_text": "replacement"}
+        assert client.post(path, json=edit).json()["variant_index"] == 3
+        assert transcript()[-1]["data"] == {"text": "replacement"}
+        assert db.execute("SELECT * FROM app_sessions").fetchall() == [session]
+        assert db.execute("SELECT COUNT(*) AS n FROM app_session_events").fetchone()["n"] == 6
+
+        # A normal send replaces the preview and stays on this branch.
+        db.executemany("INSERT INTO app_session_events VALUES ('original', ?, 'd', ?, ?, 1)", [
+            (7, "turn_started", '{"text":"replacement"}'), (8, "turn_complete", '{}'),
+        ])
+        db.execute("UPDATE app_sessions SET last_seq=8")
+        db.commit()
+        sent = transcript()
+        assert [event["seq"] for event in sent] == [1, 2, 7, 8]
+        assert sent[2]["variant_index"] == 3
+        assert client.post(path + "/1/activate").status_code == 200
+        assert without_variants(transcript()) == before
+        assert client.post(path + "/3/activate").status_code == 200
+        assert transcript() == sent
+        earlier = path.replace("/2/", "/1/")
+        assert client.post(earlier, json={"request_id": str(uuid.uuid4())}).status_code == 200
+        assert len(transcript()) == 1
+        assert client.post(earlier + "/1/activate").status_code == 200
+        restored = transcript()
+        assert (restored[0]["variant_index"], restored[0]["variant_count"]) == (1, 2)
+        assert without_variants(restored) == without_variants(sent)
+        assert restored[2:] == sent[2:]
+        assert client.post(path + "/1/activate").status_code == 200
+        assert without_variants(transcript()) == before
+    finally:
+        db.close()
