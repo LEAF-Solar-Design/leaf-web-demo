@@ -59,6 +59,7 @@ logs principals, turn references or cap keys.
 from __future__ import annotations
 
 import random
+import string
 import time
 import uuid
 from dataclasses import dataclass
@@ -670,8 +671,7 @@ LOCAL_CREDIT_USD = Decimal("0")
 LOCAL_NO_ROW_ERRORS = frozenset({"local_turn_busy"})
 MAX_TOKENS = 2 ** 62
 MAX_DURATION_MS = 7 * 24 * 3600 * 1000
-_LOCAL_MODEL_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-")
+_LOCAL_MODEL_CHARS = frozenset(string.ascii_letters + string.digits + "._:/-")
 
 
 @dataclass(frozen=True)
