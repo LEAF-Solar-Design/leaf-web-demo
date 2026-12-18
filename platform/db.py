@@ -686,6 +686,9 @@ _AUTHORITY_REQUIRED_COLUMNS = {
             # incrementally-maintained turn count (standardization slice 6b,
             # server/session_store.py list_sessions; review finding 3).
             "scope_kind", "scope_handle", "title", "turn_count",
+            # 0158: durable session target (e.g. 'revit') so standalone Revit
+            # session authorization survives restarts on PostgreSQL.
+            "target",
         },
         "app_session_events": {
             "session_id", "seq", "turn_id", "type", "data_json", "created_at",

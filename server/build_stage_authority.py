@@ -137,6 +137,7 @@ def _require_drawing_access(change: Any) -> None:
         # Standalone plans inherit their drawing from the durable session;
         # project plans retain the project authorization in live_check.
         if (session.get("org_id") is None and session.get("project_id") is None
+                and not session_store.is_standalone_revit_exemption(session)
                 and not drawing_access.standalone_drawing_readable(
                     session["tenant_id"], session.get("drawing_id"),
                 )):

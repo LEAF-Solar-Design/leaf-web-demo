@@ -154,7 +154,8 @@
       "0154",
       "0155",
       "0156",
-      "0157"
+      "0157",
+      "0158"
     ],
     "migration_files": [
       "0001_project_job.sql",
@@ -311,7 +312,8 @@
       "0154_session_turn_variants.sql",
       "0155_studio_disclaimer_receipts.sql",
       "0156_view_records.sql",
-      "0157_session_soft_delete.sql"
+      "0157_session_soft_delete.sql",
+      "0158_app_sessions_target.sql"
     ],
     "completeness": "partial",
     "reason": "Historical backfill commands are not present in this repository, and most live staging and production selector values are still unrecorded. A recorded value names the task-definition revision, and where the value is the shipped image default, the image digest it was read from. Status measured_no_override means no deployment-layer override was set and the value is the repository default the image bakes; it is not an operator selection for that environment. Every named revision and digest ages."

@@ -1340,6 +1340,8 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
         handle = project_id if req.scope.kind == "project" else req.scope.handle
         scope_kw = {"scope_kind": req.scope.kind, "scope_handle": handle}
     session_drawing_id = req.drawing_id
+    if revit_ctx is not None:
+        scope_kw["target"] = "revit"
     if project_id is not None:
         if revit_ctx is None and session_drawing_id == DEFAULT_SCOPE_DRAWING_ID:
             head = _project_head_drawing(org_id, project_id)
@@ -1350,7 +1352,8 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
             org_id=org_id, project_id=project_id, **scope_kw,
         )
     else:
-        if revit_ctx is None and not drawing_access.standalone_drawing_readable(tenant, req.drawing_id):
+        if (not (revit_ctx is not None and session_store.is_revit_drawing_id(req.drawing_id))
+                and not drawing_access.standalone_drawing_readable(tenant, req.drawing_id)):
             return _session_not_found("drawing")
         # Preserve the legacy call contract for existing adapters and tests.
         sess = session_store.get_or_create_session(
@@ -1578,9 +1581,11 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
 
     is_revit = session_store.is_revit_session_row(session)
     revit_ctx = session_store.get_session_revit_context(session_id, str(tenant), sess=session)
-    if session.get("project_id") is None and not is_revit and revit_ctx is None and not drawing_access.standalone_drawing_readable(
-        tenant, session.get("drawing_id"),
-    ):
+    if (session.get("project_id") is None
+            and not session_store.is_standalone_revit_exemption(session)
+            and not drawing_access.standalone_drawing_readable(
+                tenant, session.get("drawing_id"),
+            )):
         return _session_not_found(session_id)
 
     supplied_revit_update = any(

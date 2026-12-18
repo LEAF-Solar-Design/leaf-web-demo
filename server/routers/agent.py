@@ -80,16 +80,7 @@ SAMPLE_DRAWING_BRANCH_REFUSAL = (
 
 
 def _is_revit_session(session: Any) -> bool:
-    if session_store.is_revit_session_row(session):
-        return True
-    if not isinstance(session, dict):
-        return False
-    sid = session.get("session_id")
-    tid = session.get("tenant_id")
-    if isinstance(sid, str) and isinstance(tid, str):
-        if session_store.get_session_revit_context(sid, tid, sess=session) is not None:
-            return True
-    return False
+    return session_store.is_revit_session_row(session)
 
 
 def sample_drawing_plan_refusal(action, args, session, *, project_bound: bool = False) -> Optional[str]:
@@ -327,9 +318,10 @@ def internal_gate(req: GateRequest,
             )
     elif session is not None and (
         str(session.get("tenant_id")) != req.tenant_id
-        or (not _is_revit_session(session) and not drawing_access.standalone_drawing_readable(
-            session.get("tenant_id"), session.get("drawing_id"),
-        ))
+        or (not session_store.is_standalone_revit_exemption(session)
+            and not drawing_access.standalone_drawing_readable(
+                session.get("tenant_id"), session.get("drawing_id"),
+            ))
     ):
         return error_response(
             ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {authority_session_id!r}",
@@ -570,6 +562,7 @@ def decide_approval(confirmation_id: str, req: ApprovalDecisionRequest,
                  or (gate_status == "ok" and gate_rec.get("action") == "propose_build_plan"))
             and session is not None and str(session.get("tenant_id")) == str(tenant)
             and session.get("org_id") is None and session.get("project_id") is None
+            and not session_store.is_standalone_revit_exemption(session)
             and not drawing_access.standalone_drawing_readable(
                 session["tenant_id"], session.get("drawing_id"),
             )):

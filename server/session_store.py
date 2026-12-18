@@ -113,7 +113,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 SERVER_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("SESSIONS_DB", str(SERVER_DIR / "sessions.db")))
@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   scope_handle    TEXT,
   title           TEXT,
   turn_count      INTEGER NOT NULL DEFAULT 0,
+  target          TEXT,
   UNIQUE(tenant_id, drawing_id)
 );
 
@@ -244,6 +245,10 @@ def _db() -> sqlite3.Connection:
         # tombstone so UNIQUE(tenant_id, drawing_id) is free again (0157).
         if "deleted_tenant_id" not in session_cols:
             _conn.execute("ALTER TABLE sessions ADD COLUMN deleted_tenant_id TEXT")
+        # Durable session target (0158, e.g. 'revit') so standalone Revit
+        # session identity survives restarts without trusting drawing_id prefix.
+        if "target" not in session_cols:
+            _conn.execute("ALTER TABLE sessions ADD COLUMN target TEXT")
         _conn.commit()
     return _conn
 
@@ -354,6 +359,7 @@ def _row_to_session(row: sqlite3.Row) -> Dict[str, Any]:
         "scope_handle": row["scope_handle"],
         "title": row["title"],
         "turn_count": row["turn_count"],
+        "target": row["target"],
     }
 
 
@@ -397,6 +403,7 @@ def _row_to_approval(row: sqlite3.Row) -> Dict[str, Any]:
 def get_or_create_session(
     tenant_id: str, drawing_id: str, model: Optional[str] = None,
     *, scope_kind: Optional[str] = None, scope_handle: Optional[str] = None,
+    target: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Idempotent per (tenant_id, drawing_id): INSERT OR IGNORE a fresh candidate
     row under the lock, then SELECT the (possibly pre-existing) row by the
@@ -416,6 +423,7 @@ def get_or_create_session(
     onto the row (last explicit scope wins) WITHOUT bumping updated_at, because
     re-attaching is not conversation activity and the list orders on it."""
     _validate_scope(scope_kind, scope_handle)
+    normalized_target = _normalize_session_target(target)
     ensure_started()
     candidate_id = str(uuid.uuid4())
     now = time.time()
@@ -424,10 +432,10 @@ def get_or_create_session(
         conn.execute(
             "INSERT OR IGNORE INTO sessions"
             " (session_id, tenant_id, drawing_id, status, created_at, updated_at,"
-            " last_seq, model, scope_kind, scope_handle)"
-            " VALUES (?,?,?,?,?,?,0,?,?,?)",
+            " last_seq, model, scope_kind, scope_handle, target)"
+            " VALUES (?,?,?,?,?,?,0,?,?,?,?)",
             (candidate_id, tenant_id, drawing_id, "active", now, now, model,
-             scope_kind, scope_handle),
+             scope_kind, scope_handle, normalized_target),
         )
         if model is not None:
             # Reflect an explicit model onto the (possibly pre-existing) row.
@@ -443,6 +451,15 @@ def get_or_create_session(
                 " AND (scope_kind IS NOT ? OR scope_handle IS NOT ?)",
                 (scope_kind, scope_handle, tenant_id, drawing_id,
                  scope_kind, scope_handle),
+            )
+        if normalized_target == "revit" and is_revit_drawing_id(drawing_id):
+            # Upgrade pre-existing Revit sessions cleanly without ever
+            # converting a non-Revit drawing session.
+            conn.execute(
+                "UPDATE sessions SET target = ?"
+                " WHERE tenant_id = ? AND drawing_id = ? AND deleted_at IS NULL"
+                " AND target IS NOT ?",
+                (normalized_target, tenant_id, drawing_id, normalized_target),
             )
         conn.commit()
         conn.row_factory = sqlite3.Row
@@ -1166,6 +1183,7 @@ def _pg_session(row: Dict[str, Any]) -> Dict[str, Any]:
         "scope_handle": row.get("scope_handle"),
         "title": row.get("title"),
         "turn_count": row.get("turn_count") or 0,
+        "target": row.get("target"),
     }
     # Keep legacy and unscoped PostgreSQL responses byte-compatible.  The
     # project keys appear only for a project-bound durable conversation.
@@ -1257,8 +1275,10 @@ def _pg_get_or_create_session(
     model: Optional[str] = None,
     org_id: Optional[str] = None, project_id: Optional[str] = None,
     scope_kind: Optional[str] = None, scope_handle: Optional[str] = None,
+    target: Optional[str] = None,
 ) -> Dict[str, Any]:
     _validate_scope(scope_kind, scope_handle)
+    normalized_target = _normalize_session_target(target)
     project_scoped = org_id is not None or project_id is not None
     if project_scoped:
         if org_id is None or project_id is None:
@@ -1283,11 +1303,12 @@ def _pg_get_or_create_session(
                 "INSERT INTO app_sessions"
                 " (session_id, tenant_id, drawing_id, status, created_at,"
                 " updated_at, last_seq, model, org_id, project_id,"
-                " scope_kind, scope_handle)"
-                " VALUES (%s,%s,%s,'active',%s,%s,0,%s,%s,%s,%s,%s)"
+                " scope_kind, scope_handle, target)"
+                " VALUES (%s,%s,%s,'active',%s,%s,0,%s,%s,%s,%s,%s,%s)"
                 " ON CONFLICT DO NOTHING",
                 (candidate_id, storage_tenant, drawing_id, now, now, model,
-                 canonical_org, canonical_project, scope_kind, scope_handle),
+                 canonical_org, canonical_project, scope_kind, scope_handle,
+                 normalized_target),
             )
             if model is not None:
                 conn.execute(
@@ -1306,6 +1327,14 @@ def _pg_get_or_create_session(
                     (scope_kind, scope_handle, canonical_org, canonical_project,
                      scope_kind, scope_handle),
                 )
+            if normalized_target == "revit" and is_revit_drawing_id(drawing_id):
+                conn.execute(
+                    "UPDATE app_sessions SET target = %s"
+                    " WHERE org_id = %s AND project_id = %s AND deleted_at IS NULL"
+                    " AND target IS DISTINCT FROM %s",
+                    (normalized_target, canonical_org, canonical_project,
+                     normalized_target),
+                )
             row = conn.execute(
                 "SELECT * FROM app_sessions WHERE org_id = %s AND project_id = %s",
                 (canonical_org, canonical_project),
@@ -1314,11 +1343,11 @@ def _pg_get_or_create_session(
             conn.execute(
                 "INSERT INTO app_sessions"
                 " (session_id, tenant_id, drawing_id, status, created_at, updated_at,"
-                " last_seq, model, scope_kind, scope_handle)"
-                " VALUES (%s,%s,%s,'active',%s,%s,0,%s,%s,%s)"
+                " last_seq, model, scope_kind, scope_handle, target)"
+                " VALUES (%s,%s,%s,'active',%s,%s,0,%s,%s,%s,%s)"
                 " ON CONFLICT (tenant_id, drawing_id) DO NOTHING",
                 (candidate_id, tenant_id, drawing_id, now, now, model,
-                 scope_kind, scope_handle),
+                 scope_kind, scope_handle, normalized_target),
             )
             if model is not None:
                 conn.execute(
@@ -1334,6 +1363,13 @@ def _pg_get_or_create_session(
                     "      OR scope_handle IS DISTINCT FROM %s)",
                     (scope_kind, scope_handle, tenant_id, drawing_id,
                      scope_kind, scope_handle),
+                )
+            if normalized_target == "revit" and is_revit_drawing_id(drawing_id):
+                conn.execute(
+                    "UPDATE app_sessions SET target = %s"
+                    " WHERE tenant_id = %s AND drawing_id = %s AND deleted_at IS NULL"
+                    " AND target IS DISTINCT FROM %s",
+                    (normalized_target, tenant_id, drawing_id, normalized_target),
                 )
             row = conn.execute(
                 "SELECT * FROM app_sessions WHERE tenant_id = %s AND drawing_id = %s",
@@ -2064,6 +2100,7 @@ def get_or_create_session(
     tenant_id: str, drawing_id: str, model: Optional[str] = None,
     *, org_id: Optional[str] = None, project_id: Optional[str] = None,
     scope_kind: Optional[str] = None, scope_handle: Optional[str] = None,
+    target: Optional[str] = None,
 ) -> Dict[str, Any]:
     mode = _store_mode()
     project_scoped = org_id is not None or project_id is not None
@@ -2074,7 +2111,7 @@ def get_or_create_session(
         return _pg_get_or_create_session(
             tenant_id, drawing_id, model=model, org_id=org_id,
             project_id=project_id, scope_kind=scope_kind,
-            scope_handle=scope_handle,
+            scope_handle=scope_handle, target=target,
         )
     if mode in _DUAL_WRITE_MODES:
         # Do not mutate the legacy authority when its required mirror is
@@ -2082,7 +2119,7 @@ def get_or_create_session(
         _pg_ensure_started()
     legacy = _legacy_get_or_create_session(
         tenant_id, drawing_id, model,
-        scope_kind=scope_kind, scope_handle=scope_handle,
+        scope_kind=scope_kind, scope_handle=scope_handle, target=target,
     )
     if mode in _DUAL_WRITE_MODES:
         postgres = _pg_get_or_create_session(
@@ -2090,6 +2127,7 @@ def get_or_create_session(
             session_id=legacy["session_id"], created_at=legacy["created_at"],
             model=legacy["model"],
             scope_kind=legacy["scope_kind"], scope_handle=legacy["scope_handle"],
+            target=legacy["target"],
         )
         _shadow_equal("session identity", legacy["session_id"], postgres["session_id"])
         if mode in _SHADOW_READ_MODES:
@@ -2771,18 +2809,48 @@ def update_session_revit_context(
     return deepcopy(merged)
 
 
-def is_revit_session_row(sess: Any) -> bool:
-    """Return True when a persisted session row is scoped to Revit.
+def _normalize_session_target(target: Optional[str]) -> Optional[str]:
+    if target is None:
+        return None
+    if not isinstance(target, str):
+        raise ValueError(f"target {target!r} must be a string")
+    cleaned = target.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in SESSION_TARGETS:
+        allowed = ", ".join(sorted(SESSION_TARGETS))
+        raise ValueError(f"target {target!r} is not allowed; choose one of: {allowed}")
+    return cleaned
 
-    Checks durable DB fields (`scope_kind` / `drawing_id`) so Revit session
-    detection survives restarts, worker switches, and in-memory LRU evictions.
-    """
-    if not isinstance(sess, dict):
+
+def is_revit_drawing_id(drawing_id: Any) -> bool:
+    """Return True when `drawing_id` uses the reserved `revit` / `revit:*` namespace."""
+    if not isinstance(drawing_id, str):
         return False
-    if sess.get("scope_kind") == "revit":
-        return True
-    drawing_id = str(sess.get("drawing_id") or "")
     return drawing_id == "revit" or drawing_id.startswith("revit:")
+
+
+def is_revit_session_row(sess: Optional[Mapping[str, Any]]) -> bool:
+    """Return True ONLY when a persisted session row has durable `target == 'revit'`.
+
+    Checks ONLY the durable DB `target` column — never unpersisted request
+    fields or `drawing_id` prefix alone — so spoofed `revit:*` drawing_ids
+    cannot masquerade as Revit sessions.
+    """
+    if not isinstance(sess, Mapping):
+        return False
+    return str(sess.get("target") or "").strip().lower() == "revit"
+
+
+def is_standalone_revit_exemption(sess: Optional[Mapping[str, Any]]) -> bool:
+    """Fail-closed helper for bypassing `standalone_drawing_readable`.
+
+    Requires BOTH a persisted `target == 'revit'` DB column AND a `drawing_id`
+    in the reserved `revit` / `revit:*` namespace.
+    """
+    if not isinstance(sess, Mapping):
+        return False
+    return is_revit_session_row(sess) and is_revit_drawing_id(sess.get("drawing_id"))
 
 
 def get_session_revit_context(

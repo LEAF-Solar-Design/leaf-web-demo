@@ -504,7 +504,7 @@ def build_packet(tenant_id: Any, drawing_id: str,
         "grant": _grant_status(str(tenant_id), grant_timeout_s=grant_timeout_s),
         "classifier_hint": classifier_hint,
     }
-    if revit_context is None and session_store.is_revit_session_row({"drawing_id": drawing_id}):
+    if revit_context is None and session_store.is_revit_drawing_id(drawing_id):
         revit_context = {"target": "revit", "scope_handle": drawing_id}
     if revit_context is not None:
         packet.update({
