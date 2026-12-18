@@ -1,6 +1,7 @@
 """HTTP routes for Studio Stripe billing (new Studio P4-S5), mounted under /api.
 
 * ``GET  /api/studio/billing/account``  caller org's plan, status and usage.
+* ``GET  /api/studio/billing/quote``    estimated turn cost without a credit hold.
 * ``POST /api/studio/billing/checkout`` owner-only; a Stripe Checkout URL.
 * ``POST /api/studio/billing/portal``   owner-only; a Stripe Customer Portal URL
   for the org's stored customer (manage payment methods, cancel online).
@@ -11,10 +12,12 @@
 """
 from __future__ import annotations
 
+import os
 import uuid
+from decimal import Decimal
 from typing import Any, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
@@ -98,6 +101,77 @@ def studio_billing_account(
         access = "unknown"
     return JSONResponse({**summary, "billing_access": access},
                         headers={"Cache-Control": "private, no-store"})
+
+
+def _require_cost_quote() -> None:
+    if os.environ.get("STUDIO_COST_QUOTE", "").strip().lower() not in ("1", "true"):
+        raise HTTPException(404, "Not Found")
+
+
+@router.get("/quote", dependencies=[Depends(_require_cost_quote)])
+def studio_billing_quote(
+    model: str = Query(..., min_length=1, max_length=128),
+    input_tokens: int = Query(..., ge=0, le=2_000_000),
+    output_tokens: int = Query(..., ge=0, le=2_000_000),
+    org_id: uuid.UUID = Depends(get_org_id),
+):
+    import api_prices
+    import studio_paid_turns as paid
+    from turn_runner import turn_budget_max_usd
+
+    from . import pricebook, studio_free_grants, studio_stripe
+
+    def cost(name: str) -> Optional[Decimal]:
+        # Flat rates: harness providerSpend.ts and gatewayModelPolicy.ts.
+        rates = {"gpt-5": ("1.25", "10"), "gpt-4.1": ("2", "8"),
+                 "deepseek/deepseek-v4.1-flash": ("0.14", "0.42")}.get(name.removeprefix("openai/"))
+        canonical = None if rates else api_prices.normalize_model_id(name)
+        if canonical is not None:
+            price, _ = api_prices.price_for_model(canonical, prompt_tokens=input_tokens)
+            rates = price.input, price.output
+        if rates is None:
+            return None
+        return (Decimal(rates[0]) * input_tokens + Decimal(rates[1]) * output_tokens) / 1_000_000
+
+    base = cost(model)
+    if base is None:
+        raise HTTPException(422, "Unknown model")
+    try:
+        fee = Decimal(pricebook.load_pricebook()["management_fee_pct"]) / 100
+        cfg = paid.free_grant_config()
+    except (ValueError, paid.GrantRefused):
+        raise HTTPException(503, "Pricing unavailable") from None
+    cap = turn_budget_max_usd()
+    low, high, after = min(base, cap), min(base * (1 + fee), cap), None
+    # Payer precedence of studio_paid_turns.reserve_turn / ai_budget.
+    with db.connection() as conn:
+        account = studio_stripe.account_summary(conn, org_id)
+        plan = account["plan"]
+        if paid._own_key_connected(conn, org_id, account=account):
+            source = "own_key"
+        elif plan != "none":
+            source = "blocked" if plan == "studio_byok" else "stripe_plan"
+        elif cfg is None:
+            source = "none"
+        else:
+            grant = studio_free_grants.budget_summary(conn, org_id)
+            new = grant["granted_usd"] == 0 and "waitlist" not in grant
+            balance = studio_free_grants.GRANT_USD if new else grant["remaining_usd"]
+            source = ("free_credit_waitlisted" if "waitlist" in grant
+                      else "free_credit" if new or not grant["exhausted"]
+                      else "free_credit_held" if paid._any_open_grant_hold(conn, org_id)
+                      else "free_credit_exhausted")
+    if cfg is not None and plan == "none" and source != "own_key":
+        # Grant turns run the server-pinned model with no management fee.
+        pinned = cost(cfg.model)
+        if pinned is None:
+            raise HTTPException(503, "Pricing unavailable")
+        low = high = min(pinned, cap, cfg.provider_max_usd)
+        after = max(Decimal(0), balance - high) if source == "free_credit" else balance
+    return JSONResponse({
+        "low_usd": float(low), "high_usd": float(high), "source": source,
+        "balance_after_usd": None if after is None else float(after),
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/checkout")

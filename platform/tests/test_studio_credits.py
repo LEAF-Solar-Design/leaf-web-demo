@@ -1196,6 +1196,110 @@ def test_resend_survives_completion_of_inflight_admission_email(waitlist, ledger
         assert g.mark_emailed(conn, org, generation=1, attempted_at=resend["email_attempted_at"])
 
 
+@pytest.fixture
+def quote_client(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from leaf_platform import studio_stripe_api as billing
+
+    app = FastAPI()
+    app.include_router(billing.router)
+    org = uuid.uuid4()
+    app.dependency_overrides[billing.get_org_id] = lambda: org
+    monkeypatch.setenv("STUDIO_COST_QUOTE", "1")
+    monkeypatch.setenv("LEAF_TURN_BUDGET_MAX_USD", "1")
+    for name, value in (("ENABLED", "1"), ("DAILY_USD", "100"), ("OPENROUTER_SECRET_ID", "s")):
+        monkeypatch.setenv(f"LEAF_STUDIO_FREE_GRANT_{name}", value)
+    monkeypatch.setenv("LEAF_STUDIO_PROVIDER_MAX_USD", "0.5")
+    monkeypatch.delenv("LEAF_STUDIO_FREE_GRANT_MODEL", raising=False)
+    with TestClient(app) as client:
+        yield client, org
+
+
+def test_quote_gate_and_invalid_prices_precede_balance_reads(quote_client, monkeypatch):
+    from leaf_platform import studio_stripe_api as billing
+
+    client, _ = quote_client
+    monkeypatch.setattr(billing.db, "connection", lambda: pytest.fail("unexpected ledger read"))
+    path = "/studio/billing/quote"
+    params = dict(model="claude-sonnet-5", input_tokens=1000, output_tokens=100)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.delenv("STUDIO_COST_QUOTE")
+    assert client.get(path, params=params).status_code == 404
+    monkeypatch.setenv("STUDIO_COST_QUOTE", "false")
+    assert client.get(path).status_code == 404
+    monkeypatch.setenv("STUDIO_COST_QUOTE", "true")
+    for invalid in (dict(model="unknown"), dict(input_tokens=-1), dict(output_tokens=2_000_001)):
+        assert client.get(path, params={**params, **invalid}).status_code == 422
+
+
+def test_quote_payer_precedence_reads_only_authenticated_org(quote_client, monkeypatch):
+    from contextlib import nullcontext
+    import studio_paid_turns as paid
+    from leaf_platform import pricebook, studio_free_grants as grants, studio_stripe, studio_stripe_api as billing
+
+    client, org = quote_client
+    other = str(uuid.uuid4())
+    reads, state = [], {}
+    monkeypatch.setattr(billing.db, "connection", nullcontext)
+    monkeypatch.setattr(studio_stripe, "account_summary", lambda c, o: reads.append(o) or {"plan": state["plan"]})
+    monkeypatch.setattr(paid, "_own_key_connected", lambda c, o, account: reads.append(o) or state["own"])
+    monkeypatch.setattr(paid, "_any_open_grant_hold", lambda c, o: reads.append(o) or state["held"])
+    # Leftover grant cents: never free_credit on a paid plan, never unused when exhausted.
+    monkeypatch.setattr(grants, "budget_summary", lambda c, o: reads.append(o) or {
+        "granted_usd": D(1), "remaining_usd": D(state["left"]), "exhausted": D(state["left"]) < D("0.05")})
+    monkeypatch.setattr(pricebook, "load_pricebook", lambda: {"management_fee_pct": "15"})
+    params = dict(model="claude-sonnet-5", input_tokens=1000, output_tokens=100, org_id=other)
+    paid_band = {"low_usd": 0.003, "high_usd": 0.00345, "balance_after_usd": None}
+    pinned = {"low_usd": 0.000182, "high_usd": 0.000182}  # deepseek-v4.1-flash, no fee
+    for plan, own, left, held, expected in (
+            ("studio_usage", False, "0.5", False, {**paid_band, "source": "stripe_plan"}),
+            ("studio_byok", False, "0.5", False, {**paid_band, "source": "blocked"}),
+            ("none", True, "0.5", False, {**paid_band, "source": "own_key"}),
+            ("none", False, "0.5", False, {**pinned, "source": "free_credit", "balance_after_usd": 0.499818}),
+            ("none", False, "0.01", True, {**pinned, "source": "free_credit_held", "balance_after_usd": 0.01}),
+            ("none", False, "0", False, {**pinned, "source": "free_credit_exhausted", "balance_after_usd": 0})):
+        state.update(plan=plan, own=own, left=left, held=held)
+        reads.clear()
+        response = client.get("/studio/billing/quote", params=params, headers={"X-Org-Id": other})
+        assert set(reads) == {org} and response.json() == expected, (plan, own, left)
+    assert client.get("/studio/billing/quote", params={**params, "model": paid.DEFAULT_FREE_GRANT_MODEL}).json() == {
+        **pinned, "source": "free_credit_exhausted", "balance_after_usd": 0}
+
+
+def test_quote_preserves_balance_and_open_hold(ledger, grant_key, quote_client, monkeypatch):
+    from leaf_platform import pricebook, studio_free_grants as grants
+
+    client, org = quote_client
+    conn = ledger.conn
+    monkeypatch.setattr(grants, "DAILY_CAP_KEY", ledger.cap("free_grant_day"))
+    monkeypatch.setattr(pricebook, "load_pricebook", lambda: {"management_fee_pct": "15"})
+    grants.ensure_free_grant(conn, org, f"auth0|{ledger.tag}")
+    grants.reserve_grant_turn(conn, org, turn_ref=ledger.ref("quote"),
+                              cap_usd=D("0.25"), daily_cap_usd=D("999999"))
+    before = grants.budget_summary(conn, org)
+    assert before["remaining_usd"] == D("0.75")
+
+    def holds():
+        rows = conn.execute("SELECT * FROM studio_credit_holds WHERE principal_kind = 'org' "
+                            "AND principal_id = %s", (grants.principal(org).id,)).fetchall()
+        conn.commit()
+        return rows
+
+    original = holds()
+    assert len(original) == 1
+    params = dict(model="claude-sonnet-5", input_tokens=100_000, output_tokens=0)
+    response = client.get("/studio/billing/quote", params=params)
+    assert response.json() == {"low_usd": 0.014, "high_usd": 0.014,
+                               "source": "free_credit", "balance_after_usd": 0.736}
+    params["output_tokens"] = 2_000_000  # capped at the 0.5 provider max
+    response = client.get("/studio/billing/quote", params=params)
+    assert response.json() == {"low_usd": 0.5, "high_usd": 0.5,
+                               "source": "free_credit", "balance_after_usd": 0.25}
+    assert grants.budget_summary(conn, org) == before
+    assert holds() == original
+
+
 # --------------------------------------------------------------------------- #
 # Local-model turns (LocalLink, DESIGN 3.8 and A1): $0 credit, one usage row
 # --------------------------------------------------------------------------- #
