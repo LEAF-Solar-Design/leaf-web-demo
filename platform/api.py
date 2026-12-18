@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, Literal, NamedTuple, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
@@ -1236,6 +1236,28 @@ def export_project(
     return _lifecycle_response(lambda: project_lifecycle.export_project(
         actor.org_id, project_id, actor.binding_id, idempotency_key=idempotency_key,
     ))
+
+
+def _require_account_export(response: Response) -> None:
+    if not org_export.account_export_enabled():
+        raise HTTPException(404, "Not Found")
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+@router.post("/studio/account/export", status_code=202, dependencies=[Depends(_require_account_export)])
+def request_account_export(
+    background: BackgroundTasks,
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+    actor: _LifecycleActor = Depends(_get_lifecycle_actor),
+):
+    export_id = _lifecycle_response(lambda: org_export.request_account_export(actor, idempotency_key))
+    background.add_task(org_export.run_account_export, export_id)
+    return {"export_id": export_id}
+
+
+@router.get("/studio/account/export/{export_id}", dependencies=[Depends(_require_account_export)])
+def account_export_state(export_id: uuid.UUID, actor: _LifecycleActor = Depends(_get_lifecycle_actor)):
+    return _lifecycle_response(lambda: org_export.account_export_state(actor, export_id))
 
 
 @router.post("/orgs/{org_id}/export")

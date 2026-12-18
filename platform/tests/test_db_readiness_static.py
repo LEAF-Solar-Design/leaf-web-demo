@@ -20,6 +20,20 @@ _SPEC.loader.exec_module(db)
 _THIS_FILE = "platform/tests/test_db_readiness_static.py"
 
 
+def test_studio_data_export_readiness():
+    sql = (db._PKG_DIR / "migrations" / "0153_studio_data_export.sql").read_text(encoding="utf-8")
+    assert db.required_columns_for_selected_authorities({})["studio_data_exports"] == {
+        "export_id", "org_id", "user_id", "binding_id", "idempotency_key",
+        "state", "lease_token", "lease_until", "created_at",
+    }
+    catalog = db.required_catalog_for_selected_authorities({})
+    for suffix in ("pkey", "org_id_fkey", "binding", "replay", "state", "lease"):
+        assert catalog["constraints"]["studio_data_exports_" + suffix]["relation"] == "studio_data_exports"
+    assert "UNIQUE (org_id, user_id, idempotency_key)" in sql
+    assert "ON studio_data_exports(org_id, user_id) WHERE state IN ('queued','running')" in sql
+    assert catalog["indexes"]["studio_data_exports_active"]["relation"] == "studio_data_exports"
+
+
 def test_acceptance_schema_readiness_contract(monkeypatch):
     from contextlib import nullcontext
 

@@ -286,6 +286,7 @@ ORG_FK_TABLES = {
     "org_invitation_receipts": "purged",
     "studio_full_access": "purged",
     "studio_account_deletions": "retained: user-scoped deletion receipts for retry safety",
+    "studio_data_exports": "purged",
     "studio_byok_keys": "purged",
     "studio_accounts": "purged",  # Stripe ids scrubbed when kept as the invoices' parent
     "workspace_integrations": "purged",

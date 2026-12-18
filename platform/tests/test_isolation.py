@@ -56,6 +56,7 @@ def test_api_cross_org_get_is_404_not_403(client, make_org):
     assert str(p_a.project_id) not in ids
 
 
+@pytest.mark.usefixtures("make_org")
 def test_retained_plugin_history(monkeypatch):
     org, project, actor = uuid4(), uuid4(), uuid4()
     path = lifecycle.PLUGIN_SOURCE_PATH
@@ -324,3 +325,71 @@ def test_template_copy_rolls_back_before_receipt(client, template_workspace, tem
         assert response.json()["detail"] == "failed after copying drawing and build"
     assert store.list_projects(UUID(own["X-Org-Id"])) == []
     assert client.post(path, headers=own, json=body).json()["created"] is True
+
+
+def test_account_export_closed_before_auth(client, monkeypatch):
+    monkeypatch.delenv("STUDIO_DATA_EXPORT", raising=False)
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    path = "/api/studio/account/export"
+    assert client.post(path).status_code == 404
+    assert client.get(f"{path}/{uuid4()}").status_code == 404
+
+
+def test_account_export_isolation_and_replay(client, make_org, monkeypatch):
+    import io
+    import json
+    import zipfile
+
+    from leaf_platform import org_export
+
+    monkeypatch.setenv("STUDIO_DATA_EXPORT", "true")
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "0")
+    path = "/api/studio/account/export"
+
+    def member(org, name):
+        binding = store.create_identity_binding(org, "auth0", str(uuid4()))
+        project = lifecycle.create_blank_project(
+            org, binding.binding_id, name=name, idempotency_key=str(uuid4()),
+        )["project"]
+        store.create_drawing_artifact(org, UUID(project["project_id"]), name)
+        return {"X-Org-Id": str(org), "X-Actor-Binding-Id": str(binding.binding_id),
+                "Idempotency-Key": "export-once"}
+
+    org = make_org().org_id
+    own = member(org, "Own project")
+    peer = member(org, "Unshared project")
+    other = member(make_org().org_id, "Other tenant")
+    assert client.post(path, headers={**own, "X-Org-Id": other["X-Org-Id"]}).status_code == 404
+
+    class Capture(org_export.RecordingDelivery):
+        def store_private_zip(self, export_id, archive):
+            self.archive = archive
+            return super().store_private_zip(export_id, archive)
+
+    recorder = Capture()
+    monkeypatch.setattr(org_export, "delivery", recorder)
+    with monkeypatch.context() as pending:
+        pending.setattr(org_export, "run_account_export", lambda export_id: None)
+        first = client.post(path, headers=own)
+        assert first.status_code == 202
+        assert client.post(path, headers=own).json() == first.json()
+        assert client.post(path, headers={**own, "Idempotency-Key": "second"}).status_code == 409
+
+    export_id = first.json()["export_id"]
+    status = f"{path}/{export_id}"
+    assert client.get(status, headers=other).status_code == 404
+    assert client.get(status, headers=peer).status_code == 404
+    assert client.get(status, headers=own).json()["state"] == "queued"
+    assert client.post(path, headers=own).json() == first.json()
+    assert client.get(status, headers=own).json()["state"] == "completed"
+    assert recorder.stored == recorder.emailed == UUID(export_id)
+    with zipfile.ZipFile(io.BytesIO(recorder.archive)) as archive:
+        projects = json.loads(archive.read("projects.json"))
+        assert [(p["org_id"], p["name"]) for p in projects] == [(str(org), "Own project")]
+        assert [d["name"] for d in json.loads(archive.read("drawings.json"))] == ["Own project"]
+        for name in archive.namelist():
+            data = archive.read(name)
+            assert b"Other tenant" not in data
+            assert b"Unshared project" not in data
+    assert client.post(path, headers=own).json() == first.json()

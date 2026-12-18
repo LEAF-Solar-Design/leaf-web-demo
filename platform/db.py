@@ -58,6 +58,10 @@ _MIGRATION_LEDGER_COLUMNS = {"name", "sha256", "applied_at"}
 # compatibility contract, not a provider choice. Additions stay additive so an
 # older application can continue to read a database prepared by a newer image.
 _REQUIRED_COLUMNS = {
+    "studio_data_exports": {
+        "export_id", "org_id", "user_id", "binding_id", "idempotency_key",
+        "state", "lease_token", "lease_until", "created_at",
+    },
     "browser_static_build_admissions": {
         "tenant_id", "organization_id", "project_id", "repo_key", "job_id",
         "actor_binding_id", "source_request_id", "version", "receipt_digest",
@@ -942,6 +946,20 @@ def _catalog_contract(relation: str, *definition_fragments: str) -> Dict[str, An
 # stores, the project lifecycle is part of the canonical platform API whenever
 # this application image is running.
 _REQUIRED_CONSTRAINTS = {
+    "studio_data_exports_pkey": _catalog_contract(
+        "studio_data_exports", "PRIMARY KEY (export_id)"),
+    "studio_data_exports_org_id_fkey": _catalog_contract(
+        "studio_data_exports", "FOREIGN KEY (org_id)", "REFERENCES orgs(org_id)", "ON DELETE CASCADE"),
+    "studio_data_exports_binding": _catalog_contract(
+        "studio_data_exports", "FOREIGN KEY (org_id, binding_id)",
+        "REFERENCES identity_bindings(platform_tenant_id, binding_id)", "ON DELETE CASCADE"),
+    "studio_data_exports_replay": _catalog_contract(
+        "studio_data_exports", "UNIQUE (org_id, user_id, idempotency_key)"),
+    "studio_data_exports_state": _catalog_contract(
+        "studio_data_exports", "CHECK", "state = ANY (ARRAY['queued', 'running', 'completed', 'failed'])"),
+    "studio_data_exports_lease": _catalog_contract(
+        "studio_data_exports", "CHECK", "state = 'running'", "lease_token IS NOT NULL",
+        "lease_until IS NOT NULL", "state <> 'running'", "lease_token IS NULL", "lease_until IS NULL"),
     "browser_static_build_admissions_pkey": _catalog_contract(
         "browser_static_build_admissions", "PRIMARY KEY (tenant_id, project_id, job_id)"),
     "org_invitations_pkey": _catalog_contract("org_invitations", "PRIMARY KEY (id)"),
@@ -1621,6 +1639,9 @@ _REQUIRED_CONSTRAINTS = {
 }
 
 _REQUIRED_INDEXES = {
+    "studio_data_exports_active": _catalog_contract(
+        "studio_data_exports", "CREATE UNIQUE INDEX", "(org_id, user_id)",
+        "WHERE", "state = ANY (ARRAY['queued', 'running'])"),
     "studio_account_deletions_pending": _catalog_contract(
         "studio_account_deletions", "CREATE UNIQUE INDEX", "(org_id, user_id)",
         "WHERE", "'scheduled'", "'purging'"),
