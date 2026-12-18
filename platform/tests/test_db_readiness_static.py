@@ -20,6 +20,21 @@ _SPEC.loader.exec_module(db)
 _THIS_FILE = "platform/tests/test_db_readiness_static.py"
 
 
+def test_session_turn_variants_readiness():
+    sql = (db._PKG_DIR / "migrations" / "0154_session_turn_variants.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE" not in sql.upper()
+    assert "REFERENCES app_sessions(session_id, org_id, project_id) ON DELETE CASCADE" in sql
+    assert "ON app_session_turn_variants(session_id, turn_index) WHERE active" in sql
+    table = "app_session_turn_variants"
+    assert db._AUTHORITY_REQUIRED_COLUMNS["sessions"][table] == {
+        "session_id", "tenant_id", "org_id", "project_id", "group_id",
+        "turn_index", "variant_index", "branch_json", "active", "created_at",
+    }
+    for suffix in ("pkey", "scope", "tenant", "position"):
+        assert db._AUTHORITY_REQUIRED_CONSTRAINTS["sessions"][table + "_" + suffix]["relation"] == table
+    assert db._AUTHORITY_REQUIRED_INDEXES["sessions"]["idx_app_session_turn_variants_active"]["relation"] == table
+
+
 def test_studio_data_export_readiness():
     sql = (db._PKG_DIR / "migrations" / "0153_studio_data_export.sql").read_text(encoding="utf-8")
     assert db.required_columns_for_selected_authorities({})["studio_data_exports"] == {
