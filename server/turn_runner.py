@@ -2946,6 +2946,9 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                         except Exception as exc:
                             # Optional display metadata must never end a paid turn.
                             print(f"[leaf-agent] pricing unavailable: {type(exc).__name__}", file=sys.stderr)
+                    # Fail closed: strip any untrusted upstream payer/charge_usd before stamping,
+                    # so a stamping failure or absent receipt can never pass spoofed billing fields.
+                    data = {k: v for k, v in data.items() if k not in ("payer", "charge_usd")}
                     if turn_receipt is not None:
                         try:
                             data = turn_receipt.stamp_usage(data)

@@ -215,6 +215,33 @@ export function turnRouteKind(input: ConverseTurnInput, opts?: { routeKind?: unk
   return raw;
 }
 
+const MAX_CHARGE_MICROS = 999_999_999_999n;
+
+/** Exact decimal ROUND_CEILING to microdollars (matches studio_credits.MAX_USD & ROUND_CEILING). */
+function ceilMicroUsd(value: number): number | undefined {
+  if (!Number.isFinite(value) || value < 0 || value > 999_999.999999) return undefined;
+  if (value === 0) return 0;
+  // Parse ECMA-262 shortest decimal representation (matches Python Decimal(str(value))).
+  const [mantissa, expPart] = String(value).toLowerCase().split("e");
+  const exp = expPart ? Number.parseInt(expPart, 10) : 0;
+  const dot = mantissa.indexOf(".");
+  const digits = (dot >= 0 ? mantissa.slice(0, dot) + mantissa.slice(dot + 1) : mantissa).replace(/^0+/, "");
+  if (!digits) return 0;
+  const fracLen = dot >= 0 ? mantissa.length - dot - 1 : 0;
+  const shift = exp - fracLen + 6;
+  let micros: bigint;
+  if (shift >= 0) {
+    micros = BigInt(digits + "0".repeat(shift));
+  } else {
+    const cut = digits.length + shift;
+    const head = cut > 0 ? digits.slice(0, cut) : "0";
+    const tail = cut > 0 ? digits.slice(cut) : digits;
+    micros = BigInt(head) + (/[1-9]/.test(tail) ? 1n : 0n);
+  }
+  if (micros > MAX_CHARGE_MICROS) return undefined;
+  return Number(micros) / 1e6;
+}
+
 const ROUTE_MISMATCH_ERROR = {
   error_code: "route_mismatch",
   message: "Your model choice changed while this message was being sent. Send it again.",
@@ -547,7 +574,7 @@ export class SpineTurnAdapter implements ConverseRunner {
         if (local) {
           stamp.payer = "local_device";
           stamp.charge_usd = 0;
-          if (typeof ev.data.model !== "string" && Array.isArray(ev.data.models)
+          if ((typeof ev.data.model !== "string" || !ev.data.model.trim()) && Array.isArray(ev.data.models)
               && typeof ev.data.models[0] === "string" && ev.data.models[0].trim()) {
             stamp.model = ev.data.models[0].trim();
           }
@@ -559,7 +586,8 @@ export class SpineTurnAdapter implements ConverseRunner {
             && (ev.data.total_cost_usd > 0
               || ((ev.data.author_cost_usd === undefined || ev.data.author_cost_usd === 0)
                 && (ev.data.reported_cost_usd === undefined || ev.data.reported_cost_usd === 0)))) {
-          stamp.charge_usd = ev.data.total_cost_usd;
+          const ceiled = ceilMicroUsd(ev.data.total_cost_usd);
+          if (ceiled !== undefined) stamp.charge_usd = ceiled;
         }
         // What this harness passed to the SDK is recorded here, never read back from model prose.
         if (byokEffort !== undefined) {

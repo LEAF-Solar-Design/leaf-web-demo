@@ -2292,6 +2292,51 @@ describe("gateway turns with a per-turn key", () => {
         model: "deepseek/deepseek-v4.1-flash", charge_usd: 0,
       });
     }
+    // Defect #7: microdollar ROUND_CEILING parity (1e-7 -> 1e-6, 0.00029 stays exact, > MAX_USD omitted)
+    // and whitespace-only local_device model falls back to models[0].
+    const runUsage = async (usage: Record<string, unknown>, isLocal = false) => {
+      const runner: ReturnType<Ports["runnerFor"]> = {
+        async *run() {
+          yield { type: "usage", usage };
+          yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+        },
+      };
+      const tenantRunnerFor = Object.assign(async () => null, isLocal
+        ? {
+            localTurn: async () => ({
+              runner, secrets: [],
+              local: { label: "LocalLink", offline_policy: "ask" as const, release: () => {}, relayError: () => undefined },
+            }),
+          }
+        : {
+            directChat: async () => ({
+              runner, secrets: [],
+              spend: { identity: { provider: "gateway", gateway_preset: "openrouter", model: "deepseek/deepseek-v4.1-flash" } } as unknown as ProviderSpend,
+            }),
+          }) as Ports["tenantRunnerFor"];
+      const adapter = new SpineTurnAdapter({
+        oauth: { async getGrant() { throw new Error("unexpected getGrant"); } },
+        appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+        runnerFor: () => { throw new Error("unexpected Claude runner"); },
+        tenantRunnerFor,
+      });
+      const out: HarnessTurnEvent[] = [];
+      for await (const ev of adapter.runTurn({
+        tenant_id: "acme", session_id: "sess-ceil", turn_id: "turn-ceil",
+        drawing_id: "rooftop_demo", text: "hi", messages: [],
+      }, isLocal ? { subject: "user-a", routeKind: "local_device" } : undefined)) out.push(ev);
+      return out.find(e => e.type === "turn_usage")?.data;
+    };
+    expect(await runUsage({ total_cost_usd: 1e-7, cost_source: "provider", usage_incomplete: false }))
+      .toMatchObject({ charge_usd: 0.000001 });
+    expect(await runUsage({ total_cost_usd: 0.00029, cost_source: "provider", usage_incomplete: false }))
+      .toMatchObject({ charge_usd: 0.00029 });
+    expect(await runUsage({ total_cost_usd: 999_999.999999, cost_source: "provider", usage_incomplete: false }))
+      .toMatchObject({ charge_usd: 999_999.999999 });
+    expect(await runUsage({ total_cost_usd: 1_000_000, cost_source: "provider", usage_incomplete: false }))
+      .not.toHaveProperty("charge_usd");
+    expect(await runUsage({ model: "   ", models: ["qwen3:8b"] }, true))
+      .toMatchObject({ model: "qwen3:8b", payer: "local_device", charge_usd: 0 });
   });
 
   it.each([

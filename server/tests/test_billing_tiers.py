@@ -1350,17 +1350,17 @@ def test_r1_turn_usage_receipt_stamps_all_payers_and_strips_spoofed_fields(grant
         paid.TurnRoute("local_device", LOCAL_DEVICE, "qwen3:8b"), Decimal("1"),
     )
 
-    # 1. Lite free credit (metered + $0 provider refusal + incomplete fails closed)
+    # 1. Lite free credit (metered + $0 provider refusal + incomplete/unknown/MAX_USD fail closed)
     free_ok = paid.stamp_turn_usage(
         {"provider": "gateway", "gateway_preset": "openrouter",
-         "model": "deepseek/deepseek-v4.1-flash", "total_cost_usd": 0.001234,
+         "model": "deepseek/deepseek-v4.1-flash", "total_cost_usd": 0.0012341,
          "cost_source": "provider", "usage_incomplete": False,
          "payer": "byok_openrouter", "charge_usd": 0},
         paid=grant_turn,
     )
     assert free_ok["model"] == "deepseek/deepseek-v4.1-flash"
     assert free_ok["payer"] == "free_credit"
-    assert free_ok["charge_usd"] == 0.001234
+    assert free_ok["charge_usd"] == 0.001235  # ROUND_CEILING to microdollars
 
     free_zero = paid.stamp_turn_usage(
         {"provider": "gateway", "gateway_preset": "openrouter",
@@ -1370,18 +1370,38 @@ def test_r1_turn_usage_receipt_stamps_all_payers_and_strips_spoofed_fields(grant
     )
     assert free_zero["payer"] == "free_credit" and free_zero["charge_usd"] == 0.0
 
-    free_incomplete = paid.stamp_turn_usage(
+    for bad_free in [
         {"provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
          "usage_incomplete": True, "cost_source": "unknown", "charge_usd": 0.0},
-        paid=grant_turn,
-    )
-    assert free_incomplete["payer"] == "free_credit"
-    assert "charge_usd" not in free_incomplete
+        # Defect #7: author_spend_unknown must fail closed even when total_cost_usd > 0
+        {"provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
+         "total_cost_usd": 0.001, "cost_source": "provider", "author_spend_unknown": True},
+        # Defect #7: exceed studio_credits.MAX_USD (999999.999999)
+        {"provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
+         "total_cost_usd": 1_000_000.0, "cost_source": "provider"},
+        {"provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
+         "total_cost_usd": 999_999.9999991, "cost_source": "provider"},
+    ]:
+        out = paid.stamp_turn_usage(bad_free, paid=grant_turn)
+        assert out["payer"] == "free_credit" and "charge_usd" not in out, bad_free
+    assert paid.grant_outcome(
+        {"total_cost_usd": 0.001, "cost_source": "provider", "author_spend_unknown": True}
+    ) == ("unknown", None)
 
-    # 2. OpenRouter BYOK (usable key header only; sentinel key never claims BYOK)
+    # 2. OpenRouter BYOK (Defect #1, #5, #6: strict key format, provider=="gateway", strict cost verification)
     assert paid.has_usable_gateway_key({paid.GATEWAY_KEY_HEADER: "sk-or-v1-user"}) is True
-    assert paid.has_usable_gateway_key({paid.GATEWAY_KEY_HEADER: paid.UNAVAILABLE_GATEWAY_KEY}) is False
-    assert paid.has_usable_gateway_key({}) is False
+    for bad_hdr in [
+        {},
+        {paid.GATEWAY_KEY_HEADER: paid.UNAVAILABLE_GATEWAY_KEY},
+        {paid.GATEWAY_KEY_HEADER: "SK-OR-UNAVAILABLE"},
+        {paid.GATEWAY_KEY_HEADER: "  sk-or-unavailable  "},
+        {paid.GATEWAY_KEY_HEADER: "not-a-key"},
+        {paid.GATEWAY_KEY_HEADER: "sk-or-"},
+        {paid.GATEWAY_KEY_HEADER: "sk-or-" + "a" * 600},
+        {paid.GATEWAY_KEY_HEADER: "sk-or-abc\nxyz"},
+        {paid.GATEWAY_KEY_HEADER: "sk-or-abc xyz"},
+    ]:
+        assert paid.has_usable_gateway_key(bad_hdr) is False, bad_hdr
     byok = paid.stamp_turn_usage(
         {"provider": "gateway", "gateway_preset": "openrouter",
          "model": "anthropic/claude-sonnet-4.6", "total_cost_usd": 0.0152,
@@ -1390,8 +1410,46 @@ def test_r1_turn_usage_receipt_stamps_all_payers_and_strips_spoofed_fields(grant
     )
     assert (byok["model"], byok["payer"], byok["charge_usd"]) == (
         "anthropic/claude-sonnet-4.6", "byok_openrouter", 0.0152)
+    # Defect #5: provider=None must NOT be misclassified as byok_openrouter
+    byok_no_prov = paid.stamp_turn_usage(
+        {"total_cost_usd": 0.01, "cost_source": "provider"},
+        paid=None, byok_openrouter=True,
+    )
+    assert "payer" not in byok_no_prov and "charge_usd" not in byok_no_prov
+    # Defect #1: byok_openrouter never fabricates $0.00 or accepts unknown/unverified spend
+    for bad_byok in [
+        {"provider": "gateway", "total_cost_usd": 0, "cost_source": "unknown"},
+        {"provider": "gateway", "total_cost_usd": 0},
+        {"provider": "gateway", "total_cost_usd": 0, "cost_source": "provider", "author_cost_usd": 0.05},
+        {"provider": "gateway", "total_cost_usd": 0.01, "cost_source": "provider", "author_spend_unknown": True},
+        {"provider": "gateway", "total_cost_usd": 1_000_000.0, "cost_source": "provider"},
+        {"provider": "gateway", "total_cost_usd": 1e100, "cost_source": "provider"},
+    ]:
+        out = paid.stamp_turn_usage(bad_byok, paid=None, byok_openrouter=True)
+        assert out["payer"] == "byok_openrouter" and "charge_usd" not in out, bad_byok
 
-    # 3. LocalLink device turn (always $0, even if untrusted usage claims spend)
+    # 3. Trial (Defect #2: settles total_cost_usd only, never prefers reported_cost_usd, preserves BYOK)
+    trial_ok = paid.stamp_turn_usage(
+        {"provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
+         "reported_cost_usd": 0.0, "total_cost_usd": 0.25, "cost_source": "provider"},
+        paid=None, dispatch_source="trial",
+    )
+    assert (trial_ok["payer"], trial_ok["charge_usd"]) == ("free_credit", 0.25)
+    for bad_trial in [
+        {"provider": "gateway", "total_cost_usd": 0, "cost_source": "unknown"},
+        {"provider": "gateway", "total_cost_usd": 0},
+        {"provider": "gateway", "total_cost_usd": 0, "cost_source": "provider", "author_cost_usd": 0.05},
+        {"provider": "gateway", "total_cost_usd": 0.01, "cost_source": "provider", "author_spend_unknown": True},
+    ]:
+        out = paid.stamp_turn_usage(bad_trial, paid=None, dispatch_source="trial")
+        assert out["payer"] == "free_credit" and "charge_usd" not in out, bad_trial
+    trial_byok = paid.stamp_turn_usage(
+        {"provider": "gateway", "total_cost_usd": 0.02, "cost_source": "provider"},
+        paid=None, dispatch_source="trial", byok_openrouter=True,
+    )
+    assert (trial_byok["payer"], trial_byok["charge_usd"]) == ("byok_openrouter", 0.02)
+
+    # 4. LocalLink device turn (always $0, even if untrusted usage claims spend)
     local = paid.stamp_turn_usage(
         {"provider": "openai_compatible", "models": ["qwen3:8b"],
          "total_cost_usd": 9.99, "payer": "paid_workspace", "charge_usd": 9.99},
@@ -1399,7 +1457,7 @@ def test_r1_turn_usage_receipt_stamps_all_payers_and_strips_spoofed_fields(grant
     )
     assert (local["model"], local["payer"], local["charge_usd"]) == ("qwen3:8b", "local_device", 0.0)
 
-    # 4. Paid workspace (uses measured reported_cost_usd, never unverified estimates)
+    # 5. Paid workspace (Defect #3: measured reported_cost_usd ONLY, reconciled with PaidTurn.finish)
     ws = paid.stamp_turn_usage(
         {"provider": "anthropic", "models": ["claude-sonnet-4-5"],
          "reported_cost_usd": 0.0234569, "total_cost_usd": 0.19},
@@ -1407,11 +1465,24 @@ def test_r1_turn_usage_receipt_stamps_all_payers_and_strips_spoofed_fields(grant
     )
     assert (ws["model"], ws["payer"], ws["charge_usd"]) == (
         "claude-sonnet-4-5", "paid_workspace", 0.023456)
-    ws_est_only = paid.stamp_turn_usage(
+    for bad_ws in [
         {"provider": "anthropic", "models": ["claude-sonnet-4-5"], "total_cost_usd": 0.19},
-        paid=paid_turn,
+        {"provider": "openai", "total_cost_usd": 0.1234561, "cost_source": "provider", "usage_incomplete": False},
+        {"provider": "openai", "total_cost_usd": 0, "cost_source": "provider", "author_cost_usd": 0.05},
+        {"provider": "openai", "total_cost_usd": 0, "cost_source": "provider", "author_spend_unknown": True},
+        {"provider": "anthropic", "reported_cost_usd": 0.0, "author_cost_usd": 0.05},
+        {"provider": "anthropic", "reported_cost_usd": 0.01, "author_spend_unknown": True},
+        {"provider": "anthropic", "reported_cost_usd": 1_000_000.0},
+        {"provider": "anthropic", "reported_cost_usd": 1e100},
+    ]:
+        out = paid.stamp_turn_usage(bad_ws, paid=paid_turn)
+        assert out["payer"] == "paid_workspace" and "charge_usd" not in out, bad_ws
+    # PaidTurn + byok_openrouter with reported_cost_usd > 0 stays reconciled with PaidTurn.finish
+    ws_gw_measured = paid.stamp_turn_usage(
+        {"provider": "gateway", "reported_cost_usd": 0.05, "total_cost_usd": 0.05, "cost_source": "provider"},
+        paid=paid_turn, byok_openrouter=True,
     )
-    assert ws_est_only["payer"] == "paid_workspace" and "charge_usd" not in ws_est_only
+    assert (ws_gw_measured["payer"], ws_gw_measured["charge_usd"]) == ("paid_workspace", 0.05)
 
 
 def test_r1_relay_streams_stamped_turn_usage_and_free_provider_error_charges_zero(
@@ -1481,3 +1552,26 @@ def test_r1_relay_streams_stamped_turn_usage_and_free_provider_error_charges_zer
     assert settle.call_count == 1
     assert settle.call_args.kwargs["outcome"] == "no_model"
     assert settle.call_args.kwargs["cost_usd"] == 0
+
+    # Defect #4: relay fails closed if stamp_usage raises — spoofed payer/charge_usd are stripped
+    done.clear()
+    appended.clear()
+
+    class _ExplodingReceipt:
+        def stamp_usage(self, _data):
+            raise RuntimeError("boom")
+
+    spoofed_resp = _StreamResp([
+        {"type": "turn_usage", "data": {
+            "provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
+            "payer": "local_device", "charge_usd": 0.0,
+        }},
+        {"type": "turn_complete", "data": {"stop_reason": "end_turn"}},
+    ])
+    turn_runner._spawn_relay(
+        org, "s-r1-fail", "t-r1-fail", spoofed_resp, 10.0,
+        turn_receipt=_ExplodingReceipt(),
+    )
+    assert done.wait(timeout=5.0)
+    ev = [data for et, data in appended if et == "turn_usage"][0]
+    assert "payer" not in ev and "charge_usd" not in ev
