@@ -457,10 +457,38 @@ def _delete_customization(cur: Any, params: Dict[str, Any]) -> int:
     ))
 
 
+def _update(cur: Any, table: str, assignments: str, where: str, params: Dict[str, Any]) -> int:
+    """Update a possibly-absent table. ``table``/``assignments``/``where`` are code literals."""
+    if not _table_exists(cur, table):
+        return 0
+    cur.execute(f"UPDATE {table} SET {assignments} WHERE {where}", params)
+    return cur.rowcount
+
+
+# Sign-in subjects of the org's members that no other org binds actively (an active
+# subject is unique across orgs), so a member's access elsewhere is never revoked.
+_ORG_SUBJECTS = ("subject IN (SELECT b.external_subject FROM identity_bindings b "
+                 "WHERE b.platform_tenant_id = %(org_id)s AND NOT EXISTS ("
+                 "SELECT 1 FROM identity_bindings o WHERE o.external_subject = b.external_subject "
+                 "AND o.status = 'active' AND o.platform_tenant_id <> b.platform_tenant_id))")
+
+
 def _delete_identity(cur: Any, params: Dict[str, Any]) -> int:
+    params = {"tenant": str(params["org_id"]), **params}
+    # Revoke the members' browser sessions and expire their unconsumed logins while
+    # the bindings that name them still exist; both are guarded, so a replay counts 0.
+    count = _update(cur, "service_browser_sessions", "revoked_at = clock_timestamp()",
+                    f"{_ORG_SUBJECTS} AND revoked_at IS NULL", params)
+    count += _update(cur, "service_login_challenges", "expires_at = clock_timestamp()",
+                     f"{_ORG_SUBJECTS} AND consumed_at IS NULL "
+                     "AND expires_at > clock_timestamp()", params)
+    # LocalLink devices (0144) are keyed by tenant text, not an orgs foreign key.
+    count += _delete(cur, "link_device_nonces", "device_id IN (SELECT device_id "
+                     "FROM link_devices WHERE tenant_id = %(tenant)s)", params)
+    count += _delete(cur, "link_devices", "tenant_id = %(tenant)s", params)
     # Tenant authority/identity control-plane rows, not project children. Invitations
     # and their receipts reference identity_bindings, so they go first.
-    return sum(_delete(cur, table, where, params) for table, where in (
+    return count + sum(_delete(cur, table, where, params) for table, where in (
         ("org_invitation_receipts", "org_id = %(org_id)s"),
         ("org_invitations", "org_id = %(org_id)s"),
         ("studio_full_access", "org_id = %(org_id)s"),  # Includes discovery events by cascade.
@@ -489,7 +517,8 @@ def _delete_studio_account(cur: Any, params: Dict[str, Any]) -> Dict[str, Any]:
 
     studio_usage_invoices cascade from studio_accounts (0127) and are retained as
     financial records, so an account that has invoices keeps a row with both Stripe
-    ids NULLed instead of being deleted; no row keeps either id.
+    ids NULLed instead of being deleted; no row keeps either id. The kept row is also
+    canceled with its checkout reservation (0144) cleared, so nothing can resume it.
     """
     name = "studio_account_delete"
     if not _table_exists(cur, "studio_accounts"):
@@ -498,8 +527,14 @@ def _delete_studio_account(cur: Any, params: Dict[str, Any]) -> Dict[str, Any]:
                 "WHERE i.org_id = studio_accounts.org_id)")
     cur.execute(
         "UPDATE studio_accounts SET stripe_customer = NULL, stripe_subscription_id = NULL, "
-        f"updated_at = now() WHERE org_id = %(org_id)s AND {invoiced} "
-        "AND (stripe_customer IS NOT NULL OR stripe_subscription_id IS NOT NULL)", params)
+        "checkout_attempt = NULL, checkout_digest = NULL, checkout_expires = NULL, "
+        "checkout_session = NULL, checkout_subscription = NULL, checkout_unresolved = 0, "
+        f"status = 'canceled', updated_at = now() WHERE org_id = %(org_id)s AND {invoiced} "
+        "AND (stripe_customer IS NOT NULL OR stripe_subscription_id IS NOT NULL "
+        "OR checkout_attempt IS NOT NULL OR checkout_digest IS NOT NULL "
+        "OR checkout_expires IS NOT NULL OR checkout_session IS NOT NULL "
+        "OR checkout_subscription IS NOT NULL OR checkout_unresolved <> 0 "
+        "OR status <> 'canceled')", params)
     scrubbed = cur.rowcount
     deleted = _delete(cur, "studio_accounts", f"org_id = %(org_id)s AND NOT {invoiced}", params)
     detail = (f"stripe_ids_scrubbed={scrubbed} (row kept as the parent of retained invoices)"
@@ -524,7 +559,8 @@ def _delete_credit_state(cur: Any, org_id: uuid.UUID) -> Tuple[Dict[str, Any], D
     a daily counter row goes only when no other principal's hold ever charged it
     (the global trial counter is shared by every guest). studio_usage_events and
     studio_usage_invoices are kept as financial records, and a credit account with
-    usage events stays as their foreign-key parent (0125 has no cascade).
+    usage events stays as their foreign-key parent (0125 has no cascade). LocalLink
+    turn rows (0151) always cost $0 credit, are not financial records, and go.
     -> (credit_state_delete step, billing_records step).
     """
     retained_detail = "usage events and invoices kept as financial records"
@@ -552,6 +588,7 @@ def _delete_credit_state(cur: Any, org_id: uuid.UUID) -> Tuple[Dict[str, Any], D
     own_holds = f"hold_id IN (SELECT hold_id FROM studio_credit_holds WHERE {mine})"
     count += _delete(cur, "studio_credit_hold_caps", own_holds, params)
     count += _delete(cur, "studio_credit_holds", mine, params)
+    count += _delete(cur, "studio_local_usage_events", f"{mine} AND credit_usd = 0", params)
     count += _delete(cur, "studio_credit_accounts",
                      f"{mine} AND NOT EXISTS (SELECT 1 FROM studio_usage_events e "
                      "WHERE e.principal_kind = studio_credit_accounts.principal_kind "

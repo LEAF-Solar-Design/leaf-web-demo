@@ -25,6 +25,18 @@ def test_acceptance_schema_readiness_contract(monkeypatch):
 
     columns = db.required_columns_for_selected_authorities({})
     catalog = db.required_catalog_for_selected_authorities({})
+    assert columns["studio_account_deletions"] == {
+        "org_id", "user_id", "key_digest", "input_digest", "purge_org",
+        "status", "created_at", "purge_after",
+    }
+    assert catalog["constraints"]["studio_account_deletions_pkey"] == db._catalog_contract(
+        "studio_account_deletions", "PRIMARY KEY (org_id, user_id, key_digest)")
+    assert catalog["indexes"]["studio_account_deletions_pending"] == db._catalog_contract(
+        "studio_account_deletions", "CREATE UNIQUE INDEX", "(org_id, user_id)",
+        "WHERE", "'scheduled'", "'purging'")
+    assert catalog["triggers"]["studio_guard_purging_membership"] == db._catalog_contract(
+        "identity_bindings", "BEFORE INSERT OR UPDATE OF", "FOR EACH ROW",
+        "EXECUTE FUNCTION studio_guard_purging_membership()")
     assert "account_class" in columns["orgs"]
     assert "org_id" in columns["unit_economics_observations"]
     assert columns["org_invitations"] == {

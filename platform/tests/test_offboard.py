@@ -285,6 +285,7 @@ ORG_FK_TABLES = {
     "org_invitations": "purged",
     "org_invitation_receipts": "purged",
     "studio_full_access": "purged",
+    "studio_account_deletions": "retained: user-scoped deletion receipts for retry safety",
     "studio_byok_keys": "purged",
     "studio_accounts": "purged",  # Stripe ids scrubbed when kept as the invoices' parent
     "workspace_integrations": "purged",
@@ -906,3 +907,409 @@ def test_offboard_route_returns_steps_and_retained_records(make_org, client, efs
     assert [step["step"] for step in body["steps"]] == STEP_NAMES
     assert not [step for step in body["steps"] if step["status"] == "failed"]
     assert body["retained_records"] == list(RETAINED_RECORDS)
+
+
+_DELETION = "/api/studio/account/deletion"
+_CONFIRM = {"confirm_email": "Owner@example.test"}
+
+
+def test_account_deletion_closed_before_auth(client, monkeypatch):
+    monkeypatch.setenv("LEAF_RUNTIME_ENV", "staging")
+    monkeypatch.delenv("STUDIO_ACCOUNT_DELETION", raising=False)
+    assert client.get(_DELETION).status_code == 404
+    assert client.post(_DELETION, json=_CONFIRM).status_code == 404
+    assert client.delete(_DELETION).status_code == 404
+
+
+@pytest.fixture
+def account_actor(monkeypatch):
+    from types import SimpleNamespace
+    from leaf_platform import deps
+
+    claims = {}
+    monkeypatch.setenv("STUDIO_ACCOUNT_DELETION", "1")
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setattr(deps, "_server_auth", lambda: SimpleNamespace(
+        verify_platform_token=lambda value: claims[value]))
+
+    def create(org_id, role="owner", user=None):
+        subject = f"auth0|{uuid.uuid4()}"
+        token = f"Bearer {uuid.uuid4()}"
+        binding = store.create_identity_binding(org_id, "auth0", subject, user, role=role)
+        claims[token] = {"sub": subject, "email": "owner@example.test", "email_verified": True}
+        return binding, {"Authorization": token, "Idempotency-Key": "same-key"}
+
+    return create
+
+
+def test_account_deletion_scoped_replay_and_cancel(make_org, client, account_actor):
+    org = make_org().org_id
+    owner, headers = account_actor(org)
+    _, foreign = account_actor(make_org().org_id, user=owner.platform_user_id)
+    assert client.post(_DELETION, headers=headers,
+                       json={"confirm_email": "wrong@example.test"}).status_code == 422
+    assert client.post(_DELETION, headers={"Authorization": headers["Authorization"]},
+                       json=_CONFIRM).status_code == 422
+    assert client.get(_DELETION, headers=headers).status_code == 404
+    first = client.post(_DELETION, headers=headers, json=_CONFIRM)
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "scheduled"
+    assert client.post(_DELETION, headers=headers, json=_CONFIRM).json() == first.json()
+    _, peer = account_actor(org, role="editor")
+    for other in (foreign, peer):
+        assert client.get(_DELETION, headers=other).status_code == 404
+        assert client.delete(_DELETION, headers=other).status_code == 404
+    assert client.get(_DELETION, headers=headers).json() == first.json()
+    assert client.delete(_DELETION, headers=headers).json() == {"status": "cancelled"}
+    assert client.get(_DELETION, headers=headers).status_code == 404
+    assert client.delete(_DELETION, headers=headers).status_code == 404
+    assert client.post(_DELETION, headers=headers, json=_CONFIRM).status_code == 409
+
+
+def _seed_link_device(tenant, subject, public_key=None):
+    """One LocalLink device (0144) with one seen nonce. -> (device_id, public_key)."""
+    import base64
+
+    device = uuid.uuid4()
+    public_key = public_key or base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
+    _exec("INSERT INTO link_devices (device_id, tenant_id, owner_subject, public_key, label, "
+          "platform, link_version, link_api, created_at, last_seen) VALUES "
+          "(%s, %s, %s, %s, 'Laptop', 'darwin', '1.0.0', 'v1', now(), now())",
+          (device, str(tenant), subject, public_key))
+    _exec("INSERT INTO link_device_nonces (device_id, nonce, seen_at) VALUES (%s, %s, now())",
+          (device, uuid.uuid4().hex))
+    return device, public_key
+
+
+def _seed_local_usage(principal, device):
+    _exec("INSERT INTO studio_local_usage_events (event_id, principal_kind, principal_id, "
+          "turn_ref, provider, device_id, model, duration_ms, outcome) VALUES "
+          "(%s, 'org', %s, %s, 'local_device', %s, 'local-model', 10, 'completed')",
+          (uuid.uuid4(), str(principal), f"t-{uuid.uuid4().hex}", device))
+
+
+def _seed_browser_session(subject):
+    session = uuid.uuid4()
+    _exec("INSERT INTO service_browser_sessions "
+          "(binding_id, secret_hash, sealed_token, subject, environment, origin, expires_at) "
+          "VALUES (%s, %s, 'sealed', %s, 'staging', 'https://platform-staging.leafdesign.ai', "
+          "now() + interval '5 minutes')", (session, session.hex * 2, subject))
+    return session
+
+
+def _revoked(sessions):
+    return {row["binding_id"] for row in _rows(
+        "SELECT binding_id FROM service_browser_sessions WHERE binding_id = ANY(%s) "
+        "AND revoked_at IS NOT NULL", (list(sessions),))}
+
+
+def _devices(devices):
+    return {row["device_id"]: row["revoked_at"] is not None for row in _rows(
+        "SELECT device_id, revoked_at FROM link_devices WHERE device_id = ANY(%s)",
+        (list(devices),))}
+
+
+def _nonces(devices):
+    return _rows("SELECT COUNT(*) AS n FROM link_device_nonces WHERE device_id = ANY(%s)",
+                 (list(devices),))[0]["n"]
+
+
+def test_account_deletion_preserves_shared_workspace(make_org, client, account_actor):
+    from leaf_platform.studio_account_api import purge_due_deletions
+
+    org = make_org().org_id
+    owner, headers = account_actor(org)
+    editor, other = account_actor(org, role="editor")
+    _seed_byok(org)
+    _seed_workspace_credentials(org)
+    mine, _ = _seed_link_device(org, editor.external_subject)
+    kept, _ = _seed_link_device(org, owner.external_subject)
+    editor_session = _seed_browser_session(editor.external_subject)
+    owner_session = _seed_browser_session(owner.external_subject)
+    assert client.post(_DELETION, headers=headers, json=_CONFIRM).status_code == 409
+    assert client.post(_DELETION, headers=other, json=_CONFIRM).status_code == 200
+    late = _seed_browser_session(editor.external_subject)  # signed in again during grace
+    _exec("UPDATE studio_account_deletions SET purge_after = now() WHERE org_id = %s", (org,))
+    purge_due_deletions(org)
+    assert store.active_identity_role(org, editor.binding_id) is None
+    assert store.active_identity_role(org, owner.binding_id) == "owner"
+    assert _count("studio_byok_keys", org) == _count("studio_openrouter_keys", org) == 1
+    # Only the departing member's access goes; the owner's devices and sessions stay.
+    assert _devices([mine, kept]) == {kept: False}
+    assert _nonces([mine]) == 0 and _nonces([kept]) == 1
+    assert _revoked([editor_session, late, owner_session]) == {editor_session, late}
+
+
+def test_account_deletion_purge_rechecks_ownership_and_retries_safely(
+        make_org, client, account_actor, efs, monkeypatch):
+    from leaf_platform import studio_account_api as account
+
+    solo, changed = make_org().org_id, make_org().org_id
+    owner, headers = account_actor(solo)
+    other, foreign = account_actor(changed)
+    _seed_byok(solo)
+    _seed_workspace_credentials(solo)
+    sessions = [_seed_browser_session(subject) for subject in (
+        owner.external_subject, owner.external_subject, other.external_subject)]
+    device, public_key = _seed_link_device(solo, owner.external_subject)
+    bystander, _ = _seed_link_device(changed, other.external_subject)
+    _seed_local_usage(solo, device)
+    _seed_local_usage(changed, bystander)
+    challenge = uuid.uuid4()
+    _exec("INSERT INTO service_login_challenges (id, nonce_hash, environment, origin, expires_at, "
+          "approved_at, sealed_token, subject, token_expires_at) VALUES (%s, %s, 'staging', "
+          "'https://platform-staging.leafdesign.ai', now() + interval '5 minutes', now(), "
+          "'sealed', %s, now() + interval '1 hour')",
+          (challenge, challenge.hex * 2, owner.external_subject))
+
+    from fastapi import Request
+
+    def current_session(request: Request):
+        request.state.service_browser_session = {
+            "binding_id": sessions[0], "subject": owner.external_subject}
+        return account._actor(request, request.headers["authorization"], None)
+
+    monkeypatch.setitem(client.app.dependency_overrides, account._actor, current_session)
+    assert client.post(_DELETION, headers=headers, json=_CONFIRM).status_code == 200
+    assert _count("studio_byok_keys", solo) == _count("studio_openrouter_keys", solo) == 0
+    # Scheduling keeps the current session, revokes its siblings, expires the
+    # pending sign-in and revokes (but keeps) the user's LocalLink devices.
+    assert _revoked(sessions) == {sessions[1]}
+    assert _rows("SELECT expires_at <= clock_timestamp() AS expired FROM "
+                 "service_login_challenges WHERE id = %s", (challenge,)) == [{"expired": True}]
+    assert _devices([device, bystander]) == {device: True, bystander: False}
+    assert client.post(_DELETION, headers=foreign, json=_CONFIRM).status_code == 200
+    account_actor(changed, role="editor")
+    calls = []
+
+    def tracked(org_id, **kwargs):
+        calls.append(org_id)
+        return offboard_org(org_id, **kwargs)
+
+    monkeypatch.setattr(account.offboard, "offboard_org", tracked)
+    account.purge_due_deletions(solo)
+    assert calls == []
+    _exec("UPDATE studio_account_deletions SET purge_after = now() WHERE org_id = ANY(%s)",
+          ([solo, changed],))
+    account.purge_due_deletions(solo)
+    account.purge_due_deletions(changed)
+    account.purge_due_deletions(solo)
+    assert calls == [solo]
+    assert _org_row(solo)["status"] == "deleted"
+    assert _org_row(changed)["status"] == "active"
+    # The purge revokes the session scheduling kept, deletes the devices and their
+    # nonces (freeing the public key) and the $0 LocalLink rows; bystanders stay.
+    assert _revoked(sessions) == set(sessions)
+    assert _devices([device, bystander]) == {bystander: True}
+    assert _nonces([device]) == 0 and _nonces([bystander]) == 1
+    assert _rows("SELECT principal_id FROM studio_local_usage_events WHERE principal_id = ANY(%s)",
+                 ([str(solo), str(changed)],)) == [{"principal_id": str(changed)}]
+    reused, _ = _seed_link_device(make_org().org_id, "auth0|new-owner", public_key)
+    assert _devices([reused]) == {reused: False}
+
+
+_STRIPE_KEY = "sk_test_unitkey0123456789"
+_WEBHOOK_SECRET = "whsec_unit_test_secret"
+
+
+class _LiveSubscriptionStripe:
+    """Answers the pre-transaction subscription read a webhook makes; refuses all else."""
+
+    def __init__(self, customer):
+        self.customer = customer
+        self.calls = []
+
+    def __call__(self, method, url, *, headers, timeout, data=None, params=None,
+                 allow_redirects=True):
+        from types import SimpleNamespace
+
+        self.calls.append((method, url))
+        assert method == "GET" and "/v1/subscriptions/" in url, url
+        sub = url.rsplit("/", 1)[1]
+        body = {"id": sub, "object": "subscription", "status": "active",
+                "customer": self.customer, "default_payment_method": None,
+                "latest_invoice": {"id": f"in_{sub}", "status": "paid", "amount_due": 999}}
+        return SimpleNamespace(status_code=200, json=lambda: body)
+
+
+def _webhook(kind, obj, http):
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    raw = json.dumps({"id": f"evt_{uuid.uuid4().hex}", "object": "event", "type": kind,
+                      "data": {"object": obj}}, separators=(",", ":")).encode()
+    ts = int(time.time())
+    header = f"t={ts},v1=" + hmac.new(_WEBHOOK_SECRET.encode(), f"{ts}.".encode() + raw,
+                                      hashlib.sha256).hexdigest()
+    with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+        return studio_stripe.handle_webhook_event(conn, raw, header, http=http,
+                                                  webhook_secret=_WEBHOOK_SECRET,
+                                                  api_key=_STRIPE_KEY)
+
+
+def test_account_deletion_gates_on_billing_locks_and_retains_settled_ledger(
+        make_org, client, account_actor, efs, monkeypatch):
+    """Money invariant: no purge while billing can still move (a checkout, past_due,
+    an unsettled window, an open hold or unbilled usage); a settled ledger is kept,
+    the account is closed for checkout, and late webhooks never revive it."""
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from leaf_platform import studio_account_api as account
+    from leaf_platform import studio_legal
+
+    org = make_org().org_id
+    _, headers = account_actor(org)
+    principal, tag = str(org), uuid.uuid4().hex
+    customer, sub = f"cus_{tag}", f"sub_{tag}"
+    _exec("INSERT INTO studio_accounts (org_id, plan, status, stripe_customer, "
+          "stripe_subscription_id) VALUES (%s, 'studio_usage', 'active', %s, %s)",
+          (org, customer, sub))
+    _credit_account("org", principal)
+    pending, failed = f"{org}:w-pending", f"{org}:w-failed"
+    hold = uuid.uuid4()
+    usage = uuid.uuid4()
+    # (block, settle) pairs. Settling a window moves it to paid or forgiven.
+    blockers = {
+        "checkout_attempt": (
+            "UPDATE studio_accounts SET checkout_attempt = 'attempt', checkout_digest = 'd', "
+            "checkout_expires = 1, checkout_unresolved = 1 WHERE org_id = %(org)s",
+            "UPDATE studio_accounts SET checkout_attempt = NULL, checkout_digest = NULL, "
+            "checkout_expires = NULL, checkout_unresolved = 0 WHERE org_id = %(org)s"),
+        "past_due": (
+            "UPDATE studio_accounts SET status = 'past_due' WHERE org_id = %(org)s",
+            "UPDATE studio_accounts SET status = 'active' WHERE org_id = %(org)s"),
+        "pending_window": (
+            "INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status) "
+            "VALUES (%(pending)s, %(org)s, 1.5, 'pending')",
+            "UPDATE studio_usage_invoices SET status = 'paid', paid_at = now() "
+            "WHERE invoice_window_id = %(pending)s"),
+        "failed_window": (
+            "INSERT INTO studio_usage_invoices (invoice_window_id, org_id, amount_usd, status) "
+            "VALUES (%(failed)s, %(org)s, 2.5, 'failed')",
+            "UPDATE studio_usage_invoices SET status = 'forgiven' "
+            "WHERE invoice_window_id = %(failed)s"),
+        "open_hold": (
+            "INSERT INTO studio_credit_holds (hold_id, principal_kind, principal_id, turn_ref, "
+            "amount_usd, payer) VALUES (%(hold)s, 'org', %(principal)s, %(hold_ref)s, 0.25, "
+            "'leaf_usage')",
+            "UPDATE studio_credit_holds SET settled_at = now(), settled_usd = 0.25 "
+            "WHERE hold_id = %(hold)s"),
+        "unbilled_usage": (
+            "INSERT INTO studio_usage_events (event_id, principal_kind, principal_id, turn_ref, "
+            "usd, source, payer) VALUES (%(usage)s, 'org', %(principal)s, %(usage_ref)s, 1.5, "
+            "'turn_usage', 'leaf_usage')",
+            "UPDATE studio_usage_events SET invoiced_window_id = %(pending)s "
+            "WHERE event_id = %(usage)s"),
+    }
+    params = {"org": org, "principal": principal, "pending": pending, "failed": failed,
+              "hold": hold, "hold_ref": f"t-{hold.hex}", "usage": usage,
+              "usage_ref": f"t-{usage.hex}"}
+    undo = {
+        "checkout_attempt": blockers["checkout_attempt"][0],
+        "past_due": blockers["past_due"][0],
+        "pending_window": "UPDATE studio_usage_invoices SET status = 'pending' "
+                          "WHERE invoice_window_id = %(pending)s",
+        "failed_window": "UPDATE studio_usage_invoices SET status = 'failed' "
+                         "WHERE invoice_window_id = %(failed)s",
+        "open_hold": "UPDATE studio_credit_holds SET settled_at = NULL, settled_usd = NULL "
+                     "WHERE hold_id = %(hold)s",
+        "unbilled_usage": "UPDATE studio_usage_events SET invoiced_window_id = NULL "
+                          "WHERE event_id = %(usage)s",
+    }
+
+    def receipt():
+        return [row["status"] for row in _rows(
+            "SELECT status FROM studio_account_deletions WHERE org_id = %s", (org,))]
+
+    # 1. Each lock alone refuses scheduling with 409 and writes no receipt.
+    for name, (block, settle) in blockers.items():
+        _exec(block, params)
+        response = client.post(_DELETION, headers=headers, json=_CONFIRM)
+        assert response.status_code == 409, name
+        assert "billing" in response.json()["detail"], name
+        assert receipt() == [], name
+        _exec(settle, params)
+    assert client.post(_DELETION, headers=headers, json=_CONFIRM).status_code == 200
+
+    # 2. A scheduled purge refuses a new checkout before any Stripe call.
+    monkeypatch.setenv(studio_stripe.PRICE_ENV["studio_usage"], "price_usage_test")
+    monkeypatch.setenv(studio_stripe.ALLOWED_ORIGINS_ENV, "https://studio.leafautomation.ai")
+    monkeypatch.delenv(studio_legal.TERMS_VERSION_ENV, raising=False)
+    monkeypatch.delenv(studio_legal.PRIVACY_VERSION_ENV, raising=False)
+    refused = []
+    with psycopg.connect(db.get_database_url(), row_factory=dict_row) as conn:
+        with pytest.raises(studio_stripe.SubscriptionConflict, match="scheduled for deletion"):
+            studio_stripe.create_checkout_session(
+                conn, org, "studio_usage", success_url="https://studio.leafautomation.ai/done",
+                cancel_url="https://studio.leafautomation.ai/billing", terms_accepted=True,
+                auto_renew_accepted=True, http=lambda *a, **k: refused.append(a),
+                api_key=_STRIPE_KEY)
+    assert refused == []
+
+    # 3. A lock that appears during the grace period defers the purge, scheduled or
+    # mid-purge, without cancelling the receipt or touching a billing row.
+    calls = []
+
+    def tracked(org_id, **kwargs):
+        calls.append(org_id)
+        kwargs["stripe_cancel_hook"] = lambda _org: {
+            "step": "stripe_subscription_cancel", "status": "completed", "count": 1,
+            "detail": sub}
+        return offboard_org(org_id, **kwargs)
+
+    monkeypatch.setattr(account.offboard, "offboard_org", tracked)
+    _exec("UPDATE studio_account_deletions SET purge_after = now() WHERE org_id = %s", (org,))
+    ledger = ("SELECT (SELECT COUNT(*) FROM studio_usage_invoices WHERE org_id = %(org)s) AS w, "
+              "(SELECT COUNT(*) FROM studio_usage_events WHERE principal_id = %(principal)s) "
+              "AS e, (SELECT COUNT(*) FROM studio_credit_holds WHERE principal_id = "
+              "%(principal)s) AS h")
+    before = _rows(ledger, params)
+    for stage in ("scheduled", "purging"):
+        _exec("UPDATE studio_account_deletions SET status = %s WHERE org_id = %s", (stage, org))
+        for name in blockers:
+            _exec(undo[name], params)
+            assert account.purge_due_deletions(org) == 0, (stage, name)
+            assert receipt() == [stage], (stage, name)
+            assert _org_row(org)["status"] == "active", (stage, name)
+            assert _rows(ledger, params) == before, (stage, name)
+            _exec(blockers[name][1], params)
+    assert calls == []
+
+    # 4. Settled (paid, forgiven) windows let the purge finish. The ledger stays;
+    # the kept account row holds no Stripe id or checkout state and is canceled.
+    assert account.purge_due_deletions(org) == 1
+    assert calls == [org] and receipt() == ["purged"]
+    assert _org_row(org)["status"] == "deleted"
+    windows = {row["invoice_window_id"]: row["status"] for row in _rows(
+        "SELECT invoice_window_id, status FROM studio_usage_invoices WHERE org_id = %s", (org,))}
+    assert windows == {pending: "paid", failed: "forgiven"}
+    assert _rows("SELECT invoiced_window_id FROM studio_usage_events WHERE event_id = %s",
+                 (usage,)) == [{"invoiced_window_id": pending}]
+    closed = {"plan": "studio_usage", "status": "canceled", "stripe_customer": None,
+              "stripe_subscription_id": None, "checkout_attempt": None,
+              "checkout_digest": None, "checkout_expires": None, "checkout_session": None,
+              "checkout_subscription": None, "checkout_unresolved": 0}
+    account_sql = f"SELECT {', '.join(closed)} FROM studio_accounts WHERE org_id = %s"
+    assert _rows(account_sql, (org,)) == [closed]
+
+    # 5. Late webhooks for the tombstoned org neither recreate nor repopulate it.
+    stripe = _LiveSubscriptionStripe(customer)
+    meta = {"org_id": principal, "plan": "studio_usage"}
+    session = {"object": "checkout.session", "mode": "subscription", "customer": customer,
+               "subscription": sub, "payment_status": "paid", "metadata": meta}
+    updated = {"id": sub, "object": "subscription", "customer": customer, "status": "active",
+               "metadata": meta, "items": {"data": [{"price": {"id": "price_usage_test"},
+                                                     "current_period_end": 2000000000}]}}
+    for kind, obj in (("checkout.session.completed", session),
+                      ("customer.subscription.updated", updated)):
+        status, reply = _webhook(kind, obj, stripe)
+        assert (status, reply.get("ignored")) == (200, True), (kind, reply)
+    assert _rows(account_sql, (org,)) == [closed]
+    assert _rows("SELECT COUNT(*) AS n FROM studio_accounts WHERE stripe_customer = %s",
+                 (customer,)) == [{"n": 0}]
