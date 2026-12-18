@@ -194,12 +194,12 @@ def approval_payload(payload, binding):
     return result if result or payload is not None else None
 
 
-def drawing_state(session_id, turn_id, tenant):
-    """Revalidate stored authority and project only bounded immutable source facts."""
+def _resolve_verified_drawing(session_id, turn_id, tenant):
+    """Revalidate stored turn authority and load the pinned project drawing context."""
     value, author = _resolve_turn_binding(
         session_id, turn_id, tenant, required=False, verified_author=True)
     if value is None:
-        return {"binding": None}
+        return None, None, None
     import solar_project_context
     current = solar_project_context.resolve_context(
         author, UUID(value["project_id"]), UUID(value["input_version_id"]),
@@ -210,6 +210,15 @@ def drawing_state(session_id, turn_id, tenant):
     revision = binding.version.seq
     if type(revision) is not int or revision < 1:
         raise ContextError("project_execution_context_invalid")
+    return value, current, revision
+
+
+def drawing_state(session_id, turn_id, tenant):
+    """Revalidate stored authority and project only bounded immutable source facts."""
+    value, current, revision = _resolve_verified_drawing(session_id, turn_id, tenant)
+    if value is None:
+        return {"binding": None}
+    binding = current.binding
     import solar_project_graph
     graph = solar_project_graph._companion(current.intake)
     graph_revision = None if graph is None else graph["rev"]
@@ -221,3 +230,30 @@ def drawing_state(session_id, turn_id, tenant):
             "summary": {"entity_total": sum(layers.values()),
                         "layers": [{"name": name[:200], "count": count} for name, count in ranked[:32]],
                         "profile": drawing_profile.build_profile(current.intake)}}
+
+
+def inspect_drawing(session_id, turn_id, tenant, *, op="layers", q="", layer="", limit=50):
+    """Inspect the frozen project drawing version bound to an active turn."""
+    import drawing_profile
+
+    if op not in drawing_profile.VALID_INSPECT_OPS:
+        raise ContextError("invalid_inspect_op", 400)
+    value, current, revision = _resolve_verified_drawing(session_id, turn_id, tenant)
+    if value is None:
+        return {"binding": None}
+    binding = current.binding
+    safe_limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else 50
+    result = drawing_profile.inspect_intake(
+        current.intake,
+        op=op,
+        q=q if isinstance(q, str) else "",
+        layer=layer if isinstance(layer, str) else "",
+        limit=max(1, min(safe_limit, 200)),
+    )
+    return {
+        **result,
+        "binding": value,
+        "drawing_id": str(binding.drawing_id),
+        "version": revision,
+        "version_id": str(binding.input_version_id),
+    }

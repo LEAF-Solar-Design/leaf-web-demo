@@ -1032,4 +1032,51 @@ describe("live-turn author back-edge never outlives the edge proxy (2026-12-16 5
     expect(unbudgeted.sent).toHaveLength(1);
     expect(unbudgeted.sent[0]["x-author-async"]).toBeUndefined();
   });
+
+  it("routes project-bound drawing_state(what=inspect) through /internal/integrations/project-drawing-inspect", async () => {
+    const { HttpAppRunClient } = await import("../src/ports/impl/appRunClient.js");
+    const orgId = "11111111-1111-4111-8111-111111111111";
+    const projectId = "22222222-2222-4222-8222-222222222222";
+    const drawingId = "33333333-3333-4333-8333-333333333333";
+    const versionId = "44444444-4444-4444-8444-444444444444";
+    const calls: Array<{ url: string; body?: string }> = [];
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      calls.push({ url, body: typeof init.body === "string" ? init.body : undefined });
+      if (url.endsWith("/internal/integrations/project-drawing-state")) {
+        return Response.json({
+          binding: {
+            schema: "leaf.project-execution-context.v1",
+            organization_id: orgId,
+            project_id: projectId,
+            drawing_id: drawingId,
+            input_version_id: versionId,
+            intake_sha256: "a".repeat(64),
+          },
+          revision: 1,
+          graph_revision: null,
+          head_version_id: versionId,
+          is_head: true,
+          summary: { entity_total: 17 },
+        });
+      }
+      if (url.endsWith("/internal/integrations/project-drawing-inspect")) {
+        return Response.json({ op: "layers", drawing_id: drawingId, version: 1, version_id: versionId, items: [{ name: "A-ANNO", count: 7 }] });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const app = new HttpAppRunClient({ baseUrl: "http://app.invalid", dispatchSecret: "s", fetchImpl });
+    const scoped = app.forTurn({ tenantId: orgId, sessionId: "sess-tpl", turnId: "turn-tpl" });
+    const result = await scoped.inspectDrawing!(orgId, drawingId, { op: "layers", limit: 25 });
+    expect(result).toMatchObject({ op: "layers", drawing_id: drawingId, version: 1, version_id: versionId });
+    expect(calls.map((c) => new URL(c.url).pathname)).toEqual([
+      "/internal/integrations/project-drawing-state",
+      "/internal/integrations/project-drawing-inspect",
+    ]);
+    expect(JSON.parse(calls[1].body || "{}")).toMatchObject({
+      tenant_id: orgId, session_id: "sess-tpl", turn_id: "turn-tpl", op: "layers", limit: 25,
+    });
+    await expect(scoped.inspectDrawing!(orgId, "99999999-9999-4999-8999-999999999999", { op: "layers" }))
+      .rejects.toThrow("Project drawing mismatch.");
+  });
 });

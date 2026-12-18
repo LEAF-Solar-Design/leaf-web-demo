@@ -19,6 +19,7 @@ export default function OpenRouterConnect({ ai }) {
       await disconnectOpenRouter()
       setConfirm(false)
       update({ connected: false, pending: false, usage: null, budget: null,
+        budgetEpoch: (ai.budgetEpoch || 0) + 1,
         models: null, model: '', notice: 'OpenRouter disconnected.' })
     } catch {
       update({ pending: false, notice: connected

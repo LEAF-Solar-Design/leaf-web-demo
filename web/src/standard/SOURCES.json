@@ -77,6 +77,24 @@
       "sha256": "1e1c8b3dc6dfcbd5498a33f17fcc68ff2d39c599f6e8195fbf14601261dbef6a",
       "bytes": 4489,
       "license": "OFL-1.1"
+    },
+    {
+      "path": "public/fonts/inter-latin-var.woff2",
+      "source_package": "@fontsource-variable/inter@5.2.8",
+      "ref": "5.2.8",
+      "upstream_path": "files/inter-latin-wght-normal.woff2",
+      "sha256": "7607354f1c7c3affaa83d5efbc70b35528d5f4a9d2976f5537c21a5ffc9caa90",
+      "bytes": 48368,
+      "license": "OFL-1.1"
+    },
+    {
+      "path": "public/fonts/OFL-inter.txt",
+      "source_package": "@fontsource-variable/inter@5.2.8",
+      "ref": "5.2.8",
+      "upstream_path": "LICENSE",
+      "sha256": "426ef06df3fa0af49e84ec5c89908fa9234a756e6872deeae0016bb1822f0544",
+      "bytes": 4375,
+      "license": "OFL-1.1"
     }
   ]
 }

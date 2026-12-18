@@ -92,7 +92,15 @@ export async function loadUsage(signal) {
   }
 }
 
-export function creditLine(budget, connected, usage) {
+export function creditLine(budget, connected, usage, localDevice = null) {
+  if (localDevice && typeof localDevice === 'object') {
+    const model = typeof localDevice.model === 'string' ? localDevice.model.trim() : ''
+    return {
+      amount: '$0.00',
+      label: model ? `Local model · ${model}` : 'Local model',
+      tone: 'ok',
+    }
+  }
   if (connected) {
     return { amount: usage?.amount ?? 'Unavailable', label: 'OpenRouter usage',
       tone: usage?.amount ? 'ok' : 'low' }

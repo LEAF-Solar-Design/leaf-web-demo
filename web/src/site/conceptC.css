@@ -128,10 +128,26 @@ html[data-studio-concept="c"] .concept-panels .claude-pop {
   }
   html[data-studio-concept="c"] .lss-crumb .proj-chip > span:first-child { display: none; }
 }
+html[data-studio-concept="c"][data-leaf-theme="paper"] .lss-light { display: block; }
+html[data-studio-concept="c"][data-leaf-theme="paper"] .lss-dark { display: none; }
+html[data-studio-concept="c"][data-leaf-theme="paper"] .drawing-navigation.drawing-left-rail {
+  color: var(--foreground);
+}
+
 @media (max-width: 599px) {
+  html[data-studio-concept="c"] {
+    --concept-rail: 0px;
+  }
+  html[data-studio-concept="c"] .app > .lss-rail {
+    display: none;
+  }
   html[data-studio-concept="c"] .studio-shell .app[data-studio-shell][data-surface] {
     --ck-canvas-top: var(--cockpit-stack-top, calc(var(--concept-bar) + 164px)) !important;
   }
   html[data-studio-concept="c"] .lss-brand img { height: 16px; }
   html[data-studio-concept="c"] .lss-crumb .proj > .tag { display: none; }
+  html[data-studio-concept="c"] .lss-tile {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }

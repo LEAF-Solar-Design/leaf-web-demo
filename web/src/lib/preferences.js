@@ -34,6 +34,7 @@ const LEGACY_LOCAL_KEYS = Object.freeze({
   singleKeyShortcuts: 'leaf.singleKeyShortcuts',
   cadMousePreset: 'leaf.cadMousePreset',
   boardTheme: 'leaf.boardTheme',
+  studioTheme: 'leaf.studioTheme',
   navExpanded: 'leaf.studio.navExpanded.v1',
   chatPanelSize: 'leaf.chatPanelSize',
   canvasFocus: 'leaf.canvasFocus',
@@ -126,6 +127,11 @@ const PREFERENCE_SCHEMA = Object.freeze({
     defaultValue: 'dark',
     normalize: normalizeEnum(['dark', 'light']),
     parseLegacy: (raw) => (raw === 'light' || raw === 'dark' ? raw : undefined),
+  }),
+  studioTheme: Object.freeze({
+    defaultValue: 'dark',
+    normalize: normalizeEnum(['dark', 'paper']),
+    parseLegacy: (raw) => (raw === 'paper' || raw === 'dark' ? raw : undefined),
   }),
   navExpanded: Object.freeze({
     defaultValue: false,
@@ -332,6 +338,7 @@ function legacyKeySpecs(scope, accountScopes) {
     singleKeyShortcuts: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.singleKeyShortcuts }],
     cadMousePreset: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.cadMousePreset }],
     boardTheme: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.boardTheme }],
+    studioTheme: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.studioTheme }],
     navExpanded: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.navExpanded }],
     localCadConnect: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.localCadConnect }],
     authoringGuide: [{ kind: 'shared', key: LEGACY_LOCAL_KEYS.authoringGuide }],

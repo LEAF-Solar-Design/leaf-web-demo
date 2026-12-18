@@ -5,7 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const STUDIO_PATHS = Object.freeze([
-  '/', '/try', '/app', '/app/leaf-platform', '/ty', '/sheets',
+  '/', '/try', '/open', '/app', '/app/leaf-platform', '/ty', '/sheets',
   ...['l-000', 'g-000', 'a-101', 'a-102', 'e-401', 'c-201', 's-501'].map((code) => `/sheets/${code}`),
 ])
 
@@ -26,8 +26,13 @@ export const FOLDED_FEATURE_FLAGS = Object.freeze([
   'VITE_CAD_EDIT', 'VITE_LIFECYCLE_UI', 'VITE_SOLAR_SETTINGS_FORM', 'VITE_SOLAR_FLOW_RAIL',
 ])
 
+const DEFAULT_ON_FEATURE_FLAGS = new Set(['NEXT_PUBLIC_STUDIO_CONCEPT_C'])
+
 export function productionFeatureFlags(env = process.env) {
-  return Object.fromEntries(FOLDED_FEATURE_FLAGS.map(key => [key, env[key] === '1']))
+  return Object.fromEntries(FOLDED_FEATURE_FLAGS.map(key => [
+    key,
+    DEFAULT_ON_FEATURE_FLAGS.has(key) ? env[key] !== '0' : env[key] === '1',
+  ]))
 }
 
 // Webpack keys the flag pre-loader by rule ident, so the cache version must carry the folded flags.

@@ -943,6 +943,87 @@ def get_summary(drawing_id: str, version: str = "head",
     return with_envelope_fields(deps.tenant_echo(summary, tenant_id))
 
 
+def _project_drawing_intake_view(tenant: Any, drawing_id: str, ver: Any) -> Optional[Dict[str, Any]]:
+    """Resolve a platform project drawing UUID for direct authenticated callers."""
+    import uuid as _uuid
+
+    try:
+        drawing_uuid = _uuid.UUID(drawing_id)
+    except (ValueError, TypeError):
+        return None
+    if getattr(tenant, "backedge", False):
+        return None
+    import platform_link
+    import solar_project_context
+
+    binding = platform_link.resolve_caller_binding(tenant)
+    if binding is None:
+        return None
+    org_uuid = binding.platform_tenant_id
+    version_uuid: Optional[_uuid.UUID] = None
+    if isinstance(ver, str) and ver not in ("head", "latest"):
+        try:
+            version_uuid = _uuid.UUID(ver)
+        except ValueError:
+            return None
+
+    def lookup(conn):
+        with conn.cursor() as cur:
+            if version_uuid is not None:
+                cur.execute(
+                    "SELECT a.project_id, v.version_id FROM drawing_artifacts a "
+                    "JOIN drawing_versions v ON v.org_id = a.org_id "
+                    "AND v.project_id = a.project_id AND v.drawing_id = a.drawing_id "
+                    "WHERE a.org_id = %s AND a.drawing_id = %s AND v.version_id = %s "
+                    "AND a.status = 'active' AND v.deleted_at IS NULL LIMIT 1",
+                    (org_uuid, drawing_uuid, version_uuid),
+                )
+            elif isinstance(ver, int):
+                cur.execute(
+                    "SELECT a.project_id, v.version_id FROM drawing_artifacts a "
+                    "JOIN drawing_versions v ON v.org_id = a.org_id "
+                    "AND v.project_id = a.project_id AND v.drawing_id = a.drawing_id "
+                    "WHERE a.org_id = %s AND a.drawing_id = %s AND v.seq = %s "
+                    "AND a.status = 'active' AND v.deleted_at IS NULL LIMIT 1",
+                    (org_uuid, drawing_uuid, ver),
+                )
+            elif ver in ("head", "latest"):
+                cur.execute(
+                    "SELECT a.project_id, v.version_id FROM drawing_artifacts a "
+                    "JOIN drawing_versions v ON v.org_id = a.org_id "
+                    "AND v.project_id = a.project_id AND v.drawing_id = a.drawing_id "
+                    "WHERE a.org_id = %s AND a.drawing_id = %s "
+                    "AND a.status = 'active' AND v.deleted_at IS NULL "
+                    "ORDER BY v.seq DESC, v.created_at DESC LIMIT 1",
+                    (org_uuid, drawing_uuid),
+                )
+            else:
+                return None
+            return cur.fetchone()
+
+    try:
+        row = platform_link.platform_db().run_transaction(lookup, read_only=True)
+    except Exception:  # noqa: BLE001 - fail closed to unavailable
+        return None
+    if row is None:
+        return None
+    try:
+        resolved = solar_project_context.resolve_context(
+            tenant,
+            _uuid.UUID(str(row["project_id"])),
+            _uuid.UUID(str(row["version_id"])),
+            drawing_id=drawing_uuid,
+            write=False,
+        )
+    except Exception:  # noqa: BLE001 - fail closed to unavailable
+        return None
+    return {
+        "intake": resolved.intake,
+        "version": resolved.binding.version.seq,
+        "version_id": str(resolved.binding.input_version_id),
+    }
+
+
 @router.get("/api/drawings/{drawing_id}/inspect")
 def inspect_drawing(
     drawing_id: str,
@@ -983,17 +1064,22 @@ def inspect_drawing(
         except write_loop.ProofStateUnreadable as exc:
             return error_response(ErrorCode.INTERNAL, str(exc), retryable=True, status_code=503)
         except (KeyError, ValueError) as exc:
-            return error_response(
-                ErrorCode.BAD_PARAMS,
-                f"drawing/version unavailable: {exc}",
-                retryable=False,
-                status_code=404,
-            )
+            project_view = _project_drawing_intake_view(tenant_id, drawing_id, ver)
+            if project_view is None:
+                return error_response(
+                    ErrorCode.BAD_PARAMS,
+                    f"drawing/version unavailable: {exc}",
+                    retryable=False,
+                    status_code=404,
+                )
+            view = project_view
 
     intake = view.get("intake") or {}
     result = drawing_profile.inspect_intake(intake, op=op, q=q, layer=layer, limit=limit)
     result["drawing_id"] = drawing_id
     result["version"] = view.get("version")
+    if view.get("version_id") is not None:
+        result["version_id"] = view["version_id"]
     return with_envelope_fields(deps.tenant_echo(result, tenant_id))
 
 

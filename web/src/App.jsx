@@ -57,10 +57,12 @@ import { REASONS, PROFILE_REASONS, RIBBON_RATIONALE, profileRibbonTabs, profileE
 import { isWriteTool } from './lib/toolRecord.js'
 import { consumeIntegrationLink } from './lib/integrationLink.js'
 import { STUDIO_DRAWERS } from './lib/studioDrawers.js'
-import { formatCamParam, parse, pushOnOpen, readViewParam, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParam, useViewParamSeat, writeViewParams } from './lib/urlState.js'
+import { formatCamParam, parse, pushOnOpen, readViewParam, useAsyncScope, useCameraViewParam, useStudioRoute, useViewParam, useViewParamSeat, writeRoute, writeViewParams } from './lib/urlState.js'
 import { MISSING_OBJECT_MESSAGE, copyTextToClipboard, formatObjectLink, parseObjectLink, resolveObjectInDrawing } from './lib/objectLink.js'
 import { readNavExpanded, writeNavExpanded } from './lib/navExpandedPreference.js'
 import { get as getPreference, set as setPreference, subscribe as subscribePreferences } from './lib/preferences.js'
+import { applyStudioTheme, readStudioTheme } from './lib/themePreference.js'
+import { clearPendingViewRecordToken, peekPendingViewRecordToken, redeemViewRecordOnce, viewRecordCameraPose } from './lib/viewRecord.js'
 import { useLoadingPhase } from './lib/loadingTiming.js'
 import SolarToolForm from './solar/SolarToolForm.jsx'
 import SolarSettingsForm from './solar/SolarSettingsForm.jsx'
@@ -108,6 +110,8 @@ import SelectionReadout from './components/SelectionReadout.jsx'
 import ObjectProperties from './components/ObjectProperties.jsx'
 import PromptBox, { shouldSkipPromptFocus } from './components/PromptBox.jsx'
 import TermsAcceptance from './legal/TermsAcceptance.jsx'
+import { DOCS_URL, PRIVACY_URL, TERMS_URL } from './legal/legal.js'
+import DisplayPreferencesDialog from './components/DisplayPreferencesDialog.jsx'
 import { BUILD_TOOL_STARTER } from './lib/starterPrompts.js'
 import RoutePanel from './components/RoutePanel.jsx'
 import ConditionBanner from './components/ConditionBanner.jsx'
@@ -1590,7 +1594,7 @@ export default function App() {
   }, [agentSessionId, mock])
 
   const viewerRef = useRef(null)
-  const [, setDrawingViewerRevision] = useState(0)
+  const [drawingViewerRevision, setDrawingViewerRevision] = useState(0)
   const onDrawingSceneReady = useCallback(() => setDrawingViewerRevision((n) => n + 1), [])
   // S3 Back and Up: ONE bounded navigation history for this viewer (never the
   // operator stage's), plus a size counter so every consumer re-renders when
@@ -5341,6 +5345,88 @@ export default function App() {
   }, [projectMode, mock, surfaceSlots.toolbar.profile, catalogRunContext?.drawingId, catalogRunContext?.drawingVersion, catalogRunContext?.projectId])
   const boardVisible = !!studioGround && (startOpen || surfaceSlots.ground === 'board')
   const [browserPanel, setBrowserPanel] = useState('none')
+  const [displayPrefsOpen, setDisplayPrefsOpen] = useState(false)
+  const [cadViewMode, setCadViewMode] = useState('2d')
+  const [pendingViewRecordTarget, setPendingViewRecordTarget] = useState(null)
+  const pendingViewRecordCameraRef = useRef(null)
+
+  useEffect(() => {
+    if (!ENV_STUDIO_CONCEPT_C) return undefined
+    const sync = () => applyStudioTheme(readStudioTheme())
+    sync()
+    return subscribePreferences('studioTheme', sync)
+  }, [])
+
+  // One-use Lite-to-Full view-record handoff (#4566): redeem once, open the exact
+  // project/drawing/view strictly in read-only Review mode (never acquire checkout).
+  useEffect(() => {
+    if (mock || knownGuest || signedOut || !signedIn || session.status !== 'active') return undefined
+    const token = peekPendingViewRecordToken()
+    if (!token) return undefined
+    let active = true
+    redeemViewRecordOnce(token).then((res) => {
+      if (!active) return
+      if (res.ok) {
+        clearPendingViewRecordToken()
+        const { record } = res
+        setEditingDocument(null)
+        setActiveSurface('cad')
+        setStartOpen(false)
+        setProjectPane(null)
+        setBrowserPanel('none')
+        setCadViewMode(record.view.mode)
+        pendingViewRecordCameraRef.current = viewRecordCameraPose(record.view.camera)
+        setPendingViewRecordTarget(record)
+        void onOpenProject(record.projectId, null, { reason: 'route' })
+        showToast({ text: 'Opened in Review mode. Choose Edit drawing when you are ready to make changes.' })
+        return
+      }
+      if (res.status === 404 || res.status === 410 || res.reason === 'invalid' || res.reason === 'invalid_payload') {
+        clearPendingViewRecordToken()
+        showToast({ text: 'This handoff link has expired or was already used. Open your project from Projects.' })
+      } else if (res.status !== 401) {
+        clearPendingViewRecordToken()
+        showToast({ text: 'Could not open that view link right now. Open your project from Projects.' })
+      }
+    }).catch(() => {
+      if (!active) return
+      clearPendingViewRecordToken()
+    })
+    return () => { active = false }
+  }, [mock, knownGuest, signedOut, signedIn, session.status, session.tokenRevision, onOpenProject, showToast])
+
+  useEffect(() => {
+    const target = pendingViewRecordTarget
+    if (!target || mock || openProjectId !== target.projectId || !workspace) return
+    const wsProjectId = workspace.project?.project_id ?? workspace.project?.id ?? null
+    if (wsProjectId !== target.projectId) return
+    const versions = Array.isArray(workspace.drawing_versions) ? workspace.drawing_versions : []
+    const exactVersion = target.versionId
+      && versions.some((row) => row.deleted_at == null && row.version_id === target.versionId)
+      ? target.versionId
+      : null
+    const resolvedVersionId = exactVersion
+      || (target.drawingId ? queryDrawingVersionId({ workspace, openProjectId: target.projectId, drawingId: target.drawingId }) : null)
+    setEditingDocument(null)
+    if (resolvedVersionId && resolvedVersionId !== canonicalVersionId) {
+      selectCanonicalVersion(resolvedVersionId)
+    }
+    const resolvedDrawingId = target.drawingId
+      || versions.find((row) => row.version_id === resolvedVersionId)?.drawing_id
+      || null
+    writeRoute({ projectId: target.projectId, drawingId: resolvedDrawingId, view: 'cad' }, { mode: 'replace' })
+    setPendingViewRecordTarget(null)
+  }, [pendingViewRecordTarget, mock, openProjectId, workspace, canonicalVersionId, selectCanonicalVersion])
+
+  useEffect(() => {
+    const pose = pendingViewRecordCameraRef.current
+    if (!pose || !projectMode || projectDrawing.mode !== 'ready') return
+    const viewer = viewerRef.current
+    if (!viewer?.setView) return
+    if (viewer.setView(pose)) {
+      pendingViewRecordCameraRef.current = null
+    }
+  }, [projectMode, projectDrawing.mode, projectDrawing.drawingKey, drawingViewerRevision])
   // One key per seated adoption (the adopted version id), set only after rehydrate and version
   // selection resolve. WorkspaceEnvironment consumes it as projectRequest and opens the Project
   // sidebar, which holds the version picker; it is the only opener for an adoption.
@@ -6755,6 +6841,7 @@ export default function App() {
     const initials = (words.length > 1 ? words[0][0] + words[1][0] : words[0]?.slice(0, 2) || 'LA').toUpperCase()
     const sections = [
       ai && { id: 'ai', label: 'AI and credit', onOpen: () => ai.update({ open: true }) },
+      { id: 'display-preferences', label: 'Display & preferences', onOpen: () => setDisplayPrefsOpen(true) },
       !accountPanelsLocked && { id: 'details', label: 'Details', onOpen: openSessionDetails,
         title: `Session details · plan and usage · build ${__BUILD_HASH__}` },
       canOpenCustomize && { id: 'customize', label: 'Customize', onOpen: () => setCustomizeOpen(true) },
@@ -6778,6 +6865,7 @@ export default function App() {
       ticketsEnabled && { id: 'my-tickets', label: 'My tickets', onOpen: () => openTicketInbox() },
     ].filter(Boolean)
     const helpItems = [
+      { id: 'docs', label: 'Docs', onOpen: () => window.open(DOCS_URL, '_blank', 'noopener,noreferrer') },
       { id: 'shortcuts', label: 'Keyboard shortcuts', onOpen: () => setShortcutsOpen(true) },
       ticketsEnabled && { id: 'report-problem', label: 'Report a problem', onOpen: openReportProblem },
     ].filter(Boolean)
@@ -6821,6 +6909,10 @@ export default function App() {
           onOpen={() => setOpenMeterScope(meterOpen ? null : sessionProofScope)} />}
         profile={<ProfileMenu initials={initials} accountName={account} compact={drawerViewport}
           sections={sections} help={helpItems}
+          legal={[
+            { label: 'Terms', href: TERMS_URL },
+            { label: 'Privacy', href: PRIVACY_URL },
+          ]}
           footer={<>{mockSwitch}<AccountSignOut signedIn={isSignedIn()} onSignOut={sessionActions.signOut} /></>} />}
       />
     )
@@ -7161,7 +7253,7 @@ export default function App() {
           </>
         )}
       </header>
-      {ai?.open && <AiPanel ai={ai} />}
+      {ai?.open && <AiPanel ai={ai} onOpenLocalSettings={!mock && headerChrome.accounts ? () => setClaudeOpen(true) : null} />}
       {ENV_STUDIO_CONCEPT_C && conceptRail}
       {meterOpen && <CostMeterPanel meter={meter} onClose={() => setOpenMeterScope(null)} />}
 
@@ -8168,6 +8260,7 @@ export default function App() {
                   solarOverlay={projectMode ? projectStringFocusView.overlay : solarOverlay}
                   onIntakeOverride={onViewerIntakeOverride}
                   onSceneReady={onDrawingSceneReady}
+                  rotateEnabled={cadViewMode === '3d'}
                   reportCadCursor={reviewFirst}
                   colorForLayer={studioGround ? studioColorForLayer : surfaceColorForLayer}
                   paletteRevision={studioGround ? (surfaceSlots.groundMaterial.layerAccent === 'solar' ? 'solar' : 'base') : undefined}
@@ -8813,6 +8906,10 @@ export default function App() {
         onClose={() => setShortcutsOpen(false)}
         onOpenTickets={ticketsEnabled ? () => openTickets(null) : null}
         ticketReadyCount={ticketsEnabled ? ticketReadyCount : 0}
+      />
+      <DisplayPreferencesDialog
+        open={displayPrefsOpen}
+        onClose={() => setDisplayPrefsOpen(false)}
       />
       <WorkspaceSearchDialog
         open={workspaceSearchOpen}
