@@ -513,6 +513,115 @@ def _member_dict(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _stage_template_build(
+    conn: Any,
+    org_id: uuid.UUID,
+    project_id: uuid.UUID,
+    actor_binding_id: uuid.UUID,
+    template: Dict[str, Any],
+    change_set_id: str,
+) -> None:
+    """Stage an org-scoped, project-bound customization change set for a template build."""
+    from . import example_templates
+
+    build = template["build"]
+    target = build["manifest"].get("target")
+    if target not in ("branch", "archicad", "revit"):
+        return
+    file_paths = {file["path"] for file in build["files"]}
+    if not {"tool.json", "main.csx"} <= file_paths:
+        return
+    staged_commit, catalog_digest = example_templates.stage_digests(build["files"])
+    release_id = example_templates.stage_release_id(
+        template["template_id"], template["version"],
+    )
+    prompt = str(template["prompt"])
+    request_fingerprint = hashlib.sha256(
+        json.dumps(
+            {"description": prompt, "target": target},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    now_sql = (
+        "to_char(clock_timestamp() AT TIME ZONE 'UTC', "
+        '\'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"\')'
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT external_subject FROM identity_bindings "
+            "WHERE platform_tenant_id = %(org_id)s "
+            "AND binding_id = %(binding_id)s AND status = 'active'",
+            {"org_id": org_id, "binding_id": actor_binding_id},
+        )
+        actor_row = cur.fetchone()
+        if actor_row is None or not str(actor_row["external_subject"]).strip():
+            raise LifecycleUnavailable()
+        author_subject = str(actor_row["external_subject"])
+        cur.execute(
+            "INSERT INTO customization_change_sets "
+            "(change_set_id, tenant_id, idempotency_key, state, version, base_commit, "
+            "staged_commit, catalog_digest, desired_platform_release, workspace_contract_digest, "
+            "author_subject, change_kind, target_tool_name, request_description, "
+            "request_fingerprint, tool_target, stage_attempt, stage_phase, "
+            "stage_started_at, stage_finished_at) "
+            "VALUES (%(change_set_id)s, %(tenant_id)s, %(idempotency_key)s, 'staged', 2, "
+            "%(base_commit)s, %(staged_commit)s, %(catalog_digest)s, "
+            "%(desired_platform_release)s, %(workspace_contract_digest)s, "
+            "%(author_subject)s, 'create', NULL, %(request_description)s, "
+            "%(request_fingerprint)s, %(tool_target)s, 1, 'staged', "
+            f"{now_sql}, {now_sql})",
+            {
+                "change_set_id": change_set_id,
+                "tenant_id": str(org_id),
+                "idempotency_key": (
+                    f"template-stage:{project_id}:{template['template_id']}:v{template['version']}"
+                ),
+                "base_commit": "0" * 40,
+                "staged_commit": staged_commit,
+                "catalog_digest": catalog_digest,
+                "desired_platform_release": release_id,
+                "workspace_contract_digest": catalog_digest,
+                "author_subject": author_subject,
+                "request_description": prompt,
+                "request_fingerprint": request_fingerprint,
+                "tool_target": target,
+            },
+        )
+        cur.execute(
+            "INSERT INTO customization_audit_events "
+            "(event_id, tenant_id, change_set_id, prior_state, next_state, author_subject, "
+            "base_commit, staged_commit, catalog_digest, platform_release, "
+            "workspace_contract_digest, idempotency_key, result, payload_json) "
+            "VALUES (%(event_id)s, %(tenant_id)s, %(change_set_id)s, 'staging', 'staged', "
+            "%(author_subject)s, %(base_commit)s, %(staged_commit)s, %(catalog_digest)s, "
+            "%(platform_release)s, %(workspace_contract_digest)s, %(idempotency_key)s, "
+            "'ok', %(payload_json)s)",
+            {
+                "event_id": str(new_uuid()),
+                "tenant_id": str(org_id),
+                "change_set_id": change_set_id,
+                "author_subject": author_subject,
+                "base_commit": "0" * 40,
+                "staged_commit": staged_commit,
+                "catalog_digest": catalog_digest,
+                "platform_release": release_id,
+                "workspace_contract_digest": catalog_digest,
+                "idempotency_key": f"template-staged:{change_set_id}",
+                "payload_json": json.dumps(
+                    {
+                        "template_id": template["template_id"],
+                        "template_version": template["version"],
+                        "project_id": str(project_id),
+                        "tool_name": build["name"],
+                        "target": target,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            },
+        )
+
+
 def _copy_template(conn, org_id, project_id, actor_binding_id, template, digest):
     import dxf_intake
     import write_loop
@@ -527,10 +636,12 @@ def _copy_template(conn, org_id, project_id, actor_binding_id, template, digest)
                 media_type="text/plain", content=file["text"], expected_revision=0,
                 idempotency_key=str(uuid.uuid5(project_id, file["path"])), conn=conn,
             )
+        change_set_id = str(new_uuid())
+        _stage_template_build(conn, org_id, project_id, actor_binding_id, template, change_set_id)
         store.record_project_built_tool(
             org_id, project_id, build["name"],
             {**build["manifest"], "from_template": True, "test_evidence": build["test_evidence"]},
-            version="v1", source_ref=f"template:{template['template_id']}:v{template['version']}",
+            version="v1", source_ref=change_set_id,
             provenance={"template_id": template["template_id"], "version": template["version"]},
             conn=conn,
         )

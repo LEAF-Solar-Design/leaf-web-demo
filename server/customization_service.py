@@ -2992,7 +2992,14 @@ class CustomizationService:
             is_author = False
             try:
                 change = self.store.get_change_set(**key)
-                is_author = binding.role in {"owner", "editor"} and change.author_subject == binding.subject
+                import trial_actor
+                same_org_template = (
+                    self._template_stage_package(change) is not None
+                    and not trial_actor.is_trial_context(tenant)
+                )
+                is_author = binding.role in {"owner", "editor"} and (
+                    change.author_subject == binding.subject or same_org_template
+                )
             finally:
                 # A failed lookup still costs a token on the initial check.
                 if charge_review and not is_author and not admit_review_call(binding.subject):
@@ -3058,13 +3065,18 @@ class CustomizationService:
             }
             if staged != {(change.staged_commit, change.catalog_digest)}:
                 raise CustomizationServiceError("stage_source_not_available", 404)
-            self._verify_catalog(change.tenant_id, change.staged_commit, change.catalog_digest)
+            if self._template_stage_package(change) is None:
+                self._verify_catalog(change.tenant_id, change.staged_commit, change.catalog_digest)
         slug, path = declaration(change)
         # Metadata reads can block too. Recheck before crossing the private hop.
         if eligible() != (change, reviewer_subject):
             raise CustomizationServiceError("stage_source_not_available", 404)
         if package:
-            if change.tool_target in ("archicad", "revit"):
+            if self._template_stage_package(change) is not None:
+                files, name = self._branch_package_files(change)
+                if name != slug:
+                    raise CustomizationServiceError("stage_source_not_available", 404)
+            elif change.tool_target in ("archicad", "revit"):
                 _, files = self._verify_branch_stage_policy(change, self._raw_receipt(change))
             elif change.tool_target == "branch":
                 files, name = self._branch_package_files(change)
@@ -3175,8 +3187,40 @@ class CustomizationService:
         }
 
     @staticmethod
+    def _template_stage_package(change: ChangeSet) -> tuple[str, dict[str, bytes]] | None:
+        """Resolve verified immutable server-template files for a template-seeded stage."""
+        release = getattr(change, "desired_platform_release", None)
+        if not isinstance(release, str) or not release.startswith("example-template:"):
+            return None
+        try:
+            templates = platform_link.platform_example_templates()
+        except Exception:
+            return None
+        return templates.resolve_template_stage(
+            release,
+            getattr(change, "staged_commit", None),
+            getattr(change, "catalog_digest", None),
+            getattr(change, "tool_target", None),
+        )
+
+    @staticmethod
     def _branch_staged_source(change: ChangeSet, path: str) -> tuple[bytes, dict[str, str]]:
         """Read the Branch source blob from the staged commit; bounded, digest-bound."""
+        template_pkg = CustomizationService._template_stage_package(change)
+        if template_pkg is not None:
+            name, files = template_pkg
+            root = _CAD_PACKAGE_ROOTS.get(change.tool_target)
+            prefix = f"{root}/{name}/" if root else ""
+            rel = path[len(prefix):] if prefix and path.startswith(prefix) else ""
+            data = files.get(rel)
+            if data is None:
+                raise CustomizationServiceError("stage_source_not_available", 404)
+            limit = MAX_PACKAGE_BYTES if change.tool_target in ("archicad", "revit") else MAX_STAGED_SOURCE_BYTES
+            if len(data) > limit:
+                raise CustomizationServiceError("stage_source_failed", 503)
+            blob = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+            return data, {"Content-Length": str(len(data)), "X-Leaf-Source-Commit": change.staged_commit or "",
+                          "X-Leaf-Source-Blob": blob, "X-Leaf-Source-Sha256": hashlib.sha256(data).hexdigest()}
         try:
             data = _git_blob(_bare_repo(change.tenant_id), f"{change.staged_commit}:{path}")
         except CustomizationServiceError as exc:
@@ -3426,6 +3470,10 @@ class CustomizationService:
     @staticmethod
     def _staged_tool(change: ChangeSet) -> dict[str, Any]:
         """Read the authored tool from the receipt-bound commit, never main."""
+        template_pkg = CustomizationService._template_stage_package(change)
+        if template_pkg is not None:
+            _, files = template_pkg
+            return json.loads(files["tool.json"].decode("utf-8"))
         if change.tool_target in _CAD_PACKAGE_ROOTS:
             package = CustomizationService._branch_receipt_fields(change)["package_path"]
             return json.loads(_git_blob(
@@ -3985,6 +4033,18 @@ class CustomizationService:
     @staticmethod
     def _branch_receipt_fields(change: ChangeSet) -> dict[str, Any]:
         """Reconstruct CAD package receipt fields from the immutable staged Git tree."""
+        template_pkg = CustomizationService._template_stage_package(change)
+        if template_pkg is not None:
+            name, files = template_pkg
+            root = _CAD_PACKAGE_ROOTS.get(change.tool_target)
+            package_path = f"{root}/{name}" if root else ""
+            if not _valid_cad_package_path(package_path, change.tool_target):
+                raise CustomizationServiceError("invalid_staged_paths", 422)
+            return {
+                "target": change.tool_target,
+                "package_path": package_path,
+                "package_files": sorted(f"{package_path}/{rel}" for rel in files),
+            }
         bare = _bare_repo(change.tenant_id)
         changed = [path for path in _git(
             bare, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z",
@@ -5215,6 +5275,10 @@ class CustomizationService:
 
     @staticmethod
     def _branch_package_files(change: ChangeSet) -> tuple[dict[str, bytes], str]:
+        template_pkg = CustomizationService._template_stage_package(change)
+        if template_pkg is not None:
+            name, files = template_pkg
+            return dict(files), name
         receipt = CustomizationService._branch_receipt_fields(change)
         package = receipt["package_path"]
         bare = _bare_repo(change.tenant_id)

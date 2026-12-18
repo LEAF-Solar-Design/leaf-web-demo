@@ -247,6 +247,8 @@ def test_template_receipt_and_drawing_are_org_scoped(client, template_workspace)
     assert seeded_tool["version"] == "v1"
     assert seeded_tool["manifest"]["target"] == "branch"
     assert seeded_tool["manifest"]["from_template"] is True
+    assert ":" not in seeded_tool["source_ref"]
+    assert UUID(seeded_tool["source_ref"])
 
     separate = client.post(path, headers=other, json=body).json()["project"]
     assert separate["project_id"] != project["project_id"]
@@ -361,6 +363,121 @@ def test_server_templates_ship_finished_autocad_builds():
         assert "drawing.write" in tool_json.get("capabilities", [])
         assert build["test_evidence"]["status"] == "passed"
         assert len(build["test_evidence"]["sha256"]) == 64
+
+
+def test_template_stage_manifest_and_test_run_are_org_scoped(client, template_workspace, monkeypatch):
+    import pathlib
+    import re
+    import sys
+
+    from fastapi import FastAPI, Header
+    from fastapi.testclient import TestClient
+
+    server_dir = str(pathlib.Path(__file__).resolve().parents[2] / "server")
+    if server_dir not in sys.path:
+        sys.path.append(server_dir)
+
+    import customization_service
+    import deps as server_deps
+    from routers import author as author_router
+
+    headers, _ = template_workspace
+    own, other = headers(), headers()
+    created = client.post(
+        "/api/projects/from-template", headers=own, json={"template_id": "example-place-blocks"},
+    )
+    assert created.status_code == 200
+    project_id = created.json()["project"]["project_id"]
+    seeded_tool, = client.get(f"/api/projects/{project_id}/built-tools", headers=own).json()["built_tools"]
+    cs_id = seeded_tool["source_ref"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", cs_id) and ":" not in cs_id
+    assert UUID(cs_id)
+
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT binding_id, external_subject FROM identity_bindings WHERE binding_id = ANY(%s)",
+            ([UUID(own["X-Actor-Binding-Id"]), UUID(other["X-Actor-Binding-Id"])],),
+        )
+        subjects = {str(r["binding_id"]): r["external_subject"] for r in cur.fetchall()}
+    own_hdr = {"X-Test-Org": own["X-Org-Id"], "X-Test-Sub": subjects[own["X-Actor-Binding-Id"]]}
+    other_hdr = {"X-Test-Org": other["X-Org-Id"], "X-Test-Sub": subjects[other["X-Actor-Binding-Id"]]}
+
+    monkeypatch.setenv("DATABASE_URL", db.get_database_url())
+    monkeypatch.setenv("LEAF_AUTH_LIVE", "1")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_STORE", "postgres")
+    monkeypatch.setattr(customization_service, "_harness_misconfigured", lambda: False)
+    monkeypatch.setattr(customization_service, "_harness_config", lambda: ("http://harness.test", "secret"))
+    captured = []
+
+    def fake_host_run(url, secret, tenant_id, payload):
+        captured.append((tenant_id, payload))
+        return {
+            "ok": True, "mode": "emulate", "tool": "place-blocks", "version": "1.0.0",
+            "elements": [], "delta": {"created": [], "updated": [], "erased": []},
+            "returned": {"preview": True, "total_rows": 3},
+        }
+
+    monkeypatch.setattr(customization_service, "_host_run_post", fake_host_run)
+
+    author_app = FastAPI()
+    author_app.include_router(author_router.router)
+
+    def _test_tenant(x_test_org: str = Header(...), x_test_sub: str = Header(...)):
+        return server_deps.TenantContext(
+            x_test_org, org_id=x_test_org, tier="hosted_starter",
+            subject=x_test_sub, authority_resolved=True,
+        )
+
+    author_app.dependency_overrides[server_deps.require_tenant] = _test_tenant
+    customization_service.reset_configured_services()
+    try:
+        author_client = TestClient(author_app)
+        manifest_resp = author_client.get(f"/api/author/stages/{cs_id}/manifest", headers=own_hdr)
+        assert manifest_resp.status_code == 200, manifest_resp.text
+        manifest_body = manifest_resp.json()
+        assert manifest_body["change_set_id"] == cs_id
+        assert manifest_body["name"] == "place-blocks"
+        assert manifest_body["target"] == "branch"
+        assert manifest_body["manifest"]["name"] == "place-blocks"
+        assert manifest_body["manifest"]["entry"] == "main.csx"
+        assert isinstance(manifest_body["manifest"]["params"], dict)
+        assert len(manifest_body["package_digest"]) == 64
+
+        assert author_client.get(f"/api/author/stages/{cs_id}/manifest", headers=other_hdr).status_code == 404
+        assert author_client.post(
+            f"/api/author/stages/{cs_id}/test-run", headers=other_hdr,
+            json={"args": {"apply": False}, "units_per_m": 1},
+        ).status_code == 404
+        assert captured == []
+
+        run_resp = author_client.post(
+            f"/api/author/stages/{cs_id}/test-run", headers=own_hdr,
+            json={"args": {"apply": False}, "units_per_m": 1},
+        )
+        assert run_resp.status_code == 200, run_resp.text
+        run_body = run_resp.json()
+        assert run_body["ok"] is True and run_body["tool"] == "place-blocks"
+        assert len(captured) == 1
+        assert captured[0][0] == own["X-Org-Id"]
+        assert captured[0][1]["target"] == "branch"
+        assert {"tool.json", "main.csx"} <= set(captured[0][1]["files"])
+        assert "EnsureBlockDefinition" in captured[0][1]["files"]["main.csx"]
+
+        status_resp = author_client.get(f"/api/author/stages/{cs_id}", headers=own_hdr)
+        assert status_resp.status_code == 200 and status_resp.json()["status"] == "staged"
+        assert status_resp.json()["target"] == "branch"
+        assert author_client.get(f"/api/author/stages/{cs_id}", headers=other_hdr).status_code == 404
+
+        src_resp = author_client.get(f"/api/author/stages/{cs_id}", params={"view": "source"}, headers=own_hdr)
+        assert src_resp.status_code == 200
+        assert src_resp.headers["X-Leaf-Source-Path"] == "branch-tools/place-blocks/main.csx"
+        assert "EnsureBlockDefinition" in src_resp.text
+        assert author_client.get(
+            f"/api/author/stages/{cs_id}", params={"view": "source"}, headers=other_hdr,
+        ).status_code == 404
+    finally:
+        customization_service.reset_configured_services()
 
 
 def test_account_export_closed_before_auth(client, monkeypatch):
