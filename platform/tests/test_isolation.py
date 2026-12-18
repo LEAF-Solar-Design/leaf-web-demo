@@ -393,3 +393,73 @@ def test_account_export_isolation_and_replay(client, make_org, monkeypatch):
             assert b"Other tenant" not in data
             assert b"Unshared project" not in data
     assert client.post(path, headers=own).json() == first.json()
+
+def test_view_records_closed_before_auth(client, monkeypatch):
+    monkeypatch.delenv("STUDIO_VIEW_RECORDS", raising=False)
+    for path in ("/api/view-records", "/api/view-records/redeem"):
+        assert client.post(path, json={}).status_code == 404
+    monkeypatch.setenv("STUDIO_VIEW_RECORDS", "1")
+    assert client.post("/api/view-records", headers={"X-Org-Id": str(uuid4())},
+                       json={}).status_code == 401
+
+
+def test_view_records_private_one_use_review(client, make_org, monkeypatch):
+    from datetime import timedelta
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from leaf_platform import deps
+
+    org = make_org().org_id
+    other = make_org(name="Other org").org_id
+    user = uuid4()
+    project = store.create_project(org, "Review")
+    scheme = "Bea" + "rer"
+    identities = {
+        f"{scheme} owner": SimpleNamespace(platform_tenant_id=org, platform_user_id=user),
+        f"{scheme} other": SimpleNamespace(platform_tenant_id=other, platform_user_id=user),
+        f"{scheme} peer": SimpleNamespace(platform_tenant_id=org, platform_user_id=uuid4()),
+    }
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.setattr(deps, "_verified_identity", identities.__getitem__)
+    monkeypatch.setenv("STUDIO_VIEW_RECORDS", "1")
+    monkeypatch.setenv("LEAF_APP_PUBLIC_BASE_URL", "https://full.example/")
+    path = "/api/view-records"
+    body = {
+        "project_id": str(project.project_id), "drawing_id": str(uuid4()),
+        "version_id": str(uuid4()), "view": {"mode": "3d", "camera": {"x": 1.5}},
+    }
+
+    def post(payload, who="owner", suffix=""):
+        return client.post(path + suffix, json=payload, headers={
+            "Authorization": f"{scheme} {who}", "X-Org-Id": str(org),
+        })
+
+    assert post(body, "other").status_code == 404
+    assert post({**body, "open_mode": "edit"}).status_code == 422
+    assert post({**body, "view": {"mode": "2d", "camera": {"x": 1e20}}}).status_code == 422
+    created = post(body)
+    assert created.status_code == 200
+    token = created.json()["token"]
+    assert created.json()["url"] == f"https://full.example/open?view={token}"
+    with db.cursor() as cur:
+        cur.execute("SELECT * FROM view_records WHERE token_hash = %s",
+                    (sha256(token.encode()).hexdigest(),))
+        row = cur.fetchone()
+        assert row and token not in str(row)
+        assert row["redeemed_at"] is None
+        assert row["expires_at"] - row["created_at"] == timedelta(minutes=10)
+
+    for who in ("other", "peer"):
+        assert post({"token": token}, who, "/redeem").status_code == 404
+    redeemed = post({"token": token}, suffix="/redeem")
+    assert redeemed.status_code == 200
+    assert redeemed.json() == {**body, "open_mode": "review"}
+    assert post({"token": token}, suffix="/redeem").status_code == 410
+    assert post({"token": token}, "other", "/redeem").status_code == 404
+
+    expired = post(body).json()["token"]
+    with db.cursor() as cur:
+        cur.execute("UPDATE view_records SET expires_at = now() - interval '1 minute' "
+                    "WHERE token_hash = %s", (sha256(expired.encode()).hexdigest(),))
+    assert post({"token": expired}, suffix="/redeem").status_code == 410
