@@ -545,6 +545,11 @@ _REQUIRED_COLUMNS = {
     },
     "studio_free_grant_email_settings": {"id", "admission_emails_paused", "updated_at"},
     "studio_free_grant_cap_days": {"day", "reached_at"},
+    # Self-serve account deletion receipts (0152, platform/studio_account_api.py).
+    "studio_account_deletions": {
+        "org_id", "user_id", "key_digest", "input_digest", "purge_org",
+        "status", "created_at", "purge_after",
+    },
     # LocalLink per-user device registry (0144, server/link_device_store.py).
     "link_devices": {
         "device_id", "tenant_id", "owner_subject", "public_key", "label", "platform",
@@ -1464,6 +1469,13 @@ _REQUIRED_CONSTRAINTS = {
         "studio_byok_keys", "CHECK", "fingerprint_hmac ~ '^[0-9a-f]{64}$'"),
     "studio_byok_keys_last4_check": _catalog_contract(
         "studio_byok_keys", "CHECK", "char_length(last4) = 4", "last4 ~"),
+    "studio_account_deletions_pkey": _catalog_contract(
+        "studio_account_deletions", "PRIMARY KEY (org_id, user_id, key_digest)"),
+    "studio_account_deletions_org_id_fkey": _catalog_contract(
+        "studio_account_deletions", "FOREIGN KEY (org_id)", "REFERENCES orgs(org_id)"),
+    "studio_account_deletions_status_check": _catalog_contract(
+        "studio_account_deletions", "CHECK", "status", "'scheduled'", "'cancelled'",
+        "'purging'", "'purged'"),
     # 0141 Studio Lite free AI grant claims. One grant per identity and per org is
     # the anti-farming guarantee, so a drifted key or check fails readiness.
     "studio_free_grant_claims_pkey": _catalog_contract(
@@ -1608,6 +1620,9 @@ _REQUIRED_CONSTRAINTS = {
 }
 
 _REQUIRED_INDEXES = {
+    "studio_account_deletions_pending": _catalog_contract(
+        "studio_account_deletions", "CREATE UNIQUE INDEX", "(org_id, user_id)",
+        "WHERE", "'scheduled'", "'purging'"),
     # 0141: the free-grant key-rotation check reads min/max(key_id) through it.
     "studio_free_grant_claims_key_id_idx": _catalog_contract(
         "studio_free_grant_claims", "(key_id)"),
@@ -1692,6 +1707,9 @@ _REQUIRED_INDEXES = {
 }
 
 _REQUIRED_TRIGGERS = {
+    "studio_guard_purging_membership": _catalog_contract(
+        "identity_bindings", "BEFORE INSERT OR UPDATE OF", "FOR EACH ROW",
+        "EXECUTE FUNCTION studio_guard_purging_membership()"),
     "org_invitation_receipts_immutable": _catalog_contract(
         "org_invitation_receipts", "BEFORE DELETE OR UPDATE", "FOR EACH ROW",
         "EXECUTE FUNCTION reject_org_invitation_receipt_mutation()"),

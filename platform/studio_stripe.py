@@ -672,6 +672,11 @@ def _checkout_account(cur: Any, org: Any, *, lock: bool = False) -> Dict[str, An
                       (org,)).fetchone()
     if row is None:
         raise LedgerInconsistent("studio account missing at checkout")
+    # Read after the row lock: a deletion committed while this waited is seen.
+    if cur.execute("SELECT 1 FROM studio_account_deletions WHERE org_id = %s AND purge_org "
+                   "AND status IN ('scheduled', 'purging') LIMIT 1", (org,)).fetchone():
+        raise SubscriptionConflict("This workspace is scheduled for deletion. "
+                                   "Cancel the deletion in Account before subscribing.")
     # Match Account's subscription eligibility, even for a stale browser tab.
     if row["status"] not in ("inactive", "canceled"):
         raise SubscriptionConflict("This workspace already has a subscription. "
@@ -1184,10 +1189,13 @@ def _ignored(reason: str) -> _Outcome:
 def _find_account(cur: Any, obj: Mapping[str, Any], *, lock: bool = True,
                   create_from_metadata: bool = False) -> Optional[Dict[str, Any]]:
     suffix = " FOR UPDATE" if lock else ""
+    # A tombstoned org (offboard.py) never gets an account or Stripe ids back.
+    live = (" AND NOT EXISTS (SELECT 1 FROM orgs o WHERE o.org_id = studio_accounts.org_id "
+            "AND o.status = 'deleted')")
     customer = _stripe_id(obj.get("customer"))
     if customer is not None:
         row = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
-                          f"WHERE stripe_customer = %s{suffix}", (customer,)).fetchone()
+                          f"WHERE stripe_customer = %s{live}{suffix}", (customer,)).fetchone()
         if row is not None:
             return row
     org = _uuid_or_none(_meta(obj, "org_id"))
@@ -1195,9 +1203,10 @@ def _find_account(cur: Any, obj: Mapping[str, Any], *, lock: bool = True,
         return None
     if create_from_metadata:
         cur.execute("INSERT INTO studio_accounts (org_id) SELECT org_id FROM orgs "
-                    "WHERE org_id = %s ON CONFLICT (org_id) DO NOTHING", (org,))
+                    "WHERE org_id = %s AND status <> 'deleted' "
+                    "ON CONFLICT (org_id) DO NOTHING", (org,))
     row = cur.execute(f"SELECT {_ACCOUNT_COLUMNS} FROM studio_accounts "
-                      f"WHERE org_id = %s{suffix}", (org,)).fetchone()
+                      f"WHERE org_id = %s{live}{suffix}", (org,)).fetchone()
     if row is not None and customer is not None and row["stripe_customer"] not in (None, customer):
         # Metadata names an account bound to another customer: never cross-wire.
         return None
