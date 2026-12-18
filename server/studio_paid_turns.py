@@ -25,6 +25,18 @@ waitlisted (402 ``ai_free_grant_waitlisted`` with its ``waitlist`` object, no
 platform key loaded); a started account refused ``daily_cap`` answers 503
 ``ai_free_grant_paused`` with ``resumes_at``. :func:`admit_waitlisted_tick`
 is the app sweep that admits the queue when the cap refreshes or grows.
+
+Local-model turns (LocalLink ``local_device``, DESIGN 3.8 and A1): the caller
+decides local or hosted ONCE per turn with :func:`resolve_turn_route` (the
+harness's per-user route record is the one source of truth) and passes that
+:class:`TurnRoute` to :func:`reserve_turn`. A local route returns a
+:class:`LocalTurn` before any precedence, plan, grant, hold or daily-cap
+check, so it is never refused for credit and never charged; its ``finish``
+writes the turn's one $0 usage row. The caller sends ``dispatch_fields()``
+(``route_kind``) with the turn and the harness refuses a turn whose route
+disagrees. The offline "use credit model for this turn" fallback is a NEW turn
+on :data:`HOSTED_ROUTE` with a normal reservation. Without a route,
+:func:`reserve_turn` behaves exactly as before.
 """
 import json
 import logging
@@ -307,6 +319,24 @@ def _no_tokens(usage: Dict[str, Any]) -> bool:
     return all(type(usage.get(k)) is int and usage.get(k) == 0 for k in ("input_tokens", "output_tokens"))
 
 
+# The harness refuses these before any model call (spineTurnAdapter route checks,
+# converseLoop's hosted-build refusal). Such a refusal streams only an error event,
+# so its usage is usually empty; with no reported tokens and no reported spend it
+# settles at $0 exactly like ``cap_hit``. Any reported token or spend keeps the
+# conservative full-hold path.
+NO_MODEL_REFUSAL_CODES = frozenset({
+    "route_mismatch", "local_turn_busy", "local_device_forbidden",
+    "local_turn_no_hosted_build",
+})
+
+
+def _no_reported_tokens(usage: Dict[str, Any]) -> bool:
+    """True when every reported ``*_tokens`` count is exactly int 0 (absent counts
+    report nothing). Any other value, including a non-int, counts as tokens."""
+    return all(type(value) is int and value == 0
+               for key, value in usage.items() if isinstance(key, str) and key.endswith("_tokens"))
+
+
 def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
                   no_model: bool = False) -> Tuple[str, Any]:
     """``(outcome, cost_usd)`` for one grant turn.
@@ -330,6 +360,10 @@ def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
         return "no_model", 0
     if error_code == "cap_hit" and _no_tokens(usage) and reports_no_spend(usage):
         # The harness refused the turn's first reservation: no provider request was sent.
+        return "no_model", 0
+    if (error_code in NO_MODEL_REFUSAL_CODES and _no_reported_tokens(usage)
+            and reports_no_spend(usage) and usage.get("usage_incomplete") is not True):
+        # A route or local-device refusal before any provider request was sent.
         return "no_model", 0
     if (_finite_cost(cost) and usage.get("usage_incomplete") is not True
             and usage.get("cost_source") in ("provider", "estimated")):
@@ -620,7 +654,152 @@ def _reserve_free_grant(conn: Any, cfg: FreeGrantConfig, org: uuid.UUID, subject
     return GrantTurn(org, hold.hold_id, hold.amount_usd, key, cfg.model)
 
 
-def reserve_turn(tenant, subject, session, turn_id, budget, grant):
+# --------------------------------------------------------------------------- #
+# Local-model turns: one route decision per turn, $0 credit, one usage row
+# --------------------------------------------------------------------------- #
+ROUTE_KIND_LOCAL = "local_device"
+ROUTE_KIND_HOSTED = "hosted"
+LOCAL_TURN_REF_PREFIX = "local:"
+# Terminal stop reasons that end a local turn as failed, not completed.
+LOCAL_FAILED_STOP_REASONS = frozenset({"cancelled", "interrupted", "error", "timeout"})
+
+
+@dataclass(frozen=True)
+class TurnRoute:
+    """The single local/hosted decision for one turn."""
+
+    kind: str
+    device_id: Optional[str] = None
+    model: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        local = self.kind == ROUTE_KIND_LOCAL
+        if self.kind not in (ROUTE_KIND_LOCAL, ROUTE_KIND_HOSTED):
+            raise ValueError("route kind must be local_device or hosted")
+        if local != (isinstance(self.device_id, str) and isinstance(self.model, str)):
+            raise ValueError("a local route names its device and model; a hosted route neither")
+
+    def dispatch_fields(self) -> Dict[str, str]:
+        """Sent with the turn; the harness refuses a turn its route contradicts."""
+        return {"route_kind": self.kind}
+
+
+HOSTED_ROUTE = TurnRoute(ROUTE_KIND_HOSTED)
+
+
+def fallback_route(route: TurnRoute) -> TurnRoute:
+    """The offline "use credit model for this turn" choice: always a NEW hosted
+    turn (new turn id, normal reservation), never the local zero-cost path."""
+    del route
+    return HOSTED_ROUTE
+
+
+def local_turn_ref(tenant: Any, turn_id: Any) -> str:
+    return f"{LOCAL_TURN_REF_PREFIX}{tenant}:{turn_id}"
+
+
+def resolve_turn_route(harness_url: str, tenant: Any, subject: Any) -> TurnRoute:
+    """Read the user's model route from the harness once, before dispatch.
+
+    Guests and unnamed subjects are always hosted. An unreadable route raises a
+    retryable 503 (uncharged): the turn is never guessed onto either path."""
+    import requests  # noqa: PLC0415
+    import urllib.parse  # noqa: PLC0415
+    import broker_client  # noqa: PLC0415
+    import trial_actor  # noqa: PLC0415
+
+    if not isinstance(subject, str) or not subject.strip() or trial_actor.is_guest_subject(subject):
+        return HOSTED_ROUTE
+    url = f"{harness_url.rstrip('/')}/model-route/{urllib.parse.quote(str(tenant), safe='')}"
+    try:
+        response = requests.get(url, headers={**broker_client.harness_headers(),
+                                              "x-leaf-subject": subject},
+                                timeout=ROUTE_PUT_TIMEOUT_S)
+        body = response.json() if response.status_code == 200 else None
+    except Exception:  # noqa: BLE001 - never echo a transport message
+        body = None
+    if not isinstance(body, dict):
+        raise _unavailable()
+    if body.get("choice") != ROUTE_KIND_LOCAL:
+        return HOSTED_ROUTE
+    record = body.get("local_device")
+    try:
+        return TurnRoute(ROUTE_KIND_LOCAL, record["device_id"], record["model"])
+    except (TypeError, KeyError, ValueError):
+        raise _unavailable() from None
+
+
+def _reported_tokens(usage: Dict[str, Any], key: str) -> Optional[int]:
+    """The model-reported count, else None. Never estimated."""
+    value = usage.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+class LocalTurn:
+    """A turn on the user's own device: no hold, no credit, no daily cap.
+
+    ``budget`` is the caller's requested ceiling, unchanged; nothing is
+    reserved against it. ``finish`` writes the turn's one $0 usage row (none
+    for ``local_turn_busy``), runs at most once and never raises."""
+
+    __slots__ = ("org", "turn_ref", "route", "budget", "_started", "_lock", "_done")
+    route_kind = ROUTE_KIND_LOCAL
+
+    def __init__(self, org: str, turn_ref: str, route: TurnRoute, budget: Decimal) -> None:
+        if route.kind != ROUTE_KIND_LOCAL:
+            raise ValueError("a local turn needs a local route")
+        self.org = org
+        self.turn_ref = turn_ref
+        self.route = route
+        self.budget = budget
+        self._started = time.monotonic()
+        self._lock = threading.Lock()
+        self._done = False
+
+    def __repr__(self) -> str:
+        return f"LocalTurn(org={self.org})"
+
+    def dispatch_fields(self) -> Dict[str, str]:
+        return self.route.dispatch_fields()
+
+    def finish(self, usage: Any, error_code: Optional[str] = None, *,
+               no_model: bool = False, stop_reason: Optional[str] = None) -> None:
+        del no_model  # a local turn that never reached the device is still a failed turn
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+        duration_ms = max(0, int((time.monotonic() - self._started) * 1000))
+        usage = usage if isinstance(usage, dict) else {}
+        try:
+            db = platform_link.platform_db()
+            from leaf_platform import studio_credits  # noqa: PLC0415
+            outcome = studio_credits.local_turn_outcome(error_code)
+            if outcome is None:
+                return
+            if outcome == "completed" and stop_reason in LOCAL_FAILED_STOP_REASONS:
+                # A cancelled, timed-out or errored turn carries no error code on
+                # its turn_complete terminal; its stop reason still makes it failed.
+                outcome = "failed"
+            with db.connection() as conn:
+                studio_credits.record_local_usage(
+                    conn, studio_credits.Principal("org", self.org), turn_ref=self.turn_ref,
+                    device_id=self.route.device_id, model=self.route.model,
+                    prompt_tokens=_reported_tokens(usage, "input_tokens"),
+                    completion_tokens=_reported_tokens(usage, "output_tokens"),
+                    duration_ms=duration_ms, outcome=outcome)
+        except Exception as exc:  # noqa: BLE001 - a meter failure never strands the turn
+            _alarm("local_usage_write_failed", error_type=type(exc).__name__)
+
+
+def reserve_turn(tenant, subject, session, turn_id, budget, grant, *,
+                 route: Optional[TurnRoute] = None):
+    if route is not None:
+        if not isinstance(route, TurnRoute):
+            raise ValueError("route must be a TurnRoute")
+        if route.kind == ROUTE_KIND_LOCAL:
+            # Before every money check: a local turn is free on every plan.
+            return LocalTurn(str(tenant), local_turn_ref(tenant, turn_id), route, Decimal(budget))
     # Same checks, same order and short-circuit as before; only the reason is named.
     skip = ("credential_grant" if grant is not None
             else "auth_off" if not deps.auth_live()

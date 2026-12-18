@@ -1006,3 +1006,333 @@ def test_granted_or_disabled_grant_turn_logs_no_skip(grant_ledger, start_grant, 
         assert start_grant(grant=object()) is None
         assert paid.reserve_turn("demo-namespace", SUBJECT, {}, "t", Decimal("2"), None) is None
     assert _grant_skips(caplog) == []
+
+
+# --------------------------------------------------------------------------- #
+# LocalLink: start_turn decides local/hosted once and sends it with the turn
+# --------------------------------------------------------------------------- #
+import turn_runner  # noqa: E402  (before any test swaps leaf_platform out)
+
+LOCAL_DEVICE = str(uuid.UUID(int=7))
+LOCAL_ROUTE_BODY = {"choice": "local_device",
+                    "local_device": {"device_id": LOCAL_DEVICE, "model": "qwen3:8b"}}
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+
+    def json(self):
+        return self._body
+
+    def close(self):
+        pass
+
+
+def _local_start(ledger, monkeypatch, route):
+    """start_turn for the ledger org with every collaborator faked; `route` is
+    the harness's model-route answer body."""
+    org, credits, stripe = ledger
+    credits.local_turn_outcome.side_effect = (
+        lambda code: "completed" if code is None else None if code == "local_turn_busy" else "failed")
+    rec = {"get": [], "post": [], "relay": {}}
+
+    def fake_get(url, headers=None, **_kw):
+        rec["get"].append((url, dict(headers or {})))
+        return _Resp(200, route)
+
+    def fake_post(url, *, data=None, headers=None, **_kw):
+        rec["post"].append((url, data, dict(headers or {})))
+        return _Resp(200, {})
+
+    tr = turn_runner
+    for target, name, value in [
+        (tr.context_packet, "build_packet", lambda *_a, **_kw: {}),
+        (tr.broker_client, "harness_headers", lambda: {}),
+        (tr.broker_client, "openrouter_gateway_headers", lambda _org: {}),
+        (tr, "_harness_url", lambda: "http://harness.invalid"),
+        (tr, "_prior_messages", lambda *_a, **_kw: []),
+        (tr.session_store, "try_begin_turn", lambda *_a, **_kw: True),
+        (tr.session_store, "append_event", lambda *_a, **_kw: 1),
+        (tr.session_store, "end_turn", lambda *_a, **_kw: None),
+        (tr.session_store, "get_session", lambda sid: {
+            "session_id": sid, "tenant_id": org, "org_id": org, "drawing_id": "dwg-1", "model": None}),
+        (tr, "_auto_confirm_reads", lambda *_a, **_kw: None),
+        (tr, "_kick_queued", lambda *_a, **_kw: None),
+        (tr.session_policy, "get_policy", lambda *_a, **_kw: "confirm_all"),
+        (tr.entitlements, "entitlements_for", lambda *_a, **_kw: {"converse": True}),
+        (tr.requests, "get", fake_get),
+        (tr.requests, "post", fake_post),
+        (tr, "_spawn_relay", lambda *_a, **kwargs: rec["relay"].update(kwargs)),
+    ]:
+        monkeypatch.setattr(target, name, value)
+
+    def start():
+        tr.start_turn(org, "s-local", text="hi", subject=SUBJECT, turn_id="turn-1",
+                      entitlement_tier="hosted_pro", entitlement_roles=(),
+                      entitlement_elevated=False)
+        url, data, headers = rec["post"][-1]
+        return data, json.loads(data.decode("utf-8")), headers
+
+    rec["start"] = start
+    return rec
+
+
+def test_local_route_dispatches_local_with_zero_credit_and_no_hold(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    stripe.sync_usage_grant.return_value = SimpleNamespace(allowed=False, headroom_usd=Decimal("0"))
+    credits.reserve.return_value = _refusal(credits, "insufficient_credit")
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    _raw, body, _headers = rec["start"]()
+    assert body["route_kind"] == "local_device"
+    url, headers = rec["get"][0]
+    assert len(rec["get"]) == 1 and url == f"http://harness.invalid/model-route/{org}"
+    assert headers["x-leaf-subject"] == SUBJECT
+    credits.reserve.assert_not_called()
+    stripe.account_summary.assert_not_called()
+    stripe.sync_usage_grant.assert_not_called()
+
+
+def test_local_terminal_writes_one_zero_usage_row_and_none_on_repeat(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()
+    on_terminal = rec["relay"]["on_terminal"]
+    assert getattr(on_terminal, "accepts_error_code", False) is True
+    on_terminal("turn-1", {"input_tokens": 12, "output_tokens": 7}, "end_turn", None)
+    on_terminal("turn-1", {"input_tokens": 12, "output_tokens": 7}, "end_turn", None)
+    assert credits.record_local_usage.call_count == 1
+    kw = credits.record_local_usage.call_args.kwargs
+    assert kw["turn_ref"] == f"local:{org}:turn-1" and kw["outcome"] == "completed"
+    assert (kw["device_id"], kw["model"]) == (LOCAL_DEVICE, "qwen3:8b")
+    assert (kw["prompt_tokens"], kw["completion_tokens"]) == (12, 7)
+    credits.reserve.assert_not_called()
+    credits.settle.assert_not_called()
+    # A busy device never started the turn: no usage row at all.
+    credits.record_local_usage.reset_mock()
+    rec["start"]()
+    rec["relay"]["on_terminal"]("turn-1", {}, "error", "local_turn_busy")
+    credits.record_local_usage.assert_not_called()
+
+
+def _route_unreachable(*_a, **_kw):
+    raise OSError("route unreadable")
+
+
+@pytest.mark.parametrize("fake_get", [
+    _route_unreachable,
+    lambda *_a, **_kw: _Resp(503, {"choice": "local_device"}),
+    lambda *_a, **_kw: _Resp(200, {"choice": "local_device", "local_device": {"model": "x"}}),
+])
+def test_local_route_read_failure_reserves_normally_as_hosted(ledger, monkeypatch, fake_get):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    monkeypatch.setattr(turn_runner.requests, "get", fake_get)
+    _raw, body, _headers = rec["start"]()
+    assert body["route_kind"] == "hosted"
+    assert credits.reserve.call_count == 1
+    assert credits.reserve.call_args.kwargs["turn_ref"] == f"studio:{org}:turn-1"
+    assert body["budget_usd"] == 0.2  # the hold is the harness ceiling, as before
+    credits.record_local_usage.assert_not_called()
+
+
+def test_local_hosted_route_is_the_old_dispatch_plus_route_kind(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, {"choice": "gateway"})
+    new_raw, new_body, new_headers = rec["start"]()
+    new_reserve = credits.reserve.call_args
+    monkeypatch.setattr(paid.TurnRoute, "dispatch_fields", lambda _self: {})
+    old_raw, old_body, old_headers = rec["start"]()
+    assert "route_kind" not in old_body
+    assert new_raw == old_raw[:-1] + b',"route_kind":"hosted"}'
+    assert list(new_body.items()) == list(old_body.items()) + [("route_kind", "hosted")]
+    assert new_headers == old_headers
+    assert credits.reserve.call_args == new_reserve and credits.reserve.call_count == 2
+    credits.record_local_usage.assert_not_called()
+
+
+@pytest.mark.parametrize("route, kind", [(LOCAL_ROUTE_BODY, "local_device"), ({"choice": "gateway"}, "hosted")])
+def test_local_turn_payload_carries_no_budget_and_the_subject_the_harness_checks(
+        ledger, monkeypatch, route, kind):
+    """A local turn has no hold, so no budget ceiling rides it; every non-guest turn
+    carries the subject the harness's route check is keyed on (S5d)."""
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, route)
+    turn_runner.start_turn(org, "s-local", text="hi", subject=SUBJECT, turn_id="turn-1",
+                           budget_usd=0.5, entitlement_tier="hosted_pro", entitlement_roles=(),
+                           entitlement_elevated=False)
+    _url, data, headers = rec["post"][-1]
+    body = json.loads(data.decode("utf-8"))
+    assert body["route_kind"] == kind
+    if kind == "local_device":
+        assert "budget_usd" not in body and headers["x-leaf-subject"] == SUBJECT
+        credits.reserve.assert_not_called()
+    else:
+        assert body["budget_usd"] == 0.2 and headers["x-leaf-subject"] == SUBJECT
+        assert credits.reserve.call_count == 1
+
+
+# --------------------------------------------------------------------------- #
+# S5d (money path): subject on every non-guest turn; no unheld hosted author
+# --------------------------------------------------------------------------- #
+from routers import author as author_router  # noqa: E402  (before any test swaps leaf_platform out)
+
+GUEST_SUBJECT = "guest-0123456789abcdef"
+
+
+@pytest.mark.parametrize("route", [LOCAL_ROUTE_BODY, {"choice": "gateway"}])
+def test_s5d_every_non_guest_dispatch_carries_the_verified_subject_guest_none(
+        ledger, monkeypatch, route):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, route)
+    _raw, _body, headers = rec["start"]()
+    assert headers["x-leaf-subject"] == SUBJECT
+    turn_runner.start_turn(org, "s-local", text="hi", subject=GUEST_SUBJECT, turn_id="turn-2",
+                           entitlement_tier="hosted_pro", entitlement_roles=(),
+                           entitlement_elevated=False)
+    _url, data, guest_headers = rec["post"][-1]
+    assert json.loads(data.decode("utf-8"))["route_kind"] == "hosted"
+    assert "x-leaf-subject" not in guest_headers
+
+
+@pytest.mark.parametrize("reason, outcome", [
+    ("end_turn", "completed"), ("interrupted", "failed"), ("cancelled", "failed"),
+    ("error", "failed"), ("timeout", "failed")])
+def test_s5d_local_finish_outcome_follows_the_stop_reason(ledger, monkeypatch, reason, outcome):
+    org, credits, stripe = ledger
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()
+    rec["relay"]["on_terminal"]("turn-1", {}, reason, None)
+    assert credits.record_local_usage.call_args.kwargs["outcome"] == outcome
+
+
+def _author_call(monkeypatch, tenant, *, budget=None, recorded=None):
+    staged = []
+    for target, name, value in [
+        (author_router.deps, "auth_live", lambda: True),
+        (author_router, "customization_enabled", lambda *_a: True),
+        (author_router.agent_gate, "author_plan_mode", lambda *_a: False),
+        (author_router.turn_runner, "turn_plan_choice", lambda *_a: None),
+        (author_router.turn_runner, "turn_budget", lambda *_a: recorded),
+        (author_router.deps, "stage_author_identity", lambda t, *_a: t),
+        (author_router, "_customization_gate", lambda *_a: None),
+        (author_router, "_free_grant_author_gate", lambda _t, _s, _tt, b: b),
+        (author_router.CustomizationService, "configured", classmethod(lambda cls: SimpleNamespace(
+            enqueue_stage=lambda **kw: staged.append(kw) or {"status": "staged"},
+            stage=lambda **kw: staged.append(kw) or {"status": "staged"}))),
+    ]:
+        monkeypatch.setattr(target, name, value)
+    req = author_router.AuthorRequest.model_validate(
+        {"description": "draw a box", **({"budget_usd": budget} if budget else {})})
+    result = author_router.author(req, tenant=tenant, idempotency_key="author:k",
+                                  authority_session_id="s-local", authority_turn_id="turn-1",
+                                  author_async=None, author_poll_change_set=None)
+    return result, staged
+
+
+def test_s5d_author_refuses_a_build_bound_to_a_local_turn(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    monkeypatch.setattr(turn_runner, "_active_local_turns", set())
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()  # the real dispatch marks this turn local
+    # Even a recorded or requested budget never lets a local turn reach the hosted author.
+    result, staged = _author_call(monkeypatch, org, budget=0.2, recorded=Decimal("0.5"))
+    assert result.status_code == 409 and staged == []
+    body = json.loads(result.body)
+    assert body["error_code"] == "local_turn_no_hosted_build" and body["harness_not_called"] is True
+    assert "credit model" in body["error"]["message"]
+    turn_runner._drop_turn_grant(org, "s-local", "turn-1")  # the terminal clears the marker
+    result, staged = _author_call(monkeypatch, org, budget=0.2)
+    assert result == {"status": "staged"} and len(staged) == 1
+
+
+def test_s5d_author_refuses_an_unbudgeted_turn_build_for_a_usage_org(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    monkeypatch.setattr(turn_runner, "_active_local_turns", set())
+    result, staged = _author_call(monkeypatch, org)
+    assert result.status_code == 402 and staged == []
+    assert json.loads(result.body)["error_code"] == "author_budget_required"
+    # A budgeted call, or an org that is not on Leaf-paid usage, builds as before.
+    result, staged = _author_call(monkeypatch, org, budget=0.2)
+    assert result == {"status": "staged"} and staged[0]["budget_usd"] == Decimal("0.2")
+    stripe.account_summary.return_value["plan"] = "none"
+    result, staged = _author_call(monkeypatch, org)
+    assert result == {"status": "staged"} and "budget_usd" not in staged[0]
+    # An unreadable plan refuses (fail closed for money).
+    stripe.account_summary.side_effect = RuntimeError("db down")
+    result, staged = _author_call(monkeypatch, org)
+    assert result.status_code == 402 and staged == []
+
+
+# --------------------------------------------------------------------------- #
+# S5e (money path): harness no-model refusals settle a grant hold at $0
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("code", sorted(paid.NO_MODEL_REFUSAL_CODES))
+def test_s5e_no_model_refusal_settles_the_grant_hold_at_zero_only_without_usage(
+        grant_ledger, start_grant, caplog, code):
+    """A turn the harness refused before any model call (it streams only an error
+    event, so its usage is empty) settles at $0; any reported token or spend keeps
+    the conservative full-hold path."""
+    assert {"route_mismatch", "local_turn_busy", "local_device_forbidden",
+            "local_turn_no_hosted_build"} == set(paid.NO_MODEL_REFUSAL_CODES)
+    # The harness's refusal event reaches the settler as this error code.
+    assert turn_runner._terminal_error_code(
+        {"error": {"error_code": code, "message": "x"}, "stop_reason": "error"}) == code
+    settle = grant_ledger.grants.settle_grant_turn
+    for usage, outcome, cost in [
+        ({}, "no_model", 0),
+        ({"input_tokens": 0, "output_tokens": 0, "cost_tokens": 0, "total_cost_usd": 0}, "no_model", 0),
+        ({"input_tokens": 40, "output_tokens": 0}, "unknown", None),
+        ({"cost_tokens": 3}, "unknown", None),
+        ({"input_tokens": 0, "output_tokens": 0, "author_cost_usd": 0.02}, "unknown", None),
+        ({"total_cost_usd": 0, "reported_cost_usd": 0.01}, "unknown", None),
+        ({"author_spend_unknown": True}, "unknown", None),
+        ({"usage_incomplete": True}, "unknown", None),
+    ]:
+        settle.reset_mock()
+        caplog.clear()
+        with caplog.at_level("ERROR", logger=paid.log.name):
+            start_grant().finish(usage, code)
+        assert settle.call_count == 1
+        assert (settle.call_args.kwargs["outcome"], settle.call_args.kwargs["cost_usd"]) == (
+            outcome, cost), usage
+        assert ("free_grant_usage_unknown" in caplog.text) == (outcome == "unknown")
+    # Any other terminal code with empty usage is still unknown (the full hold).
+    settle.reset_mock()
+    start_grant().finish({}, "turn_rejected")
+    assert settle.call_args.kwargs["outcome"] == "unknown"
+
+
+def test_s5e_author_stage_refuses_a_build_bound_to_a_local_turn(ledger, monkeypatch):
+    org, credits, stripe = ledger
+    monkeypatch.setattr(turn_runner, "_active_local_turns", set())
+    rec = _local_start(ledger, monkeypatch, LOCAL_ROUTE_BODY)
+    rec["start"]()  # the real dispatch marks this turn local
+    staged = []
+    for target, name, value in [
+        (author_router.deps, "auth_live", lambda: True),
+        (author_router.agent_gate, "author_plan_mode", lambda *_a: False),
+        (author_router.turn_runner, "turn_plan_choice", lambda *_a: None),
+        (author_router.turn_runner, "turn_budget", lambda *_a: Decimal("0.5")),
+        (author_router.deps, "stage_author_identity", lambda t, *_a: t),
+        (author_router, "_customization_gate", lambda *_a: None),
+        (author_router, "_free_grant_author_gate", lambda _t, _s, _tt, b: b),
+        (author_router.CustomizationService, "configured", classmethod(lambda cls: SimpleNamespace(
+            enqueue_stage=lambda **kw: staged.append(kw) or {"status": "staged"},
+            stage=lambda **kw: staged.append(kw) or {"status": "staged"}))),
+    ]:
+        monkeypatch.setattr(target, name, value)
+
+    def stage_call():
+        req = author_router.StageRequest.model_validate(
+            {"description": "draw a box", "mode": "build", "idempotency_key": "stage:k",
+             "budget_usd": 0.2})
+        return author_router.stage(req, tenant=org, authority_session_id="s-local",
+                                   authority_turn_id="turn-1")
+
+    result = stage_call()
+    assert result.status_code == 409 and staged == []
+    body = json.loads(result.body)
+    assert body["error_code"] == "local_turn_no_hosted_build" and body["harness_not_called"] is True
+    turn_runner._drop_turn_grant(org, "s-local", "turn-1")  # the terminal clears the marker
+    assert stage_call() == {"status": "staged"} and len(staged) == 1
