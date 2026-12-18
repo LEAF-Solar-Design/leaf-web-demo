@@ -897,7 +897,19 @@ export class HttpAppRunClient implements AppRunClient {
         const state = await resolve();
         if (!state) return client.inspectDrawing(tenant, drawing, opts);
         if (drawing !== state.binding.drawing_id) throw new AppRunClientError("Project drawing mismatch.", 409);
-        return client.inspectDrawing(tenant, state.binding.drawing_id, opts);
+        const result = await client.request(tenantId, "POST", "/internal/integrations/project-drawing-inspect", {
+          tenant_id: tenantId,
+          session_id: sessionId,
+          turn_id: turnId,
+          op: opts.op,
+          ...(opts.q ? { q: opts.q } : {}),
+          ...(opts.layer ? { layer: opts.layer } : {}),
+          ...(typeof opts.limit === "number" ? { limit: opts.limit } : {}),
+        });
+        if (Object.keys(result).length === 1 && result.binding === null) {
+          return client.inspectDrawing(tenant, drawing, opts);
+        }
+        return result;
       };
       const value = Reflect.get(target, key);
       return typeof value === "function" ? value.bind(target) : value;

@@ -690,6 +690,16 @@ class ProjectDrawingStateRequest(BaseModel):
     turn_id: str
 
 
+class ProjectDrawingInspectRequest(BaseModel):
+    tenant_id: str
+    session_id: str
+    turn_id: str
+    op: str = "layers"
+    q: str = ""
+    layer: str = ""
+    limit: int = 50
+
+
 # This route must stay under a prefix the load balancer forwards.
 @router.post("/internal/integrations/project-drawing-state")
 def internal_project_drawing_state(req: ProjectDrawingStateRequest,
@@ -704,6 +714,35 @@ def internal_project_drawing_state(req: ProjectDrawingStateRequest,
     except context.ContextError as exc:
         return JSONResponse(content={"error": {"error_code": exc.code,
                             "message": "Project drawing state unavailable."}}, status_code=exc.status_code,
+                            headers={"Cache-Control": "no-store"})
+    except Exception:
+        return JSONResponse(content={"error": {"error_code": "project_context_unavailable"}},
+                            status_code=503, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/internal/integrations/project-drawing-inspect")
+def internal_project_drawing_inspect(req: ProjectDrawingInspectRequest,
+                                     x_dispatch_secret: Optional[str] = Header(default=None)):
+    denied = _require_dispatch(x_dispatch_secret)
+    if denied is not None:
+        return denied
+    import project_execution_context as context
+    try:
+        return JSONResponse(
+            content=context.inspect_drawing(
+                req.session_id,
+                req.turn_id,
+                req.tenant_id,
+                op=req.op,
+                q=req.q,
+                layer=req.layer,
+                limit=req.limit,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+    except context.ContextError as exc:
+        return JSONResponse(content={"error": {"error_code": exc.code,
+                            "message": "Project drawing inspect unavailable."}}, status_code=exc.status_code,
                             headers={"Cache-Control": "no-store"})
     except Exception:
         return JSONResponse(content={"error": {"error_code": "project_context_unavailable"}},

@@ -13,4 +13,4 @@
 // Deliberately NOT `import.meta.env?.` — the optional chain defeats Vite's
 // static replacement and silently turns this fence back into a runtime check.
 export const ENV_LIFECYCLE_UI = import.meta.env.VITE_LIFECYCLE_UI === '1'
-export const ENV_STUDIO_CONCEPT_C = import.meta.env.NEXT_PUBLIC_STUDIO_CONCEPT_C === '1'
+export const ENV_STUDIO_CONCEPT_C = import.meta.env.NEXT_PUBLIC_STUDIO_CONCEPT_C !== '0'

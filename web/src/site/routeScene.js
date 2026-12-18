@@ -27,6 +27,8 @@ export function sceneForPath(path) {
     || path.startsWith('/ty/')
     || path === '/app'
     || path.startsWith('/app/')
+    || path === '/open'
+    || path === '/open/'
   ) return 'app'
   if (path === '/sheets' || path.startsWith('/sheets/')) return 'sheets'
   if (path === '/try') return 'tool'

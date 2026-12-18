@@ -77,6 +77,10 @@
 }
 
 @font-face {
+  font-family: 'Inter'; font-style: normal; font-weight: 100 900; font-display: swap;
+  src: url('/fonts/inter-latin-var.woff2') format('woff2');
+}
+@font-face {
   font-family: 'Inter Tight'; font-style: normal; font-weight: 400; font-display: swap;
   src: url('/fonts/inter-tight-400-latin.woff2') format('woff2');
 }
@@ -211,11 +215,13 @@ html[data-studio-concept="c"] {
   --font-display: 'Inter Tight', var(--leaf-font-text);
   --sans: var(--leaf-font-text);
   --cv-select: var(--cad-selection);
+  --leaf-cad-select-warm: var(--cad-selection);
   --cv-bg: var(--leaf-canvas);
   --studio-flash-ink: var(--primary);
 }
 
 html[data-studio-concept="c"],
+html[data-studio-concept="c"][data-leaf-theme="paper"],
 html[data-studio-concept="c"] :is(.leaf-dark, .leaf-light, .leaf-cad, [data-leaf-theme="paper"]) {
   --leaf-ground: var(--background);
   --leaf-ink: var(--foreground);
@@ -300,6 +306,15 @@ a { color: var(--primary); }
     text-transform: uppercase;
     letter-spacing: .08em;
   }
+  /* Under Concept C dark default, section labels use Inter sentence case; mono-caps stay in opt-in paper. */
+  html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) :is(
+    .kicker, .fam-title, .rail h2, .card > h3, .ws-k, .ws-jobs-head,
+    .vh-head, .ca-head, .proj-menu-head, .resolver-header, .legend-title
+  ) {
+    font-family: var(--font-label);
+    text-transform: none;
+    letter-spacing: 0;
+  }
 }
 
 /* --- app shell: header / left nav / main / right rail / footer --- */
@@ -330,7 +345,9 @@ header.top {
 .mark-lockup-dark { display: none; }
 html[data-studio-concept="c"] a.mark .mark-lockup-light { display: none; }
 html[data-studio-concept="c"] a.mark .mark-lockup-dark { display: block; }
+html[data-studio-concept="c"][data-leaf-theme="paper"] a.mark .mark-lockup-light,
 html[data-studio-concept="c"] :is(.leaf-light, [data-leaf-theme="paper"]) a.mark .mark-lockup-light { display: block; }
+html[data-studio-concept="c"][data-leaf-theme="paper"] a.mark .mark-lockup-dark,
 html[data-studio-concept="c"] :is(.leaf-light, [data-leaf-theme="paper"]) a.mark .mark-lockup-dark { display: none; }
 .proj { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .proj .name { font-weight: 600; }

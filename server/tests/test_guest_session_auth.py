@@ -1635,3 +1635,132 @@ def test_standalone_revit_durable_target_and_gate_invariants(monkeypatch, tmp_pa
         assert session_store.is_standalone_revit_exemption({"target": "revit", "drawing_id": "other-drawing-123"}) is False
     finally:
         session_store.clear_session_revit_contexts()
+
+
+def test_template_project_drawing_inspect_version_lookup(monkeypatch):
+    """T-10 follow-up: drawing_state(what=inspect) resolves frozen project/template
+    drawing versions via project-drawing-inspect and GET /api/drawings/{uuid}/inspect,
+    failing closed on invalid op, digest mismatch, or foreign tenant."""
+    import uuid as _uuid
+    from types import SimpleNamespace
+    import deps
+    import platform_link
+    import project_execution_context as pec
+    import solar_project_context
+    from routers import drawings as drawings_router
+
+    org_id = str(_uuid.uuid4())
+    other_org = str(_uuid.uuid4())
+    proj_id = str(_uuid.uuid4())
+    dwg_id = str(_uuid.uuid4())
+    ver_id = str(_uuid.uuid4())
+    digest = "b" * 64
+    dispatch_token = "unit-test-inspect-token"
+    monkeypatch.setenv("LEAF_APP_DISPATCH_SECRET", dispatch_token)
+
+    sample_intake = {
+        "insunits": 4,
+        "polylines": [{"handle": "10", "layer": "A-WALL", "pts": [[0, 0], [100, 0]]}],
+        "texts": [{"handle": "20", "layer": "A-ANNO", "text": "BAY 1 (mm)", "pt": [10, 10]}],
+    }
+    frozen_binding = {
+        "schema": pec.SCHEMA,
+        "organization_id": org_id,
+        "project_id": proj_id,
+        "drawing_id": dwg_id,
+        "input_version_id": ver_id,
+        "intake_sha256": digest,
+    }
+    author = deps.TenantContext(org_id, org_id=org_id, tier="lite", subject="auth0|tpl-inspect")
+    resolved_ctx = SimpleNamespace(
+        intake=sample_intake,
+        intake_sha256=digest,
+        binding=SimpleNamespace(
+            drawing_id=_uuid.UUID(dwg_id),
+            input_version_id=_uuid.UUID(ver_id),
+            head_version_id=_uuid.UUID(ver_id),
+            is_head=True,
+            version=SimpleNamespace(seq=1),
+        ),
+    )
+
+    monkeypatch.setattr(pec, "_resolve_turn_binding",
+                        lambda sid, tid, ten, **kw: (frozen_binding, author) if ten == org_id else (None, None))
+    monkeypatch.setattr(solar_project_context, "resolve_context",
+                        lambda caller, pid, vid, *, drawing_id=None, write=False: resolved_ctx
+                        if str(caller) == org_id and str(pid) == proj_id and str(vid) == ver_id
+                        else (_ for _ in ()).throw(ValueError("forbidden")))
+
+    client = TestClient(app_module.app)
+
+    # 1. Bound turn inspect returns template drawing layers and texts at pinned version.
+    r_ok = client.post(
+        "/internal/integrations/project-drawing-inspect",
+        headers={"X-Dispatch-Secret": dispatch_token},
+        json={"tenant_id": org_id, "session_id": "s-1", "turn_id": "t-1", "op": "texts", "q": "BAY"},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    body = r_ok.json()
+    assert body["drawing_id"] == dwg_id
+    assert body["version"] == 1
+    assert body["version_id"] == ver_id
+    assert body["items"][0]["text"] == "BAY 1 (mm)"
+
+    # 2. Invalid op fails closed with 400.
+    r_bad_op = client.post(
+        "/internal/integrations/project-drawing-inspect",
+        headers={"X-Dispatch-Secret": dispatch_token},
+        json={"tenant_id": org_id, "session_id": "s-1", "turn_id": "t-1", "op": "bogus"},
+    )
+    assert r_bad_op.status_code == 400
+
+    # 3. Digest drift fails closed with 409.
+    tampered = SimpleNamespace(**{**resolved_ctx.__dict__, "intake_sha256": "c" * 64})
+    monkeypatch.setattr(solar_project_context, "resolve_context", lambda *a, **kw: tampered)
+    r_drift = client.post(
+        "/internal/integrations/project-drawing-inspect",
+        headers={"X-Dispatch-Secret": dispatch_token},
+        json={"tenant_id": org_id, "session_id": "s-1", "turn_id": "t-1", "op": "layers"},
+    )
+    assert r_drift.status_code == 409
+
+    # 4. Direct GET /api/drawings/{uuid}/inspect resolves template/project drawing UUID and fails closed for foreign org.
+    monkeypatch.setattr(solar_project_context, "resolve_context",
+                        lambda caller, pid, vid, *, drawing_id=None, write=False: resolved_ctx
+                        if str(caller) == org_id and str(pid) == proj_id and str(vid) == ver_id
+                        else (_ for _ in ()).throw(ValueError("forbidden")))
+    monkeypatch.setattr(drawings_router.write_loop, "intake_view",
+                        lambda *a, **kw: (_ for _ in ()).throw(KeyError("missing")))
+    monkeypatch.setattr(platform_link, "resolve_caller_binding",
+                        lambda t: SimpleNamespace(platform_tenant_id=_uuid.UUID(str(t))))
+
+    class _FakeCur:
+        def __init__(self): self.row = None
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params):
+            if str(params[0]) == org_id and str(params[1]) == dwg_id:
+                self.row = {"project_id": _uuid.UUID(proj_id), "version_id": _uuid.UUID(ver_id)}
+            else:
+                self.row = None
+        def fetchone(self): return self.row
+
+    class _FakeDb:
+        def run_transaction(self, fn, **kw):
+            return fn(type("C", (), {"cursor": lambda self: _FakeCur()})())
+
+    monkeypatch.setattr(platform_link, "platform_db", lambda: _FakeDb())
+    app_module.app.dependency_overrides[deps.require_active_tenant] = lambda: author
+    try:
+        r_direct = client.get(f"/api/drawings/{dwg_id}/inspect?op=layers")
+        assert r_direct.status_code == 200, r_direct.text
+        assert r_direct.json()["drawing_id"] == dwg_id
+        assert r_direct.json()["version_id"] == ver_id
+        assert any(row["name"] == "A-ANNO" for row in r_direct.json()["items"])
+
+        foreign = deps.TenantContext(other_org, org_id=other_org, tier="lite", subject="auth0|other")
+        app_module.app.dependency_overrides[deps.require_active_tenant] = lambda: foreign
+        r_foreign = client.get(f"/api/drawings/{dwg_id}/inspect?op=layers")
+        assert r_foreign.status_code == 404
+    finally:
+        app_module.app.dependency_overrides.pop(deps.require_active_tenant, None)

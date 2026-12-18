@@ -8,33 +8,33 @@
  * --leaf-ink-muted (#a1a1aa) placeholder text gives 7.88:1 on #050706
  * and 7.72:1 on #0a0a0a.
  */
-html[data-studio-concept="c"] {
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) {
   --leaf-line-control: #737e76;
 }
 
 /* These controls normally use the fill alone to mark their edges. */
-html[data-studio-concept="c"] .lp-trial,
-html[data-studio-concept="c"] .lp-tab,
-html[data-studio-concept="c"] .studio-shell .chip-neutral,
-html[data-studio-concept="c"] .studio-shell .app .dock-section-head {
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .lp-trial,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .lp-tab,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .chip-neutral,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app .dock-section-head {
   border: 1px solid var(--leaf-line-control);
 }
 
-html[data-studio-concept="c"] .studio-shell .app[data-surface] .viewer-toolbar .btn.ghost,
-html[data-studio-concept="c"] .studio-shell .app[data-surface] .operator-entry-button,
-html[data-studio-concept="c"] .ribbon-draw-toggle,
-html[data-studio-concept="c"] .spine-btn,
-html[data-studio-concept="c"] .inbox-toggle,
-html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top :is(.chip-act, .claude-trigger, .tc-account-signout, .switch),
-html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar.bar-command-line,
-html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line :is(.bar-field, .bar-input input),
-html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] footer.foot-bar :is(.chip-act, .chip-neutral),
-html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] aside.rail,
-html[data-studio-concept="c"] .studio-shell .app[data-studio-shell="cockpit"][data-surface] aside.rail :is(.card, .spine-btn, .inbox-toggle) {
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-surface] .viewer-toolbar .btn.ghost,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-surface] .operator-entry-button,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .ribbon-draw-toggle,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .spine-btn,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .inbox-toggle,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-studio-shell="cockpit"][data-surface] header.top :is(.chip-act, .claude-trigger, .tc-account-signout, .switch),
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar.bar-command-line,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-studio-shell="cockpit"][data-surface] .bar-command-line :is(.bar-field, .bar-input input),
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-studio-shell="cockpit"][data-surface] footer.foot-bar :is(.chip-act, .chip-neutral),
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-studio-shell="cockpit"][data-surface] aside.rail,
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .studio-shell .app[data-studio-shell="cockpit"][data-surface] aside.rail :is(.card, .spine-btn, .inbox-toggle) {
   border-color: var(--leaf-line-control);
 }
 
-html[data-studio-concept="c"] .bar-command-line :is(.bar-field, .bar-input input)::placeholder {
+html[data-studio-concept="c"]:not([data-leaf-theme="paper"]) .bar-command-line :is(.bar-field, .bar-input input)::placeholder {
   color: var(--leaf-ink-muted);
   opacity: 1;
 }

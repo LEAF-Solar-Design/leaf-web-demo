@@ -19,8 +19,14 @@ import { installSurfaceConfigProofBridge } from './proofBridge.js'
 import { getSession, getSurfaceConfig, submitSurfaceConfig } from './api.js'
 import { canonicalizeDemoEntry } from './site/authBoot.js'
 import { ENV_STUDIO_CONCEPT_C } from './projects/flag.js'
+import { captureViewRecordToken } from './lib/viewRecord.js'
+import { applyStudioTheme, readStudioTheme } from './lib/themePreference.js'
 
-if (typeof window !== 'undefined') canonicalizeDemoEntry()
+if (typeof window !== 'undefined') {
+  canonicalizeDemoEntry()
+  captureViewRecordToken()
+  if (ENV_STUDIO_CONCEPT_C) applyStudioTheme(readStudioTheme())
+}
 const link = typeof window !== 'undefined' ? takeInvestorLink() : undefined
 
 const siteRootPromise = consumeLocalLoginHash().catch(() => false)

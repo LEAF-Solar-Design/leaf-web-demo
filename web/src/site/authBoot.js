@@ -15,6 +15,7 @@
 // persisted before the first authed render. The bridge route belongs to host auth.
 
 import { isAuthRedirectCallback } from '../auth.js'
+import { isViewRecordEntry, peekPendingViewRecordToken } from '../lib/viewRecord.js'
 
 const APP_BOOT_PARAMS = ['fixture', 'dev', 'drawing', 'project']
 
@@ -54,6 +55,8 @@ export function armsAuthCallback(search, path) {
 // Never throws on a malformed search: the catch falls through to path routing.
 export function bootWantsApp(search, path = window.location.pathname) {
   if (path === '/app/leaf-platform' || path === '/app/leaf-platform/') return false
+  if (isViewRecordEntry(search, path)) return true
+  if ((path === '/' || path === '/open' || path === '/open/') && peekPendingViewRecordToken() !== null) return true
   try {
     const q = new URLSearchParams(search)
     if (APP_BOOT_PARAMS.some((k) => q.has(k))) return true
