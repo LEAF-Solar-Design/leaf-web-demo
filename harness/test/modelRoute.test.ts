@@ -57,7 +57,7 @@ import {
   probeProviderHealth,
   resetProviderHealthCache,
 } from "../src/ports/impl/tenantProviderStore.js";
-import { GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
+import { GrantPoolUnavailableError, GrantRequiredError } from "../src/ports/impl/oauthGrantProvider.js";
 import { LocalDeviceForbiddenError, LocalDeviceRouteStore, LocalTurnBusyError, LocalTurnGate,
   resolveLocalDeviceTurn } from "../src/ports/impl/localDeviceRoute.js";
 import { LocalRelayBroker, LocalRelayError } from "../src/localRelay/localRelayBroker.js";
@@ -2225,8 +2225,133 @@ describe("gateway turns with a per-turn key", () => {
     expect(seen).toHaveLength(1);
   });
 
-  it("mounts the leased account and settles without charging Claude for gateway usage", async () => {
+  it.each([
+    ["an available lease", key, "lease"], ["no Claude grant", key, "none"],
+    ["a cooled pool", key, "pool"], ["no request key", undefined, "none"],
+    ["an unavailable key", UNAVAILABLE_GATEWAY_KEY, "none"],
+  ] as const)("never leases Claude for a gateway turn with %s", async (_name, token, lease) => {
     const { acquireGrant, settleGrant, seen, run } = setup();
+    if (lease === "lease") acquireGrant.mockResolvedValueOnce({
+      grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1" });
+    if (lease === "pool") acquireGrant.mockRejectedValueOnce(new GrantPoolUnavailableError(60));
+    const events = await run(token);
+    expect(acquireGrant).not.toHaveBeenCalled();
+    expect(settleGrant).not.toHaveBeenCalled();
+    expect(events.some(e => e.type === "error")).toBe(false);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).not.toHaveProperty("standardServicesContext");
+    expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({ provider: "gateway", model: "vendor/chat" });
+  });
+
+  it("never falls back to Claude when the free gateway provider is busy or unavailable and reports $0 charge", async () => {
+    type Ports = ConstructorParameters<typeof SpineTurnAdapter>[0];
+    for (const [code, stopReason] of [["provider_temporarily_unavailable", "error"], ["llm_rate_limited", "llm_rate_limited"]] as const) {
+      const acquireGrant = vi.fn(async (): Promise<GrantLease> => {
+        throw new GrantPoolUnavailableError(60);
+      });
+      const claudeRunner = vi.fn(() => { throw new Error("unexpected Claude fallback"); });
+      const runner: ReturnType<Ports["runnerFor"]> = {
+        async *run() {
+          yield {
+            type: "usage",
+            usage: {
+              provider: "gateway", gateway_preset: "openrouter", model: "deepseek/deepseek-v4.1-flash",
+              input_tokens: 0, output_tokens: 0, cost_tokens: 0,
+              total_cost_usd: 0, usage_incomplete: false, cost_source: "provider",
+            },
+          };
+          yield {
+            type: "done", stopReason, sdkSessionId: null,
+            error: { error_code: code, message: "provider busy", retryable: true },
+          };
+        },
+      };
+      const directChat = async () => ({
+        runner, secrets: [],
+        spend: { identity: { provider: "gateway", gateway_preset: "openrouter", model: "deepseek/deepseek-v4.1-flash" } } as unknown as ProviderSpend,
+      });
+      const adapter = new SpineTurnAdapter({
+        oauth: { async getGrant() { throw new Error("unexpected getGrant"); }, acquireGrant },
+        appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+        runnerFor: claudeRunner,
+        tenantRunnerFor: Object.assign(async () => null, { directChat }) as Ports["tenantRunnerFor"],
+        standardServicesResolver: {} as never,
+      });
+      const events: HarnessTurnEvent[] = [];
+      await withGatewayKey(key, async () => {
+        for await (const ev of adapter.runTurn({
+          tenant_id: "acme", session_id: "sess-lite-err", turn_id: "turn-lite-err",
+          drawing_id: "rooftop_demo", text: "hello", messages: [],
+        })) events.push(ev);
+      });
+      expect(acquireGrant).not.toHaveBeenCalled();
+      expect(claudeRunner).not.toHaveBeenCalled();
+      expect(events.find(e => e.type === "error")?.data).toMatchObject({ error: { error_code: code } });
+      expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({
+        provider: "gateway", gateway_preset: "openrouter",
+        model: "deepseek/deepseek-v4.1-flash", charge_usd: 0,
+      });
+    }
+    // Defect #7: microdollar ROUND_CEILING parity (1e-7 -> 1e-6, 0.00029 stays exact, > MAX_USD omitted)
+    // and whitespace-only local_device model falls back to models[0].
+    const runUsage = async (usage: Record<string, unknown>, isLocal = false) => {
+      const runner: ReturnType<Ports["runnerFor"]> = {
+        async *run() {
+          yield { type: "usage", usage };
+          yield { type: "done", stopReason: "end_turn", sdkSessionId: null };
+        },
+      };
+      const tenantRunnerFor = Object.assign(async () => null, isLocal
+        ? {
+            localTurn: async () => ({
+              runner, secrets: [],
+              local: { label: "LocalLink", offline_policy: "ask" as const, release: () => {}, relayError: () => undefined },
+            }),
+          }
+        : {
+            directChat: async () => ({
+              runner, secrets: [],
+              spend: { identity: { provider: "gateway", gateway_preset: "openrouter", model: "deepseek/deepseek-v4.1-flash" } } as unknown as ProviderSpend,
+            }),
+          }) as Ports["tenantRunnerFor"];
+      const adapter = new SpineTurnAdapter({
+        oauth: { async getGrant() { throw new Error("unexpected getGrant"); } },
+        appRun: new FakeAppRunClient(), gate: new FakeGateClient(), store: new FakeSessionStore(),
+        runnerFor: () => { throw new Error("unexpected Claude runner"); },
+        tenantRunnerFor,
+      });
+      const out: HarnessTurnEvent[] = [];
+      for await (const ev of adapter.runTurn({
+        tenant_id: "acme", session_id: "sess-ceil", turn_id: "turn-ceil",
+        drawing_id: "rooftop_demo", text: "hi", messages: [],
+      }, isLocal ? { subject: "user-a", routeKind: "local_device" } : undefined)) out.push(ev);
+      return out.find(e => e.type === "turn_usage")?.data;
+    };
+    expect(await runUsage({ total_cost_usd: 1e-7, cost_source: "provider", usage_incomplete: false }))
+      .toMatchObject({ charge_usd: 0.000001 });
+    expect(await runUsage({ total_cost_usd: 0.00029, cost_source: "provider", usage_incomplete: false }))
+      .toMatchObject({ charge_usd: 0.00029 });
+    expect(await runUsage({ total_cost_usd: 999_999.999999, cost_source: "provider", usage_incomplete: false }))
+      .toMatchObject({ charge_usd: 999_999.999999 });
+    expect(await runUsage({ total_cost_usd: 1_000_000, cost_source: "provider", usage_incomplete: false }))
+      .not.toHaveProperty("charge_usd");
+    expect(await runUsage({ model: "   ", models: ["qwen3:8b"] }, true))
+      .toMatchObject({ model: "qwen3:8b", payer: "local_device", charge_usd: 0 });
+  });
+
+  it.each([
+    ["openai", key], ["claude", key],
+  ])("requires a lease for %s with key %s", async (provider, token) => {
+    const { run, acquireGrant, seen } = setup(true, provider);
+    const rejection = expect(run(token)).rejects;
+    if (provider === "claude") await rejection.toMatchObject({ name: "GrantRequiredError", grantRequired: true });
+    else await rejection.toBeInstanceOf(GrantRequiredError);
+    expect(acquireGrant).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("mounts the leased account and settles without charging Claude for OpenAI usage", async () => {
+    const { acquireGrant, settleGrant, seen, run } = setup(true, "openai");
     acquireGrant.mockResolvedValueOnce({
       grant: { kind: "oauth", oauthToken: "test-token" }, account_id: "acct-1", lease_id: "lease-1",
     });
@@ -2239,31 +2364,8 @@ describe("gateway turns with a per-turn key", () => {
     });
   });
 
-  it("runs without a services mount when the tenant has no Claude grant", async () => {
-    const { acquireGrant, settleGrant, seen, run } = setup();
-    const events = await run(key);
-    expect(acquireGrant).toHaveBeenCalledTimes(1);
-    expect(events.some(event => event.type === "error")).toBe(false);
-    expect(seen).toHaveLength(1);
-    expect(events.find(e => e.type === "turn_usage")?.data).toMatchObject({ provider: "gateway", model: "vendor/chat" });
-    expect((seen[0] as { standardServicesContext?: unknown }).standardServicesContext).toBeUndefined();
-    expect(seen[0]).not.toHaveProperty("standardServicesContext");
-    expect(settleGrant).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["gateway", undefined], ["gateway", UNAVAILABLE_GATEWAY_KEY], ["openai", key], ["claude", key],
-  ])("requires a lease for %s with key %s", async (provider, token) => {
-    const { run, acquireGrant, seen } = setup(true, provider);
-    const rejection = expect(run(token)).rejects;
-    if (provider === "claude") await rejection.toMatchObject({ name: "GrantRequiredError", grantRequired: true });
-    else await rejection.toBeInstanceOf(GrantRequiredError);
-    expect(acquireGrant).toHaveBeenCalledTimes(1);
-    expect(seen).toHaveLength(0);
-  });
-
-  it("propagates other lease failures before running the gateway", async () => {
-    const { acquireGrant, seen, run } = setup();
+  it("propagates other lease failures before running OpenAI", async () => {
+    const { acquireGrant, seen, run } = setup(true, "openai");
     const failure = new Error("grant store unavailable");
     acquireGrant.mockRejectedValueOnce(failure);
     await expect(run(key)).rejects.toBe(failure);

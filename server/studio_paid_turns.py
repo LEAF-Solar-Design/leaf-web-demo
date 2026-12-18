@@ -49,7 +49,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN
 from typing import Any, Dict, Optional, Tuple
 
 import deps
@@ -70,7 +70,14 @@ DEFAULT_FREE_GRANT_MODEL = "deepseek/deepseek-v4.1-flash"
 # must be at least that much or the two would disagree on exhaustion.
 MIN_GRANT_CAP_USD = Decimal("0.05")
 MAX_CONFIG_USD = Decimal("100000")
+# Matches platform/studio_credits.py MAX_USD (NUMERIC(12, 6)).
+MAX_CHARGE_USD = Decimal("999999.999999")
 GATEWAY_KEY_HEADER = "X-Leaf-Gateway-Key"
+UNAVAILABLE_GATEWAY_KEY = "sk-or-unavailable"
+PAYER_FREE_CREDIT = "free_credit"
+PAYER_BYOK_OPENROUTER = "byok_openrouter"
+PAYER_LOCAL_DEVICE = "local_device"
+PAYER_PAID_WORKSPACE = "paid_workspace"
 GRANT_TURN_REF_PREFIX = "free_grant:"
 PROVIDER_UNAVAILABLE = "provider_temporarily_unavailable"
 ROUTE_PUT_TIMEOUT_S = 10.0
@@ -366,6 +373,7 @@ def grant_outcome(usage: Any, error_code: Optional[str] = None, *,
         # A route or local-device refusal before any provider request was sent.
         return "no_model", 0
     if (_finite_cost(cost) and usage.get("usage_incomplete") is not True
+            and usage.get("author_spend_unknown") is not True
             and usage.get("cost_source") in ("provider", "estimated")):
         return "metered", cost
     return "unknown", None
@@ -847,6 +855,182 @@ def reserve_turn(tenant, subject, session, turn_id, budget, grant, *,
                 raise PaymentRequired("Wait for the current workspace run to finish and try again.")
             raise PaymentRequired("Check the remaining Studio usage budget in Account.")
         return PaidTurn(org, hold.hold_id, hold.amount_usd)
+
+
+# --------------------------------------------------------------------------- #
+# Turn usage receipt: server-truthful model, payer and charge_usd on SSE events
+# --------------------------------------------------------------------------- #
+def has_usable_gateway_key(headers: Any) -> bool:
+    """True iff ``headers`` carries a syntactically valid, non-sentinel
+    OpenRouter gateway key (matches harness/src/server.ts and BYOK format)."""
+    if not isinstance(headers, dict):
+        return False
+    value = headers.get(GATEWAY_KEY_HEADER)
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if (not stripped.startswith("sk-or-") or len(stripped) <= len("sk-or-")
+            or len(stripped) > 512 or stripped.lower() == UNAVAILABLE_GATEWAY_KEY):
+        return False
+    return all(0x21 <= ord(c) <= 0x7E for c in stripped)
+
+
+def _charge_usd_float(value: Any, *, rounding: str = ROUND_CEILING) -> Optional[float]:
+    """Exact microdollar charge as a finite non-negative float <= MAX_CHARGE_USD, else None."""
+    if not _finite_cost(value):
+        return None
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(str(value))
+        if not amount.is_finite() or amount < 0 or amount > MAX_CHARGE_USD:
+            return None
+        quantized = abs(amount.quantize(MICRO, rounding=rounding))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if quantized > MAX_CHARGE_USD:
+        return None
+    return float(quantized)
+
+
+def _reported_cost_decimal(usage: Dict[str, Any]) -> Optional[Decimal]:
+    """Bounded equivalent of :func:`measured_cost` (returns None above MAX_CHARGE_USD
+    or on non-quantizable huge floats instead of raising InvalidOperation)."""
+    value = usage.get("reported_cost_usd")
+    if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
+        return None
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount < 0 or amount > MAX_CHARGE_USD:
+            return None
+        return amount.quantize(MICRO, rounding=ROUND_DOWN)
+    except InvalidOperation:
+        return None
+
+
+def _verified_metered_total(usage: Dict[str, Any]) -> Optional[float]:
+    """Verified metered ``total_cost_usd`` (provider/estimated, complete, no
+    unknown author spend, no zero-vs-spend contradiction, <= MAX_CHARGE_USD)."""
+    if (usage.get("usage_incomplete") is True
+            or usage.get("author_spend_unknown") is True
+            or usage.get("cost_source") not in ("provider", "estimated")):
+        return None
+    cost = usage.get("total_cost_usd")
+    if _finite_cost(cost) and cost == 0 and not reports_no_spend(usage):
+        return None
+    return _charge_usd_float(cost, rounding=ROUND_CEILING)
+
+
+def _executed_model(usage: Dict[str, Any], fallback_model: Optional[str] = None) -> Optional[str]:
+    """Server-executed model id from ``usage``, else the pinned turn model."""
+    raw = usage.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    models = usage.get("models")
+    if isinstance(models, list):
+        for entry in models:
+            if isinstance(entry, str) and entry.strip():
+                return entry.strip()
+    if isinstance(fallback_model, str) and fallback_model.strip():
+        return fallback_model.strip()
+    return None
+
+
+@dataclass(frozen=True)
+class TurnReceipt:
+    """Secret-free server billing provenance resolved once at dispatch."""
+
+    kind: str  # "local" | "grant" | "paid" | "byok_openrouter" | "trial" | "other"
+    model: Optional[str] = None
+    byok_openrouter: bool = False
+
+    def resolve_payer(self, usage: Dict[str, Any]) -> Optional[str]:
+        if self.kind == "local":
+            return PAYER_LOCAL_DEVICE
+        if self.kind == "grant":
+            return PAYER_FREE_CREDIT
+        provider = usage.get("provider")
+        if self.byok_openrouter and provider == "gateway":
+            # A PaidTurn carrying measured reported_cost_usd > 0 is settled against
+            # the paid workspace ledger by PaidTurn.finish; stay reconciled with it.
+            if self.kind == "paid" and (_reported_cost_decimal(usage) or Decimal("0")) > 0:
+                return PAYER_PAID_WORKSPACE
+            return PAYER_BYOK_OPENROUTER
+        if self.kind == "paid":
+            return PAYER_PAID_WORKSPACE
+        if self.kind == "trial":
+            return PAYER_FREE_CREDIT
+        return None
+
+    def resolve_charge_usd(self, usage: Dict[str, Any], payer: Optional[str]) -> Optional[float]:
+        if payer == PAYER_LOCAL_DEVICE:
+            return 0.0
+        if payer == PAYER_FREE_CREDIT:
+            if self.kind == "grant":
+                outcome, cost = grant_outcome(usage)
+                if outcome == "no_model":
+                    return 0.0
+                if outcome == "metered":
+                    return _charge_usd_float(cost, rounding=ROUND_CEILING)
+                return None
+            # Guest trial credit (reconciled with studio_trial.terminal_settler:
+            # settles total_cost_usd only, never prefers reported_cost_usd).
+            return _verified_metered_total(usage)
+        if payer == PAYER_BYOK_OPENROUTER:
+            return _verified_metered_total(usage)
+        if payer == PAYER_PAID_WORKSPACE:
+            # Reconciled with PaidTurn.finish: only measured_cost(reported_cost_usd)
+            # is deducted from the workspace ledger; never fall back to total_cost_usd.
+            if usage.get("usage_incomplete") is True or usage.get("author_spend_unknown") is True:
+                return None
+            reported = _reported_cost_decimal(usage)
+            if reported is None:
+                return None
+            if reported == 0 and not reports_no_spend(usage):
+                return None
+            return float(abs(reported))
+        return None
+
+    def stamp_usage(self, usage: Any) -> Dict[str, Any]:
+        """Return a copy of ``usage`` with server-authoritative ``model``,
+        ``payer``, and ``charge_usd``. Any untrusted incoming ``payer`` or
+        ``charge_usd`` is stripped before stamping."""
+        out: Dict[str, Any] = dict(usage) if isinstance(usage, dict) else {}
+        out.pop("payer", None)
+        out.pop("charge_usd", None)
+        model = _executed_model(out, self.model)
+        if model is not None:
+            out["model"] = model
+        payer = self.resolve_payer(out)
+        if payer is not None:
+            out["payer"] = payer
+            charge = self.resolve_charge_usd(out, payer)
+            if charge is not None:
+                out["charge_usd"] = charge
+        return out
+
+
+def turn_receipt(paid: Any, *, dispatch_source: Optional[str] = None,
+                 byok_openrouter: bool = False) -> TurnReceipt:
+    """Resolve one secret-free billing receipt at dispatch time."""
+    if isinstance(paid, LocalTurn):
+        return TurnReceipt("local", model=paid.route.model)
+    if isinstance(paid, GrantTurn):
+        return TurnReceipt("grant", model=paid.model)
+    if isinstance(paid, PaidTurn):
+        return TurnReceipt("paid", byok_openrouter=bool(byok_openrouter))
+    if byok_openrouter and dispatch_source is None:
+        return TurnReceipt("byok_openrouter", byok_openrouter=True)
+    if dispatch_source == "trial":
+        return TurnReceipt("trial", byok_openrouter=bool(byok_openrouter))
+    return TurnReceipt("other")
+
+
+def stamp_turn_usage(usage: Any, *, paid: Any = None,
+                     dispatch_source: Optional[str] = None,
+                     byok_openrouter: bool = False) -> Dict[str, Any]:
+    """Stamp ``model``, ``payer``, and ``charge_usd`` onto a ``turn_usage`` event."""
+    return turn_receipt(
+        paid, dispatch_source=dispatch_source, byok_openrouter=byok_openrouter,
+    ).stamp_usage(usage)
 
 
 # --------------------------------------------------------------------------- #
