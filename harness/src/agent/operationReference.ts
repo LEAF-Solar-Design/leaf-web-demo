@@ -112,8 +112,8 @@ export function operationReference(query: string, defaultHost?: "autocad" | "arc
   const key = query.trim().toLowerCase();
   if (!key.startsWith("sdk:")) return undefined;
   const [, rawHost, rawVerb, ...extra] = key.split(":");
-  let host = rawHost;
-  let verb = rawVerb;
+  let host: string | undefined = rawHost;
+  let verb: string | undefined = rawVerb;
   const meta = { reference_only: true, registryVersion: registry.registryVersion, sha256: PIECES_REGISTRY_SHA256 };
   if (host === "recipe") {
     const entry = takeoffs.find(e => recipeQuery(e.id) === key);
@@ -131,8 +131,9 @@ export function operationReference(query: string, defaultHost?: "autocad" | "arc
       ports, verification, hosts, usage: "Read-only author_tool description format. Use only supplied values. Ask for missing dimensions. Never omit extra requirements." };
   }
   if (host === "find") {
-    const explicitHost = verb === "autocad" || verb === "archicad" || verb === "revit";
-    const resolvedHost = explicitHost ? verb : defaultHost;
+    const explicitHost: "autocad" | "archicad" | "revit" | undefined =
+      verb === "autocad" || verb === "archicad" || verb === "revit" ? verb : undefined;
+    const resolvedHost = explicitHost ?? defaultHost;
     const task = (explicitHost ? extra : [verb ?? "", ...extra]).join(":").trim();
     if (!resolvedHost || !task || task.length > 256)
       return { ...meta, error: "Use sdk:find:<autocad|archicad|revit>:<task up to 256 characters>." };

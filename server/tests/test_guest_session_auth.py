@@ -1373,5 +1373,79 @@ def test_revit_session_scope_and_packet_invariants(monkeypatch, tmp_path):
         assert pkt["target"] == "revit"
         assert pkt["drawing"] is None
         assert pkt["revit_context"]["spec_mapper_state"]["mapped"] == 12
+
+        # 6. Restart/eviction survival: clearing in-memory _revit_contexts preserves Revit scope.
+        from routers import sessions as sessions_router
+        import turn_runner
+
+        session_store.clear_session_revit_contexts()
+        assert session_store.is_revit_session_row(sess) is True
+        assert session_store.is_revit_session_row({"drawing_id": "rooftop_demo"}) is False
+        baseline = session_store.get_session_revit_context(sid, sess["tenant_id"], sess=sess)
+        assert baseline == {"target": "revit", "scope_handle": "revit:giga-dc-01"}
+        assert session_store.get_session_revit_context(sid, "other-tenant", sess=sess) is None
+        assert agent_router._is_revit_session(sess) is True
+        assert agent_router.sample_drawing_plan_refusal(
+            "propose_build_plan", {"plan": {"target": "branch"}}, sess,
+        ) is None
+        pkt_after_restart = context_packet.build_packet(
+            sess["tenant_id"], sess["drawing_id"],
+            revit_context=None,
+            grant_timeout_s=0.05,
+        )
+        assert pkt_after_restart["target"] == "revit"
+        assert pkt_after_restart["drawing"] is None
+        assert pkt_after_restart["revit_context"]["scope_handle"] == "revit:giga-dc-01"
+
+        monkeypatch.setattr(turn_runner, "start_turn", lambda *a, **kw: "turn-revit-restart")
+        msg_after_restart = client.post(
+            f"/api/sessions/{sid}/messages",
+            json={"text": "inspect revit panels"},
+        )
+        assert msg_after_restart.status_code in (200, 202), msg_after_restart.text
+
+        # 7. Two Revit sessions without model_id get distinct revit:session:... handles and never collide.
+        r1 = client.post("/api/sessions", json={
+            "target": "revit",
+            "spec_table": {"columns": ["SpecId"], "rows": [["PANEL-A"]]},
+        })
+        r2 = client.post("/api/sessions", json={
+            "target": "revit",
+            "spec_table": {"columns": ["SpecId"], "rows": [["PANEL-B"]]},
+        })
+        assert r1.status_code == 200 and r2.status_code == 200
+        b1, b2 = r1.json(), r2.json()
+        assert b1["session_id"] != b2["session_id"]
+        assert b1["scope"]["handle"].startswith("revit:session:")
+        assert b2["scope"]["handle"].startswith("revit:session:")
+        assert b1["scope"]["handle"] != b2["scope"]["handle"]
+        s1 = session_store.get_session(b1["session_id"])
+        s2 = session_store.get_session(b2["session_id"])
+        assert s1["drawing_id"] != s2["drawing_id"]
+        ctx1 = session_store.get_session_revit_context(b1["session_id"], s1["tenant_id"], sess=s1)
+        ctx2 = session_store.get_session_revit_context(b2["session_id"], s2["tenant_id"], sess=s2)
+        assert ctx1["spec_table"]["rows"] == [["PANEL-A"]]
+        assert ctx2["spec_table"]["rows"] == [["PANEL-B"]]
+        assert sessions_router._revit_default_drawing_id(
+            None, None, project_id="11111111-1111-1111-1111-111111111111",
+        ) == "revit:project:11111111-1111-1111-1111-111111111111"
+
+        # 8. Sending target="revit" / revit_context in post_message to a non-Revit session fails closed.
+        legacy_sid = legacy_body["session_id"]
+        legacy_sess = session_store.get_session(legacy_sid)
+        assert legacy_sess is not None
+        hijack = client.post(
+            f"/api/sessions/{legacy_sid}/messages",
+            json={
+                "text": "try to mutate 2d session",
+                "target": "revit",
+                "revit_context": {"spec_table": {"rows": [["BAD"]]}},
+            },
+        )
+        assert hijack.status_code == 400
+        assert session_store.is_revit_session_row(session_store.get_session(legacy_sid)) is False
+        assert session_store.get_session_revit_context(
+            legacy_sid, legacy_sess["tenant_id"], sess=legacy_sess,
+        ) is None
     finally:
         session_store.clear_session_revit_contexts()

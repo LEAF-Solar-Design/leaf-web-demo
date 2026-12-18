@@ -1357,7 +1357,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
 
     try:
         packet_plan_mode = False if current_policy == "studio_direct" else plan_mode
-        revit_context = session_store.get_session_revit_context(session_id, tenant_id)
+        revit_context = session_store.get_session_revit_context(session_id, tenant_id, sess=sess)
         # Project turns ground on their bound drawing or explicitly have no drawing.
         payload["context_packet"] = context_packet.build_packet(
             tenant_id, payload["drawing_id"], classifier_hint=classifier_hint,

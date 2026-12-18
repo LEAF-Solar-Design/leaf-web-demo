@@ -615,6 +615,7 @@ class CreateSessionRequest(BaseModel):
                 if is_revit:
                     self.drawing_id = _revit_default_drawing_id(
                         self.model_digest, self.revit_context,
+                        project_id=self.project_id,
                     )
                     return self
                 raise ValueError("drawing_id is required when scope is absent")
@@ -631,7 +632,10 @@ class CreateSessionRequest(BaseModel):
                 raise ValueError("scope.handle must equal project_id for a project scope")
             if self.drawing_id is None:
                 self.drawing_id = (
-                    _revit_default_drawing_id(self.model_digest, self.revit_context)
+                    _revit_default_drawing_id(
+                        self.model_digest, self.revit_context,
+                        project_id=self.project_id,
+                    )
                     if is_revit else DEFAULT_SCOPE_DRAWING_ID
                 )
         else:  # entity: the handle names an entity INSIDE a drawing
@@ -643,8 +647,10 @@ class CreateSessionRequest(BaseModel):
 def _revit_default_drawing_id(
     model_digest: Optional[Dict[str, Any]],
     revit_context: Optional[Dict[str, Any]],
+    *,
+    project_id: Optional[str] = None,
 ) -> str:
-    """Derive a clean Revit scope drawing_id sentinel so Revit sessions never fall back to rooftop_demo."""
+    """Derive a collision-free Revit scope drawing_id so Revit sessions never fall back to rooftop_demo."""
     digest = model_digest
     if digest is None and isinstance(revit_context, dict):
         candidate = revit_context.get("model_digest")
@@ -657,7 +663,11 @@ def _revit_default_drawing_id(
                 cleaned = raw.strip()
                 if cleaned and _SCOPE_HANDLE_RE.fullmatch(f"revit:{cleaned}"):
                     return f"revit:{cleaned}"
-    return "revit"
+    if isinstance(project_id, str):
+        cleaned_project = project_id.strip()
+        if cleaned_project and _SCOPE_HANDLE_RE.fullmatch(f"revit:project:{cleaned_project}"):
+            return f"revit:project:{cleaned_project}"
+    return f"revit:session:{uuid.uuid4().hex[:16]}"
 
 
 def _scope_of(sess: Dict[str, Any]) -> Dict[str, Any]:
@@ -1504,8 +1514,9 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
     if session is None:
         return _session_not_found(session_id)
 
-    revit_ctx = session_store.get_session_revit_context(session_id, str(tenant))
-    if session.get("project_id") is None and revit_ctx is None and not drawing_access.standalone_drawing_readable(
+    is_revit = session_store.is_revit_session_row(session)
+    revit_ctx = session_store.get_session_revit_context(session_id, str(tenant), sess=session)
+    if session.get("project_id") is None and not is_revit and revit_ctx is None and not drawing_access.standalone_drawing_readable(
         tenant, session.get("drawing_id"),
     ):
         return _session_not_found(session_id)
@@ -1528,14 +1539,25 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 spec_mapper_state=req.spec_mapper_state,
                 revit_context=req.revit_context,
             )
-            if revit_patch is not None:
-                revit_ctx = session_store.update_session_revit_context(
-                    session_id, str(tenant), revit_patch,
-                )
         except ValueError as exc:
             return error_response(
                 ErrorCode.BAD_PARAMS, str(exc), retryable=False, status_code=400,
             )
+        if revit_patch is not None:
+            if not is_revit:
+                return error_response(
+                    ErrorCode.BAD_PARAMS,
+                    "revit context updates require a revit-scoped session",
+                    retryable=False, status_code=400,
+                )
+            try:
+                revit_ctx = session_store.update_session_revit_context(
+                    session_id, str(tenant), revit_patch,
+                )
+            except ValueError as exc:
+                return error_response(
+                    ErrorCode.BAD_PARAMS, str(exc), retryable=False, status_code=400,
+                )
 
     if turn_runner.is_stage_authority_hint(req.classifier_hint) and (
         req.confirm is not None or req.images or req.answers is not None or req.credential_grant is not None

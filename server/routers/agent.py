@@ -80,12 +80,14 @@ SAMPLE_DRAWING_BRANCH_REFUSAL = (
 
 
 def _is_revit_session(session: Any) -> bool:
+    if session_store.is_revit_session_row(session):
+        return True
     if not isinstance(session, dict):
         return False
     sid = session.get("session_id")
     tid = session.get("tenant_id")
     if isinstance(sid, str) and isinstance(tid, str):
-        if session_store.get_session_revit_context(sid, tid) is not None:
+        if session_store.get_session_revit_context(sid, tid, sess=session) is not None:
             return True
     return False
 

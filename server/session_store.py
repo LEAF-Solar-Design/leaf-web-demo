@@ -2771,19 +2771,49 @@ def update_session_revit_context(
     return deepcopy(merged)
 
 
+def is_revit_session_row(sess: Any) -> bool:
+    """Return True when a persisted session row is scoped to Revit.
+
+    Checks durable DB fields (`scope_kind` / `drawing_id`) so Revit session
+    detection survives restarts, worker switches, and in-memory LRU evictions.
+    """
+    if not isinstance(sess, dict):
+        return False
+    if sess.get("scope_kind") == "revit":
+        return True
+    drawing_id = str(sess.get("drawing_id") or "")
+    return drawing_id == "revit" or drawing_id.startswith("revit:")
+
+
 def get_session_revit_context(
-    session_id: str, tenant_id: str,
+    session_id: str, tenant_id: str, sess: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Read tenant-scoped Revit context for a session, or None when absent."""
+    """Read tenant-scoped Revit context for a session, or None when absent.
+
+    When the in-memory detail cache is empty (e.g. after a restart, worker switch,
+    or LRU eviction) and `sess` is a persisted Revit session row belonging to
+    `tenant_id`, returns a baseline persisted context so `target: "revit"` is
+    never lost.
+    """
     if not session_id or not tenant_id:
         return None
     key = (str(tenant_id), str(session_id))
     with _revit_contexts_lock:
         existing = _revit_contexts.get(key)
-        if existing is None:
-            return None
-        _revit_contexts.move_to_end(key)
-        return deepcopy(existing)
+        if existing is not None:
+            _revit_contexts.move_to_end(key)
+            return deepcopy(existing)
+    if (
+        sess is not None
+        and is_revit_session_row(sess)
+        and str(sess.get("tenant_id") or "") == str(tenant_id)
+        and (sess.get("session_id") is None or str(sess.get("session_id")) == str(session_id))
+    ):
+        return {
+            "target": "revit",
+            "scope_handle": sess.get("scope_handle") or sess.get("drawing_id"),
+        }
+    return None
 
 
 def clear_session_revit_contexts() -> None:

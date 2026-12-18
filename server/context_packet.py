@@ -43,6 +43,7 @@ import customization_flags
 import deps
 import entitlements
 import jobs
+import session_store
 import write_loop
 
 # Wire-contract §4 size disciplines.
@@ -67,7 +68,7 @@ def _compact_revit_context(revit_context: Dict[str, Any], max_chars: int = REVIT
     from copy import deepcopy
 
     out: Dict[str, Any] = {"target": "revit"}
-    for key in ("model_digest", "spec_table", "spec_mapper_state"):
+    for key in ("scope_handle", "model_digest", "spec_table", "spec_mapper_state"):
         if key in revit_context and revit_context[key] is not None:
             out[key] = deepcopy(revit_context[key])
     if len(_serialize(out)) <= max_chars:
@@ -503,6 +504,8 @@ def build_packet(tenant_id: Any, drawing_id: str,
         "grant": _grant_status(str(tenant_id), grant_timeout_s=grant_timeout_s),
         "classifier_hint": classifier_hint,
     }
+    if revit_context is None and session_store.is_revit_session_row({"drawing_id": drawing_id}):
+        revit_context = {"target": "revit", "scope_handle": drawing_id}
     if revit_context is not None:
         packet.update({
             "target": "revit",
