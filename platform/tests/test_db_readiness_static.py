@@ -20,6 +20,19 @@ _SPEC.loader.exec_module(db)
 _THIS_FILE = "platform/tests/test_db_readiness_static.py"
 
 
+def test_studio_disclaimer_receipt_readiness():
+    sql = (db._PKG_DIR / "migrations" / "0155_studio_disclaimer_receipts.sql").read_text(
+        encoding="utf-8")
+    table = "studio_terms_acceptances"
+    for column in ("disclaimer_version", "signed_name", "signed_at"):
+        assert column in db.required_columns_for_selected_authorities({})[table]
+        assert f"ADD COLUMN IF NOT EXISTS {column} " in sql
+    index = db.required_catalog_for_selected_authorities({})["indexes"]["studio_disclaimer_receipt_idx"]
+    assert index["relation"] == table
+    assert all(db._catalog_fragment_matches(fragment, sql) for fragment in index["definition_fragments"])
+    assert "WHERE disclaimer_version IS NOT NULL" in sql
+
+
 def test_session_turn_variants_readiness():
     sql = (db._PKG_DIR / "migrations" / "0154_session_turn_variants.sql").read_text(encoding="utf-8")
     assert "ALTER TABLE" not in sql.upper()

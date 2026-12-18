@@ -22,6 +22,7 @@ import hmac
 import os
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
@@ -172,11 +173,27 @@ def _principal(principal_kind: Any, principal_id: Any) -> Tuple[str, str]:
     return principal_kind, principal_id
 
 
+@dataclass(frozen=True)
+class DisclaimerSignature:
+    version: str
+    signed_name: str
+    signed_at: datetime
+
+
+def _receipt(record: Dict[str, Any]) -> Dict[str, str]:
+    return {"terms_version": record["terms_version"],
+            "disclaimer_version": record["disclaimer_version"],
+            "signed_name": record["signed_name"],
+            "accepted_at": _utc_iso(record["accepted_at"]),
+            "receipt_id": str(record["acceptance_id"])}
+
+
 def record_acceptance(conn: Any, *, principal_kind: str, principal_id: str, context: str,
                       terms_version: Optional[str] = None,
                       privacy_version: Optional[str] = None,
                       auto_renew_accepted: bool = False, ip_hash: Optional[str] = None,
                       actor_binding_id: Any = None,
+                      disclaimer: Optional[DisclaimerSignature] = None,
                       stripe_checkout_session_id: Optional[str] = None) -> Dict[str, Any]:
     """Insert one immutable acceptance row for the CURRENT versions.
 
@@ -198,17 +215,38 @@ def record_acceptance(conn: Any, *, principal_kind: str, principal_id: str, cont
             not isinstance(stripe_checkout_session_id, str)
             or not _STRIPE_ID_RE.fullmatch(stripe_checkout_session_id)):
         raise ValueError("stripe_checkout_session_id is not a Stripe id")
-    row = _fetch_one(
-        conn,
+    columns = _COLUMNS
+    params = (kind, pid, binding, terms, privacy, context, auto_renew_accepted,
+              stripe_checkout_session_id, ip_hash)
+    extra_columns = conflict = ""
+    if disclaimer is not None:
+        if kind != "org" or context != "signup" or binding is None:
+            raise ValueError("a disclaimer requires a bound org signer at signup")
+        columns += ("disclaimer_version", "signed_name")
+        extra_columns = ", disclaimer_version, signed_name, signed_at"
+        params += (disclaimer.version, disclaimer.signed_name, disclaimer.signed_at)
+        conflict = ("ON CONFLICT (principal_kind, principal_id, actor_binding_id, terms_version, "
+                    "privacy_version, disclaimer_version) WHERE disclaimer_version IS NOT NULL "
+                    "DO NOTHING ")
+    sql = (
         "INSERT INTO studio_terms_acceptances (principal_kind, principal_id, "
         "actor_binding_id, terms_version, privacy_version, context, auto_renew_accepted, "
-        "stripe_checkout_session_id, ip_hash) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
-        f"RETURNING {', '.join(_COLUMNS)}",
-        (kind, pid, binding, terms, privacy, context, auto_renew_accepted,
-         stripe_checkout_session_id, ip_hash))
+        f"stripe_checkout_session_id, ip_hash{extra_columns}) "
+        f"VALUES ({', '.join(['%s'] * len(params))}) {conflict}RETURNING {', '.join(columns)}")
+    row = _fetch_one(conn, sql, params)
+    if row is None and disclaimer is not None:
+        # A separate statement sees a concurrent winner after ON CONFLICT waits.
+        row = _fetch_one(
+            conn, f"SELECT {', '.join(columns)} FROM studio_terms_acceptances "
+            "WHERE principal_kind = %s AND principal_id = %s AND actor_binding_id = %s "
+            "AND terms_version = %s AND privacy_version = %s AND disclaimer_version = %s",
+            (kind, pid, binding, terms, privacy, disclaimer.version))
     if row is None:
         raise RuntimeError("studio terms acceptance insert returned no row")
-    record = {name: _pick(row, name, index) for index, name in enumerate(_COLUMNS)}
+    record = {name: _pick(row, name, index) for index, name in enumerate(columns)}
+    if disclaimer is not None:
+        record["receipt"] = _receipt(record)
+        del record["signed_name"], record["disclaimer_version"]
     record["acceptance_id"] = str(record["acceptance_id"])
     accepted_at = record["accepted_at"]
     record["accepted_at"] = (accepted_at.isoformat() if hasattr(accepted_at, "isoformat")
@@ -222,6 +260,21 @@ def _utc_iso(value: Any) -> str:
             value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc).isoformat()
     return str(value)
+
+
+def latest_receipt(conn: Any, *, org_id: Any, actor_binding_id: Any) -> Optional[Dict[str, str]]:
+    """Later checkout or Terms-only rows cannot hide the signer's current receipt."""
+    terms, privacy = current_versions()
+    columns = ("acceptance_id", "terms_version", "disclaimer_version", "signed_name", "accepted_at")
+    row = _fetch_one(
+        conn, f"SELECT {', '.join(columns)} FROM studio_terms_acceptances "
+        "WHERE principal_kind = 'org' AND principal_id = %s AND actor_binding_id = %s "
+        "AND terms_version = %s AND privacy_version = %s AND disclaimer_version IS NOT NULL "
+        "ORDER BY accepted_at DESC, acceptance_id DESC LIMIT 1",
+        (str(uuid.UUID(str(org_id))), uuid.UUID(str(actor_binding_id)), terms, privacy))
+    if row is None:
+        return None
+    return _receipt({name: _pick(row, name, index) for index, name in enumerate(columns)})
 
 
 def latest_acceptance(conn: Any, *, principal_kind: str, principal_id: str,
