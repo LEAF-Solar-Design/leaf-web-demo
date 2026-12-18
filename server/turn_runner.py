@@ -1492,12 +1492,17 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
     if isinstance(paid, studio_paid_turns.LocalTurn):
         # Dropped with the grant on every exit; the author route refuses builds bound to it.
         _register_local_turn(tenant_id, session_id, turn_id)
+    byok_openrouter = False
     if grant_hold is not None:
         # Leaf's platform key, ONLY while this turn holds its free-grant hold
         # (a grant turn has no BYOK key: reserve_turn checked precedence).
         harness_headers.update(grant_hold.gateway_headers())
     else:
-        harness_headers.update(broker_client.openrouter_gateway_headers(sess.get("org_id") or tenant_id))
+        openrouter_headers = broker_client.openrouter_gateway_headers(sess.get("org_id") or tenant_id)
+        harness_headers.update(openrouter_headers)
+        byok_openrouter = studio_paid_turns.has_usable_gateway_key(openrouter_headers)
+    turn_receipt = studio_paid_turns.turn_receipt(
+        paid, dispatch_source=dispatch_source, byok_openrouter=byok_openrouter)
     try:
         resp = requests.post(f"{harness_url}/turn", data=body,
                              headers=harness_headers,
@@ -1665,6 +1670,7 @@ def start_turn(tenant_id: str, session_id: str, *, text: Optional[str] = None,
                  **({"dispatch_source": dispatch_source} if dispatch_source else {}),
                  **({"dispatch_kind": credential_grant.get("kind")} if dispatch_source and credential_grant else {}),
                  **({"on_terminal": on_terminal} if on_terminal is not None else {}),
+                 **({"turn_receipt": turn_receipt} if turn_receipt is not None else {}),
                  **({"entity_scope": deepcopy(entity_scope)} if entity_scope is not None else {}),
                  **({"project_execution_context": deepcopy(project_execution_context)} if project_execution_context is not None else {}))
     return turn_id
@@ -2707,7 +2713,8 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                  entity_scope: Optional[Dict[str, Any]] = None,
                  project_execution_context: Optional[Dict[str, Any]] = None,
                  on_terminal: Optional[Callable[[str, Dict[str, Any], str], None]] = None,
-                 *, dispatch_source: Optional[str] = None, dispatch_kind: Optional[str] = None) -> None:
+                 *, dispatch_source: Optional[str] = None, dispatch_kind: Optional[str] = None,
+                 turn_receipt: Optional[Any] = None) -> None:
     entity_scope = deepcopy(entity_scope)
     project_execution_context = deepcopy(project_execution_context)
     # ONE deadline, shared by both terminal paths (see _drain_terminal). The
@@ -2939,6 +2946,11 @@ def _spawn_relay(tenant_id: str, session_id: str, turn_id: str,
                         except Exception as exc:
                             # Optional display metadata must never end a paid turn.
                             print(f"[leaf-agent] pricing unavailable: {type(exc).__name__}", file=sys.stderr)
+                    if turn_receipt is not None:
+                        try:
+                            data = turn_receipt.stamp_usage(data)
+                        except Exception as exc:
+                            print(f"[leaf-agent] turn receipt unavailable: {type(exc).__name__}", file=sys.stderr)
                 elif ev_type == "tool_call":
                     tool = data.get("tool") if isinstance(data, dict) else None
                     if isinstance(tool, str) and tool and tool not in tools_called:

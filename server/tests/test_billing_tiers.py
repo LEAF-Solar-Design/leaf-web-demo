@@ -1336,3 +1336,148 @@ def test_s5e_author_stage_refuses_a_build_bound_to_a_local_turn(ledger, monkeypa
     assert body["error_code"] == "local_turn_no_hosted_build" and body["harness_not_called"] is True
     turn_runner._drop_turn_grant(org, "s-local", "turn-1")  # the terminal clears the marker
     assert stage_call() == {"status": "staged"} and len(staged) == 1
+
+
+# --------------------------------------------------------------------------- #
+# R1 (money path): truthful turn_usage receipt (model, payer, charge_usd)
+# --------------------------------------------------------------------------- #
+def test_r1_turn_usage_receipt_stamps_all_payers_and_strips_spoofed_fields(grant_ledger, start_grant):
+    org = uuid.UUID(grant_ledger.org)
+    grant_turn = start_grant()
+    paid_turn = paid.PaidTurn(org, uuid4(), Decimal("0.5"))
+    local_turn = paid.LocalTurn(
+        str(org), f"local:{org}:t-loc",
+        paid.TurnRoute("local_device", LOCAL_DEVICE, "qwen3:8b"), Decimal("1"),
+    )
+
+    # 1. Lite free credit (metered + $0 provider refusal + incomplete fails closed)
+    free_ok = paid.stamp_turn_usage(
+        {"provider": "gateway", "gateway_preset": "openrouter",
+         "model": "deepseek/deepseek-v4.1-flash", "total_cost_usd": 0.001234,
+         "cost_source": "provider", "usage_incomplete": False,
+         "payer": "byok_openrouter", "charge_usd": 0},
+        paid=grant_turn,
+    )
+    assert free_ok["model"] == "deepseek/deepseek-v4.1-flash"
+    assert free_ok["payer"] == "free_credit"
+    assert free_ok["charge_usd"] == 0.001234
+
+    free_zero = paid.stamp_turn_usage(
+        {"provider": "gateway", "gateway_preset": "openrouter",
+         "model": "deepseek/deepseek-v4.1-flash", "total_cost_usd": 0,
+         "cost_source": "provider", "usage_incomplete": False},
+        paid=grant_turn,
+    )
+    assert free_zero["payer"] == "free_credit" and free_zero["charge_usd"] == 0.0
+
+    free_incomplete = paid.stamp_turn_usage(
+        {"provider": "gateway", "model": "deepseek/deepseek-v4.1-flash",
+         "usage_incomplete": True, "cost_source": "unknown", "charge_usd": 0.0},
+        paid=grant_turn,
+    )
+    assert free_incomplete["payer"] == "free_credit"
+    assert "charge_usd" not in free_incomplete
+
+    # 2. OpenRouter BYOK (usable key header only; sentinel key never claims BYOK)
+    assert paid.has_usable_gateway_key({paid.GATEWAY_KEY_HEADER: "sk-or-v1-user"}) is True
+    assert paid.has_usable_gateway_key({paid.GATEWAY_KEY_HEADER: paid.UNAVAILABLE_GATEWAY_KEY}) is False
+    assert paid.has_usable_gateway_key({}) is False
+    byok = paid.stamp_turn_usage(
+        {"provider": "gateway", "gateway_preset": "openrouter",
+         "model": "anthropic/claude-sonnet-4.6", "total_cost_usd": 0.0152,
+         "cost_source": "provider", "usage_incomplete": False, "payer": "free_credit"},
+        paid=None, byok_openrouter=True,
+    )
+    assert (byok["model"], byok["payer"], byok["charge_usd"]) == (
+        "anthropic/claude-sonnet-4.6", "byok_openrouter", 0.0152)
+
+    # 3. LocalLink device turn (always $0, even if untrusted usage claims spend)
+    local = paid.stamp_turn_usage(
+        {"provider": "openai_compatible", "models": ["qwen3:8b"],
+         "total_cost_usd": 9.99, "payer": "paid_workspace", "charge_usd": 9.99},
+        paid=local_turn,
+    )
+    assert (local["model"], local["payer"], local["charge_usd"]) == ("qwen3:8b", "local_device", 0.0)
+
+    # 4. Paid workspace (uses measured reported_cost_usd, never unverified estimates)
+    ws = paid.stamp_turn_usage(
+        {"provider": "anthropic", "models": ["claude-sonnet-4-5"],
+         "reported_cost_usd": 0.0234569, "total_cost_usd": 0.19},
+        paid=paid_turn,
+    )
+    assert (ws["model"], ws["payer"], ws["charge_usd"]) == (
+        "claude-sonnet-4-5", "paid_workspace", 0.023456)
+    ws_est_only = paid.stamp_turn_usage(
+        {"provider": "anthropic", "models": ["claude-sonnet-4-5"], "total_cost_usd": 0.19},
+        paid=paid_turn,
+    )
+    assert ws_est_only["payer"] == "paid_workspace" and "charge_usd" not in ws_est_only
+
+
+def test_r1_relay_streams_stamped_turn_usage_and_free_provider_error_charges_zero(
+        grant_ledger, monkeypatch):
+    """End-to-end turn_runner relay proof: SSE turn_usage carries model/payer/charge_usd,
+    and a busy/unavailable free provider settles the grant hold at $0 without Claude fallback."""
+    import threading
+
+    org = grant_ledger.org
+    done = threading.Event()
+    appended = []
+
+    class _StreamResp:
+        status_code = 200
+
+        def __init__(self, events):
+            self._lines = [json.dumps(e) for e in events]
+
+        def iter_lines(self, decode_unicode=True):
+            yield from self._lines
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(turn_runner.session_store, "append_event",
+                        lambda _sid, _tid, et, data: appended.append((et, dict(data))))
+    monkeypatch.setattr(turn_runner.session_store, "end_turn", lambda *_a: done.set())
+    monkeypatch.setattr(turn_runner.agent_ledger, "append", lambda *_a: None)
+    monkeypatch.setattr(turn_runner.telemetry_sink, "emit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(turn_runner, "_auto_confirm_reads", lambda *_a: None)
+    monkeypatch.setattr(turn_runner, "_kick_queued", lambda *_a: None)
+    monkeypatch.setattr(turn_runner.api_cost_meter, "cost_meter_enabled", lambda: False)
+
+    grant_turn = paid.GrantTurn(
+        uuid.UUID(org), uuid4(), Decimal("0.5"), PLATFORM_KEY, "deepseek/deepseek-v4.1-flash",
+    )
+    receipt = paid.turn_receipt(grant_turn)
+    assert PLATFORM_KEY not in repr(receipt)
+
+    def finish_grant(_tid, usage, reason, error_code=None):
+        grant_turn.finish(usage, error_code or ("cap_hit" if reason == "cap_hit" else None))
+
+    finish_grant.accepts_error_code = True  # type: ignore[attr-defined]
+    resp = _StreamResp([
+        {"type": "turn_usage", "data": {
+            "provider": "gateway", "gateway_preset": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash", "input_tokens": 0, "output_tokens": 0,
+            "cost_tokens": 0, "total_cost_usd": 0, "usage_incomplete": False,
+            "cost_source": "provider",
+        }},
+        {"type": "error", "data": {
+            "error": {"error_code": "provider_temporarily_unavailable", "message": "busy", "retryable": True},
+            "stop_reason": "error",
+        }},
+    ])
+    turn_runner._spawn_relay(
+        org, "s-r1", "t-r1", resp, 10.0,
+        on_terminal=finish_grant, turn_receipt=receipt,
+    )
+    assert done.wait(timeout=5.0)
+    usage_events = [data for et, data in appended if et == "turn_usage"]
+    assert len(usage_events) == 1
+    assert usage_events[0]["model"] == "deepseek/deepseek-v4.1-flash"
+    assert usage_events[0]["payer"] == "free_credit"
+    assert usage_events[0]["charge_usd"] == 0.0
+    settle = grant_ledger.grants.settle_grant_turn
+    assert settle.call_count == 1
+    assert settle.call_args.kwargs["outcome"] == "no_model"
+    assert settle.call_args.kwargs["cost_usd"] == 0

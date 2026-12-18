@@ -241,6 +241,12 @@ def test_template_receipt_and_drawing_are_org_scoped(client, template_workspace)
     assert client.post("/api/projects", headers=own, json={"name": project["name"]}).status_code == 409
     assert len(blobs) == 2
     assert len(store.list_projects(UUID(own["X-Org-Id"]))) == 1
+    tools_listing = client.get(f"/api/projects/{project['project_id']}/built-tools", headers=own).json()
+    seeded_tool, = tools_listing["built_tools"]
+    assert seeded_tool["tool_id"] == tools_listing["active_tool_id"]
+    assert seeded_tool["version"] == "v1"
+    assert seeded_tool["manifest"]["target"] == "branch"
+    assert seeded_tool["manifest"]["from_template"] is True
 
     separate = client.post(path, headers=other, json=body).json()["project"]
     assert separate["project_id"] != project["project_id"]
@@ -325,6 +331,36 @@ def test_template_copy_rolls_back_before_receipt(client, template_workspace, tem
         assert response.json()["detail"] == "failed after copying drawing and build"
     assert store.list_projects(UUID(own["X-Org-Id"])) == []
     assert client.post(path, headers=own, json=body).json()["created"] is True
+
+
+def test_server_templates_ship_finished_autocad_builds():
+    import hashlib
+    import json
+
+    from leaf_platform import example_templates
+
+    for template_id in ("example-place-blocks", "example-draft-supply"):
+        bundle = example_templates.get(template_id)
+        assert bundle is not None, template_id
+        build = bundle["build"]
+        assert build is not None, f"{template_id} must ship a finished v1 build"
+        manifest = build["manifest"]
+        assert manifest["target"] == "branch"
+        assert manifest["tool_name"] == build["name"]
+        assert manifest["entry"] == "main.csx"
+        assert manifest["status"] == "compile_checked"
+        assert isinstance(manifest.get("prompt_summary"), str) and manifest["prompt_summary"].strip()
+        files = {f["path"]: f for f in build["files"]}
+        assert {"tool.json", "main.csx"} <= set(files)
+        for f in build["files"]:
+            assert hashlib.sha256(f["text"].encode("utf-8")).hexdigest() == f["sha256"]
+        tool_json = json.loads(files["tool.json"]["text"])
+        assert tool_json["name"] == build["name"]
+        assert tool_json["entry"] == "main.csx"
+        assert isinstance(tool_json.get("params"), dict)
+        assert "drawing.write" in tool_json.get("capabilities", [])
+        assert build["test_evidence"]["status"] == "passed"
+        assert len(build["test_evidence"]["sha256"]) == 64
 
 
 def test_account_export_closed_before_auth(client, monkeypatch):

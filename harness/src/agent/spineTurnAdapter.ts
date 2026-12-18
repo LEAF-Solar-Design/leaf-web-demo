@@ -49,8 +49,6 @@ import { PLAN_CONFIRMATION_TTL_S } from "../ports/index.js";
 import { wireGrantToAgentGrant } from "../ports/wireGrant.js";
 import { grantSecrets, isRedactableSecret, stripSecrets } from "../redact.js";
 import { isByokEffort, type ByokEffort } from "./byokEffort.js";
-import { hasRequestGatewayKey } from "../ports/impl/gatewayProvider.js";
-import { GrantRequiredError } from "../ports/impl/oauthGrantProvider.js";
 import type {
   IntentSynthesizer,
   AgentGrant,
@@ -282,16 +280,14 @@ export class SpineTurnAdapter implements ConverseRunner {
       yield { type: "error", data: { error: { ...ROUTE_MISMATCH_ERROR }, stop_reason: "error" } };
       return;
     }
-    // Resolve chat before any Claude lease. Keep the services mount requirement
-    // when configured, but never attribute Responses usage to its Claude account.
+    // Resolve chat before any Claude lease.
     const direct = local ? null : await this.ports.tenantRunnerFor?.directChat?.(input.tenant_id, !!input.credential_grant, budgetUsd,
       JSON.stringify([input.tenant_id, input.session_id, input.turn_id]));
-    // A per-turn gateway key covers chat. Keep an available Claude lease for the services mount.
-    // A local_device turn never takes a Claude pool lease (money path, S5e): it spends nothing,
-    // so it must not burn pool quota or be refused by a full pool.
-    const skipClaude = !!local || (!!direct && !this.ports.standardServicesResolver);
-    const keyedGateway = !!this.ports.standardServicesResolver
-      && direct?.spend.identity.provider === "gateway" && hasRequestGatewayKey();
+    const isGateway = direct?.spend.identity.provider === "gateway";
+    // A local_device or gateway turn never leases Claude (Studio Lite rule: never fall back
+    // to Claude or burn Claude pool quota; a gateway route without a usable key already
+    // refused in directChat with provider_auth_unavailable).
+    const skipClaude = !!local || (!!direct && (isGateway || !this.ports.standardServicesResolver));
     // 1. Grant FIRST, before any yield. A per-session bring-your-own credential
     //    on the wire ("mount your LLM") is used for THIS turn instead of the
     //    tenant's linked grant — mapped to the internal AgentGrant, injected into
@@ -302,15 +298,11 @@ export class SpineTurnAdapter implements ConverseRunner {
     let grant: AgentGrant;
     try {
       if (!skipClaude && !input.credential_grant && this.ports.oauth.acquireGrant) {
-        try {
-          lease = await this.ports.oauth.acquireGrant(input.tenant_id);
-        } catch (err) {
-          if (!keyedGateway || !(err instanceof GrantRequiredError)) throw err;
-        }
+        lease = await this.ports.oauth.acquireGrant(input.tenant_id);
       }
       grant = input.credential_grant
         ? wireGrantToAgentGrant(input.credential_grant)
-        : skipClaude || (keyedGateway && !lease) ? { kind: "api_key", apiKey: "" }
+        : skipClaude ? { kind: "api_key", apiKey: "" }
         : lease?.grant ?? await this.ports.oauth.getGrant(input.tenant_id);
     } catch (err) {
       if ((err as Error)?.name === "TenantProviderUnavailableError") {
@@ -328,7 +320,7 @@ export class SpineTurnAdapter implements ConverseRunner {
       }
       throw err;
     }
-    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !keyedGateway && !local) {
+    if (this.ports.standardServicesResolver && !input.credential_grant && !lease && !skipClaude) {
       throw new Error("standard_services_subscription_mount_missing");
     }
     const tenantRunner = local ?? direct ?? (this.ports.tenantRunnerFor
@@ -450,8 +442,8 @@ export class SpineTurnAdapter implements ConverseRunner {
         },
         store,
         instantExecutor: this.ports.instantExecutor,
-        // A keyed gateway turn without a Claude lease can author Branch tools only.
-        ...(keyedGateway && !lease && !input.credential_grant ? { branchOnlyAuthoring: true } : {}),
+        // A gateway turn without a Claude lease can author Branch tools only.
+        ...(isGateway && !lease && !input.credential_grant ? { branchOnlyAuthoring: true } : {}),
         // Money path (S5d): a local turn has no reservation, so it never builds on a hosted model.
         ...(local || routeKind === "local_device" ? { localTurn: true } : {}),
         ...(this.ports.intentFor && !tenantRunner ? { intent: this.ports.intentFor(grant) } : {}),
@@ -551,6 +543,23 @@ export class SpineTurnAdapter implements ConverseRunner {
         if (!routedTurn && !tenantRunner && lease && (lease.grant.kind === "oauth" || lease.grant.kind === "api_key")) {
           stamp.resolved_grant_source = "tenant_linked";
           stamp.resolved_grant_kind = lease.grant.kind;
+        }
+        if (local) {
+          stamp.payer = "local_device";
+          stamp.charge_usd = 0;
+          if (typeof ev.data.model !== "string" && Array.isArray(ev.data.models)
+              && typeof ev.data.models[0] === "string" && ev.data.models[0].trim()) {
+            stamp.model = ev.data.models[0].trim();
+          }
+        } else if (direct && ev.data.usage_incomplete !== true
+            && (ev.data.cost_source === "provider" || ev.data.cost_source === "estimated")
+            && ev.data.author_spend_unknown !== true
+            && typeof ev.data.total_cost_usd === "number"
+            && Number.isFinite(ev.data.total_cost_usd) && ev.data.total_cost_usd >= 0
+            && (ev.data.total_cost_usd > 0
+              || ((ev.data.author_cost_usd === undefined || ev.data.author_cost_usd === 0)
+                && (ev.data.reported_cost_usd === undefined || ev.data.reported_cost_usd === 0)))) {
+          stamp.charge_usd = ev.data.total_cost_usd;
         }
         // What this harness passed to the SDK is recorded here, never read back from model prose.
         if (byokEffort !== undefined) {
