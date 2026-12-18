@@ -552,7 +552,7 @@ _REQUIRED_COLUMNS = {
         "detect_requested", "created_at", "last_seen", "revoked_at",
     },
     "link_device_nonces": {"device_id", "nonce", "seen_at"},
-    # LocalLink local-model turn meter at $0 credit (0150, platform/studio_credits.py).
+    # LocalLink local-model turn meter at $0 credit (0151, platform/studio_credits.py).
     "studio_local_usage_events": {
         "event_id", "principal_kind", "principal_id", "turn_ref", "provider", "device_id",
         "model", "prompt_tokens", "completion_tokens", "duration_ms", "outcome",
@@ -1502,7 +1502,7 @@ _REQUIRED_CONSTRAINTS = {
         "link_devices", "CHECK", "public_key ~ '^[A-Za-z0-9_-]{43}$'"),
     "link_device_nonces_pkey": _catalog_contract(
         "link_device_nonces", "PRIMARY KEY (device_id, nonce)"),
-    # 0150 local-model turn meter. One row per turn and a $0 credit are the
+    # 0151 local-model turn meter. One row per turn and a $0 credit are the
     # money guarantees for local turns, so drift fails readiness.
     "studio_local_usage_events_pkey": _catalog_contract(
         "studio_local_usage_events", "PRIMARY KEY (event_id)"),
@@ -1617,7 +1617,7 @@ _REQUIRED_INDEXES = {
     # 0144: every user-facing LocalLink device read is scoped by owner.
     "link_devices_owner_idx": _catalog_contract(
         "link_devices", "(tenant_id, owner_subject)"),
-    # 0150: the per-principal usage meter read.
+    # 0151: the per-principal usage meter read.
     "studio_local_usage_events_principal_period": _catalog_contract(
         "studio_local_usage_events", "(principal_kind, principal_id, created_at)"),
     "org_invitations_pending_org_idx": _catalog_contract(
