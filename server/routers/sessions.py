@@ -1511,6 +1511,8 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
         session = _require_owned_session(session_id, tenant, True)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden_response()
+    except LookupError:
+        session = None
     if session is None:
         return _session_not_found(session_id)
 
@@ -2125,6 +2127,8 @@ def cancel_turn(session_id: str, turn_id: str, tenant=Depends(deps.require_tenan
         owned = _require_owned_session(session_id, tenant, True)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden_response()
+    except LookupError:
+        owned = None
     if owned is None:
         return _session_not_found(session_id)
 
@@ -2184,6 +2188,8 @@ async def stream_session(session_id: str, after_seq: int = 0,
         owned = await asyncio.to_thread(_require_owned_session, session_id, tenant)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden_response()
+    except LookupError:
+        owned = None
     if owned is None:
         return _session_not_found(session_id)
 
@@ -2194,7 +2200,7 @@ async def stream_session(session_id: str, after_seq: int = 0,
             current = await asyncio.to_thread(
                 _require_owned_session, session_id, tenant,
             )
-        except platform_link.ProjectSessionForbidden:
+        except (platform_link.ProjectSessionForbidden, LookupError):
             return
         if current is None:
             return
@@ -2213,7 +2219,7 @@ async def stream_session(session_id: str, after_seq: int = 0,
                     current = await asyncio.to_thread(
                         _require_owned_session, session_id, tenant,
                     )
-                except platform_link.ProjectSessionForbidden:
+                except (platform_link.ProjectSessionForbidden, LookupError):
                     break
                 if current is None:
                     break
@@ -2362,6 +2368,8 @@ def get_transcript(session_id: str, limit: int = TRANSCRIPT_DEFAULT_LIMIT,
         owned = _require_owned_session(session_id, tenant)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden_response()
+    except LookupError:
+        owned = None
     if owned is None:
         return _session_not_found(session_id)
 

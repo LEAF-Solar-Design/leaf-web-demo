@@ -473,6 +473,8 @@ def pending_approvals(session_id: str, limit: int = 100,
             ErrorCode.BAD_PARAMS, "current project role does not permit approval access",
             retryable=False, status_code=403,
         )
+    except LookupError:
+        session = None
     if session is None:
         return error_response(
             ErrorCode.SESSION_NOT_FOUND, f"unknown session_id {session_id!r}",
@@ -540,6 +542,8 @@ def decide_approval(confirmation_id: str, req: ApprovalDecisionRequest,
             ErrorCode.BAD_PARAMS, "current project role does not permit approval decisions",
             retryable=False, status_code=403,
         )
+    except LookupError:
+        session = None
     if session is None:
         return _not_found(confirmation_id)
 

@@ -281,10 +281,13 @@ def require_project_session_access(
         canonical_org, f"project:{canonical_org}:{canonical_project}",
     }:
         return None
-    if binding is None:
-        require_project_access(tenant, project_id, write=write)
-    else:
-        require_project_access(tenant, project_id, write=write, binding=binding)
+    try:
+        if binding is None:
+            require_project_access(tenant, project_id, write=write)
+        else:
+            require_project_access(tenant, project_id, write=write, binding=binding)
+    except LookupError:
+        return None
     return session
 
 
