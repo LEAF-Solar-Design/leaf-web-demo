@@ -4,135 +4,1193 @@
   "verbs": {
     "layer.ensure": {
       "drawing": "add",
-      "avoid_when": ["The target is Revit, which has no layers; omit layer and color there."],
-      "keywords": ["ensure", "layer", "layers", "missing", "create"],
-      "examples": [{"args": {"name": "Survey"}}]
+      "avoid_when": [
+        "The target is Revit, which has no layers; omit layer and color there."
+      ],
+      "keywords": [
+        "ensure",
+        "layer",
+        "layers",
+        "missing",
+        "create"
+      ],
+      "examples": [
+        {
+          "args": {
+            "name": "Survey"
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "draw.lwpolyline": {
       "drawing": "add",
-      "avoid_when": ["The outline should become a filled or hatched area; use draw.region instead."],
-      "keywords": ["polyline", "polylines", "path", "paths", "connected", "vertices"],
-      "examples": [{"args": {"points": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "closed": true}}]
+      "avoid_when": [
+        "The outline should become a filled or hatched area; use draw.region instead."
+      ],
+      "keywords": [
+        "polyline",
+        "polylines",
+        "path",
+        "paths",
+        "connected",
+        "vertices"
+      ],
+      "examples": [
+        {
+          "args": {
+            "points": [
+              {
+                "x": 0,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 4
+              },
+              {
+                "x": 0,
+                "y": 4
+              }
+            ],
+            "closed": true
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "draw.line": {
       "drawing": "add",
-      "avoid_when": ["Several connected segments are needed; one draw.lwpolyline is a single entity and one call."],
-      "keywords": ["line", "lines", "segment", "segments", "straight"],
-      "examples": [{"args": {"start": {"x": 0, "y": 0}, "end": {"x": 6, "y": 0}}}]
+      "avoid_when": [
+        "Several connected segments are needed; one draw.lwpolyline is a single entity and one call."
+      ],
+      "keywords": [
+        "line",
+        "lines",
+        "segment",
+        "segments",
+        "straight"
+      ],
+      "examples": [
+        {
+          "args": {
+            "start": {
+              "x": 0,
+              "y": 0
+            },
+            "end": {
+              "x": 6,
+              "y": 0
+            }
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "draw.circle": {
       "drawing": "add",
-      "avoid_when": ["Only part of the circle is wanted; use draw.arc where the host implements it."],
-      "keywords": ["circle", "circles", "circular", "radius", "diameter"],
-      "examples": [{"args": {"center": {"x": 0, "y": 0}, "radius": 3}}]
+      "avoid_when": [
+        "Only part of the circle is wanted; use draw.arc where the host implements it."
+      ],
+      "keywords": [
+        "circle",
+        "circles",
+        "circular",
+        "radius",
+        "diameter"
+      ],
+      "examples": [
+        {
+          "args": {
+            "center": {
+              "x": 0,
+              "y": 0
+            },
+            "radius": 3
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "draw.arc": {
       "drawing": "add",
-      "avoid_when": ["The target is AutoCAD, where draw.arc is still planned."],
-      "keywords": ["arc", "arcs", "sweep", "angles"],
-      "examples": [{"args": {"center": {"x": 0, "y": 0}, "radius": 3, "start_angle": 0, "end_angle": 90}}]
+      "avoid_when": [
+        "The target is AutoCAD, where draw.arc is still planned."
+      ],
+      "keywords": [
+        "arc",
+        "arcs",
+        "sweep",
+        "angles"
+      ],
+      "examples": [
+        {
+          "args": {
+            "center": {
+              "x": 0,
+              "y": 0
+            },
+            "radius": 3,
+            "start_angle": 0,
+            "end_angle": 90
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "draw.text": {
       "drawing": "add",
-      "avoid_when": ["The target is Archicad or Revit, where draw.text is not available."],
-      "keywords": ["text", "label", "labels", "annotation", "annotate"],
-      "examples": [{"args": {"text": "North", "at": {"x": 0, "y": 0}, "height": 1}}]
+      "avoid_when": [
+        "The target is Archicad or Revit, where draw.text is not available."
+      ],
+      "keywords": [
+        "text",
+        "label",
+        "labels",
+        "annotation",
+        "annotate"
+      ],
+      "examples": [
+        {
+          "args": {
+            "text": "North",
+            "at": {
+              "x": 0,
+              "y": 0
+            },
+            "height": 1
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "draw.region": {
       "drawing": "add",
-      "avoid_when": ["An open path is wanted; a region always closes its outline."],
-      "keywords": ["region", "hatch", "filled", "fill", "outline", "polygon"],
-      "examples": [{"args": {"outline": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}]}}]
+      "avoid_when": [
+        "An open path is wanted; a region always closes its outline."
+      ],
+      "keywords": [
+        "region",
+        "hatch",
+        "filled",
+        "fill",
+        "outline",
+        "polygon"
+      ],
+      "examples": [
+        {
+          "args": {
+            "outline": [
+              {
+                "x": 0,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 4
+              },
+              {
+                "x": 0,
+                "y": 4
+              }
+            ]
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "place.insert": {
-      "version": "1.0.1",
-      "examples": [{"args": {"block": "SurveyMarker", "at": {"x": 0, "y": 0}}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
+      "version": "1.0.2",
+      "examples": [
+        {
+          "args": {
+            "block": "SurveyMarker",
+            "at": {
+              "x": 0,
+              "y": 0
+            }
+          },
+          "note": "Planned only. This example illustrates the schema. Do not call this operation."
+        }
+      ],
       "drawing": "add",
-      "avoid_when": ["Any current host: place.insert is planned on AutoCAD and unavailable on Archicad and Revit."]
+      "avoid_when": [
+        "Any current host: place.insert is planned on AutoCAD and unavailable on Archicad and Revit."
+      ]
     },
     "select.by_layer": {
       "drawing": "read",
-      "avoid_when": ["The target is Archicad or Revit, where select.by_layer is not available; use select.by_kind."],
-      "keywords": ["select", "filter", "find", "layer", "layers"],
-      "examples": [{"args": {"layer": "Survey"}}]
+      "avoid_when": [
+        "The target is Archicad or Revit, where select.by_layer is not available; use select.by_kind."
+      ],
+      "keywords": [
+        "select",
+        "filter",
+        "find",
+        "layer",
+        "layers"
+      ],
+      "examples": [
+        {
+          "args": {
+            "layer": "Survey"
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "select.by_kind": {
       "drawing": "read",
-      "avoid_when": ["The user already picked the entities to work on; use select.picked where the host implements it."],
-      "keywords": ["select", "filter", "find", "kind", "type", "types"],
-      "examples": [{"args": {"kind": "line"}}]
+      "avoid_when": [
+        "The user already picked the entities to work on; use select.picked where the host implements it."
+      ],
+      "keywords": [
+        "select",
+        "filter",
+        "find",
+        "kind",
+        "type",
+        "types"
+      ],
+      "examples": [
+        {
+          "args": {
+            "kind": "line"
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "select.picked": {
       "drawing": "read",
-      "avoid_when": ["The target is AutoCAD, where select.picked is still planned."],
-      "keywords": ["selection", "selected", "picked", "current"],
-      "examples": [{"args": {}}]
+      "avoid_when": [
+        "The target is AutoCAD, where select.picked is still planned."
+      ],
+      "keywords": [
+        "selection",
+        "selected",
+        "picked",
+        "current"
+      ],
+      "examples": [
+        {
+          "args": {}
+        }
+      ],
+      "version": "1.0.1"
     },
     "entity.props": {
       "drawing": "read",
-      "avoid_when": ["The id was not returned by a selection or draw call in this run; never invent ids."],
-      "keywords": ["inspect", "read", "properties", "property", "attributes", "colour", "color"],
-      "examples": [{"args": {"id": "<selected-id>"}, "note": "Replace <selected-id> with a verified selection ID."}]
+      "avoid_when": [
+        "The id was not returned by a selection or draw call in this run; never invent ids."
+      ],
+      "keywords": [
+        "inspect",
+        "read",
+        "properties",
+        "property",
+        "attributes",
+        "colour",
+        "color"
+      ],
+      "examples": [
+        {
+          "args": {
+            "id": "<selected-id>"
+          },
+          "note": "Replace <selected-id> with a verified selection ID."
+        }
+      ],
+      "version": "1.0.1"
     },
     "entity.set": {
-      "version": "1.0.1",
-      "examples": [{"args": {"id": "<selected-id>", "color": 3}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
+      "version": "1.0.2",
+      "examples": [
+        {
+          "args": {
+            "id": "<selected-id>",
+            "color": 3
+          },
+          "note": "Planned only. This example illustrates the schema. Do not call this operation."
+        }
+      ],
       "drawing": "modify",
-      "avoid_when": ["Any current host: entity.set is planned on AutoCAD and unavailable on Archicad and Revit."]
+      "avoid_when": [
+        "Any current host: entity.set is planned on AutoCAD and unavailable on Archicad and Revit."
+      ]
     },
     "entity.move": {
       "drawing": "modify",
-      "avoid_when": ["The ids were not returned by a selection or draw call in this run; never invent ids."],
-      "keywords": ["translate", "translation", "move", "shift", "copy", "duplicate", "copies", "displacement", "vector"],
-      "examples": [{"args": {"ids": ["<selected-id>"], "dx": 2, "dy": 0}, "note": "Replace <selected-id> with a verified selection ID."}]
+      "avoid_when": [
+        "The ids were not returned by a selection or draw call in this run; never invent ids."
+      ],
+      "keywords": [
+        "translate",
+        "translation",
+        "move",
+        "shift",
+        "copy",
+        "duplicate",
+        "copies",
+        "displacement",
+        "vector"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<selected-id>"
+            ],
+            "dx": 2,
+            "dy": 0
+          },
+          "note": "Replace <selected-id> with a verified selection ID."
+        }
+      ],
+      "version": "1.0.1"
     },
     "entity.delete": {
       "drawing": "delete",
-      "avoid_when": ["The target is AutoCAD, where entity.delete is still planned.", "The ids were not confirmed by the user or a selection in this run."],
-      "keywords": ["remove", "erase", "delete"],
-      "examples": [{"args": {"ids": ["<selected-id>"]}, "note": "Replace <selected-id> with a verified selection ID."}]
+      "avoid_when": [
+        "The target is AutoCAD, where entity.delete is still planned.",
+        "The ids were not confirmed by the user or a selection in this run."
+      ],
+      "keywords": [
+        "remove",
+        "erase",
+        "delete"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<selected-id>"
+            ]
+          },
+          "note": "Replace <selected-id> with a verified selection ID."
+        }
+      ],
+      "version": "1.0.1"
     },
     "geom.grid": {
       "drawing": "none",
-      "avoid_when": ["The grid must follow an irregular or rotated outline; compute the points from that outline instead."],
-      "keywords": ["grid", "array", "rows", "columns", "spacing", "lattice", "points"],
-      "examples": [{"args": {"origin": {"x": 0, "y": 0}, "rows": 2, "cols": 3, "dx": 6, "dy": 4}}]
+      "avoid_when": [
+        "The grid must follow an irregular or rotated outline; compute the points from that outline instead."
+      ],
+      "keywords": [
+        "grid",
+        "array",
+        "rows",
+        "columns",
+        "spacing",
+        "lattice",
+        "points"
+      ],
+      "examples": [
+        {
+          "args": {
+            "origin": {
+              "x": 0,
+              "y": 0
+            },
+            "rows": 2,
+            "cols": 3,
+            "dx": 6,
+            "dy": 4
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "geom.offset": {
       "drawing": "none",
-      "avoid_when": ["The polyline self-intersects; the offset result is not defined for it."],
-      "keywords": ["offset", "parallel", "buffer"],
-      "examples": [{"args": {"polyline": {"points": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "closed": true}, "distance": 1}}]
+      "avoid_when": [
+        "The polyline self-intersects; the offset result is not defined for it."
+      ],
+      "keywords": [
+        "offset",
+        "parallel",
+        "buffer"
+      ],
+      "examples": [
+        {
+          "args": {
+            "polyline": {
+              "points": [
+                {
+                  "x": 0,
+                  "y": 0
+                },
+                {
+                  "x": 6,
+                  "y": 0
+                },
+                {
+                  "x": 6,
+                  "y": 4
+                },
+                {
+                  "x": 0,
+                  "y": 4
+                }
+              ],
+              "closed": true
+            },
+            "distance": 1
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "geom.area": {
       "drawing": "none",
-      "avoid_when": ["The polyline is open; area is only defined for a closed outline."],
-      "keywords": ["area", "measure", "enclosed", "polygon", "footprint"],
-      "examples": [{"args": {"polyline": {"points": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "closed": true}}}]
+      "avoid_when": [
+        "The polyline is open; area is only defined for a closed outline."
+      ],
+      "keywords": [
+        "area",
+        "measure",
+        "enclosed",
+        "polygon",
+        "footprint"
+      ],
+      "examples": [
+        {
+          "args": {
+            "polyline": {
+              "points": [
+                {
+                  "x": 0,
+                  "y": 0
+                },
+                {
+                  "x": 6,
+                  "y": 0
+                },
+                {
+                  "x": 6,
+                  "y": 4
+                },
+                {
+                  "x": 0,
+                  "y": 4
+                }
+              ],
+              "closed": true
+            }
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "geom.center": {
       "drawing": "none",
-      "avoid_when": ["A centroid weighted by area is needed; this returns the bounding-box center."],
-      "keywords": ["center", "centre", "midpoint", "bounding", "extents"],
-      "examples": [{"args": {"points": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}]}}]
+      "avoid_when": [
+        "A centroid weighted by area is needed; this returns the bounding-box center."
+      ],
+      "keywords": [
+        "center",
+        "centre",
+        "midpoint",
+        "bounding",
+        "extents"
+      ],
+      "examples": [
+        {
+          "args": {
+            "points": [
+              {
+                "x": 0,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 4
+              },
+              {
+                "x": 0,
+                "y": 4
+              }
+            ]
+          }
+        }
+      ],
+      "version": "1.0.1"
     },
     "archicad.slab.create": {
-      "version": "1.0.1",
-      "examples": [{"args": {"outline": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "thickness": 0.2}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
+      "version": "1.0.2",
+      "examples": [
+        {
+          "args": {
+            "outline": [
+              {
+                "x": 0,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 4
+              },
+              {
+                "x": 0,
+                "y": 4
+              }
+            ],
+            "thickness": 0.2
+          },
+          "note": "Planned only. This example illustrates the schema. Do not call this operation."
+        }
+      ],
       "drawing": "add",
-      "avoid_when": ["Any current host: archicad.slab.create is still planned; use the slab recipe fast path instead."]
+      "avoid_when": [
+        "Any current host: archicad.slab.create is still planned; use the slab recipe fast path instead."
+      ]
     },
     "archicad.wall.create": {
-      "version": "1.0.1",
-      "examples": [{"args": {"start": {"x": 0, "y": 0}, "end": {"x": 6, "y": 0}, "height": 3, "thickness": 0.2}, "note": "Planned only. This example illustrates the schema. Do not call this operation."}],
+      "version": "1.0.2",
+      "examples": [
+        {
+          "args": {
+            "start": {
+              "x": 0,
+              "y": 0
+            },
+            "end": {
+              "x": 6,
+              "y": 0
+            },
+            "height": 3,
+            "thickness": 0.2
+          },
+          "note": "Planned only. This example illustrates the schema. Do not call this operation."
+        }
+      ],
       "drawing": "add",
-      "avoid_when": ["Any current host: archicad.wall.create is still planned; use the wall recipe fast path instead."]
+      "avoid_when": [
+        "Any current host: archicad.wall.create is still planned; use the wall recipe fast path instead."
+      ]
     },
     "revit.floor.create": {
-      "version": "1.0.1",
-      "examples": [{"args": {"outline": [{"x": 0, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 0, "y": 4}], "thickness": 0.2}, "note": "Use an outline without a repeated closing point. Thickness is in metres."}],
+      "version": "1.0.2",
+      "examples": [
+        {
+          "args": {
+            "outline": [
+              {
+                "x": 0,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 0
+              },
+              {
+                "x": 6,
+                "y": 4
+              },
+              {
+                "x": 0,
+                "y": 4
+              }
+            ],
+            "thickness": 0.2
+          },
+          "note": "Use an outline without a repeated closing point. Thickness is in metres."
+        }
+      ],
       "drawing": "add",
-      "avoid_when": ["The target is not Revit; this verb exists only on Revit."]
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ]
+    },
+    "model.create_walls": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "wall",
+        "walls",
+        "create",
+        "model"
+      ],
+      "examples": [
+        {
+          "args": {
+            "walls": [
+              {
+                "begin": {
+                  "x": 0,
+                  "y": 0
+                },
+                "end": {
+                  "x": 6,
+                  "y": 0
+                }
+              }
+            ],
+            "height": 3,
+            "thickness": 0.2,
+            "level": 0
+          }
+        }
+      ]
+    },
+    "model.create_floors": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "floor",
+        "floors",
+        "slab",
+        "create",
+        "model"
+      ],
+      "examples": [
+        {
+          "args": {
+            "outlines": [
+              {
+                "points": [
+                  {
+                    "x": 0,
+                    "y": 0
+                  },
+                  {
+                    "x": 6,
+                    "y": 0
+                  },
+                  {
+                    "x": 6,
+                    "y": 4
+                  },
+                  {
+                    "x": 0,
+                    "y": 4
+                  }
+                ]
+              }
+            ],
+            "level": 0,
+            "thickness": 0.2
+          }
+        }
+      ]
+    },
+    "model.create_flat_roofs": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "roof",
+        "roofs",
+        "flat",
+        "create",
+        "model"
+      ],
+      "examples": [
+        {
+          "args": {
+            "outlines": [
+              {
+                "points": [
+                  {
+                    "x": 0,
+                    "y": 0
+                  },
+                  {
+                    "x": 6,
+                    "y": 0
+                  },
+                  {
+                    "x": 6,
+                    "y": 4
+                  },
+                  {
+                    "x": 0,
+                    "y": 4
+                  }
+                ]
+              }
+            ],
+            "level": 3,
+            "thickness": 0.2
+          }
+        }
+      ]
+    },
+    "model.create_doors": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit or no host wall ids were returned in this run."
+      ],
+      "keywords": [
+        "revit",
+        "door",
+        "doors",
+        "opening",
+        "wall",
+        "create"
+      ],
+      "examples": [
+        {
+          "args": {
+            "walls": [
+              "<wall-id>"
+            ],
+            "width": 0.9,
+            "height": 2.1
+          },
+          "note": "Replace <wall-id> with a verified wall ElementId."
+        }
+      ]
+    },
+    "model.create_windows": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit or no host wall ids were returned in this run."
+      ],
+      "keywords": [
+        "revit",
+        "window",
+        "windows",
+        "opening",
+        "wall",
+        "sill",
+        "create"
+      ],
+      "examples": [
+        {
+          "args": {
+            "walls": [
+              "<wall-id>"
+            ],
+            "width": 1.2,
+            "height": 1.5,
+            "sill": 0.9
+          },
+          "note": "Replace <wall-id> with a verified wall ElementId."
+        }
+      ]
+    },
+    "model.create_conduits": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "conduit",
+        "conduits",
+        "mep",
+        "electrical",
+        "run",
+        "create"
+      ],
+      "examples": [
+        {
+          "args": {
+            "runs": [
+              {
+                "begin": {
+                  "x": 0,
+                  "y": 0
+                },
+                "end": {
+                  "x": 6,
+                  "y": 0
+                }
+              }
+            ],
+            "diameter": 0.025,
+            "level": 0
+          }
+        }
+      ]
+    },
+    "model.create_model_lines": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "model",
+        "line",
+        "lines",
+        "3d",
+        "create"
+      ],
+      "examples": [
+        {
+          "args": {
+            "lines": [
+              {
+                "points": [
+                  {
+                    "x": 0,
+                    "y": 0
+                  },
+                  {
+                    "x": 6,
+                    "y": 0
+                  }
+                ]
+              }
+            ],
+            "level": 0
+          }
+        }
+      ]
+    },
+    "equipment.get": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit or ids were not returned by a selection or model call in this run."
+      ],
+      "keywords": [
+        "revit",
+        "equipment",
+        "metadata",
+        "family",
+        "type",
+        "read"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<element-id>"
+            ]
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "type.list": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "type",
+        "types",
+        "family",
+        "category",
+        "list"
+      ],
+      "examples": [
+        {
+          "args": {
+            "category": "Walls"
+          }
+        }
+      ]
+    },
+    "type.change": {
+      "drawing": "modify",
+      "avoid_when": [
+        "The target is not Revit or target family/type names were not verified via type.list."
+      ],
+      "keywords": [
+        "revit",
+        "type",
+        "family",
+        "change",
+        "swap",
+        "modify"
+      ],
+      "examples": [
+        {
+          "args": {
+            "items": [
+              {
+                "id": "<element-id>",
+                "family": "Basic Wall",
+                "type": "Generic - 200mm"
+              }
+            ]
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "spec.get_table": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit or no specification table was uploaded."
+      ],
+      "keywords": [
+        "revit",
+        "spec",
+        "specification",
+        "table",
+        "rows",
+        "read"
+      ],
+      "examples": [
+        {
+          "args": {}
+        }
+      ]
+    },
+    "param.set": {
+      "drawing": "modify",
+      "avoid_when": [
+        "The target is not Revit or element ids were not verified in this run."
+      ],
+      "keywords": [
+        "revit",
+        "parameter",
+        "parameters",
+        "param",
+        "set",
+        "modify"
+      ],
+      "examples": [
+        {
+          "args": {
+            "items": [
+              {
+                "id": "<element-id>",
+                "values": {
+                  "Comments": "Updated"
+                }
+              }
+            ]
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "param.get": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit or element ids were not verified in this run."
+      ],
+      "keywords": [
+        "revit",
+        "parameter",
+        "parameters",
+        "param",
+        "get",
+        "read"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<element-id>"
+            ],
+            "names": [
+              "Mark"
+            ]
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "element.color": {
+      "drawing": "modify",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "element",
+        "color"
+      ],
+      "examples": [
+        {
+          "args": {
+            "items": [
+              {
+                "id": "<element-id>",
+                "r": 1,
+                "g": 1,
+                "b": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "annotate.create_text_notes": {
+      "drawing": "add",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "annotate",
+        "create",
+        "text",
+        "notes"
+      ],
+      "examples": [
+        {
+          "args": {
+            "notes": [
+              {
+                "at": {
+                  "x": 0,
+                  "y": 0
+                },
+                "text": "sample"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "element.get": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "element",
+        "get"
+      ],
+      "examples": [
+        {
+          "args": {
+            "element_type": "sample"
+          }
+        }
+      ]
+    },
+    "element.get_selection": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "element",
+        "get",
+        "selection"
+      ],
+      "examples": [
+        {
+          "args": {}
+        }
+      ]
+    },
+    "element.get_details": {
+      "drawing": "read",
+      "avoid_when": [
+        "The target is not Revit or element ids were not verified in this run."
+      ],
+      "keywords": [
+        "revit",
+        "element",
+        "details",
+        "inspect",
+        "read"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<element-id>"
+            ]
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "element.delete": {
+      "drawing": "delete",
+      "avoid_when": [
+        "The target is not Revit or ids were not confirmed by the user or a selection in this run."
+      ],
+      "keywords": [
+        "revit",
+        "element",
+        "delete",
+        "remove",
+        "erase"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<element-id>"
+            ]
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "element.move": {
+      "drawing": "modify",
+      "avoid_when": [
+        "The target is not Revit or element ids were not verified in this run."
+      ],
+      "keywords": [
+        "revit",
+        "element",
+        "move",
+        "translate",
+        "copy"
+      ],
+      "examples": [
+        {
+          "args": {
+            "ids": [
+              "<element-id>"
+            ],
+            "dx": 1,
+            "dy": 0,
+            "dz": 0,
+            "copy": false
+          },
+          "note": "Replace <element-id> with a verified ElementId."
+        }
+      ]
+    },
+    "view.zoom_to_fit": {
+      "drawing": "none",
+      "avoid_when": [
+        "The target is not Revit; this verb exists only on Revit."
+      ],
+      "keywords": [
+        "revit",
+        "view",
+        "zoom",
+        "fit",
+        "camera"
+      ],
+      "examples": [
+        {
+          "args": {}
+        }
+      ]
     }
   }
 }

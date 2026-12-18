@@ -687,6 +687,536 @@
         "archicad": null,
         "revit": { "status": "host_specific", "impl": "Ctx.Leaf.Revit.Floor.Create", "notes": "(IReadOnlyList<LeafPoint> outline, double thickness, double level = 0) -> string Creates a physical floor." }
       }
+    },
+    {
+      "name": "model.create_walls",
+      "summary": "Create straight walls from begin/end pairs with height, thickness and level.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "walls": { "type": "array", "items": { "type": "object", "properties": { "begin": { "$ref": "#/types/Point" }, "end": { "$ref": "#/types/Point" } }, "required": ["begin", "end"], "additionalProperties": false }, "minItems": 1 },
+          "height": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "thickness": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["walls", "height", "thickness"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateWalls", "notes": "(IEnumerable<(Pt Begin, Pt End)> walls, double height, double thickness, double level = 0) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "model.create_floors",
+      "summary": "Create floors from closed point outlines at a level and thickness.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "outlines": { "type": "array", "items": { "type": "object", "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3 } }, "required": ["points"], "additionalProperties": false }, "minItems": 1 },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" },
+          "thickness": { "type": "number", "exclusiveMinimum": 0, "default": 0.2, "x-leaf-unit": "m" }
+        },
+        "required": ["outlines"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateFloors", "notes": "(IEnumerable<IReadOnlyList<Pt>> outlines, double level = 0, double thickness = 0.2) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "model.create_flat_roofs",
+      "summary": "Create flat roofs from closed point outlines at a level and thickness.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "outlines": { "type": "array", "items": { "type": "object", "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 3 } }, "required": ["points"], "additionalProperties": false }, "minItems": 1 },
+          "level": { "type": "number", "x-leaf-unit": "m" },
+          "thickness": { "type": "number", "exclusiveMinimum": 0, "default": 0.2, "x-leaf-unit": "m" }
+        },
+        "required": ["outlines", "level"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateFlatRoofs", "notes": "(IEnumerable<IReadOnlyList<Pt>> outlines, double level, double thickness = 0.2) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "model.create_doors",
+      "summary": "Place doors hosted in walls with given width and height.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "walls": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 },
+          "width": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "height": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["walls", "width", "height"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "not_found", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateDoors", "notes": "(IEnumerable<ElementId> walls, double width, double height) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "model.create_windows",
+      "summary": "Place windows hosted in walls with given width, height and sill.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "walls": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 },
+          "width": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "height": { "type": "number", "exclusiveMinimum": 0, "x-leaf-unit": "m" },
+          "sill": { "type": "number", "minimum": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["walls", "width", "height", "sill"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "not_found", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateWindows", "notes": "(IEnumerable<ElementId> walls, double width, double height, double sill) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "model.create_conduits",
+      "summary": "Create conduit runs between begin/end points with diameter and level.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "runs": { "type": "array", "items": { "type": "object", "properties": { "begin": { "$ref": "#/types/Point" }, "end": { "$ref": "#/types/Point" } }, "required": ["begin", "end"], "additionalProperties": false }, "minItems": 1 },
+          "diameter": { "type": "number", "exclusiveMinimum": 0, "default": 0.025, "x-leaf-unit": "m" },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["runs"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateConduits", "notes": "(IEnumerable<(Pt Begin, Pt End)> runs, double diameter = 0.025, double level = 0) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "model.create_model_lines",
+      "summary": "Create 3D model line chains at a level.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "lines": { "type": "array", "items": { "type": "object", "properties": { "points": { "type": "array", "items": { "$ref": "#/types/Point" }, "minItems": 2 } }, "required": ["points"], "additionalProperties": false }, "minItems": 1 },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["lines"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "degenerate_geometry", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateModelLines", "notes": "(IEnumerable<IReadOnlyList<Pt>> lines, double level = 0) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "equipment.get",
+      "summary": "Read equipment metadata (name, family, type, category, level) for element ids.",
+      "args": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "equipment": { "type": "array", "items": { "type": "object" } } },
+        "required": ["equipment"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.GetEquipment", "notes": "(IEnumerable<ElementId> ids) -> IReadOnlyList<EquipmentInfo>" }
+      }
+    },
+    {
+      "name": "type.list",
+      "summary": "List loaded family types for a category.",
+      "args": {
+        "type": "object",
+        "properties": { "category": { "type": "string", "minLength": 1, "maxLength": 255 } },
+        "required": ["category"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "types": { "type": "array", "items": { "type": "object" } } },
+        "required": ["types"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.ListTypes", "notes": "(string category) -> IReadOnlyList<TypeInfo>" }
+      }
+    },
+    {
+      "name": "type.change",
+      "summary": "Swap existing elements to a loaded family and type.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "items": { "type": "array", "items": { "type": "object", "properties": { "id": { "$ref": "#/types/Id" }, "family": { "type": "string", "minLength": 1 }, "type": { "type": "string", "minLength": 1 } }, "required": ["id", "family", "type"], "additionalProperties": false }, "minItems": 1 }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "updated": { "type": "integer", "minimum": 0 } },
+        "required": ["updated"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.ChangeType", "notes": "(IEnumerable<(ElementId Id, string Family, string Type)> items) -> void" }
+      }
+    },
+    {
+      "name": "spec.get_table",
+      "summary": "Read the uploaded specification table rows.",
+      "args": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "rows": { "type": "array", "items": { "type": "object" } } },
+        "required": ["rows"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.GetSpecTable", "notes": "() -> IReadOnlyList<IReadOnlyDictionary<string, object?>>" }
+      }
+    },
+    {
+      "name": "param.set",
+      "summary": "Set named parameter values on existing elements.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "items": { "type": "array", "items": { "type": "object", "properties": { "id": { "$ref": "#/types/Id" }, "values": { "type": "object" } }, "required": ["id", "values"], "additionalProperties": false }, "minItems": 1 }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "updated": { "type": "integer", "minimum": 0 } },
+        "required": ["updated"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.SetParameters", "notes": "(IEnumerable<(ElementId Id, IReadOnlyDictionary<string, object> Values)> items) -> void" }
+      }
+    },
+    {
+      "name": "param.get",
+      "summary": "Read named parameter values for elements in id order.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 },
+          "names": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+        },
+        "required": ["ids", "names"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "rows": { "type": "array", "items": { "type": "object" } } },
+        "required": ["rows"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.GetParameters", "notes": "(IEnumerable<ElementId> ids, IEnumerable<string> names) -> IReadOnlyList<ParameterRow>" }
+      }
+    },
+    {
+      "name": "element.color",
+      "summary": "Override element display colors with RGB channels (0..255).",
+      "args": {
+        "type": "object",
+        "properties": {
+          "items": { "type": "array", "items": { "type": "object", "properties": { "id": { "$ref": "#/types/Id" }, "r": { "type": "integer", "minimum": 0, "maximum": 255 }, "g": { "type": "integer", "minimum": 0, "maximum": 255 }, "b": { "type": "integer", "minimum": 0, "maximum": 255 } }, "required": ["id", "r", "g", "b"], "additionalProperties": false }, "minItems": 1 }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "updated": { "type": "integer", "minimum": 0 } },
+        "required": ["updated"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.ColorElements", "notes": "(IEnumerable<(ElementId Id, int R, int G, int B)> items) -> void" }
+      }
+    },
+    {
+      "name": "annotate.create_text_notes",
+      "summary": "Place text note annotations at points on a level.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "notes": { "type": "array", "items": { "type": "object", "properties": { "at": { "$ref": "#/types/Point" }, "text": { "type": "string", "minLength": 1, "maxLength": 2000 } }, "required": ["at", "text"], "additionalProperties": false }, "minItems": 1 },
+          "level": { "type": "number", "default": 0, "x-leaf-unit": "m" }
+        },
+        "required": ["notes"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "locked", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.CreateTextNotes", "notes": "(IEnumerable<(Pt At, string Text)> notes, double level = 0) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "element.get",
+      "summary": "List element ids matching a category or element type name.",
+      "args": {
+        "type": "object",
+        "properties": { "element_type": { "type": "string", "minLength": 1, "maxLength": 255 } },
+        "required": ["element_type"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.GetElements", "notes": "(string elementType) -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "element.get_selection",
+      "summary": "List currently selected element ids.",
+      "args": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" } } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.GetSelection", "notes": "() -> List<ElementId>" }
+      }
+    },
+    {
+      "name": "element.get_details",
+      "summary": "Read raw host detail objects for element ids.",
+      "args": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "details": { "type": "array", "items": { "type": "object" } } },
+        "required": ["details"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "not_found", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.GetDetails", "notes": "(IEnumerable<ElementId> ids) -> JsonArray" }
+      }
+    },
+    {
+      "name": "element.delete",
+      "summary": "Delete host elements by id.",
+      "args": {
+        "type": "object",
+        "properties": { "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 } },
+        "required": ["ids"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "deleted": { "type": "integer", "minimum": 0 } },
+        "required": ["deleted"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["bad_arg", "locked", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.Delete", "notes": "(IEnumerable<ElementId> ids) -> void" }
+      }
+    },
+    {
+      "name": "element.move",
+      "summary": "Move or copy host elements by a translation vector.",
+      "args": {
+        "type": "object",
+        "properties": {
+          "ids": { "type": "array", "items": { "$ref": "#/types/Id" }, "minItems": 1 },
+          "dx": { "type": "number", "x-leaf-unit": "m" },
+          "dy": { "type": "number", "x-leaf-unit": "m" },
+          "dz": { "type": "number", "default": 0, "x-leaf-unit": "m" },
+          "copy": { "type": "boolean", "default": false }
+        },
+        "required": ["ids", "dx", "dy"],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "moved": { "type": "integer", "minimum": 0 } },
+        "required": ["moved"],
+        "additionalProperties": false
+      },
+      "idempotent": false,
+      "errors": ["bad_arg", "not_found", "locked", "host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.Move", "notes": "(IEnumerable<ElementId> ids, double dx, double dy, double dz = 0, bool copy = false) -> void" }
+      }
+    },
+    {
+      "name": "view.zoom_to_fit",
+      "summary": "Zoom the active view to fit all model elements.",
+      "args": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "returns": {
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+        "additionalProperties": false
+      },
+      "idempotent": true,
+      "errors": ["host_error"],
+      "hosts": {
+        "autocad": null,
+        "archicad": null,
+        "revit": { "status": "implemented", "impl": "Ctx.Rv.ZoomToFit", "notes": "() -> void" }
+      }
     }
   ]
 }

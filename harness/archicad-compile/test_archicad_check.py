@@ -400,3 +400,19 @@ return Ctx.Ac.CreateSlabs(rings, 1.5, 0.25).Count;
         verify_slab_preview(duplicate, boxes, level=1.5, thickness=0.25)
     with pytest.raises(AssertionError, match="section"):
         verify_slab_preview(doc, boxes, level=0, thickness=0.25)
+
+
+def test_v18_allowlist_pure_csharp(gate_host: tuple[Path, Path], tmp_path: Path) -> None:
+    dll, _ = gate_host
+    good = """using System.Collections.ObjectModel;
+using System.Globalization;
+int sample = 42;
+ReadOnlyCollection<int> ro = Array.AsReadOnly(new[] { sample });
+IFormatProvider fmt = CultureInfo.InvariantCulture;
+return new { name = nameof(sample), count = ro.Count, text = ro[0].ToString("D", fmt) };
+"""
+    rc, doc = _invoke(dll, "check", _package(tmp_path / "ok", good), tmp_path)
+    assert rc == 0 and doc["ok"] is True, doc
+    bad = 'return System.Globalization.CultureInfo.GetCultureInfo("en-US").Name;'
+    rc_bad, doc_bad = _invoke(dll, "check", _package(tmp_path / "bad", bad), tmp_path)
+    assert rc_bad == 1 and doc_bad["ok"] is False, doc_bad

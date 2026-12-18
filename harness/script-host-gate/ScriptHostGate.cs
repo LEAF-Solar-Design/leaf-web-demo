@@ -138,6 +138,10 @@ public static class ScriptHostGate
                     if (symbol is ILocalSymbol or IParameterSymbol or IRangeVariableSymbol or IDiscardSymbol
                         or ILabelSymbol or IMethodSymbol { MethodKind: MethodKind.AnonymousFunction or MethodKind.LocalFunction })
                         return;
+                    if (symbol.ContainingType is { Name: "CultureInfo" } ci
+                        && ci.ContainingNamespace.ToDisplayString() == "System.Globalization"
+                        && symbol.Name != "InvariantCulture")
+                    { Deny(symbol.ToDisplayString()); return; }
                     if (symbol.ContainingType is not { } owner || !AllowedType(owner)) Deny(symbol.ToDisplayString());
                     else Check(owner);
                 }
@@ -212,8 +216,10 @@ public static class ScriptHostGate
                 if (node is AttributeSyntax) Bind(model.GetSymbolInfo(node, ct), true);
                 // The empty size of `new T[]` is an expression with no symbol or type.
                 if (node is not ExpressionSyntax expression || node is OmittedArraySizeExpressionSyntax) continue;
-                // Literals, built-in operators, tuples and lambdas need no member binding.
-                Bind(model.GetSymbolInfo(expression, ct), expression is InvocationExpressionSyntax
+                // Literals, built-in operators, nameof, tuples and lambdas need no member binding.
+                var isNameOf = expression is InvocationExpressionSyntax
+                    && model.GetOperation(expression, ct) is Microsoft.CodeAnalysis.Operations.INameOfOperation;
+                Bind(model.GetSymbolInfo(expression, ct), !isNameOf && expression is InvocationExpressionSyntax
                     or BaseObjectCreationExpressionSyntax);
                 var type = model.GetTypeInfo(expression, ct);
                 Check(type.Type);
@@ -229,7 +235,8 @@ public static class ScriptHostGate
 
     private static bool AllowedNamespace(string ns) => ns is
         "Leaf" or "Leaf.Archicad" or "Leaf.Revit" or "Newtonsoft" or "Newtonsoft.Json" or "Newtonsoft.Json.Linq"
-        or "System" or "System.Collections" or "System.Collections.Generic" or "System.Linq" or "System.Text"
+        or "System" or "System.Collections" or "System.Collections.Generic" or "System.Collections.ObjectModel"
+        or "System.Linq" or "System.Text"
         or "System.Text.Json" or "System.Text.Json.Nodes" or "System.Globalization" or "System.Threading"
         or "System.Threading.Tasks" or "System.Runtime" or "System.Runtime.CompilerServices";
 
@@ -256,12 +263,13 @@ public static class ScriptHostGate
                 or "SByte" or "Int16" or "UInt16" or "Int32" or "UInt32" or "Int64" or "UInt64" or "Single"
                 or "Double" or "Decimal" or "Math" or "MathF" or "Array" or "Nullable" or "ValueType" or "Enum"
                 or "Tuple" or "ValueTuple" or "Range" or "Index" or "Action" or "Func" or "IComparable"
-                or "IEquatable" or "IDisposable" or "Exception" or "ArgumentException" or "ArgumentNullException"
+                or "IEquatable" or "IDisposable" or "IFormatProvider" or "Exception" or "ArgumentException" or "ArgumentNullException"
                 or "ArgumentOutOfRangeException" or "InvalidOperationException" or "FormatException"
                 or "NotSupportedException" or "OperationCanceledException" or "Convert" or "StringComparer" or "StringComparison",
             "System.Threading" => definition.Name == "CancellationToken",
             "System.Threading.Tasks" => definition.Name is "Task" or "ValueTask",
             "System.Collections" => definition.Name is "IEnumerable" or "IEnumerator",
+            "System.Collections.ObjectModel" => definition.Name == "ReadOnlyCollection",
             "System.Text" => definition.Name == "StringBuilder",
             "System.Globalization" => definition.Name is "CultureInfo" or "NumberStyles",
             "System.Runtime.CompilerServices" => definition.Name == "DefaultInterpolatedStringHandler",

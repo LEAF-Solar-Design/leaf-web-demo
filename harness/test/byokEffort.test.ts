@@ -326,7 +326,7 @@ it("finds public host references and previews", async () => {
     expect(h).not.toContain("sdk:");
     expect((await search(query + ":extra")).error).toBeTruthy();
   }
-  expect((await search("sdk:find:revit:label text")).results).toEqual([]);
+  expect((await search("sdk:find:revit:render photorealistically")).results).toEqual([]);
   expect((await search("sdk:find:autocad:arc")).results).toEqual([]);
   expect((await search("sdk:find:archicad:render photorealistically")).results).toEqual([]);
   expect((await search("sdk:find:unknown:move")).error).toBeTruthy();
