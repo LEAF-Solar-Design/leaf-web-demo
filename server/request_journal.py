@@ -62,6 +62,10 @@ class CredentialMaterial(ValueError):
     """A queue recovery payload contains high-confidence credential material."""
 
 
+class SessionDeletedError(LookupError):
+    """The session is missing or soft-deleted, so no request may be admitted."""
+
+
 def enabled() -> bool:
     """P5a follows the sessions authority and never creates another selector."""
     return os.environ.get("LEAF_SESSIONS_STORE", "legacy").strip().lower() == "postgres"
@@ -304,6 +308,14 @@ def admit_request(
     now = time.time()
     db = platform_db()
     with db.transaction() as conn:
+        # FOR KEY SHARE conflicts with soft_delete_session's FOR UPDATE, so a
+        # concurrent DELETE either sees this row (409) or this sees deleted_at.
+        if conn.execute(
+            "SELECT 1 FROM app_sessions WHERE session_id = %s"
+            " AND deleted_at IS NULL FOR KEY SHARE",
+            (session_id,),
+        ).fetchone() is None:
+            raise SessionDeletedError("session is missing or deleted")
         inserted = conn.execute(
             "INSERT INTO app_session_requests"
             " (request_id, tenant_id, drawing_id, session_id, principal_key,"
@@ -410,12 +422,30 @@ def claim_next_queued_and_turn(
     owner = str(uuid.uuid4())
     db = platform_db()
     with db.transaction() as conn:
+        # A queued row on a deleted session can never start; close it so it
+        # neither blocks recovery for other sessions nor counts as active.
+        conn.execute(
+            "UPDATE app_session_requests AS orphan SET state='failed',"
+            " response_status=404, response_json=%s, terminal_at=%s, updated_at=%s,"
+            " recoverable_json=NULL, lease_owner=NULL, lease_expires_at=NULL"
+            " WHERE orphan.state='queued'"
+            " AND (CAST(%s AS TEXT) IS NULL OR orphan.session_id=%s) AND EXISTS ("
+            "   SELECT 1 FROM app_sessions AS gone"
+            "   WHERE gone.session_id=orphan.session_id AND gone.deleted_at IS NOT NULL"
+            " )",
+            (Jsonb({"status": "failed", "error": {
+                "error_code": "session_deleted", "message": "session was deleted",
+            }}), now, now, session_id, session_id),
+        )
         candidate = conn.execute(
             "SELECT queued.* FROM app_session_requests AS queued"
             " WHERE queued.state='queued'"
             " AND (CAST(%s AS TEXT) IS NULL OR queued.session_id=%s) AND NOT EXISTS ("
             "   SELECT 1 FROM app_session_requests AS active"
             "   WHERE active.session_id=queued.session_id AND active.state='executing'"
+            " ) AND EXISTS ("
+            "   SELECT 1 FROM app_sessions AS live"
+            "   WHERE live.session_id=queued.session_id AND live.deleted_at IS NULL"
             " ) ORDER BY queued.created_at, queued.request_id"
             " FOR UPDATE OF queued SKIP LOCKED LIMIT 1",
             (session_id, session_id),

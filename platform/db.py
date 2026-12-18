@@ -679,6 +679,9 @@ _AUTHORITY_REQUIRED_COLUMNS = {
             "updated_at", "last_seq", "active_turn_id", "turn_started_at",
             "active_turn_tier", "active_turn_subject", "model", "org_id",
             "project_id",
+            # 0157: a deleted conversation leaves the identity keys and keeps
+            # its real owner here (server/session_store.py soft_delete_session).
+            "deleted_at", "deleted_tenant_id", "deleted_org_id", "deleted_project_id",
             # 0053: the conversation scope envelope, the listed title, and the
             # incrementally-maintained turn count (standardization slice 6b,
             # server/session_store.py list_sessions; review finding 3).
@@ -1996,6 +1999,11 @@ _AUTHORITY_REQUIRED_CONSTRAINTS = {
             "app_sessions", "CHECK", "title IS NULL", "char_length(title)"),
         "app_sessions_turn_count_check": _catalog_contract(
             "app_sessions", "CHECK (turn_count >= 0)"),
+        # 0157: a deleted row has released (tenant_id, drawing_id) and
+        # (org_id, project_id), so a new conversation can claim them.
+        "app_sessions_deleted_shape_check": _catalog_contract(
+            "app_sessions", "CHECK", "deleted_at IS NULL", "deleted_tenant_id IS NOT NULL",
+            "tenant_id = 'deleted:' || session_id", "org_id IS NULL AND project_id IS NULL"),
         "app_session_events_pkey": _catalog_contract(
             "app_session_events", "PRIMARY KEY (session_id, seq)"),
         "app_session_events_session_id_fkey": _catalog_contract(

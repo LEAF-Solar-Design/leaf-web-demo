@@ -454,6 +454,7 @@ TENANT_TABLES = {
     "app_session_events": "session_id", "app_approvals": "session_id",
     "app_session_policies": "session_id", "org_invitations": "org_id",
     "org_invitation_receipts": "org_id", "identity_bindings": "platform_tenant_id",
+    "app_session_turn_variants": "session_id",
 }
 
 
@@ -505,8 +506,21 @@ def _seed_tenant_tables(org_id):
           "catalog_digest, decision, approval_kind, approver_subject, approver_role, comment) "
           "VALUES (%s, %s, %s, 'd', 'approve', 'self', 's', 'owner', 'private note')",
           (t, cs, "c" * 40))
-    _add_session(f"sess-legacy-{t}", t)
     project = store.create_project(org_id, "Session project")
+    # Deleted conversations (0157) leave the tenant and project keys, so a live
+    # session can claim the same keys; offboard must still erase the deleted
+    # rows and the variants that no longer cascade with the project.
+    _add_session(f"sess-deleted-legacy-{t}", t)
+    deleted = f"sess-deleted-project-{t}"
+    _add_session(deleted, f"project:{t}:{project.project_id}", org_id, project.project_id)
+    _exec("INSERT INTO app_session_turn_variants (session_id, tenant_id, org_id, project_id, "
+          "group_id, turn_index, variant_index, branch_json, active) "
+          "VALUES (%s, %s, %s, NULL, 'g', 1, 1, '[]', TRUE)", (deleted, t, org_id))
+    _exec("UPDATE app_sessions SET deleted_at = now(), deleted_tenant_id = tenant_id, "
+          "deleted_org_id = org_id, deleted_project_id = project_id, "
+          "tenant_id = 'deleted:' || session_id, org_id = NULL, project_id = NULL "
+          "WHERE session_id IN (%s, %s)", (f"sess-deleted-legacy-{t}", deleted))
+    _add_session(f"sess-legacy-{t}", t)
     _add_session(f"sess-project-{t}", f"project:{t}:{project.project_id}",
                  org_id, project.project_id)
     binding = store.create_identity_binding(org_id, "auth0", f"auth0|{uuid.uuid4()}")

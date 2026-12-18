@@ -100,7 +100,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
@@ -932,9 +932,11 @@ def _demo_refusal() -> JSONResponse:
 
 def _require_owned_session(
     session_id: str, tenant: Any, write: bool = False,
+    *, include_deleted: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Look up one session and re-read project membership when it is bound."""
-    sess = session_store.get_session(session_id)
+    sess = (session_store.get_session(session_id, include_deleted=True)
+            if include_deleted else session_store.get_session(session_id))
     return platform_link.require_project_session_access(
         sess, tenant, write=write,
     )
@@ -1224,6 +1226,8 @@ def create_session(req: CreateSessionRequest, tenant=Depends(deps.require_active
         sess = session_store.get_or_create_session(
             str(tenant), req.drawing_id, req.model, **scope_kw,
         )
+    if sess.get("deleted_at") is not None:
+        return _session_not_found(sess["session_id"])
     if req.policy is not None:
         session_policy.set_policy(sess["session_id"], str(tenant), req.policy)
     instant = instant_execution.prepare_session(
@@ -1372,6 +1376,36 @@ def list_sessions(scope: Optional[str] = None, limit: int = LIST_DEFAULT_LIMIT,
         }),
         tenant,
     )
+
+
+def _require_session_delete() -> None:
+    if not _truthy_env("STUDIO_SESSION_DELETE"):
+        raise HTTPException(404, "Not Found")
+
+
+@router.delete("/api/sessions/{session_id}", status_code=204,
+               dependencies=[Depends(_require_session_delete)])
+def delete_session(session_id: str, tenant=Depends(deps.require_active_tenant)):
+    """An authorized repeat delete returns 204 without changing deleted_at.
+
+    The deleted row releases its drawing / project identity (0157), so the
+    next POST /api/sessions for that scope starts a new empty session. A
+    running turn or an unfinished journal request answers 409 TURN_ACTIVE.
+    """
+    if is_demo_context(tenant):
+        return _demo_refusal()
+    try:
+        session = _require_owned_session(session_id, tenant, write=True, include_deleted=True)
+    except (LookupError, platform_link.ProjectSessionForbidden):
+        session = None
+    if session is None:
+        return _session_not_found(session_id)
+    if session.get("deleted_at") is None and not session_store.soft_delete_session(session):
+        return JSONResponse(status_code=409, content=with_envelope_fields({
+            "ok": False, "error": {"error_code": "TURN_ACTIVE", "retryable": True,
+                                    "message": "Stop the active turn before deleting this conversation."},
+        }))
+    return Response(status_code=204)
 
 
 # --------------------------------------------------------------------------- #
@@ -1651,6 +1685,8 @@ def post_message(session_id: str, req: MessageRequest, request: Request,
                 "request_id is already bound to another message",
                 retryable=False, status_code=409,
             )
+        except request_journal.SessionDeletedError:
+            return _session_not_found(session_id)
         if not inserted and journal_row["state"] != "admitted":
             return _journal_response(journal_row, tenant)
 

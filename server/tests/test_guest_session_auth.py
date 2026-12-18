@@ -1085,3 +1085,220 @@ def test_session_variants_preserve_history_and_journal(fork_client, monkeypatch)
         assert without_variants(transcript()) == before
     finally:
         db.close()
+
+
+@pytest.fixture
+def conversation_client(monkeypatch, tmp_path):
+    from routers import sessions
+
+    store = sessions.session_store
+    monkeypatch.setenv("LEAF_SESSIONS_STORE", "legacy")
+    monkeypatch.setenv("STUDIO_SESSION_DELETE", "true")
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "sessions.db")
+    monkeypatch.setattr(store, "_conn", None)
+    app = FastAPI()
+    app.include_router(sessions.router)
+    app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: "owner"
+    try:
+        sid = store.get_or_create_session("owner", "drawing")["session_id"]
+        with TestClient(app) as client:
+            yield client, sessions, sid
+    finally:
+        if store._conn is not None:
+            store._conn.close()
+
+
+def test_delete_hides_only_owned_conversation(conversation_client):
+    client, sessions, sid = conversation_client
+    store = sessions.session_store
+    other = store.get_or_create_session("owner", "other")["session_id"]
+    path = f"/api/sessions/{sid}"
+
+    def listed():
+        return {row["id"] for row in client.get("/api/sessions").json()["sessions"]}
+
+    assert listed() == {sid, other}
+    assert client.delete(path).status_code == 204
+    assert listed() == {other}
+    assert client.get(path + "/transcript").status_code == 404
+    assert client.get(path + "/stream").status_code == 404
+    assert not store.try_begin_turn(sid, "late", stale_after_s=60)
+    deleted_at = store.get_session(sid, include_deleted=True)["deleted_at"]
+    assert client.delete(path).status_code == 204
+    assert store.get_session(sid, include_deleted=True)["deleted_at"] == deleted_at
+
+
+def test_delete_hides_foreign_and_missing_conversations(conversation_client):
+    client, sessions, sid = conversation_client
+    auth = sessions.deps.require_active_tenant
+    path = f"/api/sessions/{sid}"
+    client.app.dependency_overrides[auth] = lambda: "foreign"
+    assert client.delete(path).status_code == 404
+    assert client.delete("/api/sessions/missing").status_code == 404
+    assert sessions.session_store.get_session(sid) is not None
+    client.app.dependency_overrides[auth] = lambda: "owner"
+    assert client.delete(path).status_code == 204
+    client.app.dependency_overrides[auth] = lambda: "foreign"
+    assert client.delete(path).status_code == 404
+
+
+def test_delete_refuses_active_turn(conversation_client):
+    client, sessions, sid = conversation_client
+    store = sessions.session_store
+    assert store.try_begin_turn(sid, "running", stale_after_s=60)
+    response = client.delete(f"/api/sessions/{sid}")
+    assert response.status_code == 409
+    assert response.json()["error"]["error_code"] == "TURN_ACTIVE"
+    assert store.get_session(sid)["active_turn_id"] == "running"
+
+
+def test_delete_closed_before_auth(conversation_client, monkeypatch):
+    client, sessions, sid = conversation_client
+    monkeypatch.delenv("STUDIO_SESSION_DELETE")
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: pytest.fail("auth reached")
+    assert client.delete(f"/api/sessions/{sid}").status_code == 404
+    assert sessions.session_store.get_session(sid) is not None
+
+
+def test_repeat_delete_rechecks_project_write_access(conversation_client, monkeypatch):
+    client, sessions, sid = conversation_client
+    org, project = str(uuid.uuid4()), str(uuid.uuid4())
+    client.app.dependency_overrides[sessions.deps.require_active_tenant] = lambda: org
+    deleted = dict(session_id=sid, tenant_id=org, org_id=org, project_id=project, deleted_at=1)
+    monkeypatch.setattr(sessions.session_store, "get_session",
+                        lambda key, *, include_deleted: deleted if include_deleted else None)
+
+    def revoked(tenant, project_id, *, write):
+        assert (tenant, project_id, write) == (org, project, True)
+        raise sessions.platform_link.ProjectSessionForbidden()
+
+    monkeypatch.setattr(sessions.platform_link, "require_project_access", revoked)
+    assert client.delete(f"/api/sessions/{sid}").status_code == 404
+
+
+def test_delete_then_recreate_starts_fresh_isolated_conversation(conversation_client, monkeypatch):
+    # A deleted conversation must release its (tenant, drawing) identity: the
+    # next create is a new empty session, never the deleted row (0157).
+    client, sessions, old = conversation_client
+    store, auth = sessions.session_store, sessions.deps.require_active_tenant
+    monkeypatch.setattr(sessions.drawing_access, "standalone_drawing_readable", lambda *_: True)
+    monkeypatch.setattr(sessions.instant_execution, "prepare_session",
+                        lambda *_: {"ready": False, "reason": "test"})
+
+    def act_as(tenant):
+        client.app.dependency_overrides[auth] = lambda: tenant
+
+    def create():
+        response = client.post("/api/sessions", json={"drawing_id": "drawing"})
+        assert response.status_code == 200
+        return response.json()["session_id"]
+
+    def listed():
+        return {row["id"] for row in client.get("/api/sessions").json()["sessions"]}
+
+    store.append_event(old, "t1", "turn_started", {"text": "deleted words"})
+    assert create() == old
+    act_as("foreign")
+    foreign = create()
+    assert foreign != old
+    act_as("owner")
+    assert client.delete(f"/api/sessions/{old}").status_code == 204
+    deleted_at = store.get_session(old, include_deleted=True)["deleted_at"]
+
+    new = create()
+    assert new not in (old, foreign)
+    assert create() == new
+    assert client.get(f"/api/sessions/{new}/transcript").json()["events"] == []
+    assert store.get_session(new)["last_seq"] == 0
+    assert listed() == {new}
+    for suffix in ("/transcript", "/stream"):
+        assert client.get(f"/api/sessions/{old}{suffix}").status_code == 404
+    assert store.get_session(old) is None
+    assert client.delete(f"/api/sessions/{old}").status_code == 204
+    assert store.get_session(old, include_deleted=True)["deleted_at"] == deleted_at
+    assert store.get_session(old, include_deleted=True)["tenant_id"] == "owner"
+
+    act_as("foreign")
+    assert listed() == {foreign}
+    for sid in (old, new):
+        assert client.delete(f"/api/sessions/{sid}").status_code == 404
+    assert create() == foreign
+    assert client.delete(f"/api/sessions/{foreign}").status_code == 204
+    assert create() not in (old, new, foreign)
+    act_as("owner")
+    assert listed() == {new}
+    assert store.get_session(new) is not None
+
+
+def test_deleted_session_refuses_admission_and_never_stalls_queue_recovery(conversation_client, monkeypatch):
+    # B1: a DELETE that commits between the route's session read and journal
+    # admission must not leave a queued row, and an older queued row on a
+    # deleted session must not stop recovery for another org's live session.
+    import sqlite3
+    from contextlib import contextmanager
+    from psycopg.types.json import Jsonb
+
+    client, sessions, sid = conversation_client
+    journal = sessions.request_journal
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.executescript("""
+        CREATE TABLE app_sessions(session_id TEXT PRIMARY KEY, deleted_at, active_turn_id,
+            turn_started_at, active_turn_tier, active_turn_subject, updated_at);
+        CREATE TABLE app_session_requests(request_id TEXT PRIMARY KEY, tenant_id, drawing_id,
+            session_id, principal_key, payload_digest, org_id, project_id, state, created_at,
+            updated_at, terminal_at, response_status, response_json, recoverable_json,
+            turn_id, lease_owner, lease_expires_at);
+    """)
+    db.executemany("INSERT INTO app_sessions(session_id, deleted_at) VALUES (?, ?)",
+                   [(sid, 1.0), ("live", None)])
+    db.commit()
+    db.row_factory = lambda cursor, row: {
+        col[0]: value for col, value in zip(cursor.description, row)}
+
+    def execute(sql, args=()):
+        for clause in (" FOR KEY SHARE", " FOR UPDATE OF queued SKIP LOCKED", " FOR UPDATE"):
+            sql = sql.replace(clause, "")
+        return db.execute(sql.replace("%s", "?"), tuple(
+            json.dumps(arg.obj) if isinstance(arg, Jsonb) else arg for arg in args))
+
+    @contextmanager
+    def transaction():
+        with db:
+            yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(journal, "enabled", lambda: True)
+    monkeypatch.setattr(journal, "platform_db", lambda: SimpleNamespace(transaction=transaction))
+    monkeypatch.setattr(sessions.drawing_access, "standalone_drawing_readable", lambda *_: True)
+    try:
+        # (a) The route still sees the session; the journal authority does not.
+        response = client.post(f"/api/sessions/{sid}/messages", json={
+            "text": "hello", "queue": True, "request_id": str(uuid.uuid4())})
+        assert response.status_code == 404
+        assert response.json()["error"]["error_code"] == ErrorCode.SESSION_NOT_FOUND
+        assert db.execute("SELECT COUNT(*) AS n FROM app_session_requests").fetchone()["n"] == 0
+        with pytest.raises(journal.SessionDeletedError):
+            journal.admit_request(request_id=str(uuid.uuid4()), tenant_id="owner", drawing_id="drawing",
+                                  session_id=sid, principal_key="", digest="0" * 64)
+        assert db.execute("SELECT COUNT(*) AS n FROM app_session_requests").fetchone()["n"] == 0
+
+        # (b) The oldest queued row belongs to the deleted session of org A.
+        db.executemany(
+            "INSERT INTO app_session_requests(request_id, tenant_id, drawing_id, session_id,"
+            " principal_key, state, created_at, recoverable_json) VALUES (?,?,?,?,'','queued',?,?)",
+            [("orphan", "org-a", "drawing", sid, 1.0, '{"text":"stale"}'),
+             ("waiting", "org-b", "drawing", "live", 2.0, '{"text":"next"}')])
+        db.commit()
+        claimed = journal.claim_next_queued_and_turn(lease_seconds=60, stale_after_s=60)
+        assert claimed is not None
+        assert (claimed["request_id"], claimed["tenant_id"], claimed["state"]) == ("waiting", "org-b", "executing")
+        assert claimed["recoverable_json"] == {"text": "next"}
+        live = db.execute("SELECT active_turn_id FROM app_sessions WHERE session_id='live'").fetchone()
+        assert live["active_turn_id"] == claimed["turn_id"]
+        orphan = db.execute("SELECT * FROM app_session_requests WHERE request_id='orphan'").fetchone()
+        assert (orphan["state"], orphan["response_status"], orphan["recoverable_json"]) == ("failed", 404, None)
+        assert json.loads(orphan["response_json"])["error"]["error_code"] == "session_deleted"
+        assert db.execute("SELECT active_turn_id FROM app_sessions WHERE session_id=?",
+                          (sid,)).fetchone()["active_turn_id"] is None
+        assert journal.claim_next_queued_and_turn(lease_seconds=60, stale_after_s=60) is None
+    finally:
+        db.close()
