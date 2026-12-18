@@ -157,7 +157,7 @@ export class ConfirmationInvalidError extends Error {
 // Wiring
 // --------------------------------------------------------------------------- //
 
-const GATEWAY_PLAN_TARGET = "This workspace's OpenRouter model builds AutoCAD (Branch) tools only: use target \"branch\".";
+const GATEWAY_PLAN_TARGET = "Leaf Automation Studio Lite builds AutoCAD tools only. Ask for an AutoCAD tool instead.";
 
 /** A local_device turn never builds: builds run on hosted, Leaf-paid models (money path). */
 export const LOCAL_TURN_NO_HOSTED_BUILD = "local_turn_no_hosted_build";

@@ -377,6 +377,8 @@ describe("model route & offline fallback", () => {
       const body = await response.json() as { error?: unknown };
       expect(body.error).toMatchObject({ message: GATEWAY_TARGET_UNSUPPORTED, reason: { code: "gateway_target_unsupported" } });
       expect(JSON.stringify(body)).not.toContain("Claude");
+      expect(JSON.stringify(body)).not.toContain("OpenRouter");
+      expect(JSON.stringify(body)).not.toContain("Branch");
       expect(run).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();

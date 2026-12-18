@@ -210,7 +210,7 @@ function removeExactToolRow(raw: string, toolName: string): string {
 }
 
 export const GATEWAY_TARGET_UNSUPPORTED =
-  "This workspace's OpenRouter model builds AutoCAD (Branch) tools only. Ask for an AutoCAD tool instead.";
+  "Leaf Automation Studio Lite builds AutoCAD tools only. Ask for an AutoCAD tool instead.";
 
 export class AuthorLoopError extends Error {
   constructor(
