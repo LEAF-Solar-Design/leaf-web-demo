@@ -58,6 +58,10 @@ _MIGRATION_LEDGER_COLUMNS = {"name", "sha256", "applied_at"}
 # compatibility contract, not a provider choice. Additions stay additive so an
 # older application can continue to read a database prepared by a newer image.
 _REQUIRED_COLUMNS = {
+    "view_records": {
+        "token_hash", "org_id", "user_id", "project_id", "drawing_id",
+        "version_id", "view_json", "created_at", "expires_at", "redeemed_at",
+    },
     "studio_data_exports": {
         "export_id", "org_id", "user_id", "binding_id", "idempotency_key",
         "state", "lease_token", "lease_until", "created_at",
@@ -951,6 +955,11 @@ def _catalog_contract(relation: str, *definition_fragments: str) -> Dict[str, An
 # stores, the project lifecycle is part of the canonical platform API whenever
 # this application image is running.
 _REQUIRED_CONSTRAINTS = {
+    "view_records_pkey": _catalog_contract(
+        "view_records", "PRIMARY KEY (token_hash)"),
+    "view_records_project": _catalog_contract(
+        "view_records", "FOREIGN KEY (org_id, project_id)",
+        "REFERENCES projects(org_id, project_id)", "ON DELETE CASCADE"),
     "studio_data_exports_pkey": _catalog_contract(
         "studio_data_exports", "PRIMARY KEY (export_id)"),
     "studio_data_exports_org_id_fkey": _catalog_contract(

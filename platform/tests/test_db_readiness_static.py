@@ -20,6 +20,21 @@ _SPEC.loader.exec_module(db)
 _THIS_FILE = "platform/tests/test_db_readiness_static.py"
 
 
+def test_view_records_readiness():
+    sql = (db._PKG_DIR / "migrations" / "0156_view_records.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE" not in sql.upper()
+    assert db.required_columns_for_selected_authorities({})["view_records"] == {
+        "token_hash", "org_id", "user_id", "project_id", "drawing_id",
+        "version_id", "view_json", "created_at", "expires_at", "redeemed_at",
+    }
+    constraints = db.required_catalog_for_selected_authorities({})["constraints"]
+    assert constraints["view_records_pkey"]["relation"] == "view_records"
+    assert constraints["view_records_project"]["relation"] == "view_records"
+    assert "token_hash TEXT PRIMARY KEY" in sql
+    assert "REFERENCES projects(org_id, project_id) ON DELETE CASCADE" in sql
+    assert "now() + interval '10 minutes'" in sql
+
+
 def test_studio_disclaimer_receipt_readiness():
     sql = (db._PKG_DIR / "migrations" / "0155_studio_disclaimer_receipts.sql").read_text(
         encoding="utf-8")
