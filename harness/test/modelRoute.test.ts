@@ -2427,3 +2427,28 @@ describe("local_device route per (tenant, subject)", () => {
     expect(await runners("acme", grant)).toBeNull();
   });
 });
+
+describe("Revit pieces registry invariant", () => {
+  it("represents every implemented public Ctx.Rv method with hosts.revit.status === implemented", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const sdk = readFileSync(join(here, "../revit-compile/Sdk/Revit.cs"), "utf8");
+    const classStart = sdk.indexOf("public sealed class Revit");
+    expect(classStart).toBeGreaterThan(-1);
+    const body = sdk.slice(classStart);
+    const skip = new Set(["Revit", "Log", "Call", "Dispose"]);
+    const methods = [...body.matchAll(/^\s*public\s+(?:[\w<>?,.()\[\]\s]+?)\s+([A-Z]\w*)\s*\(/gm)]
+      .map(m => m[1]!)
+      .filter(name => !skip.has(name));
+    expect(methods.length).toBeGreaterThanOrEqual(21);
+    const reg = JSON.parse(readFileSync(join(here, "../src/vendor/mushy-author/registry/pieces-registry.json"), "utf8")) as {
+      verbs: Array<{ name: string; hosts: { revit: { status: string; impl: string } | null } }>;
+    };
+    const revitImplemented = reg.verbs.filter(v => v.hosts.revit?.status === "implemented");
+    for (const method of methods) {
+      expect(
+        revitImplemented.some(v => v.hosts.revit!.impl === `Ctx.Rv.${method}`),
+        `Missing implemented Revit verb for Ctx.Rv.${method}`,
+      ).toBe(true);
+    }
+  });
+});
