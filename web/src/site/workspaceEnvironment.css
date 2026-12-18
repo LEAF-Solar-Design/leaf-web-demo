@@ -16,7 +16,8 @@
 .environment-strip-end { margin-left: auto; display: flex; align-items: center; }
 .environment-profile-name { display: inline-flex; align-items: center; min-height: 32px; padding-inline: 8px; font-size: 13px; }
 .workspace-environment[data-entered="true"] .environment-backdrop { opacity: 0; pointer-events: none; }
-.workspace-environment[data-entered="true"] .environment-chooser { opacity: 0; transform: translate(-50%, -54%) scale(.96); pointer-events: none; }
+.workspace-environment[data-entered="true"] .environment-chooser { opacity: 0; transform: translate(-50%, -54%) scale(.96); pointer-events: none; visibility: hidden; }
+.workspace-environment[data-tour-active="true"] :is(.environment-backdrop, .environment-chooser) { display: none; }
 .studio-shell:has(.workspace-environment) .studio-ground { position: absolute; inset: 0 !important; z-index: auto; }
 .studio-shell:has(.workspace-environment) > .app { z-index: auto; }
 .studio-shell:has(.workspace-environment) :is(.studio-ground-viewer, .studio-ground-device, .studio-ground-ops, [data-ground="lab"], .browser-asset-viewport) { transition: opacity 210ms ease; }
@@ -288,4 +289,14 @@
 }
 @media (pointer: coarse) {
   .environment-strip select { font-size: var(--leaf-size-touch, 16px); }
+}
+@media (max-width: 480px) {
+  .environment-strip { gap: 3px; padding: 2px 3px; overflow-x: auto; scrollbar-width: none; }
+  .environment-strip label { flex: 0 0 auto; font-size: 0; gap: 0; }
+  .environment-strip select { min-width: 68px; width: auto; flex-shrink: 0; padding-inline: 6px 2px; font-size: 13px; }
+  .environment-strip button { flex-shrink: 0; padding-inline: 5px; font-size: 12px; white-space: nowrap; }
+  .environment-strip-end { gap: 3px; flex-shrink: 0; }
+}
+@media (max-width: 480px) and (pointer: coarse) {
+  .environment-strip select { min-width: 74px; font-size: var(--leaf-size-touch, 16px); }
 }

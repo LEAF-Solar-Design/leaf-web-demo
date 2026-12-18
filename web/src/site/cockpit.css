@@ -1695,3 +1695,68 @@ html[data-studio-concept="c"] .studio-shell .app[data-surface] .dock-close {
   font: 400 var(--leaf-size-caption)/1.25 var(--ck-font);
   white-space: nowrap;
 }
+
+@media (max-width: 480px) {
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .viewer-toolbar {
+    height: auto;
+    min-height: 44px;
+    max-width: 100%;
+    flex-wrap: wrap;
+    overflow-x: hidden;
+    box-sizing: border-box;
+    padding: 2px 6px;
+    gap: 4px;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .viewer-toolbar > * {
+    flex-shrink: 1;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .viewer-toolbar .viewer-title {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .viewer-toolbar .viewer-actions {
+    max-width: 100%;
+    min-width: 0;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    padding-right: 0;
+    gap: 4px;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .viewer-toolbar :is(.btn, .btn.ghost, .chip-act) {
+    min-width: 0;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .cockpit-view {
+    left: 6px;
+    right: 6px;
+    max-width: calc(100vw - 12px);
+    box-sizing: border-box;
+    padding: 3px 4px;
+    gap: 2px;
+    flex-wrap: wrap;
+    overflow-x: hidden;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .cockpit-view button {
+    height: 36px;
+    min-height: 36px;
+    min-width: 32px;
+    padding: 0 5px;
+    flex-shrink: 0;
+  }
+  .studio-shell .app[data-studio-shell="cockpit"][data-drawer][data-surface] .cockpit-view .cockpit-view-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 4px;
+    white-space: nowrap;
+    font: 400 var(--leaf-size-caption) var(--ck-font);
+    color: var(--leaf-ink);
+    flex-shrink: 0;
+  }
+}
