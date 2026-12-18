@@ -86,6 +86,8 @@ def create_checkpoint(session_id: str, req: CreateCheckpointRequest,
         session = _require_owned_session(session_id, tenant, write=True)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden()
+    except LookupError:
+        session = None
     if session is None:
         return _session_not_found(session_id)
     if req.label is not None and len(req.label) > MAX_LABEL_LENGTH:
@@ -138,6 +140,8 @@ def list_checkpoints(session_id: str, tenant=Depends(deps.require_active_tenant)
         session = _require_owned_session(session_id, tenant)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden()
+    except LookupError:
+        session = None
     if session is None:
         return _session_not_found(session_id)
     body = {"checkpoints": checkpoints.list_checkpoints(session_id, str(tenant))}
@@ -162,6 +166,8 @@ def restore_checkpoint(session_id: str, checkpoint_id: str,
         session = _require_owned_session(session_id, tenant, write=True)
     except platform_link.ProjectSessionForbidden:
         return _project_forbidden()
+    except LookupError:
+        session = None
     if session is None:
         return _session_not_found(session_id)
     checkpoint = checkpoints.get_checkpoint(session_id, str(tenant), checkpoint_id)
