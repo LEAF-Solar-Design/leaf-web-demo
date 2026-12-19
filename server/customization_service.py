@@ -51,7 +51,7 @@ import deps
 import entitlements
 import platform_link
 from branch_tools.package_check import MAX_PACKAGE_BYTES, check_branch_package
-from branch_tools import online_signer, tenant_catalog, tenant_publish
+from branch_tools import online_signer, tenant_catalog, tenant_publish, ui_save_validate
 from branch_tools.dev_publish import (
     DevPublishError, DevPublishResult, publish_branch_package, read_branch_publication,
 )
@@ -158,6 +158,11 @@ CUSTOMIZATION_ERROR_MESSAGES = {
     "host_emulator_unavailable": "The Studio host emulator is temporarily unavailable. Try again shortly.",
     "host_run_timeout": "The test run took too long and was stopped.",
     "host_run_failed": "The test run could not be completed.",
+    "stale_parent": "This tool has a newer version. Reload the latest version before saving UI edits.",
+    "invalid_ui_save_request": "Invalid UI save request.",
+    "ui_save_request_too_large": "The UI save request is too large.",
+    "ui_save_invalid": "UI-only save only allows presentation changes inside tool.json.",
+    "ui_save_target_unsupported": "UI-only save is only supported for CAD tool packages.",
 }
 
 MAX_STAGED_SOURCE_BYTES = 256 * 1024
@@ -887,6 +892,159 @@ def _git_blob(bare: Path, object_name: str) -> bytes:
             diagnostic_code="git_show_failed", cause=exc,
         ) from exc
     return result.stdout
+
+
+_UI_SAVE_CSX_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.csx$")
+_UI_SAVE_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_UI_SAVE_NULL_SHA = "0" * 40
+_GIT_SAFE_ENV_KEYS = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL")
+
+
+def _git_bytes(
+    bare: Path,
+    *args: str,
+    input_bytes: bytes | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> bytes:
+    env = None
+    if extra_env is not None:
+        env = {key: value for key, value in os.environ.items() if key in _GIT_SAFE_ENV_KEYS}
+        env.update(extra_env)
+    try:
+        result = subprocess.run(
+            ["git", *_git_trust(bare), "--git-dir", str(bare), *args],
+            check=True,
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CustomizationServiceError(
+            "tenant_repository_unavailable", 503,
+            diagnostic_code="git_failed", cause=exc,
+        ) from exc
+    return result.stdout
+
+
+def _git_hash_object(bare: Path, data: bytes) -> str:
+    oid = _git_bytes(bare, "hash-object", "-w", "--stdin", input_bytes=data).decode("ascii").strip()
+    if not _UI_SAVE_SHA40_RE.fullmatch(oid):
+        raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+    return oid
+
+
+def _git_mktree(bare: Path, entries: list[tuple[str, str, str, str]]) -> str:
+    payload = b"".join(
+        f"{mode} {obj_type} {oid}\t{name}\0".encode("utf-8")
+        for mode, obj_type, oid, name in entries
+    )
+    oid = _git_bytes(bare, "mktree", "-z", input_bytes=payload).decode("ascii").strip()
+    if not _UI_SAVE_SHA40_RE.fullmatch(oid):
+        raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+    return oid
+
+
+def _git_ls_tree_entries(bare: Path, treeish: str) -> list[tuple[str, str, str, str]]:
+    raw = _git_bytes(bare, "ls-tree", "-z", treeish)
+    entries: list[tuple[str, str, str, str]] = []
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        meta_bytes, sep, name_bytes = record.partition(b"\t")
+        if not sep:
+            raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+        parts = meta_bytes.decode("ascii").split(" ")
+        if len(parts) != 3:
+            raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+        entries.append((parts[0], parts[1], parts[2], name_bytes.decode("utf-8")))
+    return entries
+
+
+def _git_splice_package_tree(
+    bare: Path, *, base_commit: str, root_dir: str, tool_name: str, pkg_tree_oid: str,
+) -> str:
+    root_kind = _git_object_types(bare, [f"{base_commit}:{root_dir}"])[0]
+    if root_kind == "tree":
+        root_entries = [
+            entry for entry in _git_ls_tree_entries(bare, f"{base_commit}:{root_dir}")
+            if entry[3] != tool_name
+        ]
+    elif root_kind is None:
+        root_entries = []
+    else:
+        raise CustomizationServiceError("invalid_staged_paths", 422)
+    root_entries.append(("040000", "tree", pkg_tree_oid, tool_name))
+    new_root_dir_oid = _git_mktree(bare, root_entries)
+    top_entries = [
+        entry for entry in _git_ls_tree_entries(bare, base_commit)
+        if entry[3] != root_dir
+    ]
+    top_entries.append(("040000", "tree", new_root_dir_oid, root_dir))
+    return _git_mktree(bare, top_entries)
+
+
+def _git_commit_tree(
+    bare: Path, *, tree_oid: str, parent_commit: str, message: str,
+) -> str:
+    oid = _git_bytes(
+        bare,
+        "-c", "commit.gpgsign=false",
+        "commit-tree", tree_oid, "-p", parent_commit, "-m", message,
+        extra_env={
+            "GIT_AUTHOR_NAME": "Leaf Studio UI Editor",
+            "GIT_AUTHOR_EMAIL": "ui-editor@leaf.internal",
+            "GIT_COMMITTER_NAME": "Leaf Studio UI Editor",
+            "GIT_COMMITTER_EMAIL": "ui-editor@leaf.internal",
+        },
+    ).decode("ascii").strip()
+    if not _UI_SAVE_SHA40_RE.fullmatch(oid):
+        raise CustomizationServiceError("tenant_repository_unavailable", 503, diagnostic_code="git_failed")
+    return oid
+
+
+def _git_delete_ref_best_effort(bare: Path, ref_name: str, expected_oid: str) -> None:
+    try:
+        _git_bytes(bare, "update-ref", "-d", ref_name, expected_oid)
+    except Exception:  # noqa: BLE001 - best-effort cleanup of an unreferenced commit
+        pass
+
+
+def _build_ui_save_package_tree(
+    bare: Path,
+    *,
+    parent_code_blobs: Mapping[str, tuple[str, str]],
+    parent_files: Mapping[str, bytes],
+    new_tool_json_bytes: bytes,
+) -> str:
+    """Build a CAD package tree reusing parent code blob OIDs verbatim."""
+    tool_json_oid = _git_hash_object(bare, new_tool_json_bytes)
+    pkg_entries: list[tuple[str, str, str, str]] = [("100644", "blob", tool_json_oid, "tool.json")]
+    lib_entries: list[tuple[str, str, str, str]] = []
+    for rel, raw_bytes in sorted(parent_files.items()):
+        if rel == "tool.json":
+            continue
+        if rel == "main.csx":
+            mode, oid = (
+                parent_code_blobs[rel]
+                if rel in parent_code_blobs
+                else ("100644", _git_hash_object(bare, raw_bytes))
+            )
+            pkg_entries.append((mode, "blob", oid, "main.csx"))
+        elif rel.startswith("lib/") and rel.count("/") == 1 and _UI_SAVE_CSX_RE.fullmatch(rel[4:]):
+            mode, oid = (
+                parent_code_blobs[rel]
+                if rel in parent_code_blobs
+                else ("100644", _git_hash_object(bare, raw_bytes))
+            )
+            lib_entries.append((mode, "blob", oid, rel[4:]))
+        else:
+            raise CustomizationServiceError("invalid_staged_paths", 422)
+    if lib_entries:
+        lib_tree_oid = _git_mktree(bare, lib_entries)
+        pkg_entries.append(("040000", "tree", lib_tree_oid, "lib"))
+    return _git_mktree(bare, pkg_entries)
 
 
 def _base_descends_by_fixture_backfill(bare: Path, catalog_commit: str, base: str) -> bool:
@@ -2842,6 +3000,13 @@ class CustomizationService:
             return not_found
         if change.request_description is None and change.request_fingerprint is None:
             return not_found
+        if (
+            isinstance(change.idempotency_key, str)
+            and change.idempotency_key.startswith("ui-save:")
+            and isinstance(change.request_description, str)
+            and change.request_description.startswith("ui-save:")
+        ):
+            return not_found
         if not _stage_request_matches(change):
             raise CustomizationServiceError("customization_stage_failed", 503)
         if change.state is ChangeState.CREATED:
@@ -3185,6 +3350,543 @@ class CustomizationService:
                if target == "archicad" else {}),
             "manifest": manifest,
         }
+
+    _UI_SAVE_REPLAY_STATES = frozenset({
+        ChangeState.STAGED,
+        ChangeState.AWAITING_APPROVAL,
+        ChangeState.APPROVED,
+        ChangeState.PUBLISHING,
+        ChangeState.PUBLISHED,
+    })
+
+    def _ui_save_response(
+        self,
+        *,
+        child: ChangeSet,
+        parent: ChangeSet,
+        tool_name: str,
+        target: str,
+        package_path: str,
+        manifest: Mapping[str, Any],
+        package_digest: str,
+    ) -> dict[str, Any]:
+        return {
+            "contract": "leaf.customization-ui-save.v1",
+            "status": child.state.value,
+            "change_set_id": child.change_set_id,
+            "parent_change_set_id": parent.change_set_id,
+            "parent_commit": parent.staged_commit,
+            "target": target,
+            "name": tool_name,
+            "tool_name": tool_name,
+            "version": manifest["version"],
+            "staged_commit": child.staged_commit,
+            "source_commit": child.staged_commit,
+            "catalog_digest": child.catalog_digest,
+            "package_digest": package_digest,
+            "package_path": package_path,
+            "poll_url": f"/api/author/stages/{child.change_set_id}",
+            "manifest": dict(manifest),
+            "receipt": self._raw_receipt(child),
+            "model_invoked": False,
+        }
+
+    def authorize_ui_save_actor(
+        self,
+        *,
+        tenant: Any,
+        admit_review_call: Callable[[str], bool],
+    ) -> tuple[str, TenantBinding]:
+        """Verify tenant binding, builder role, entitlement, stage authority, and rate limit."""
+        tenant_id = _tenant_id(tenant)
+        if not enabled(5, tenant_id):
+            raise CustomizationServiceError("customization_stage_disabled", 404)
+        binding = _binding(tenant)
+        if (
+            not binding
+            or binding.verified is not True
+            or binding.tenant_id != tenant_id
+            or not isinstance(binding.subject, str)
+            or not binding.subject.strip()
+            or binding.subject != getattr(tenant, "subject", None)
+        ):
+            raise CustomizationServiceError("tenant_identity_binding_unavailable", 403)
+        if binding.role not in {"owner", "editor"}:
+            raise CustomizationServiceError("tenant_role_denied", 403)
+        tier = entitlements.resolve_tier(tenant)
+        roles, elevated = entitlements.resolve_roles(tenant)
+        if not entitlements.entitlements_for(tier, roles, elevated).get("build", False):
+            raise CustomizationServiceError("builder_entitlement_missing", 403)
+        self._authority().authorize_stage(
+            binding=binding,
+            builder_entitlement=BuilderEntitlement(tenant_id, binding.subject, True, True),
+        )
+        if not admit_review_call(binding.subject):
+            raise CustomizationServiceError("review_rate_limited", 429)
+        return tenant_id, binding
+
+    def ui_save_stage_raw(
+        self,
+        *,
+        tenant: Any,
+        parent_change_set_id: str,
+        raw_body: bytes,
+        header_idempotency_key: str | None = None,
+        authorized_actor: tuple[str, TenantBinding] | None = None,
+        admit_review_call: Callable[[str], bool],
+    ) -> tuple[dict[str, Any], bool]:
+        """Parse the raw JSON body off the event loop (L6) and run ``ui_save_stage``."""
+        if authorized_actor is None:
+            authorized_actor = self.authorize_ui_save_actor(
+                tenant=tenant, admit_review_call=admit_review_call,
+            )
+        try:
+            parsed = ui_save_validate.parse_ui_save_request(raw_body)
+        except ui_save_validate.UiSaveValidationError as exc:
+            raise CustomizationServiceError("invalid_ui_save_request", 422, failures=exc.failures) from exc
+        body_idem = parsed["idempotency_key"]
+        if header_idempotency_key is not None and body_idem is not None and header_idempotency_key != body_idem:
+            raise CustomizationServiceError(
+                "invalid_ui_save_request", 422,
+                failures=[{"rule": "invalid_field", "path": "idempotency_key",
+                           "message": "Idempotency-Key header and body idempotency_key must match"}],
+            )
+        effective_idem = body_idem if body_idem is not None else header_idempotency_key
+        return self.ui_save_stage(
+            tenant=tenant,
+            parent_change_set_id=parent_change_set_id,
+            tool_json=parsed["tool_json"],
+            expected_parent_commit=parsed["expected_parent_commit"],
+            expected_parent_version=parsed["expected_parent_version"],
+            idempotency_key=effective_idem,
+            admit_review_call=admit_review_call,
+            authorized_actor=authorized_actor,
+        )
+
+    def ui_save_stage(
+        self,
+        *,
+        tenant: Any,
+        parent_change_set_id: str,
+        tool_json: Mapping[str, Any],
+        expected_parent_commit: str,
+        expected_parent_version: str | None = None,
+        idempotency_key: str | None = None,
+        admit_review_call: Callable[[str], bool],
+        authorized_actor: tuple[str, TenantBinding] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Create a new staged CAD tool version from presentation-only tool.json edits.
+
+        Never calls any LLM/harness and never bypasses review or online signing:
+        the resulting stage starts ``STAGED`` with ``review.status = "unreviewed"``
+        and passes through the exact canonical review -> publish -> sign pipeline.
+        """
+        if authorized_actor is None:
+            tenant_id, binding = self.authorize_ui_save_actor(
+                tenant=tenant, admit_review_call=admit_review_call,
+            )
+        else:
+            tenant_id, binding = authorized_actor
+            if (
+                tenant_id != _tenant_id(tenant)
+                or binding.tenant_id != tenant_id
+                or binding.verified is not True
+                or binding.subject != getattr(tenant, "subject", None)
+            ):
+                raise CustomizationServiceError("tenant_identity_binding_unavailable", 403)
+
+        # Strict tenant + actor lookup: missing or cross-tenant parent is always 404.
+        try:
+            parent = self.store.get_change_set(tenant_id=tenant_id, change_set_id=parent_change_set_id)
+        except ChangeSetNotFoundError as exc:
+            raise CustomizationServiceError("stage_not_available", 404) from exc
+        template_pkg = self._template_stage_package(parent)
+        import trial_actor
+        same_org_template = template_pkg is not None and not trial_actor.is_trial_context(tenant)
+        if (
+            parent.tenant_id != tenant_id
+            or parent.change_set_id != parent_change_set_id
+            or not parent.author_subject
+            or not (parent.author_subject == binding.subject or same_org_template)
+            or self._change_deleted(parent)
+        ):
+            raise CustomizationServiceError("stage_not_available", 404)
+        if parent.state in {ChangeState.SUPERSEDED, ChangeState.ROLLED_BACK, ChangeState.CONFLICTED}:
+            raise CustomizationServiceError("stale_parent", 409)
+        if (
+            parent.state not in {ChangeState.STAGED, ChangeState.PUBLISHED}
+            or not isinstance(parent.staged_commit, str)
+            or not _UI_SAVE_SHA40_RE.fullmatch(parent.staged_commit)
+            or not isinstance(parent.catalog_digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", parent.catalog_digest)
+        ):
+            raise CustomizationServiceError("stage_not_available", 404)
+        if parent.tool_target not in _CAD_PACKAGE_ROOTS:
+            raise CustomizationServiceError("ui_save_target_unsupported", 422)
+
+        target = parent.tool_target
+        root_dir = _CAD_PACKAGE_ROOTS[target]
+        if expected_parent_commit != parent.staged_commit:
+            raise CustomizationServiceError("stale_parent", 409)
+
+        # Read authoritative parent files directly from server storage (Git or immutable template).
+        parent_code_blobs: dict[str, tuple[str, str]] = {}
+        if template_pkg is not None:
+            tool_name, raw_files = template_pkg
+            parent_files = dict(raw_files)
+            package_path = f"{root_dir}/{tool_name}"
+        else:
+            self._verify_catalog(tenant_id, parent.staged_commit, parent.catalog_digest)
+            receipt = self._branch_receipt_fields(parent)
+            package_path = receipt["package_path"]
+            tool_name = package_path.split("/", 1)[1]
+            parent_bare = _bare_repo(tenant_id)
+            parent_files = {}
+            for entry in _git(
+                parent_bare, "ls-tree", "-r", "-z", parent.staged_commit, "--", package_path + "/",
+            ).split("\0"):
+                if not entry:
+                    continue
+                meta, _, full_path = entry.partition("\t")
+                mode, kind, oid = meta.split(" ")
+                if mode not in {"100644", "100755"} or kind != "blob":
+                    raise CustomizationServiceError("stage_source_not_available", 404)
+                rel = full_path[len(package_path) + 1:]
+                parent_files[rel] = _git_blob(parent_bare, oid)
+                if rel != "tool.json":
+                    parent_code_blobs[rel] = (mode, oid)
+            if sorted(f"{package_path}/{rel}" for rel in parent_files) != receipt["package_files"]:
+                raise CustomizationServiceError("stage_source_not_available", 404)
+
+        if "tool.json" not in parent_files or "main.csx" not in parent_files:
+            raise CustomizationServiceError("stage_source_not_available", 404)
+
+        try:
+            parent_manifest = ui_save_validate.strict_parse_json_object(
+                parent_files["tool.json"], root_path="parent.tool.json",
+            )
+        except ui_save_validate.UiSaveValidationError as exc:
+            raise CustomizationServiceError("stage_source_not_available", 404) from exc
+        if parent_manifest.get("name") != tool_name:
+            raise CustomizationServiceError("stage_source_not_available", 404)
+        parent_semver = ui_save_validate.parse_semver(parent_manifest.get("version"))
+        if parent_semver is None:
+            raise CustomizationServiceError("stage_source_not_available", 404)
+        if expected_parent_version is not None and expected_parent_version != parent_manifest["version"]:
+            raise CustomizationServiceError("stale_parent", 409)
+
+        # Presentation-only diff validation (reconstructs manifest from server parent).
+        try:
+            merged_manifest = ui_save_validate.validate_presentation_diff(
+                parent_manifest, tool_json, target=target,
+            )
+        except ui_save_validate.UiSaveValidationError as exc:
+            raise CustomizationServiceError("ui_save_invalid", 422, failures=exc.failures) from exc
+
+        # Deterministic request fingerprint (timestamp-free) and early idempotency replay
+        # lookup BEFORE published-lineage stale checks or main-branch base lookup (L2).
+        try:
+            request_fingerprint = hashlib.sha256(
+                online_signer.canonical_json({
+                    "parent_commit": expected_parent_commit,
+                    "params": merged_manifest["params"],
+                })
+            ).hexdigest()
+        except ValueError as exc:
+            raise CustomizationServiceError(
+                "ui_save_invalid", 422,
+                failures=[{"rule": "V15", "path": "params", "message": "manifest must use whole-numbered JSON (V15)"}],
+            ) from exc
+
+        if idempotency_key is not None:
+            scoped_key = "ui-save:" + hashlib.sha256(
+                json.dumps(
+                    [tenant_id, binding.subject, parent.change_set_id, idempotency_key],
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            try:
+                existing = self.store.get_change_set_by_idempotency(
+                    tenant_id=tenant_id, idempotency_key=scoped_key,
+                )
+            except ChangeSetNotFoundError:
+                existing = None
+            if existing is not None:
+                expected_marker = f"ui-save:{parent.change_set_id}:{expected_parent_commit}"
+                same_request = (
+                    existing.author_subject == binding.subject
+                    and existing.tool_target == target
+                    and existing.request_description == expected_marker
+                    and existing.request_fingerprint == request_fingerprint
+                    and existing.state in self._UI_SAVE_REPLAY_STATES
+                )
+                if not same_request:
+                    raise CustomizationServiceError("idempotency_replay", 409)
+                replay_files, _ = self._branch_package_files(existing)
+                replay_checked = check_branch_package(replay_files, tool_name, target=target)
+                if not replay_checked.ok or replay_checked.manifest is None or replay_checked.package_digest is None:
+                    raise CustomizationServiceError("stage_source_not_available", 404)
+                return self._ui_save_response(
+                    child=existing,
+                    parent=parent,
+                    tool_name=tool_name,
+                    target=target,
+                    package_path=package_path,
+                    manifest=replay_checked.manifest,
+                    package_digest=replay_checked.package_digest,
+                ), False
+        else:
+            scoped_key = f"ui-save:{uuid4().hex}"
+
+        # Resolve target bare repo & base commit before stamping and checking published lineage.
+        if template_pkg is not None:
+            bare = _ensure_bare_repo(tenant_id)
+            base_commit = _git(bare, "rev-parse", "--verify", "refs/heads/main")
+            release = self._release()
+            release_id = release.release_id
+            contract_digest = release.workspace_contract_sha256
+        else:
+            bare = _bare_repo(tenant_id)
+            base_commit = parent.base_commit
+            release_id = parent.desired_platform_release
+            contract_digest = parent.workspace_contract_digest
+        catalog_digest = hashlib.sha256(_git_blob(bare, f"{base_commit}:registry.json")).hexdigest()
+
+        # Check published lineage for stale parent & determine create vs revise seed.
+        latest_pub_row: ChangeSet | None = None
+        latest_pub_semver: tuple[int, int, int] | None = None
+        try:
+            published_rows = self.store.list_published_branch_change_sets(
+                tenant_id=tenant_id, tool_name=tool_name, target=target,
+            )
+        except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
+            raise CustomizationServiceError("record_fields_read_failed", 503) from exc
+        candidate_pubs = [
+            row for row in published_rows
+            if row.tenant_id == tenant_id
+            and isinstance(row.staged_commit, str)
+            and _UI_SAVE_SHA40_RE.fullmatch(row.staged_commit)
+        ]
+        pub_kinds = _git_object_types(bare, [f"{row.staged_commit}:{package_path}" for row in candidate_pubs])
+        for row, kind in zip(candidate_pubs, pub_kinds):
+            if kind != "tree":
+                continue
+            try:
+                if self._branch_receipt_fields(row)["package_path"] != package_path:
+                    continue
+                pub_manifest = json.loads(_git_blob(bare, f"{row.staged_commit}:{package_path}/tool.json"))
+            except (CustomizationServiceError, ValueError, RecursionError):
+                continue
+            pub_ver = ui_save_validate.parse_semver(
+                pub_manifest.get("version") if isinstance(pub_manifest, Mapping) else None
+            )
+            if pub_ver is None:
+                continue
+            if row.change_set_id != parent.change_set_id:
+                if parent.state is ChangeState.PUBLISHED and pub_ver > parent_semver:
+                    raise CustomizationServiceError("stale_parent", 409)
+                if parent.state is ChangeState.STAGED and pub_ver >= parent_semver:
+                    raise CustomizationServiceError("stale_parent", 409)
+            if latest_pub_semver is None or pub_ver > latest_pub_semver:
+                latest_pub_semver = pub_ver
+                latest_pub_row = row
+
+        if customization_flags.plugin_builder_enabled(tenant_id):
+            tools_dir = os.environ.get("LEAF_TENANT_TOOLS_DIR", "").strip()
+            if tools_dir:
+                try:
+                    cat_info = tenant_catalog.list_tool_versions(
+                        tools_dir, tenant_id, tool_name, target=target,
+                    )
+                except (tenant_catalog.TenantCatalogError, OSError):
+                    cat_info = None
+                if isinstance(cat_info, Mapping):
+                    versions_list = cat_info.get("versions") or []
+                    for item in versions_list:
+                        v = ui_save_validate.parse_semver(item.get("version") if isinstance(item, Mapping) else None)
+                        if v is None:
+                            continue
+                        if parent.state is ChangeState.PUBLISHED and v > parent_semver:
+                            raise CustomizationServiceError("stale_parent", 409)
+                        if parent.state is ChangeState.STAGED and v >= parent_semver:
+                            raise CustomizationServiceError("stale_parent", 409)
+                    if target == "revit" and cat_info.get("pinned_version"):
+                        newest = next(iter(versions_list), None)
+                        if not newest or cat_info["pinned_version"] != newest.get("version"):
+                            raise CustomizationServiceError("stale_parent", 409)
+
+        base_has_manifest = (
+            _git_object_types(bare, [f"{base_commit}:{package_path}/tool.json"])[0] == "blob"
+        )
+        seed_pkg_tree_oid: str | None = None
+        if target == "archicad":
+            change_kind = "create"
+            target_tool_name = None
+        elif base_has_manifest:
+            if target == "revit":
+                raise CustomizationServiceError("branch_tool_exists", 409)
+            change_kind = "revise"
+            target_tool_name = tool_name
+        elif latest_pub_row is not None and latest_pub_row.staged_commit:
+            change_kind = "revise"
+            target_tool_name = tool_name
+            seed_pkg_tree_oid = _git(bare, "rev-parse", f"{latest_pub_row.staged_commit}:{package_path}")
+        else:
+            change_kind = "create"
+            target_tool_name = None
+
+        # Server stamps next patch version, provenance.modified, and unreviewed status.
+        next_version = ui_save_validate.bump_patch_version(parent_manifest["version"])
+        merged_manifest["version"] = next_version
+        provenance = dict(merged_manifest["provenance"])
+        provenance["modified"] = datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        merged_manifest["provenance"] = provenance
+        merged_manifest["review"] = {"status": "unreviewed"}
+        try:
+            online_signer.canonical_json(merged_manifest)
+        except ValueError as exc:
+            raise CustomizationServiceError(
+                "ui_save_invalid", 422,
+                failures=[{"rule": "V15", "path": "tool.json", "message": "manifest is not canonical whole-numbered JSON"}],
+            ) from exc
+
+        new_tool_json_bytes = (
+            json.dumps(merged_manifest, indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        new_files = {**parent_files, "tool.json": new_tool_json_bytes}
+        checked = check_branch_package(new_files, tool_name, target=target)
+        if not checked.ok or checked.package_digest is None:
+            raise CustomizationServiceError("branch_package_invalid", 422, failures=checked.failures)
+
+        # Build the Git commit using pure plumbing, reusing parent code blobs verbatim.
+        new_change_set_id = str(uuid4())
+        pkg_tree_oid = _build_ui_save_package_tree(
+            bare,
+            parent_code_blobs=parent_code_blobs,
+            parent_files=parent_files,
+            new_tool_json_bytes=new_tool_json_bytes,
+        )
+        new_commit_tree = _git_splice_package_tree(
+            bare, base_commit=base_commit, root_dir=root_dir, tool_name=tool_name, pkg_tree_oid=pkg_tree_oid,
+        )
+        if seed_pkg_tree_oid is not None:
+            seed_tree = _git_splice_package_tree(
+                bare, base_commit=base_commit, root_dir=root_dir, tool_name=tool_name, pkg_tree_oid=seed_pkg_tree_oid,
+            )
+            commit_parent = _git_commit_tree(
+                bare,
+                tree_oid=seed_tree,
+                parent_commit=base_commit,
+                message=f"seed published {target} package: {tool_name}",
+            )
+        else:
+            commit_parent = base_commit
+        staged_commit = _git_commit_tree(
+            bare,
+            tree_oid=new_commit_tree,
+            parent_commit=commit_parent,
+            message=f"ui-save {target} tool: {tool_name} {next_version}",
+        )
+        change_ref = f"refs/leaf/changes/{new_change_set_id}"
+        _git_bytes(bare, "update-ref", change_ref, staged_commit, _UI_SAVE_NULL_SHA)
+
+        # Phase 1: pre-DB verification (ref is guaranteed uncommitted on any error).
+        try:
+            self._verify_catalog(tenant_id, staged_commit, catalog_digest)
+            proposed = ChangeSet(
+                change_set_id=new_change_set_id,
+                tenant_id=tenant_id,
+                idempotency_key=scoped_key,
+                state=ChangeState.STAGED,
+                version=2,
+                base_commit=base_commit,
+                staged_commit=staged_commit,
+                catalog_digest=catalog_digest,
+                desired_platform_release=release_id,
+                workspace_contract_digest=contract_digest,
+                author_subject=binding.subject,
+                approver_subject=None,
+                created_at="",
+                updated_at="",
+                change_kind=change_kind,
+                target_tool_name=target_tool_name,
+                tool_target=target,
+            )
+            proposed_receipt = self._raw_receipt(proposed)
+            _, verified_files = self._verify_branch_stage_policy(proposed, proposed_receipt)
+            if set(verified_files) != set(parent_files) or verified_files.get("tool.json") != new_tool_json_bytes:
+                raise CustomizationServiceError("customization_stage_failed", 503)
+            for rel, original_bytes in parent_files.items():
+                if rel != "tool.json" and verified_files.get(rel) != original_bytes:
+                    raise CustomizationServiceError("customization_stage_failed", 503)
+        except Exception:
+            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            raise
+
+        # Phase 2: durable DB commit with parent row-version CAS (L3) and post-commit ref guard (L7).
+        try:
+            stored, created = self.store.record_ui_save_staged(
+                tenant_id=tenant_id,
+                parent_change_set_id=parent.change_set_id,
+                expected_parent_commit=expected_parent_commit,
+                expected_parent_row_version=parent.version,
+                change_set_id=new_change_set_id,
+                idempotency_key=scoped_key,
+                base_commit=base_commit,
+                staged_commit=staged_commit,
+                catalog_digest=catalog_digest,
+                desired_platform_release=release_id,
+                workspace_contract_digest=contract_digest,
+                author_subject=binding.subject,
+                change_kind=change_kind,
+                target_tool_name=target_tool_name,
+                tool_target=target,
+                request_fingerprint=request_fingerprint,
+            )
+        except ChangeSetNotFoundError as exc:
+            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            raise CustomizationServiceError("stage_not_available", 404) from exc
+        except ChangeSetConflictError as exc:
+            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            raise CustomizationServiceError("stale_parent", 409) from exc
+        except IdempotencyReplayError as exc:
+            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            raise CustomizationServiceError("idempotency_replay", 409) from exc
+        except Exception:
+            try:
+                self.store.get_change_set(tenant_id=tenant_id, change_set_id=new_change_set_id)
+            except ChangeSetNotFoundError:
+                _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            except Exception:
+                # Commit outcome unknown (e.g., transient DB outage after COMMIT); preserve ref.
+                pass
+            raise
+
+        if not created:
+            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            replay_files, _ = self._branch_package_files(stored)
+            replay_checked = check_branch_package(replay_files, tool_name, target=target)
+            if not replay_checked.ok or replay_checked.manifest is None or replay_checked.package_digest is None:
+                raise CustomizationServiceError("stage_source_not_available", 404)
+            return self._ui_save_response(
+                child=stored,
+                parent=parent,
+                tool_name=tool_name,
+                target=target,
+                package_path=package_path,
+                manifest=replay_checked.manifest,
+                package_digest=replay_checked.package_digest,
+            ), False
+
+        return self._ui_save_response(
+            child=stored,
+            parent=parent,
+            tool_name=tool_name,
+            target=target,
+            package_path=package_path,
+            manifest=merged_manifest,
+            package_digest=checked.package_digest,
+        ), True
 
     @staticmethod
     def _template_stage_package(change: ChangeSet) -> tuple[str, dict[str, bytes]] | None:
