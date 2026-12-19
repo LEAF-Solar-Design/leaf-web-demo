@@ -27,7 +27,7 @@
     },
     "agent/tools/branchExecVerify.ts": {
       "reason": "S9 (exec-verify-loop): run Branch packages on project or stress-fixture drawing (V20) before reporting done with at most one repair turn and honest failure on repeat.",
-      "sha256": "163ea1d4109ebf45c7b84d9213e8841cfb95a00b4c3a6d0d5232318783dbd22b"
+      "sha256": "c7030703f6af149f2fb88dfafde8aa53fa39b6422fd671845292c0a7c027f70d"
     },
     "agent/tools/decodeHtmlEntities.ts": {
       "reason": "SCD-2: Decode operator entities once with conservative C# literal and comment fidelity; downstream only, retire when upstream includes equivalent behavior.",
@@ -160,7 +160,7 @@
     "agent/systemPrompt.ts": "ada3c2609a728c252bad525d843b1d1901278407c0e1004342a7dcfa936b0813",
     "agent/tools/apsTestRun.ts": "4e4794a8ac035cff1a4237de827f3f6eee4d2540689a6ee9585fc24bd5031667",
     "agent/tools/branchCompileCheck.ts": "ec540fa473d418d5327e39939663059e343555625e864c00fc68b5f57267afd3",
-    "agent/tools/branchExecVerify.ts": "163ea1d4109ebf45c7b84d9213e8841cfb95a00b4c3a6d0d5232318783dbd22b",
+    "agent/tools/branchExecVerify.ts": "c7030703f6af149f2fb88dfafde8aa53fa39b6422fd671845292c0a7c027f70d",
     "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2",
     "agent/tools/fsTenantRepo.ts": "51d065a4394996e304463098205c341d4c42bebd438a1bc353ccda35a210db23",
     "agent/tools/repoPathSafety.ts": "e7883d6c9566923748759c036e2566b6e1dbd02388cc2851df639c7f62fb5673",

@@ -3496,7 +3496,7 @@ describe("Branch execution verification loop (S9 / V20)", () => {
     });
     expect(lockedMut).toMatchObject({ status: "failed", code: "locked_layer_violation" });
 
-    // 2. Identity-transform no-op caught (handle 4D unchanged coordinates)
+    // 2. Identity-transform no-op caught (handle 4D unchanged coordinates, including inherited layer color)
     const identityNoop = await branchExecVerify({
       packageName: manifest.name,
       manifest,
@@ -3508,7 +3508,7 @@ describe("Branch execution verification loop (S9 / V20)", () => {
         output: {
           ok: true,
           delta: { created: [], updated: ["4D"], erased: [] },
-          elements: [{ handle: "4D", type: "Polyline", layer: "POLYS", points: [[4926, 2940], [4942, 2940], [4942, 2949], [4926, 2949]], closed: true }],
+          elements: [{ handle: "4D", type: "Polyline", layer: "POLYS", color: "#0000ff", points: [[4926, 2940], [4942, 2940], [4942, 2949], [4926, 2949]], closed: true }],
         },
       }),
     });

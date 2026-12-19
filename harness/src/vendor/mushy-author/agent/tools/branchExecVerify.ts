@@ -250,6 +250,7 @@ interface SeedEntity {
   rotation?: number;
   text?: string;
   scale?: number[];
+  colorHex?: string;
   area: number;
   bbox: Box2;
 }
@@ -369,16 +370,56 @@ const ANNOTATION_TYPES = new Set([
 const ANNOTATION_LAYER_RE =
   /(?:^|[-_ ])(?:legend|schedule|title|banner|placard|note|notes|label|labels|dim|dims|callout)(?:$|[-_ ])/i;
 
+function aciToHex(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const s = raw.trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(s)) return s === "#ffffff" ? undefined : s;
+    const parsed = Number(s);
+    if (!Number.isInteger(parsed)) return undefined;
+    raw = parsed;
+  }
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > 255) return undefined;
+  const fixed: Record<number, [number, number, number]> = {
+    1: [255, 0, 0], 2: [255, 255, 0], 3: [0, 255, 0], 4: [0, 255, 255],
+    5: [0, 0, 255], 6: [255, 0, 255], 7: [255, 255, 255], 8: [128, 128, 128], 9: [192, 192, 192],
+  };
+  let rgb = fixed[raw];
+  if (!rgb) {
+    if (raw >= 250) {
+      const grays = [51, 91, 132, 173, 214, 255];
+      const g = grays[raw - 250] ?? 255;
+      rgb = [g, g, g];
+    } else {
+      const vals = [1.0, 0.65, 0.5, 0.3, 0.15];
+      const hue = (Math.floor(raw / 10) - 1) * 15.0;
+      const value = vals[Math.floor((raw % 10) / 2)] ?? 1.0;
+      const sat = raw % 2 === 0 ? 1.0 : 0.5;
+      const c = value * sat;
+      const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+      const m = value - c;
+      const [r, g, b] =
+        hue < 60 ? [c, x, 0] : hue < 120 ? [x, c, 0] : hue < 180 ? [0, c, x]
+          : hue < 240 ? [0, x, c] : hue < 300 ? [x, 0, c] : [c, 0, x];
+      rgb = [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+    }
+  }
+  const hex = `#${rgb.map(v => v.toString(16).padStart(2, "0")).join("")}`;
+  return hex === "#ffffff" ? undefined : hex;
+}
+
 function indexDrawingSeed(seed: Record<string, unknown>): SeedIndex {
   const lockedLayers = new Set<string>();
   const unlockedLayers: string[] = [];
   const seenLayers = new Set<string>();
+  const layerColors = new Map<string, string>();
   if (Array.isArray(seed.layers)) {
     for (const raw of seed.layers) {
       if (!isRec(raw) || typeof raw.name !== "string" || !raw.name.trim()) continue;
       const name = raw.name;
       const lower = name.toLowerCase();
       const locked = Boolean(raw.locked ?? raw.isLocked ?? raw.is_locked);
+      const lHex = aciToHex(raw.color);
+      if (lHex) layerColors.set(lower, lHex);
       if (locked) lockedLayers.add(lower);
       else if (!seenLayers.has(lower)) {
         seenLayers.add(lower);
@@ -394,11 +435,13 @@ function indexDrawingSeed(seed: Record<string, unknown>): SeedIndex {
   let bestBoundary: { area: number; pts: Point2[] } | null = null;
   let syntheticSeq = 1;
 
-  const register = (ent: Omit<SeedEntity, "handle" | "layerLower" | "locked"> & { handle?: string }) => {
+  const register = (ent: Omit<SeedEntity, "handle" | "layerLower" | "locked"> & { handle?: string; rawColor?: unknown }) => {
     const handle = (ent.handle ?? `SEED_${syntheticSeq++}`).toUpperCase();
     const layerLower = ent.layer.toLowerCase();
     const locked = lockedLayers.has(layerLower);
-    const full: SeedEntity = { ...ent, handle, layerLower, locked };
+    const colorHex = aciToHex(ent.rawColor) ?? layerColors.get(layerLower);
+    const { rawColor: _ignored, ...rest } = ent;
+    const full: SeedEntity = { ...rest, handle, layerLower, locked, colorHex };
     entitiesByHandle.set(handle, full);
     if (locked) lockedHandles.add(handle);
     else unlockedEntities.push(full);
@@ -810,13 +853,24 @@ function entityChangedFromSeed(el: BranchExecElement, seed: SeedEntity): boolean
       if (Math.abs((num(el.scale[i]) ?? 1) - seed.scale[i]!) > eps) return true;
     }
   }
-  if (typeof el.color === "string" && el.color.length > 0) return true;
+  const elColor = typeof el.color === "string" && el.color.length > 0 ? el.color.toLowerCase() : undefined;
+  const effElColor = elColor === "#ffffff" ? undefined : elColor;
+  if (effElColor !== undefined && effElColor !== seed.colorHex) return true;
   if (typeof el.linetype === "string" && el.linetype.toLowerCase() !== "bylayer") return true;
   if (Array.isArray(el.attributes) && el.attributes.length > 0) return true;
 
+  if ((el.type === "Circle" || el.type === "Arc") && el.center !== undefined) {
+    const c = parsePoint(el.center);
+    if (c) {
+      const [bx, by] = seed.center;
+      if (Math.hypot(c[0] - bx, c[1] - by) > eps) return true;
+      return false;
+    }
+  }
+
   const { points } = elementPoints(el);
   if (points.length > 0) {
-    const afterBox = bboxOf(points, (el.type === "Circle" || el.type === "Arc") ? (num(el.radius) ?? 0) : 0)!;
+    const afterBox = bboxOf(points, 0)!;
     const [ax, ay] = boxCenter(afterBox);
     const [bx, by] = seed.center;
     if (Math.hypot(ax - bx, ay - by) > eps) return true;
