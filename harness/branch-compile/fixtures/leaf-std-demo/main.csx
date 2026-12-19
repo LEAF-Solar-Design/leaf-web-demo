@@ -23,6 +23,7 @@ object Run()
     {
         var ms = Leaf_ModelSpace(tr, true);
         Leaf_EnsureLayer(tr, "LEAF-STD-DEMO", 3);
+        Leaf_EnsureLayer(tr, "LEAF-STD-DEMO-CLAMP", 256);
         foreach (var p in Leaf_Grid(origin.X, origin.Y, rows, cols, w * 1.5, h * 1.5))
         {
             Ctx.Cancel.ThrowIfCancellationRequested();
@@ -85,7 +86,7 @@ object Run()
     }
     using (var tr = Leaf_Begin())
     {
-        var ms = Leaf_ModelSpace(tr, false);
+        var ms = Leaf_ModelSpace(tr, true);
         int moved = Leaf_MoveClosedByLayer(
             tr, ms, "LEAF-STD-DEMO", 1, -1);
         foreach (var pl in Leaf_Each<Polyline>(tr, ms, "LEAF-STD-DEMO"))
@@ -93,6 +94,53 @@ object Run()
             Ctx.Cancel.ThrowIfCancellationRequested();
             if (pl.Closed) areas.Add(Leaf_Area(pl));
         }
+
+        // Exercise leaf-std v3 helpers (bounds, case-insensitive snapshots, O(1) transforms, copy, 2D spatial/strategy).
+        var locked = Leaf_LockedLayers(tr);
+        var unlocked = Leaf_UnlockedEntities(tr, ms, new List<string> { "TEMP-" });
+        double dx0, dy0, dx1, dy1;
+        bool hasBounds = Leaf_DrawingBounds(tr, ms, out dx0, out dy0, out dx1, out dy1, true, new List<string> { "TEMP-" });
+        if (unlocked.Count > 0)
+        {
+            Extents3d ext;
+            bool okExt = Leaf_TryBounds(unlocked[0], out ext);
+            double bx0, by0, bx1, by1;
+            bool okBox = Leaf_TryBox(unlocked[0], out bx0, out by0, out bx1, out by1);
+            if (okExt && okBox)
+            {
+                Leaf_Translate(unlocked[0], 0.5, -0.5);
+                Leaf_Place(unlocked[0], new Point2d((bx0 + bx1) * 0.5, (by0 + by1) * 0.5), 0.1, 1.0);
+                var copied = Leaf_CopyEntity(unlocked[0], Matrix3d.Displacement(new Vector3d(10, 0, 0)), true, bx0);
+                if (copied != null) Leaf_Add(tr, ms, copied, "LEAF-STD-DEMO-COPY", 4);
+                var copyPlaced = Leaf_CopyPlace(
+                    unlocked[0],
+                    new Point2d((bx0 + bx1) * 0.5, (by0 + by1) * 0.5),
+                    new Point2d((bx0 + bx1) * 0.5 + 25.0, (by0 + by1) * 0.5),
+                    0.5, 0.75, true);
+                if (copyPlaced != null) Leaf_Add(tr, ms, copyPlaced, "LEAF-STD-DEMO-COPY", 6);
+            }
+        }
+        var samplePoly = new List<Point2d> {
+            new Point2d(5000, 3000), new Point2d(5100, 3000),
+            new Point2d(5100, 3080), new Point2d(5050, 3080),
+            new Point2d(5050, 3040), new Point2d(5000, 3040)
+        };
+        bool ptIn = Leaf_PointInPoly(samplePoly, 5020, 3020);
+        bool rectIn = Leaf_RectInPoly(samplePoly, 5005, 3005, 20, 20);
+        var hull = Leaf_ConvexHull(samplePoly);
+        var expanded = Leaf_OffsetConvex(hull, 5.0, 3.0);
+        var clipped = Leaf_ClipHalfPlane(hull, new Point2d(5050, 3000), new Vector2d(1, 0));
+        if (clipped.Count >= 3) Leaf_FillConvexPoly(tr, ms, clipped, "LEAF-STD-DEMO-FILL", 5);
+        var sampled = Leaf_SamplePath(hull, true, 8);
+        var alloc = Leaf_AllocateCounts(new List<double> { 1.0, 2.0, 3.0 }, 10);
+        var shelves = Leaf_ShelfPack(new List<double[]> { new double[] { 20, 10 }, new double[] { 30, 15 } }, 2, 2.0, 5.0, 5.0);
+        var drops = Leaf_DropGravity(new List<double[]> { new double[] { 5000, 3050, 5020, 3070 }, new double[] { 5005, 3100, 5025, 3120 } }, 3000.0, 2.0);
+        var tour = Leaf_OrderNearest(hull, true, true);
+        double triScale = Leaf_FitInTriangleScale(320.0, 240.0, 40.0);
+        if (!hasBounds && locked.Count < 0 && !ptIn && !rectIn && expanded.Count < 0
+            && sampled.Count < 0 && alloc.Count < 0 && shelves.Count < 0 && drops.Count < 0
+            && tour.Count < 0 && triScale < 0)
+            throw new System.InvalidOperationException("unreachable");
         tr.Commit();
     }
     Ctx.Log.Info("leaf-std-demo: placed " + placed + " cells");

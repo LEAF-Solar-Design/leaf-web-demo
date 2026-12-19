@@ -99,16 +99,39 @@ function responsesSdk(
       return {
         close: () => controller.abort(),
         async *[Symbol.asyncIterator]() {
+          let truncationRetries = 0;
           for (let turn = 1; turn <= Number(options.maxTurns); turn++) {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(stepTimeoutMs)]);
             signal.throwIfAborted();
-            const data = await directStep(direct, options.systemPrompt, input, functions, signal, () => {}, observe, streamIdleTimeoutMs)
-              .catch(error => {
-                if (error instanceof ProviderError) direct.failure = error;
-                if (error instanceof ProviderError && error.status === 429)
-                  throw withFailureCategory(error, error.code === "llm_quota_exhausted" ? "quota_exhausted" : "rate_limited");
-                throw error;
-              });
+            const beforeSpend = direct.spend.summary();
+            let data: Awaited<ReturnType<typeof directStep>>;
+            try {
+              data = await directStep(direct, options.systemPrompt, input, functions, signal, () => {}, observe, streamIdleTimeoutMs);
+            } catch (error) {
+              if (error instanceof ProviderError
+                && error.code === "provider_response_truncated"
+                && truncationRetries < 1
+                && !direct.spend.summary().usage_incomplete) {
+                const afterSpend = direct.spend.summary();
+                total.input_tokens += Math.max(0, afterSpend.input_tokens - beforeSpend.input_tokens);
+                total.output_tokens += Math.max(0, afterSpend.output_tokens - beforeSpend.output_tokens);
+                truncationRetries++;
+                direct.failure = undefined;
+                input.push(
+                  { type: "message", role: "assistant", content: "(previous response reached output length limit before calling a tool)" },
+                  {
+                    role: "user",
+                    content: "Your previous response hit the output length limit before calling a tool. Keep your reasoning brief and immediately call stageBranchLib for one small helper module (50-120 lines) or submitBranchToolProposal.",
+                  },
+                );
+                turn--;
+                continue;
+              }
+              if (error instanceof ProviderError) direct.failure = error;
+              if (error instanceof ProviderError && error.status === 429)
+                throw withFailureCategory(error, error.code === "llm_quota_exhausted" ? "quota_exhausted" : "rate_limited");
+              throw error;
+            }
             const usage = { input_tokens: data.usage!.input_tokens!, output_tokens: data.usage!.output_tokens! };
             const { input_tokens, output_tokens } = usage;
             total.input_tokens += input_tokens;

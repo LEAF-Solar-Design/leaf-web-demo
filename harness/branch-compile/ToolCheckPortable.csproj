@@ -23,7 +23,7 @@
     <Compile Include="vendor/LeafSolarDesign.ScriptHost/Package/*.cs" />
     <Compile Include="vendor/LeafSolarDesign.ScriptHost/Abstractions/*.cs" />
     <Compile Include="vendor/LeafSolarDesign.ScriptHost/Run/ToolBudget.cs" />
-    <Compile Include="vendor/tools/tool-check/Program.cs" />
+    <Compile Include="portable/*.cs" />
     <EmbeddedResource Include="vendor/LeafSolarDesign.ScriptHost/Compile/api-allowlist.v2.json" LogicalName="LeafSolarDesign.ScriptHost.api-allowlist.v2.json" />
     <None Include="vendor/tools/ci/acad-refs.lock.json" Link="acad-refs.lock.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />

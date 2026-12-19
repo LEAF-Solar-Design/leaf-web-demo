@@ -58,7 +58,7 @@ RUN --mount=type=tmpfs,target=/root set -eu; \
 # their stdout object while preserving spaces inside diagnostic strings.
 RUN set -eu; for name in good typo-bycli html-escaped-ops allowlist-violation; do \
       expected="/src/parity/expected/$name.json"; rc=0; \
-      NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --package "/src/parity/$name.zip" > /tmp/result || rc=$?; \
+      NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --no-v19 --package "/src/parity/$name.zip" > /tmp/result || rc=$?; \
       test "$rc" = "$(sed -nE 's/^  "exit_code": ([0-9]+),.*/\1/p' "$expected")"; \
       sed -E 's/,"framework":"[^"]*"}$/,"framework":"<framework>"}/' /tmp/result > /tmp/actual; \
       sed -n '/^  "stdout": {/,/^  },/p' "$expected" | tr -d '\r' | \
@@ -76,7 +76,7 @@ RUN set -eu; for name in good typo-bycli html-escaped-ops allowlist-violation; d
     done; \
     rc=0; NUGET_PACKAGES=/out/refs /out/net48/bin/tool-check-net48 --package /src/parity-net48/net8-only.zip > /tmp/result || rc=$?; \
     test "$rc" = 1; grep -q '"decision":"compile_failed"' /tmp/result; grep -q 'CS1061' /tmp/result; \
-    rc=0; NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --package /src/parity-net48/net8-only.zip > /tmp/result || rc=$?; \
+    rc=0; NUGET_PACKAGES=/out/refs /out/bin/tool-check-portable --no-v19 --package /src/parity-net48/net8-only.zip > /tmp/result || rc=$?; \
     test "$rc" = 0; grep -q '"decision":"accept"' /tmp/result
 
 # leaf-std pieces: every Branch package Studio builds carries lib/leaf-std.csx

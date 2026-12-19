@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { z } from "zod";
 import branchApiAllowlist from "../registry/api-allowlist.json" with { type: "json" };
 import type { AgentGrant, AuthorTelemetry, ReadonlyFsTenantRepoTool } from "../ports/index.js";
@@ -11,10 +12,13 @@ import { grantSecrets, redactSecrets } from "../redact.js";
 import { carriedFailureCategory, safeErrorMessage, withFailureCategory } from "./captureGuards.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
-import { leafPiecesEnabled, LEAF_STD_SIGNATURES } from "./leafStd.js";
+import { leafPiecesEnabled, LEAF_STD_CSX, LEAF_STD_PATH, LEAF_STD_SIGNATURES } from "./leafStd.js";
 import { piecesPromptFor } from "../registry/pieces.generated.js";
 import type { BranchSubmissionResult } from "./tools/submitBranchToolProposal.js";
-import type { BranchCompileDiagnostic, BranchCompileSummary } from "./tools/branchCompileCheck.js";
+import {
+  branchCompileCheck, branchCompileDisabled, branchMathEval,
+  type BranchCompileDiagnostic, type BranchCompileSummary,
+} from "./tools/branchCompileCheck.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
 import { repositoryReader } from "../../../agent/repositoryReader.js";
@@ -127,7 +131,7 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
   foreach (ObjectId id in ms) {
     Ctx.Cancel.ThrowIfCancellationRequested();
     var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-    if (ent != null && ent.Layer == "PANELS" && EdgeGapInches(ent.GeometricExtents) < minGap)
+    if (ent != null && System.String.Equals(ent.Layer, "PANELS", System.StringComparison.OrdinalIgnoreCase) && EdgeGapInches(ent.GeometricExtents) < minGap)
       offenders.Add(id.Handle.ToString());
   }
   tr.Commit();
@@ -191,7 +195,7 @@ using (var tr = Ctx.Db.TransactionManager.StartTransaction()) {
     Ctx.Cancel.ThrowIfCancellationRequested();
     var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
     if (ent == null) continue;
-    if (ent.Layer == "AREA-MARKS") { ent.UpgradeOpen(); ent.Erase(); continue; }
+    if (System.String.Equals(ent.Layer, "AREA-MARKS", System.StringComparison.OrdinalIgnoreCase)) { ent.UpgradeOpen(); ent.Erase(); continue; }
     if (ent is BlockReference br) {
       blocks++;
       br.UpgradeOpen();
@@ -404,7 +408,29 @@ object Run() {
 return Run();
 lib: {}
 
-` : ""}Pinned API allowlist (types, members, namespaces, denials and capability gates):
+` : ""}=== Branch authoring strategy (decompose, self-test, v3 primitives, V19 traps) ===
+1. Prefer Leaf_* v3 building blocks over hand-rolled AutoCAD boilerplate:
+   - Bounds and unlocked snapshots: Leaf_LockedLayers, Leaf_UnlockedEntities, Leaf_TryBounds, Leaf_TryBox, Leaf_DrawingBounds.
+   - O(1) placement and safe cloning: Leaf_Translate, Leaf_Place, Leaf_CopyPlace (exact pivot-to-pivot copy with optional mirrorX, scale, and rotation; replaces hand-rolled Matrix3d chains), Leaf_CopyEntity (handles Line, Circle, Arc, Polyline widths/Elevation/bulges, 6-arg Ellipse, upright DBText/MText on mirror, BlockReference, DBPoint).
+   - 2D spatial and layout math: Leaf_PointInPoly, Leaf_RectInPoly (concavity-safe full cell check), Leaf_ConvexHull, Leaf_OffsetConvex (miter-clamped), Leaf_ClipHalfPlane, Leaf_FillConvexPoly (non-bowtie), Leaf_SamplePath, Leaf_AllocateCounts, Leaf_ShelfPack (positive gap guaranteed), Leaf_DropGravity (skyline physics, dy <= 0 strictly downward), Leaf_OrderNearest (NN + 2-opt, Euclidean or Manhattan), Leaf_FitInTriangleScale (exact inscribed scale at centroid).
+2. Decompose complex multi-part geometry or layout tools instead of emitting one huge file:
+   - Keep Turn-1 planning brief (under 2000 thinking tokens): immediately call stageBranchLib for a small 60-120 line pure-math helper, verify off-origin (5000, 3000) invariants with testBranchMath, then submit a thin main.csx using Leaf_CopyPlace / Leaf_Place / Leaf_Translate.
+   - Stage pure math or helper modules into lib/<part>.csx with stageBranchLib(filename, source). Each staged file gets immediate syntax, V17, allowlist, and V19 feedback without spending any of your 3 submitBranchToolProposal attempts.
+   - Staged modules are merged automatically under proposal.lib when you call submitBranchToolProposal, so submitBranchToolProposal only needs a thin main_csx and lib: {}. Keep each single-turn completion concise so JSON arguments never truncate.
+3. Self-test non-trivial geometry or layout math before submitting:
+   - Call testBranchMath(code, entry_expression) (max 4 calls, 5s timeout, host-free pure C# math sandbox; #load "lib/<part>.csx" and call Leaf_* math primitives directly) on a small synthetic off-origin fixture around (5000, 3000) to verify sign direction (e.g. dy <= 0 for gravity drop), strict containment inside concave/triangular/circular boundaries (overflow == 0), positive clearance gaps (minGap > 0, overlaps == 0), and expected counts.
+   - When rearranging existing entities into a figure or mosaic, offer a default option to skip giant outer drawing borders/boundaries (>= 50% of drawing extents area) so a room frame does not swallow the silhouette.
+   - In testBranchMath for mazes, assert BFS connectivity over the actual emitted wall segments and a closed outer perimeter; for density heatmaps, verify 3 distinct peaks on a 320x240 3-cluster synthetic fixture at default smoothing; for magnified callout loupes, verify every zoomed entity's bounding-box corners stay <= bubbleRadius.
+4. V19 deterministic semantic rules (enforced on submit and stageBranchLib):
+   - V19-01: Always compare AutoCAD layer names case-insensitively (StringComparison.OrdinalIgnoreCase, StringComparer.OrdinalIgnoreCase, or Leaf_LockedLayers / Leaf_UnlockedEntities). Never use ent.Layer == ..., StartsWith without OrdinalIgnoreCase, or case-sensitive HashSet/Dictionary/List on layer names.
+   - V19-02: Never call Leaf_Move or Leaf_ByHandle inside a loop (O(N^2) scan). Use O(1) Leaf_Place or Leaf_Translate, or batch handles once outside the loop.
+   - V19-03: Never read Polyline.ConstantWidth outside try/catch (throws eInvalidInput on variable-width polylines). Use GetStartWidthAt(i)/GetEndWidthAt(i) or Leaf_CopyEntity.
+   - V19-04: Matrix3d multiplies right-to-left: Displacement(target) * Rotation * Scaling * Displacement(-center). Prefer Leaf_CopyPlace or Leaf_Place.
+   - V19-05: Never pass Matrix3d.Mirroring(...) to Entity.TransformBy outside try/catch. Use Leaf_CopyPlace(..., mirrorX: true) or Leaf_CopyEntity(..., mirrorX: true, mirrorAxisX: ...).
+   - V19-06: Call Ctx.Cancel.ThrowIfCancellationRequested() inside nested loops (depth >= 2) across main.csx and lib/*.csx, especially loops calling Leaf_Add or AppendEntity. Write helper functions as top-level methods (not inside class declarations) so Ctx.Cancel is directly in scope.
+   - V19-07: Never declare a user method, local function, or type starting with Leaf_; that prefix is reserved for lib/leaf-std.csx.
+
+Pinned API allowlist (types, members, namespaces, denials and capability gates):
 ${JSON.stringify(allowlist, null, 2)}` + integrationPrompt(definitions, "branch");
   if (!revision) return prompt;
   return `${prompt}\n\n${branchRevisionNote(revision)}`;
@@ -563,6 +589,23 @@ export async function runBranchTargetSession(
     let lastRefusalRule: string | undefined;
     let lastCompile: BranchCompileFeedback | undefined;
     let submitCalls = 0;
+    const isPlainObj = (value: unknown): value is Record<string, unknown> => {
+      if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
+      for (const desc of Object.values(Object.getOwnPropertyDescriptors(value))) {
+        if (desc.get !== undefined || desc.set !== undefined) return false;
+      }
+      return true;
+    };
+    const STAGED_LIB_NAME = /^[a-z0-9][a-z0-9-]*\.csx$/;
+    const STAGED_LIB_MAX_FILES = 16;
+    const STAGED_LIB_MAX_BYTES = 256 * 1024;
+    const STAGED_LIB_MAX_TOTAL_BYTES = 400 * 1024;
+    const STAGED_LIB_MAX_CALLS = 24;
+    const MATH_TEST_MAX_CALLS = 4;
+    const stagedLibs = new Map<string, string>();
+    let stagingLib = false;
+    let stageLibCalls = 0;
+    let mathTestCalls = 0;
     const inspect = repositoryReader(input.fsTenantRepo,
       input.grant.kind === "api_key" && Boolean(input.grant.baseUrl));
     const tools = [
@@ -579,12 +622,154 @@ export async function runBranchTargetSession(
           return reply(detail.length <= 256 ? detail : "Repository inspection failed. Check the relative path.", true);
         }
       }),
+      ...(!archicad && !revit ? [
+        sdk.tool(
+          "stageBranchLib",
+          "Stage and pre-check one lib/<filename>.csx helper module (syntax, V17, API allowlist, V19) without consuming a submitBranchToolProposal attempt. Staged modules merge automatically under proposal.lib on submitBranchToolProposal.",
+          { filename: z.string(), source: z.string() },
+          async args => {
+            if (submitted || sessionClosed) return reply("V16: submission is closed", true);
+            if (stagingLib) return reply("V16: wait for the current stageBranchLib call to finish", true);
+            if (stageLibCalls >= STAGED_LIB_MAX_CALLS) {
+              return reply(`V16: stageBranchLib call limit reached (max ${STAGED_LIB_MAX_CALLS} per session). Proceed to submitBranchToolProposal.`, true);
+            }
+            const filename = String(args.filename ?? "").trim();
+            const source = typeof args.source === "string" ? args.source : "";
+            if (!STAGED_LIB_NAME.test(filename)) {
+              return reply("V16: filename must match ^[a-z0-9][a-z0-9-]*\\.csx$ (for example geometry.csx without a lib/ prefix)", true);
+            }
+            if (filename === "leaf-std.csx") {
+              return reply("V16: lib/leaf-std.csx is injected automatically by Studio and cannot be staged", true);
+            }
+            const bytes = Buffer.byteLength(source, "utf8");
+            if (bytes > STAGED_LIB_MAX_BYTES) {
+              return reply(`V16: lib/${filename} exceeds the 256 KiB per-module limit (${bytes} bytes)`, true);
+            }
+            if (!stagedLibs.has(filename) && stagedLibs.size >= STAGED_LIB_MAX_FILES) {
+              return reply(`V16: at most ${STAGED_LIB_MAX_FILES} staged lib modules per session`, true);
+            }
+            let totalBytes = bytes;
+            for (const [k, v] of stagedLibs.entries()) {
+              if (k !== filename) totalBytes += Buffer.byteLength(v, "utf8");
+            }
+            if (totalBytes > STAGED_LIB_MAX_TOTAL_BYTES) {
+              return reply(`V16: cumulative staged lib bytes exceed the 400 KiB limit (${totalBytes} bytes)`, true);
+            }
+            if (/[\ufeff\u202a-\u202e\u2066-\u2069]/u.test(source) || Buffer.from(source).toString("utf8") !== source) {
+              return reply(`V17: lib/${filename}: invalid Unicode, BOM or bidirectional control`, true);
+            }
+            const knownPaths = new Set<string>([LEAF_STD_PATH]);
+            for (const key of stagedLibs.keys()) knownPaths.add(`lib/${key}`);
+            for (const line of source.split(/\r\n|[\r\n\u0085\u2028\u2029]/u)) {
+              const directive = /^[ \t\f\v]*#[ \t]*(r|load)(?![A-Za-z0-9_])/.exec(line);
+              if (!directive) continue;
+              const load = /^[ \t]*#load[ \t]+"(lib\/[a-z0-9][a-z0-9-]*\.csx)"[ \t]*(?![\s\S])/.exec(line);
+              if (directive[1] === "r" || !load || load[1] === `lib/${filename}` || !knownPaths.has(load[1])) {
+                return reply(`V17: lib/${filename}: #r is forbidden; #load must name lib/leaf-std.csx or an already-staged lib/<file>.csx`, true);
+              }
+            }
+            stagingLib = true;
+            stageLibCalls++;
+            try {
+              let compileChecked = false;
+              if (!branchCompileDisabled()) {
+                const probeFiles: Record<string, string> = {};
+                const loadLines: string[] = [];
+                if (leafPiecesEnabled()) {
+                  probeFiles[LEAF_STD_PATH] = LEAF_STD_CSX;
+                  loadLines.push(`#load "${LEAF_STD_PATH}"`);
+                }
+                for (const [k, v] of stagedLibs.entries()) {
+                  if (k === filename) continue;
+                  probeFiles[`lib/${k}`] = v;
+                  loadLines.push(`#load "lib/${k}"`);
+                }
+                probeFiles[`lib/${filename}`] = source;
+                loadLines.push(`#load "lib/${filename}"`);
+                probeFiles["main.csx"] = `${loadLines.join("\n")}\nreturn new { ok = true };\n`;
+                const nowIso = new Date().toISOString();
+                probeFiles["tool.json"] = JSON.stringify({
+                  name: "stage-check", version: "1.0.0", description: "stage precheck",
+                  entry: "main.csx", params: { type: "object", properties: {} }, returns: { type: "object" },
+                  capabilities: ["drawing.read", "drawing.write"],
+                  hosts: { min_release: 2023, min_host_api: 1 }, timeout_ms: 10000, idempotent: true,
+                  provenance: { author: "agent", session: "stage-check", created: nowIso, modified: nowIso },
+                  review: { status: "unreviewed" },
+                }, null, 2) + "\n";
+                const outcome = await branchCompileCheck("stage-check", probeFiles, { timeoutMs: 15_000 });
+                if (outcome.status === "refused") {
+                  return reply(`stageBranchLib pre-check failed for lib/${filename}: ${outcome.diagnostics.slice(0, 10).join("; ")}`, true);
+                }
+                compileChecked = outcome.status === "accept";
+              }
+              stagedLibs.set(filename, source);
+              return reply({
+                status: "STAGED",
+                filename,
+                path: `lib/${filename}`,
+                bytes,
+                compile_checked: compileChecked,
+                staged_files: [...stagedLibs.keys()].sort(),
+              });
+            } finally {
+              stagingLib = false;
+            }
+          },
+        ),
+        sdk.tool(
+          "testBranchMath",
+          "Sandboxed host-free pure-C# geometry/math self-test (max 4 calls/session, 5s timeout, 8 KiB output cap). Zero AutoCAD/IO/Net/Process/Reflection access. You may #load \"lib/<file>.csx\" for staged pure-math modules and call Leaf_* math primitives directly.",
+          { code: z.string(), entry_expression: z.string() },
+          async args => {
+            if (submitted || sessionClosed) return reply("V16: submission is closed", true);
+            if (mathTestCalls >= MATH_TEST_MAX_CALLS) {
+              return reply(`testBranchMath call limit reached (max ${MATH_TEST_MAX_CALLS} per session). Proceed to submitBranchToolProposal.`, true);
+            }
+            const code = typeof args.code === "string" ? args.code : "";
+            const entry = typeof args.entry_expression === "string" ? args.entry_expression.trim() : "";
+            if (!entry) return reply("entry_expression is required", true);
+            if (Buffer.byteLength(code, "utf8") > STAGED_LIB_MAX_BYTES || Buffer.byteLength(entry, "utf8") > 16 * 1024) {
+              return reply("testBranchMath input exceeds size limit", true);
+            }
+            mathTestCalls++;
+            const remaining = MATH_TEST_MAX_CALLS - mathTestCalls;
+            const outcome = await branchMathEval(
+              { code, entry_expression: entry, libs: Object.fromEntries(stagedLibs) },
+              { timeoutMs: 5_000 },
+            );
+            if (outcome.status === "unavailable") {
+              return reply({
+                status: "UNAVAILABLE",
+                code: outcome.code,
+                remaining_calls: remaining,
+                message: "testBranchMath is unavailable in this environment; verify math invariants carefully and proceed to submitBranchToolProposal.",
+              });
+            }
+            if (outcome.status === "failed") {
+              return reply({
+                status: "FAILED",
+                decision: outcome.decision,
+                diagnostics: outcome.diagnostics,
+                ms: outcome.ms,
+                remaining_calls: remaining,
+              }, true);
+            }
+            return reply({
+              status: "OK",
+              result: outcome.result,
+              stdout: outcome.stdout,
+              ms: outcome.ms,
+              remaining_calls: remaining,
+            });
+          },
+        ),
+      ] : []),
       // A raw shape is wrapped in a stripping object by the SDK. Preserve
       // unknown keys so the submission validator can refuse them with V2.
       sdk.tool("submitBranchToolProposal", archicad
         ? "Validate and stage exactly one Archicad package. Returns V1..V18 diagnostics on refusal."
         : revit ? "Validate and stage exactly one Revit package. Returns V1..V18 diagnostics on refusal."
-        : "Validate V1..V18 feedback and publish exactly one branch package; returns rule diagnostics on refusal.", z.looseObject({
+        : "Validate V1..V19 feedback and publish exactly one branch package; staged lib modules merge automatically under proposal.lib. Returns rule diagnostics on refusal.", z.looseObject({
         name: z.string(), version: z.string(), description: z.string(),
         params: z.record(z.string(), z.unknown()), returns: z.record(z.string(), z.unknown()),
         capabilities: z.array(z.string()),
@@ -599,8 +784,19 @@ export async function runBranchTargetSession(
         validating = true;
         submitCalls++;
         try {
+          let mergedProposal: Record<string, unknown> = proposal;
+          if (!archicad && !revit && stagedLibs.size > 0 && isPlainObj(proposal)) {
+            const rawLib = proposal.lib;
+            if (rawLib === undefined || isPlainObj(rawLib)) {
+              const mergedLib: Record<string, unknown> = {
+                ...Object.fromEntries(stagedLibs),
+                ...(rawLib as Record<string, unknown> | undefined),
+              };
+              mergedProposal = { ...proposal, lib: mergedLib };
+            }
+          }
           const result = await input.submitBranchToolProposal(
-            offerPieces ? withConstructionPieces(proposal, target) : proposal);
+            offerPieces ? withConstructionPieces(mergedProposal, target) : mergedProposal);
           if (sessionClosed) return reply("V16: submission is closed", true);
           submitted = true;
           graceTimer = setTimeout(finishGrace, options.acceptedGraceMs ?? BRANCH_ACCEPTED_GRACE_MS);
@@ -630,7 +826,11 @@ export async function runBranchTargetSession(
       }),
     ];
     const server = sdk.createSdkMcpServer({ name: "branch_author", version: "1.0.0", tools });
-    const allowed = ["mcp__branch_author__fs_tenant_repo", "mcp__branch_author__submitBranchToolProposal"];
+    const allowed = [
+      "mcp__branch_author__fs_tenant_repo",
+      ...(!archicad && !revit ? ["mcp__branch_author__stageBranchLib", "mcp__branch_author__testBranchMath"] : []),
+      "mcp__branch_author__submitBranchToolProposal",
+    ];
     const abort = new AbortController();
     const query = sdk.query({
       prompt: branchAuthorUserPrompt({

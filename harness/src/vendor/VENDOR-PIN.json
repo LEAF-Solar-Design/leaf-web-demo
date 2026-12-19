@@ -6,24 +6,24 @@
       "sha256": "dbeb3bc6854fab95429e8939c87ae9d09f96fa3d14c8d845d5f244b9db03a388"
     },
     "agent/authorLoop.ts": {
-      "reason": "w22-d2b2: registered-base revision checks on every submission and final result; retire when upstream includes equivalent behavior. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553/#3554): Branch authoring target routing; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Bind the Studio and Branch sessions to the approved tool name. Retire when upstream includes equivalent behavior. SIA-W2-STATUS: Report bounded Branch compile attempts when staging finishes. Retire when upstream includes equivalent behavior. SCD-2: Revalidate and recompile decoded operators before binding and disclosing the accepted source; downstream only, retire when upstream includes equivalent behavior. SCD-3: report decoded-recheck diagnostics in the refusal message; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-G (#3921): with the composition flag trustRunnerAuthRefusals, a Studio build reads only the runner's exact oauth_org_not_allowed/authentication_failed refusal before the untrusted mark and settles the grant with it; upstream candidate, retire when upstream includes equivalent behavior. #4046: author job stage progress logs at info level, errors stay on stderr; upstream candidate, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. LQB: local_model_busy typed error when a routed local model times out at the edge; downstream only. Studio: add vetted C# signatures to Branch call errors until upstream provides equivalent repair hints.",
-      "sha256": "b9a6ac19fe7e4dcb4788d6e18ef423686205447c8fef6662970951f120ca5d9e"
+      "reason": "w22-d2b2: registered-base revision checks on every submission and final result; retire when upstream includes equivalent behavior. GTA: a terminal provider auth refusal (oauth_org_not_allowed, authentication_failed) makes the refused account ineligible until relink or admin activate; upstream candidate, retire when upstream includes equivalent behavior. SBT (#3553/#3554): Branch authoring target routing; downstream only, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Bind the Studio and Branch sessions to the approved tool name. Retire when upstream includes equivalent behavior. SIA-W2-STATUS: Report bounded Branch compile attempts when staging finishes. Retire when upstream includes equivalent behavior. SCD-2: Revalidate and recompile decoded operators before binding and disclosing the accepted source; downstream only, retire when upstream includes equivalent behavior. SCD-3: report decoded-recheck diagnostics in the refusal message; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-G (#3921): with the composition flag trustRunnerAuthRefusals, a Studio build reads only the runner's exact oauth_org_not_allowed/authentication_failed refusal before the untrusted mark and settles the grant with it; upstream candidate, retire when upstream includes equivalent behavior. #4046: author job stage progress logs at info level, errors stay on stderr; upstream candidate, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. LQB: local_model_busy typed error when a routed local model times out at the edge; downstream only. Studio: add vetted C# signatures to Branch call errors until upstream provides equivalent repair hints. Re-pinned to current main bytes (pre-existing drift resolved in PR #4675).",
+      "sha256": "15d0bda6f68f039c8eff1869707b92e1fe035838e6c3a2c83fc68458520c6a82"
     },
     "agent/branchTargetPrompt.ts": {
-      "reason": "Studio: stop repeated package failures and cap repairs at two until upstream has equivalent bounds. Studio: route Revit footprint overlap previews and storeys through the validated package path. Filter and page repository tool replies within a session budget and assemble read-only Archicad selection counts and supply static recipe guidance. Assemble named roof grids and setbacks through the normal compiler until upstream supports them. SBT (#3553/#3554): Branch authoring target prompt; downstream-only file, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Report V-name when the final Branch proposal uses a different name. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. SCD: allowlist trap list and area-marks example; downstream only, retire when upstream includes equivalent behavior. SCD-2: Keep accepted submissions through bounded SDK shutdown with honest usage and clarify V15 and outlined area marks; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick object-pick declaration, corner-marks example and the pick host API floor; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Local Branch authoring: add model-independent submission and geometry hints on compatible endpoints. Retire when upstream includes equivalent behavior.",
-      "sha256": "62fb4740715b4eaa46e60e6b877a0311d5265bd195ca3789d15c3585d55a5ff6"
+      "reason": "Studio: stop repeated package failures and cap repairs at two until upstream has equivalent bounds. Studio: route Revit footprint overlap previews and storeys through the validated package path. Filter and page repository tool replies within a session budget and assemble read-only Archicad selection counts and supply static recipe guidance. Assemble named roof grids and setbacks through the normal compiler until upstream supports them. SBT (#3553/#3554): Branch authoring target prompt; downstream-only file, retire when upstream includes equivalent behavior. SBT-B (sbt-b-revision-base): Branch revision base seeded from the latest published version and typed branch-author failure reasons; downstream only, retire when upstream includes equivalent behavior. SBT-A (sbt-a-compile-gate): Branch C# compile gate at submit with the vendored Branch2025 tool-check (V18 diagnostics, structured error.compile); downstream only, retire when upstream includes equivalent behavior. SIA-W2-BIND: Report V-name when the final Branch proposal uses a different name. Retire when upstream includes equivalent behavior. R-H1-ANTHROPIC-COMPATIBLE: tenant-scoped Anthropic endpoint and model grants; retire when upstream includes equivalent behavior. SCD: allowlist trap list and area-marks example; downstream only, retire when upstream includes equivalent behavior. SCD-2: Keep accepted submissions through bounded SDK shutdown with honest usage and clarify V15 and outlined area marks; downstream only, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick object-pick declaration, corner-marks example and the pick host API floor; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Local Branch authoring: add model-independent submission and geometry hints on compatible endpoints. Retire when upstream includes equivalent behavior. Branch v3 infra: stageBranchLib decomposition (capped), testBranchMath host-free sandbox, V19 rules, and strategy block.",
+      "sha256": "35165dfc8eead36858885393fc0a574097fe76e1e55a4aad604a35405a924a26"
     },
     "agent/leafStd.ts": {
-      "reason": "Studio AutoCAD C# pieces and rectangular fit. Retire after upstream includes this library.",
-      "sha256": "733da757e69838edb68d4ab5100f291f33f7ee308f36d84fdc9b88498cc9bc43"
+      "reason": "Studio AutoCAD C# leaf-std v3 pieces (bounds, snapshots, O(1) transforms, safe non-clone copy with mirrored BlockReference/DBText/MText, 2D spatial/packing/gravity/tour/inscribed-triangle math) and lib-wide #load injection. Retire after upstream includes this library.",
+      "sha256": "85c7a1dbfc53a01584b13aaecd7fcafa70aaf512c2651326f3e460d8950e108a"
     },
     "agent/revitTargetPrompt.ts": {
-      "reason": "Studio Revit authoring target and generated Leaf Pieces prompt. Retire when upstream includes equivalent behavior.",
-      "sha256": "7677818db9b0c61b7d5bb600cc403f025f58f6c34c1c008ebe5eabf8823bd2a0"
+      "reason": "Studio Revit authoring target and generated Leaf Pieces prompt. Retire when upstream includes equivalent behavior. Re-pinned to current main bytes (pre-existing drift resolved in PR #4675).",
+      "sha256": "4fc67b14e116cea6beeff6b14dc4c3e79de4b55e4c6c63ae6849c5f9089a0313"
     },
     "agent/tools/branchCompileCheck.ts": {
-      "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "8b02eba9e46b16f4a0a72f5ca1662693adbb42480714cb5b645f200108174ef5"
+      "reason": "SBT-A (sbt-a-compile-gate): Branch compile gate client for the vendored Branch2025 tool-check; downstream-only file, retire when upstream includes equivalent behavior. D6-NET48: AutoCAD 2023 net48 compile labels hosts.min_release; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Branch v3 infra: V19 diagnostic parsing and sandboxed branchMathEval with hard GC heap cap.",
+      "sha256": "ec540fa473d418d5327e39939663059e343555625e864c00fc68b5f57267afd3"
     },
     "agent/tools/decodeHtmlEntities.ts": {
       "reason": "SCD-2: Decode operator entities once with conservative C# literal and comment fidelity; downstream only, retire when upstream includes equivalent behavior.",
@@ -130,16 +130,16 @@
       "sha256": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5"
     },
     "registry/branchPackageSchema.ts": {
-      "reason": "SBT (#3553/#3554): Branch package schema; downstream-only file, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick shape check (V7) and the pick host API constant; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior.",
-      "sha256": "28b94f356caf77e7adf1c3162388b33a8dccb8762c81adf616393a598ccab097"
+      "reason": "SBT (#3553/#3554): Branch package schema; downstream-only file, retire when upstream includes equivalent behavior. R2-11: x-leaf-pick shape check (V7) and the pick host API constant; downstream only, retire when upstream includes equivalent behavior. SAT (studio-archicad-target): Archicad authoring target; downstream only, retire when upstream includes equivalent behavior. Re-pinned to current main bytes (pre-existing drift resolved in PR #4675).",
+      "sha256": "b369635a0474fe6de36ecfd9605866203f09ca7be48d443995aa408354689b8b"
     },
     "registry/pieces-registry.json": {
-      "reason": "Studio CAD piece registry including rectangular fit. Retire when upstream carries the same verbs.",
-      "sha256": "3c0752e5bf67b5c4fa6f02e70e1ef651fb73ea7bb93cf39e85fe6cb626fea96d"
+      "reason": "Studio CAD piece registry including rectangular fit. Retire when upstream carries the same verbs. Re-pinned to current main bytes (pre-existing drift resolved in PR #4675).",
+      "sha256": "bc6670c68955fb8ec5b000dd4640a72b30d0ec44a7e710b2c453e7f0ffc3325a"
     },
     "registry/pieces.generated.ts": {
-      "reason": "Leaf Pieces: scripts/pieces_gen.py generates the host prompts from the registry for Studio Branch authoring.",
-      "sha256": "60fc7a2dd51f9b4b88cdff1fcd689dd37626a0bdb7879b7c1d071cbabec62cef"
+      "reason": "Leaf Pieces: scripts/pieces_gen.py generates the host prompts from the registry for Studio Branch authoring. Re-pinned to current main bytes (pre-existing drift resolved in PR #4675).",
+      "sha256": "ba3e48284f5b598a897a0099d3e9314210cfcb75182222ae385f7e0fad76bd87"
     },
     "registry/ui-widget-catalog.json": {
       "reason": "Downstream-only file, absent from upstream mushy-code at upstream_commit. A re-vendor must keep it; retire if upstream adds it.",
@@ -148,14 +148,14 @@
   },
   "files": {
     "agent/archicadTargetPrompt.ts": "dbeb3bc6854fab95429e8939c87ae9d09f96fa3d14c8d845d5f244b9db03a388",
-    "agent/authorLoop.ts": "b9a6ac19fe7e4dcb4788d6e18ef423686205447c8fef6662970951f120ca5d9e",
-    "agent/branchTargetPrompt.ts": "62fb4740715b4eaa46e60e6b877a0311d5265bd195ca3789d15c3585d55a5ff6",
+    "agent/authorLoop.ts": "15d0bda6f68f039c8eff1869707b92e1fe035838e6c3a2c83fc68458520c6a82",
+    "agent/branchTargetPrompt.ts": "35165dfc8eead36858885393fc0a574097fe76e1e55a4aad604a35405a924a26",
     "agent/captureGuards.ts": "ae3e2e735196115235678411a942a5a99eeec0d6f8769b920e034b9d1a73e911",
-    "agent/leafStd.ts": "733da757e69838edb68d4ab5100f291f33f7ee308f36d84fdc9b88498cc9bc43",
-    "agent/revitTargetPrompt.ts": "7677818db9b0c61b7d5bb600cc403f025f58f6c34c1c008ebe5eabf8823bd2a0",
+    "agent/leafStd.ts": "85c7a1dbfc53a01584b13aaecd7fcafa70aaf512c2651326f3e460d8950e108a",
+    "agent/revitTargetPrompt.ts": "4fc67b14e116cea6beeff6b14dc4c3e79de4b55e4c6c63ae6849c5f9089a0313",
     "agent/systemPrompt.ts": "ada3c2609a728c252bad525d843b1d1901278407c0e1004342a7dcfa936b0813",
     "agent/tools/apsTestRun.ts": "4e4794a8ac035cff1a4237de827f3f6eee4d2540689a6ee9585fc24bd5031667",
-    "agent/tools/branchCompileCheck.ts": "8b02eba9e46b16f4a0a72f5ca1662693adbb42480714cb5b645f200108174ef5",
+    "agent/tools/branchCompileCheck.ts": "ec540fa473d418d5327e39939663059e343555625e864c00fc68b5f57267afd3",
     "agent/tools/decodeHtmlEntities.ts": "b6b21d03e6a861feb93efe98c963bdbf875590a7dbc90b7b5d6b4c9d7b9690f2",
     "agent/tools/fsTenantRepo.ts": "51d065a4394996e304463098205c341d4c42bebd438a1bc353ccda35a210db23",
     "agent/tools/repoPathSafety.ts": "e7883d6c9566923748759c036e2566b6e1dbd02388cc2851df639c7f62fb5673",
@@ -219,9 +219,9 @@
     "ports/wireGrant.ts": "ac9619a708b426ff3920c796497727497bc7e707d70a5a5503c759324e379904",
     "redact.ts": "1f0d0b8e7010b7789719c4a56c40fe0f61cfdc94fba06b5559b443f47cc14b2e",
     "registry/api-allowlist.json": "42a3f261110aaa8fe03610da1447474150cbab53da24f774a65945e0669913b5",
-    "registry/branchPackageSchema.ts": "28b94f356caf77e7adf1c3162388b33a8dccb8762c81adf616393a598ccab097",
-    "registry/pieces-registry.json": "3c0752e5bf67b5c4fa6f02e70e1ef651fb73ea7bb93cf39e85fe6cb626fea96d",
-    "registry/pieces.generated.ts": "60fc7a2dd51f9b4b88cdff1fcd689dd37626a0bdb7879b7c1d071cbabec62cef",
+    "registry/branchPackageSchema.ts": "b369635a0474fe6de36ecfd9605866203f09ca7be48d443995aa408354689b8b",
+    "registry/pieces-registry.json": "bc6670c68955fb8ec5b000dd4640a72b30d0ec44a7e710b2c453e7f0ffc3325a",
+    "registry/pieces.generated.ts": "ba3e48284f5b598a897a0099d3e9314210cfcb75182222ae385f7e0fad76bd87",
     "registry/registerTool.ts": "43a291686f86b1a681488514b3400859429e766a3f4aca543436947621be09c0",
     "registry/toolPackageSchema.ts": "9b1802e16d177b4a0ab3a7ee4434fe9657098fc0db0a1cf51eef39826c3660b4",
     "registry/ui-widget-catalog.json": "53bd9d7270fca63077800061ed80f5c71e89dceaa48e9303eb9707d740e92141",

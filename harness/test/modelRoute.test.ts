@@ -25,10 +25,11 @@ import { BRANCH_AUTHOR_STEP_TIMEOUT_MS, createBranchRoute } from "../src/ports/i
 import { execFileSync } from "node:child_process";
 import { AuthorLoop, GATEWAY_TARGET_UNSUPPORTED } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import * as compilePort from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
-import { branchCompileCheck, setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
+import { branchCompileCheck, branchMathEval, setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests, setBranchMathEvalForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
-import { BranchCompileRefusal, runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
-import { withLeafStd, withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
+import { BranchCompileRefusal, branchTargetPrompt, runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
+import { LEAF_STD_CSX, LEAF_STD_SIGNATURES, withLeafStd, withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
+import { leafCallHint } from "../src/agent/leafCallHint.js";
 import { prepareBranchPackage } from "../src/vendor/mushy-author/registry/branchPackageSchema.js";
 import { SpineTurnAdapter } from "../src/agent/spineTurnAdapter.js";
 import { createHarness } from "../src/server.js";
@@ -2913,6 +2914,350 @@ describe("Revit pieces registry invariant", () => {
         revitImplemented.some(v => v.hosts.revit!.impl === `Ctx.Rv.${method}`),
         `Missing implemented Revit verb for Ctx.Rv.${method}`,
       ).toBe(true);
+    }
+  });
+});
+
+describe("Branch authoring v3 infrastructure invariants", () => {
+  afterEach(() => {
+    setBranchCompileCheckForTests(null);
+    setBranchMathEvalForTests(null);
+  });
+
+  it("keeps leaf-std.csx v3 net48/load-safe and keeps LEAF_STD_SIGNATURES synchronized with leafCallHint", () => {
+    expect(LEAF_STD_CSX).not.toContain("${");
+    expect(LEAF_STD_CSX).not.toContain("\\");
+    expect(LEAF_STD_CSX).not.toContain("=>");
+    expect(LEAF_STD_CSX).not.toContain("Math.Clamp");
+    expect(LEAF_STD_CSX).not.toContain("double.IsFinite");
+    expect(LEAF_STD_CSX).not.toMatch(/\.ConstantWidth\b/);
+    const v3Helpers = [
+      "Leaf_TryBounds", "Leaf_TryBox", "Leaf_LockedLayers", "Leaf_UnlockedEntities",
+      "Leaf_DrawingBounds", "Leaf_Translate", "Leaf_Place", "Leaf_CopyEntity", "Leaf_CopyPlace",
+      "Leaf_PointInPoly", "Leaf_RectInPoly", "Leaf_ConvexHull", "Leaf_OffsetConvex",
+      "Leaf_ClipHalfPlane", "Leaf_FillConvexPoly", "Leaf_SamplePath", "Leaf_AllocateCounts",
+      "Leaf_ShelfPack", "Leaf_DropGravity", "Leaf_OrderNearest", "Leaf_FitInTriangleScale",
+    ];
+    for (const helper of v3Helpers) {
+      expect(LEAF_STD_CSX).toContain(`${helper}(`);
+      const hint = leafCallHint([`main.csx(10,5): CS1501: No overload for method '${helper}' takes 0 arguments`]);
+      expect(hint, `leafCallHint missed ${helper}`).toContain(helper);
+    }
+    const sigLines = LEAF_STD_SIGNATURES.split("\n").filter(Boolean);
+    for (const line of sigLines) {
+      const m = /^(.+? (Leaf_\w+)(?:<\w+>)?\([^)]*\))/.exec(line);
+      expect(m, `Unparseable LEAF_STD_SIGNATURES line: ${line}`).not.toBeNull();
+    }
+    const prompt = branchTargetPrompt();
+    expect(prompt).not.toContain('ent.Layer == "PANELS"');
+    expect(prompt).not.toContain('ent.Layer == "AREA-MARKS"');
+
+    // Addendum & L9: withLeafStd injects #load when only a lib/*.csx calls Leaf_*, and strips hostile leaf-std.csx
+    const libOnly = withLeafStd({ "main.csx": "return Helper();", "lib/helper.csx": "double Helper() { return Leaf_FitInTriangleScale(10, 10, 20); }" });
+    expect(libOnly["main.csx"]).toMatch(/^#load "lib\/leaf-std\.csx"\n/);
+    const stripped = withLeafStdProposal({ main_csx: "return 1;", lib: { "leaf-std.csx": "// spoof", "../bad.csx": "// bad" } }) as { lib: Record<string, unknown> };
+    expect(Object.hasOwn(stripped.lib, "leaf-std.csx")).toBe(false);
+  });
+
+  it("keeps DeepSeek thinking enabled by default and recovers once from a zero-call length truncation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "branch-trunc-"));
+    const prevEnv = { ...AVAILABLE_ENV, LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_PROVIDER_MAX_USD: "5",
+      LEAF_STUDIO_GATEWAY: "1", LEAF_STUDIO_GATEWAY_AUTHOR: "1",
+      STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: "sk-or-test-key" };
+    const model = "deepseek/deepseek-v4.1-flash";
+    const proposal = {
+      name: "trunc-recover", version: "1.0.0", description: "Recover from length truncation.",
+      params: { type: "object", properties: {}, required: [], additionalProperties: false },
+      returns: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+      capabilities: ["drawing.read"], hosts: { min_release: 2023, min_host_api: 1 },
+      timeout_ms: 10000, idempotent: true, main_csx: "return new { ok = true };", lib: {},
+    };
+    let stepCalls = 0;
+    let alwaysTruncate = false;
+    let seenNudge = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/models")) {
+        return Response.json({
+          data: [{
+            id: model,
+            supported_parameters: ["tools", "reasoning"],
+            architecture: { output_modalities: ["text"] },
+            context_length: 262144,
+            top_provider: { max_completion_tokens: 32768 },
+            pricing: { prompt: "0.00000014", completion: "0.00000042" },
+          }],
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }>; reasoning?: unknown };
+      expect(body.reasoning).toBeUndefined();
+      stepCalls++;
+      if (stepCalls === 1 || alwaysTruncate) {
+        const chunks = [
+          { choices: [{ index: 0, delta: { content: "" }, finish_reason: "length" }] },
+          { choices: [], usage: { prompt_tokens: 100, completion_tokens: 32768, cost: 0.01 } },
+        ];
+        return new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
+          { headers: { "content-type": "text/event-stream" } });
+      }
+      seenNudge = body.messages.some(m => m.role === "user" && m.content.includes("hit the output length limit before calling a tool"));
+      const args = JSON.stringify(proposal);
+      const chunks = [
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call-rec", function: { name: "submitBranchToolProposal", arguments: args } }] }, finish_reason: "tool_calls" }] },
+        { choices: [], usage: { prompt_tokens: 120, completion_tokens: 80, cost: 0.001 } },
+      ];
+      return new Response(chunks.map(c => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+    });
+    setBranchCompileCheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+    setBranchCompileNet48CheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+    try {
+      const chatGw = await resolveGateway("acme", { preset: "openrouter", model }, prevEnv, false);
+      const authorGw = await resolveGateway("acme", { preset: "openrouter", model }, prevEnv, true);
+      expect(chatGw.effort).toBeUndefined();
+      expect(authorGw.effort).toBeUndefined();
+
+      await createModelRouteAdmin({ grantsDir: dir, env: prevEnv }).set("acme", { choice: "gateway", model });
+      const route = await createBranchRoute(dir, prevEnv)("acme");
+      expect(route).not.toBeNull();
+      let submitted = false;
+      const res = await route!.runner({
+        description: "build tool", systemPrompt: branchTargetPrompt(), repoDir: dir,
+        grant: { kind: "api_key", apiKey: "unused" },
+        fsTenantRepo: { root: dir, readFile: () => "", exists: () => false, listDir: () => [] },
+        submitBranchToolProposal: async () => {
+          submitted = true;
+          return {
+            manifest: {} as never, package_path: "branch-tools/trunc-recover", files: ["main.csx"], contents: {}, package_digest: "d",
+          };
+        },
+      });
+      expect(submitted).toBe(true);
+      expect(res.telemetry?.turns).toBe(1);
+      // M-1: Settled tokens from the truncated attempt (100/32768) plus retry (120/80) match ProviderSpend.
+      expect(res.telemetry?.input_tokens).toBe(220);
+      expect(res.telemetry?.output_tokens).toBe(32848);
+      expect(stepCalls).toBe(2);
+      expect(seenNudge).toBe(true);
+
+      // A second consecutive truncation fails cleanly with provider_response_truncated (never loops).
+      stepCalls = 0;
+      alwaysTruncate = true;
+      await expect(route!.runner({
+        description: "build tool 2", systemPrompt: branchTargetPrompt(), repoDir: dir,
+        grant: { kind: "api_key", apiKey: "unused" },
+        fsTenantRepo: { root: dir, readFile: () => "", exists: () => false, listDir: () => [] },
+        submitBranchToolProposal: async () => ({
+          manifest: {} as never, package_path: "branch-tools/trunc-recover", files: ["main.csx"], contents: {}, package_digest: "d",
+        }),
+      })).rejects.toMatchObject({ code: "provider_response_truncated" });
+      expect(stepCalls).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces stageBranchLib call and byte caps and reports crashed eval-math as failed not unavailable", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "branch-v3-caps-"));
+    try {
+      const registered = new Map<string, (args: Record<string, unknown>) => Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }>>();
+      setBranchCompileCheckForTests(async () => ({
+        status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 },
+      }));
+      await runBranchTargetSession({
+        description: "cap check", systemPrompt: branchTargetPrompt(), repoDir: dir,
+        grant: { kind: "api_key", apiKey: "unused" },
+        fsTenantRepo: { root: dir, readFile: () => "", exists: () => false, listDir: () => [] },
+        submitBranchToolProposal: async () => ({
+          manifest: {} as never, package_path: "branch-tools/c", files: ["main.csx"], contents: {}, package_digest: "d",
+        }),
+      }, {
+        responses: {
+          tool(name, _d, _s, handler) { registered.set(name, handler); return name; },
+          createSdkMcpServer: o => o,
+          query: () => ({
+            close() {},
+            async *[Symbol.asyncIterator]() {
+              const stage = registered.get("stageBranchLib")!;
+              // L4: cumulative staged byte cap (400 KiB) blocks two 210 KiB modules
+              expect((await stage({ filename: "a.csx", source: "// " + "a".repeat(210 * 1024) })).isError).toBeUndefined();
+              const overBytes = await stage({ filename: "b.csx", source: "// " + "b".repeat(210 * 1024) });
+              expect(overBytes.isError).toBe(true);
+              expect(overBytes.content[0]!.text).toContain("400 KiB");
+              // M6: 24-call cap per session
+              for (let i = 1; i < 24; i++) {
+                expect((await stage({ filename: "a.csx", source: `// v${i}` })).isError).toBeUndefined();
+              }
+              const call25 = await stage({ filename: "a.csx", source: "// v25" });
+              expect(call25.isError).toBe(true);
+              expect(call25.content[0]!.text).toContain("max 24");
+              await registered.get("submitBranchToolProposal")!({
+                name: "c", version: "1.0.0", description: "c", params: {}, returns: {},
+                capabilities: ["drawing.read"], hosts: { min_release: 2023, min_host_api: 1 },
+                timeout_ms: 1000, idempotent: true, main_csx: "return 1;", lib: {},
+              });
+              yield { type: "result", subtype: "success", usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 1 };
+            },
+          }),
+        },
+        acceptedGraceMs: 10,
+      });
+
+      // M5 + H1: child process crash returns failed/crashed (never unavailable) and receives hard GC heap limit env
+      const envProbe = await branchMathEval({ code: "", entry_expression: "1" }, {
+        command: [process.execPath, "-e", 'console.log(JSON.stringify({schema:"leaf.eval-math.v1",ok:true,result:{heap:process.env.DOTNET_GCHeapHardLimit,diag:process.env.DOTNET_EnableDiagnostics},stdout:"",ms:1}))', "--"],
+      });
+      expect(envProbe).toMatchObject({ status: "ok", result: { heap: "0x10000000", diag: "0" } });
+      const crashed = await branchMathEval({ code: "", entry_expression: "1" }, {
+        command: [process.execPath, "-e", "process.exit(134)", "--"],
+      });
+      expect(crashed).toMatchObject({ status: "failed", decision: "crashed" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stages, pre-checks, merges lib modules and enforces testBranchMath caps and graceful fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "branch-v3-"));
+    try {
+      const registered = new Map<string, (args: Record<string, unknown>) => Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }>>();
+      let capturedProposal: Record<string, unknown> | undefined;
+      let compilePreChecks = 0;
+      setBranchCompileCheckForTests(async (_name, files) => {
+        compilePreChecks++;
+        if ((files["lib/bad.csx"] ?? "").includes("BROKEN")) {
+          return {
+            status: "refused", decision: "compile_failed",
+            diagnostics: ["lib/bad.csx(1,1): V19-01: Case-sensitive AutoCAD layer comparison."],
+            structured: [{ file: "lib/bad.csx", line: 1, column: 1, code: "V19-01", message: "Case-sensitive AutoCAD layer comparison." }],
+            ms: 1, summary: { pass: false, decision: "compile_failed", errors: 1 },
+          };
+        }
+        return { status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } };
+      });
+      setBranchMathEvalForTests(async req => {
+        if (req.entry_expression === "unavailable") return { status: "unavailable", code: "not_configured", ms: 0 };
+        return { status: "ok", result: { loaded: Object.keys(req.libs ?? {}).sort(), expr: req.entry_expression }, stdout: "", ms: 5 };
+      });
+
+      const sdk: BranchAuthorSdk = {
+        tool(name, _desc, _shape, handler) { registered.set(name, handler); return name; },
+        createSdkMcpServer: options => options,
+        query: () => ({
+          close() {},
+          async *[Symbol.asyncIterator]() {
+            const stage = registered.get("stageBranchLib")!;
+            const math = registered.get("testBranchMath")!;
+            const submit = registered.get("submitBranchToolProposal")!;
+            expect(stage).toBeDefined();
+            expect(math).toBeDefined();
+
+            // Invalid name and leaf-std.csx refused
+            expect((await stage({ filename: "leaf-std.csx", source: "// x" })).isError).toBe(true);
+            expect((await stage({ filename: "../evil.csx", source: "// x" })).isError).toBe(true);
+            expect((await stage({ filename: "r.csx", source: '#r "System.IO"' })).isError).toBe(true);
+
+            // Failed pre-check does not store broken lib or consume submit attempts
+            const bad = await stage({ filename: "bad.csx", source: "// BROKEN" });
+            expect(bad.isError).toBe(true);
+            expect(bad.content[0]!.text).toContain("V19-01");
+
+            // Valid stage stores modules
+            const ok1 = await stage({ filename: "geom.csx", source: "double Half(double x) { return x * 0.5; }" });
+            expect(ok1.isError).toBeUndefined();
+            expect(JSON.parse(ok1.content[0]!.text)).toMatchObject({ status: "STAGED", filename: "geom.csx", compile_checked: true });
+            const ok2 = await stage({ filename: "override.csx", source: "int X() { return 1; }" });
+            expect(ok2.isError).toBeUndefined();
+
+            // testBranchMath receives staged libs, degrades gracefully on unavailable, and caps at 4 calls
+            const m1 = await math({ code: "", entry_expression: "Half(10)" });
+            expect(m1.isError).toBeUndefined();
+            expect(JSON.parse(m1.content[0]!.text)).toMatchObject({
+              status: "OK", result: { loaded: ["geom.csx", "override.csx"] }, remaining_calls: 3,
+            });
+            const m2 = await math({ code: "", entry_expression: "unavailable" });
+            expect(m2.isError).toBeUndefined();
+            expect(JSON.parse(m2.content[0]!.text)).toMatchObject({ status: "UNAVAILABLE", remaining_calls: 2 });
+            await math({ code: "", entry_expression: "1+1" });
+            await math({ code: "", entry_expression: "2+2" });
+            const m5 = await math({ code: "", entry_expression: "3+3" });
+            expect(m5.isError).toBe(true);
+            expect(m5.content[0]!.text).toContain("max 4");
+
+            // submitBranchToolProposal merges stagedLibs under explicit proposal.lib keys
+            const sub = await submit({
+              name: "v3-demo", version: "1.0.0", description: "demo",
+              params: { type: "object", properties: {} }, returns: { type: "object" },
+              capabilities: ["drawing.read"], hosts: { min_release: 2023, min_host_api: 1 },
+              timeout_ms: 10000, idempotent: true, main_csx: "return new { ok = true };",
+              lib: { "override.csx": "int X() { return 2; }" },
+            });
+            expect(sub.isError).toBeUndefined();
+            yield { type: "result", subtype: "success", usage: { input_tokens: 10, output_tokens: 5 }, num_turns: 1 };
+          },
+        }),
+      };
+
+      await runBranchTargetSession({
+        description: "v3 stage and math test", systemPrompt: branchTargetPrompt(), repoDir: dir,
+        grant: { kind: "api_key", apiKey: "unused" },
+        fsTenantRepo: { root: dir, readFile: () => "", exists: () => false, listDir: () => [] },
+        submitBranchToolProposal: async proposal => {
+          capturedProposal = proposal as Record<string, unknown>;
+          return { manifest: {} as never, package_path: "branch-tools/v3-demo", files: ["main.csx"], contents: {}, package_digest: "d" };
+        },
+      }, { responses: sdk, acceptedGraceMs: 10 });
+
+      expect(compilePreChecks).toBe(3);
+      expect(capturedProposal?.lib).toEqual({
+        "geom.csx": "double Half(double x) { return x * 0.5; }",
+        "override.csx": "int X() { return 2; }",
+      });
+
+      // Unconfigured branchMathEval degrades cleanly without throwing
+      setBranchMathEvalForTests(null);
+      const prevBin = process.env.LEAF_BRANCH_COMPILE_BIN;
+      delete process.env.LEAF_BRANCH_COMPILE_BIN;
+      try {
+        expect(await branchMathEval({ code: "", entry_expression: "1+1" })).toMatchObject({ status: "unavailable", code: "not_configured" });
+      } finally {
+        if (prevBin !== undefined) process.env.LEAF_BRANCH_COMPILE_BIN = prevBin;
+      }
+
+      // Archicad target does not register Branch-only stageBranchLib / testBranchMath tools
+      const archicadTools = new Set<string>();
+      await runBranchTargetSession({
+        target: "archicad", description: "archicad check", systemPrompt: "unused", repoDir: dir,
+        grant: { kind: "api_key", apiKey: "unused" },
+        fsTenantRepo: { root: dir, readFile: () => "", exists: () => false, listDir: () => [] },
+        submitBranchToolProposal: async () => ({
+          manifest: {} as never, package_path: "archicad-tools/a", files: ["main.csx"], contents: {}, package_digest: "d",
+        }),
+      }, {
+        responses: {
+          tool(name, _d, _s, handler) {
+            archicadTools.add(name);
+            if (name === "submitBranchToolProposal") registered.set("ac_submit", handler);
+            return name;
+          },
+          createSdkMcpServer: o => o,
+          query: () => ({
+            close() {},
+            async *[Symbol.asyncIterator]() {
+              await registered.get("ac_submit")!({
+                name: "a", version: "1.0.0", description: "a", params: {}, returns: {},
+                capabilities: [], hosts: { archicad_min: 28 }, timeout_ms: 1000, idempotent: true, main_csx: "return 1;", lib: {},
+              });
+              yield { type: "result", subtype: "success", usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 1 };
+            },
+          }),
+        },
+        acceptedGraceMs: 10,
+      });
+      expect(archicadTools.has("stageBranchLib")).toBe(false);
+      expect(archicadTools.has("testBranchMath")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

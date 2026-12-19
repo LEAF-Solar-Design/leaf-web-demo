@@ -136,6 +136,7 @@ async function decode(response: Response, text: (fragment: string) => void,
     if (finish !== (calls.size ? "tool_calls" : "stop")) {
       // "length" means the output cap was hit; log the reason so a truncated build is diagnosable.
       console.error(`[harness] provider stream ended finish_reason=${JSON.stringify(finish.slice(0, 32))} calls=${calls.size}`);
+      if (finish === "length" && calls.size === 0) throw new ProviderError("provider_response_truncated", 502);
       throw invalid();
     }
     const output: Step["output"] = [];

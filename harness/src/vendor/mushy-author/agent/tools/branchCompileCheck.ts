@@ -150,7 +150,7 @@ const archicadReport = z.object({
 });
 
 function diagnostic(text: string): BranchCompileDiagnostic {
-  const match = /^([A-Za-z0-9_./-]{1,200})\((\d{1,6}),(\d{1,6})\): (CS\d{4}|scan): (.{1,500})$/.exec(text);
+  const match = /^([A-Za-z0-9_./-]{1,200})\((\d{1,6}),(\d{1,6})\): (CS\d{4}|scan|V19-\d{2}): (.{1,500})$/.exec(text);
   if (!match) return { file: "", line: 0, column: 0, code: "unparsed", message: text.slice(0, 500) };
   return { file: match[1], line: Number(match[2]), column: Number(match[3]), code: match[4], message: match[5] };
 }
@@ -284,6 +284,146 @@ export async function branchCompileCheck(packageName: string, files: Record<stri
     }
   } catch {
     return unavailable("spawn_failed", Math.round(performance.now() - start));
+  } finally {
+    release();
+  }
+}
+
+export interface BranchMathEvalRequest {
+  code: string;
+  entry_expression: string;
+  libs?: Record<string, string>;
+}
+
+export type BranchMathEvalDecision = "scan_failed" | "compile_failed" | "runtime_error" | "timeout" | "malformed" | "crashed";
+
+export type BranchMathEvalOutcome = (
+  | { status: "ok"; result: unknown; stdout: string }
+  | { status: "failed"; decision: BranchMathEvalDecision; diagnostics: string[] }
+  | { status: "unavailable"; code: UnavailableCode }
+) & { ms: number };
+
+export interface BranchMathEvalOptions {
+  bin?: string;
+  timeoutMs?: number;
+  command?: string[];
+}
+
+let testMathEval: typeof branchMathEval | null = null;
+export function setBranchMathEvalForTests(fn: typeof branchMathEval | null): void {
+  testMathEval = fn;
+}
+
+const mathEvalOkReport = z.strictObject({
+  schema: z.literal("leaf.eval-math.v1"),
+  ok: z.literal(true),
+  result: z.unknown(),
+  stdout: z.string(),
+  ms: z.number().int().nonnegative(),
+});
+
+const mathEvalFailReport = z.strictObject({
+  schema: z.literal("leaf.eval-math.v1"),
+  ok: z.literal(false),
+  decision: z.enum(["scan_failed", "compile_failed", "runtime_error", "timeout", "malformed"]),
+  diagnostics: z.array(z.string()).max(25),
+  ms: z.number().int().nonnegative(),
+});
+
+const MAX_MATH_EVAL_STDOUT_BYTES = 8 * 1024;
+const MAX_MATH_EVAL_TIMEOUT_MS = 5_000;
+
+function parseMathEvalOutput(stdout: Buffer, exit: number | null, ms: number): BranchMathEvalOutcome {
+  try {
+    const raw = parseJsonLine(stdout);
+    if (exit === 0) {
+      const ok = mathEvalOkReport.safeParse(raw);
+      if (ok.success) return { status: "ok", result: ok.data.result, stdout: ok.data.stdout, ms };
+    }
+    if (exit === 1) {
+      const fail = mathEvalFailReport.safeParse(raw);
+      if (fail.success) return { status: "failed", decision: fail.data.decision, diagnostics: fail.data.diagnostics, ms };
+    }
+  } catch { /* Malformed output fails closed. */ }
+  return { status: "failed", decision: "crashed", diagnostics: ["math self-test returned invalid output or aborted"], ms };
+}
+
+/**
+ * Sandboxed host-free pure-math C# evaluator using ToolCheckPortable --eval-math.
+ * Enforces a strict Roslyn allowlist inside the child process, scrubbed environment,
+ * hard <=5s wall timeout, and hard 8 KiB stdout cap.
+ */
+export async function branchMathEval(
+  req: BranchMathEvalRequest,
+  opts: BranchMathEvalOptions = {},
+): Promise<BranchMathEvalOutcome> {
+  if (testMathEval) return testMathEval(req, opts);
+  const start = performance.now();
+  const timeoutMs = Math.min(Math.max(100, opts.timeoutMs ?? MAX_MATH_EVAL_TIMEOUT_MS), MAX_MATH_EVAL_TIMEOUT_MS);
+  const deadline = start + timeoutMs;
+  const bin = opts.bin ?? process.env.LEAF_BRANCH_COMPILE_BIN;
+  if (!bin && !opts.command) return { status: "unavailable", code: "not_configured", ms: 0 };
+  if (!await acquire(deadline)) return { status: "unavailable", code: "busy", ms: Math.round(performance.now() - start) };
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "branch-math-"));
+    try {
+      const reqPath = join(dir, "request.json");
+      await writeFile(reqPath, JSON.stringify({
+        code: req.code,
+        entry_expression: req.entry_expression,
+        libs: req.libs ?? {},
+      }), "utf8");
+      const elapsed = () => Math.round(performance.now() - start);
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return { status: "unavailable", code: "timeout", ms: elapsed() };
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? "", HOME: dir,
+        DOTNET_CLI_TELEMETRY_OPTOUT: "1", DOTNET_NOLOGO: "1", DOTNET_gcServer: "0",
+        DOTNET_GCHeapHardLimit: "0x10000000", DOTNET_EnableDiagnostics: "0",
+      };
+      Object.defineProperty(env, "NODE_V8_COVERAGE", { value: undefined });
+      const command = opts.command ?? [bin!];
+      const child = spawn(command[0], [...command.slice(1), "--eval-math", reqPath], {
+        cwd: dir, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "ignore"], env,
+      });
+      return await new Promise<BranchMathEvalOutcome>(resolve => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        let failure: UnavailableCode | undefined;
+        const stop = (code: UnavailableCode) => {
+          if (failure) return;
+          failure = code;
+          child.kill("SIGKILL");
+        };
+        const timer = setTimeout(() => stop("timeout"), remaining);
+        child.stdout.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > MAX_MATH_EVAL_STDOUT_BYTES) stop("bad_output");
+          else chunks.push(chunk);
+        });
+        child.stdout.on("error", () => stop("bad_output"));
+        child.on("error", () => { failure ??= "spawn_failed"; });
+        child.once("close", (exit, signal) => {
+          clearTimeout(timer);
+          if (performance.now() >= deadline) failure ??= "timeout";
+          if (failure === "timeout") {
+            resolve({ status: "failed", decision: "timeout", diagnostics: ["math self-test exceeded 5s timeout"], ms: elapsed() });
+            return;
+          }
+          if (failure === "bad_output" || signal) {
+            resolve({ status: "failed", decision: "crashed", diagnostics: ["math self-test aborted or exceeded 8 KiB output cap"], ms: elapsed() });
+            return;
+          }
+          resolve(failure
+            ? { status: "unavailable", code: failure, ms: elapsed() }
+            : parseMathEvalOutput(Buffer.concat(chunks), exit, elapsed()));
+        });
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  } catch {
+    return { status: "unavailable", code: "spawn_failed", ms: Math.round(performance.now() - start) };
   } finally {
     release();
   }
