@@ -3487,6 +3487,13 @@ class CustomizationService:
             )
         else:
             tenant_id, binding = authorized_actor
+            if (
+                tenant_id != _tenant_id(tenant)
+                or binding.tenant_id != tenant_id
+                or binding.verified is not True
+                or binding.subject != getattr(tenant, "subject", None)
+            ):
+                raise CustomizationServiceError("tenant_identity_binding_unavailable", 403)
 
         # Strict tenant + actor lookup: missing or cross-tenant parent is always 404.
         try:

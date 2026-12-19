@@ -1597,7 +1597,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         tenant_id: str,
         parent_change_set_id: str,
         expected_parent_commit: str,
-        expected_parent_row_version: Optional[int] = None,
+        expected_parent_row_version: int,
         change_set_id: str,
         idempotency_key: str,
         base_commit: str,
@@ -1627,9 +1627,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         tenant_id = require_bounded(tenant_id, "tenant_id", 200)
         parent_change_set_id = require_uuid(parent_change_set_id)
         expected_parent_commit = require_sha(expected_parent_commit, 40, "expected_parent_commit")
-        if expected_parent_row_version is not None and (
-            type(expected_parent_row_version) is not int or expected_parent_row_version < 0
-        ):
+        if type(expected_parent_row_version) is not int or expected_parent_row_version < 0:
             raise ValueError("expected_parent_row_version must be a non-negative integer")
         change_set_id = require_uuid(change_set_id)
         idempotency_key = require_bounded(idempotency_key, "idempotency_key", 190)
@@ -1686,7 +1684,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
             if (
                 parent.staged_commit != expected_parent_commit
                 or parent.state not in {ChangeState.STAGED, ChangeState.PUBLISHED}
-                or (expected_parent_row_version is not None and parent.version != expected_parent_row_version)
+                or parent.version != expected_parent_row_version
             ):
                 raise ChangeSetConflictError("stale_parent")
             superseding = conn.execute(

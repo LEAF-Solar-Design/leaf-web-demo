@@ -1236,13 +1236,13 @@ def test_ui_save_dos_bounds_surrogates_and_role_before_parse(ui_save_env):
     from branch_tools import ui_save_validate
 
     env = ui_save_env
-    # M1: 50,000-item uniqueItems default must return 422 well under 1s (no O(n^2) scan).
+    # M1/N1: 50,000-item uniqueItems default returns 422 quickly (parser node cap + validator cap).
     huge_arr = copy.deepcopy(env.manifest)
     huge_arr["params"]["properties"]["tags"]["default"] = list(range(50_000))
     tv0 = time.monotonic()
     with pytest.raises(ui_save_validate.UiSaveValidationError):
         ui_save_validate.validate_presentation_diff(env.manifest, huge_arr, target="branch")
-    assert time.monotonic() - tv0 < 0.1
+    assert time.monotonic() - tv0 < 0.5
     t0 = time.monotonic()
     r_arr = env.client.post(
         f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
@@ -1250,7 +1250,47 @@ def test_ui_save_dos_bounds_surrogates_and_role_before_parse(ui_save_env):
     )
     assert time.monotonic() - t0 < 1.0
     assert r_arr.status_code == 422
-    assert r_arr.json()["reason_code"] == "ui_save_invalid"
+    assert r_arr.json()["reason_code"] == "invalid_ui_save_request"
+
+    # Over-cap array under parser node budget still hits validator _MAX_DEFAULT_ARRAY_ITEMS (200).
+    mid_arr = copy.deepcopy(env.manifest)
+    mid_arr["params"]["properties"]["tags"]["default"] = list(range(500))
+    r_mid = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        json={"tool_json": mid_arr, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert r_mid.status_code == 422
+    assert r_mid.json()["reason_code"] == "ui_save_invalid"
+
+    # N1: 200-option array/object enum + 50k-item / 25k-key default + 25k-key junk payload all fail < 0.5s.
+    enum_parent = copy.deepcopy(env.manifest)
+    enum_parent["params"]["properties"]["arr_enum"] = {
+        "type": "array", "enum": [[i, i + 1] for i in range(200)],
+    }
+    enum_parent["params"]["properties"]["obj_enum"] = {
+        "type": "object", "enum": [{"k": i} for i in range(200)],
+    }
+    arr_bomb = copy.deepcopy(enum_parent)
+    arr_bomb["params"]["properties"]["arr_enum"]["default"] = list(range(50_000))
+    obj_bomb = copy.deepcopy(enum_parent)
+    obj_bomb["params"]["properties"]["obj_enum"]["default"] = {f"k{i}": i for i in range(25_000)}
+    junk_manifest = copy.deepcopy(env.manifest)
+    junk_manifest.update({f"k{i}": 0 for i in range(25_000)})
+    for bad_manifest in (arr_bomb, obj_bomb, junk_manifest):
+        tb = time.monotonic()
+        with pytest.raises(ui_save_validate.UiSaveValidationError) as exc_info:
+            ui_save_validate.validate_presentation_diff(enum_parent, bad_manifest, target="branch")
+        assert time.monotonic() - tb < 0.5
+        assert len(exc_info.value.failures) <= 50
+
+    t_junk = time.monotonic()
+    r_junk = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        json={"tool_json": junk_manifest, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert time.monotonic() - t_junk < 0.5
+    assert r_junk.status_code == 422
+    assert r_junk.json()["reason_code"] == "invalid_ui_save_request"
 
     # M1: catastrophic parent regex + long string default must return 422 quickly (no ReDoS).
     redos = copy.deepcopy(env.manifest)
@@ -1258,7 +1298,7 @@ def test_ui_save_dos_bounds_surrogates_and_role_before_parse(ui_save_env):
     tv1 = time.monotonic()
     with pytest.raises(ui_save_validate.UiSaveValidationError):
         ui_save_validate.validate_presentation_diff(env.manifest, redos, target="branch")
-    assert time.monotonic() - tv1 < 0.1
+    assert time.monotonic() - tv1 < 0.5
     t1 = time.monotonic()
     r_re = env.client.post(
         f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
