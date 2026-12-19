@@ -15,8 +15,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { studioAuthorPrompt } from "./systemPrompt.js";
 import {
-  BranchAuthorFailure, BranchCompileRefusal, branchTargetPrompt, runBranchTargetSession, type BranchCompileFeedback,
-  type BranchAuthorResult, type BranchAuthorRunner,
+  BranchAuthorFailure, BranchCompileRefusal, BranchExecRefusal, branchTargetPrompt, isBranchRecipeProposal,
+  runBranchTargetSession, type BranchCompileFeedback, type BranchAuthorResult, type BranchAuthorRunner,
 } from "./branchTargetPrompt.js";
 import { archicadTargetPrompt } from "./archicadTargetPrompt.js";
 import { revitTargetPrompt } from "./revitTargetPrompt.js";
@@ -29,6 +29,7 @@ import {
 } from "./tools/submitBranchToolProposal.js";
 import { validateBranchPackage, type BranchManifest, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 import { branchCompileCheck, branchCompileDecision, branchCompileDisabled, branchHostFloor } from "./tools/branchCompileCheck.js";
+import { branchExecVerify, branchExecVerifyDisabled, type BranchExecAttempt } from "./tools/branchExecVerify.js";
 import { CSHARP_PARSER_ERROR_CODES, decodeOperatorEntities } from "./tools/decodeHtmlEntities.js";
 import { FsTenantRepo } from "./tools/fsTenantRepo.js";
 import { authorSettlementTokens } from "../ports/impl/usdBudget.js";
@@ -107,6 +108,7 @@ export interface StageCustomizationResponse extends Partial<AuthorResponse> {
   receipt: StagedCustomizationReceipt & Partial<BranchStageMetadata>;
   branch_package?: BranchManifest;
   compile_attempts?: BranchCompileAttempt[];
+  exec_attempts?: BranchExecAttempt[];
   /** Settled USD of a metered author session (P4-S2c); absent when unmetered. */
   author_cost_usd?: number;
 }
@@ -677,6 +679,7 @@ export class AuthorLoop {
     compileAttempts: BranchCompileAttempt[],
     definitions: unknown,
     revision?: { packagePath: string; version: string },
+    execAttempts: BranchExecAttempt[] = [],
   ): Promise<{ submission: BranchSubmissionResult; run: BranchAuthorResult }> {
     const target = request.target === "archicad" || request.target === "revit" ? request.target : "branch";
     const scriptHost = target !== "branch";
@@ -719,6 +722,7 @@ export class AuthorLoop {
         fsTenantRepo: new FsTenantRepo(repoDir),
         submitBranchToolProposal: async proposal => {
           if (submission) throw new AuthorLoopError("V16: only one branch package may be submitted", 422);
+          const isRecipe = isBranchRecipeProposal(proposal);
           const session = `${target}-author:${request.changeSetId}`;
           const now = new Date();
           // Branch only: every package carries the vetted lib/leaf-std.csx (a model copy is
@@ -811,6 +815,48 @@ export class AuthorLoop {
               console.error(`[harness] branch net48 check: decision=${branchCompileDecision(outcome48)} ms=${outcome48.ms} min_release=${"min_release" in manifest.hosts ? manifest.hosts.min_release : undefined} tenant=${tenantId}`);
             }
           }
+          if (!scriptHost && !branchExecVerifyDisabled() && (!isRecipe || request.drawingSeed !== undefined)) {
+            scrub.progress?.("exec_verify", execAttempts.length + 1);
+            const execOutcome = await branchExecVerify({
+              packageName: manifest.name,
+              manifest,
+              files,
+              description,
+              drawingSeed: request.drawingSeed,
+              runner: this.ports.branchExecRunner,
+            });
+            if (execAttempts.length < 4) {
+              execAttempts.push({
+                n: execAttempts.length + 1,
+                status: execOutcome.status,
+                ...(execOutcome.status === "failed"
+                  ? { code: execOutcome.code }
+                  : execOutcome.status === "skipped"
+                    ? { code: execOutcome.reason }
+                    : {}),
+                ms: execOutcome.ms,
+                drawing: execOutcome.drawing,
+                created: execOutcome.status === "skipped" ? 0 : execOutcome.delta.created.length,
+                updated: execOutcome.status === "skipped" ? 0 : execOutcome.delta.updated.length,
+                erased: execOutcome.status === "skipped" ? 0 : execOutcome.delta.erased.length,
+                diagnostics: execOutcome.status === "failed" ? execOutcome.diagnostics.slice(0, 5) : [],
+              });
+            }
+            const execCode = execOutcome.status === "failed" ? execOutcome.code
+              : execOutcome.status === "skipped" ? execOutcome.reason : "pass";
+            console.error(`[harness] branch exec verify: status=${execOutcome.status} code=${execCode} drawing=${execOutcome.drawing} ms=${execOutcome.ms} tenant=${tenantId}`);
+            scrub.progress?.(`exec_${execOutcome.status}`, execAttempts.length);
+            if (execOutcome.status === "failed") {
+              const path = `${target}-tools/${manifest.name}/main.csx`;
+              throw new BranchExecRefusal(path, execOutcome.message, {
+                code: execOutcome.code,
+                drawing: execOutcome.drawing,
+                delta: execOutcome.delta,
+                diagnostics: execOutcome.diagnostics,
+                message: execOutcome.message,
+              });
+            }
+          }
           if (!sessionOpen || submission) throw new AuthorLoopError("V16: submission is closed", 422);
           const result = submitBranchToolProposal(repoDir, proposal, {
             session, now, targetToolName: request.targetToolName, toolName: request.toolName, target,
@@ -836,7 +882,7 @@ export class AuthorLoop {
       if (spendError !== error) throw spendError;
       if (error instanceof BranchAuthorFailure) {
         throw withAuthorCostUsd(
-          new AuthorLoopError(error.message, 422, [], error.reason, error.compile),
+          new AuthorLoopError(error.message, 422, error.diagnostics ?? [], error.reason, error.compile),
           authorCostOf(error),
         );
       }
@@ -1688,6 +1734,7 @@ export class AuthorLoop {
       // Timing only: worktree_ready minus create_or_resume, less the git substeps, is the fence's database cost.
       scrub.progress?.("worktree_ready");
       const compileAttempts: BranchCompileAttempt[] = [];
+      const execAttempts: BranchExecAttempt[] = [];
       try {
         const stagedSha = change.stagedSha;
         if (stagedSha !== null) {
@@ -1775,7 +1822,7 @@ export class AuthorLoop {
             ? await runFenced(() => this.prepareBranchRevision(change.dir, name, request.revisionBaseCommit, target === "revit"))
             : undefined;
           const { submission, run } = await this.authorBranchInRepo(
-            tenantId, description, change.dir, request, scrub, compileAttempts, definitions, revision,
+            tenantId, description, change.dir, request, scrub, compileAttempts, definitions, revision, execAttempts,
           );
           scrub.progress?.("commit");
           const { stagedCommit, catalogDigest, metadata } = await runFenced(() => {
@@ -1850,7 +1897,10 @@ export class AuthorLoop {
             idempotency_key: request.idempotencyKey,
             ...metadata,
           });
-          const history = compileAttempts.length ? { compile_attempts: compileAttempts } : {};
+          const history = {
+            ...(compileAttempts.length ? { compile_attempts: compileAttempts } : {}),
+            ...(execAttempts.length ? { exec_attempts: execAttempts } : {}),
+          };
           scrub.progress?.("record");
           await coordination.recordStaged({ ...receipt, ...history });
           this.captureUpstream({

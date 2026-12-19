@@ -79,7 +79,7 @@ import { handleLabGeneration, handleLabFence, LAB_GENERATION_MAX_BODY_BYTES, LAB
 import { handleLabOps, handleLabChanges, LAB_OPS_MAX_BODY_BYTES, LAB_CHANGES_MAX_BODY_BYTES } from "./lab/labHistory.js";
 import { classifyRoute } from "./routing.js";
 import {
-  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_PATH, runArchicadHostRun, closeHostRunWorkers, type HostRunOptions,
+  HOST_RUN_MAX_BODY_BYTES, HOST_RUN_MAX_SEED_BYTES, HOST_RUN_PATH, runArchicadHostRun, closeHostRunWorkers, type HostRunOptions,
 } from "./hostRun/archicadHostRun.js";
 import {
   DEFAULT_TENANT,
@@ -1979,6 +1979,17 @@ export function createHarness(ports: HarnessPorts, opts?: {
             (typeof revisionBaseCommit !== "string" || !/^[0-9a-f]{40}$/.test(revisionBaseCommit))) {
           return send(res, 400, { error: { message: "revisionBaseCommit must be a 40-hex commit" } });
         }
+        const rawDrawingSeed = body.drawingSeed ?? body.drawing_seed;
+        let drawingSeed: Record<string, unknown> | undefined;
+        if (rawDrawingSeed !== undefined && rawDrawingSeed !== null) {
+          if (typeof rawDrawingSeed !== "object" || Array.isArray(rawDrawingSeed)) {
+            return send(res, 400, { error: { message: "drawingSeed must be a JSON object" } });
+          }
+          if (Buffer.byteLength(JSON.stringify(rawDrawingSeed), "utf8") > HOST_RUN_MAX_SEED_BYTES) {
+            return send(res, 413, { error: { message: "drawingSeed exceeds size limit" } });
+          }
+          drawingSeed = rawDrawingSeed as Record<string, unknown>;
+        }
         const tenant = tenantForRequest(req, body);
         const description = requiredText(body, "description");
         const services = req.headers["x-author-services"];
@@ -2006,6 +2017,7 @@ export function createHarness(ports: HarnessPorts, opts?: {
             ...(spend.options.budgetUsd === undefined ? {} : { budgetUsd: spend.options.budgetUsd }),
             ...(spend.options.credentialGrant === undefined
               ? {} : { credentialGrant: spend.options.credentialGrant }),
+            ...(drawingSeed === undefined ? {} : { drawingSeed }),
           });
         const out = await withGatewayKey(reqGatewayKey, () =>
           (noServices || routed || spend.options.credentialGrant !== undefined)

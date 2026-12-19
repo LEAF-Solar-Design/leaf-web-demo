@@ -1347,6 +1347,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private List<Vertex> vertices = new List<Vertex>();
         private bool closed;
         private double elevation;
+        private Vector3d normal = Vector3d.ZAxis;
 
         public Polyline() { }
         public Polyline(int vertices) { if (vertices < 0) throw new ArgumentOutOfRangeException(nameof(vertices)); }
@@ -1354,7 +1355,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public int NumberOfVertices => vertices.Count;
         public new bool Closed { get => closed; set { W(); closed = value; } }
         public double Elevation { get => elevation; set { W(); Finite(value, "Elevation"); elevation = value; } }
-        public Vector3d Normal => Vector3d.ZAxis;
+        public Vector3d Normal { get => normal; set { W(); Finite(new Point3d(value.X, value.Y, value.Z)); normal = value.GetNormal(); } }
         public bool HasBulges => vertices.Any(v => v.Bulge != 0);
 
         public double ConstantWidth
@@ -1708,6 +1709,31 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private static void Check(short index) { if (index < 0 || index > 3) throw new ArgumentOutOfRangeException(nameof(index), "eInvalidIndex"); }
     }
 
+    public class Face : Entity
+    {
+        private Point3d[] corners = new Point3d[4];
+        public Face() { Leaf.AutoCAD.Emulator.Budget.Points(4); }
+        public Face(Point3d pt0, Point3d pt1, Point3d pt2, Point3d pt3, bool e0, bool e1, bool e2, bool e3) : this()
+        {
+            foreach (var p in new[] { pt0, pt1, pt2, pt3 }) Finite(p);
+            corners = new[] { pt0, pt1, pt2, pt3 };
+        }
+        public Point3d GetVertexAt(short index) { if (index < 0 || index > 3) throw new ArgumentOutOfRangeException(nameof(index), "eInvalidIndex"); return corners[index]; }
+        public void SetVertexAt(short index, Point3d point) { W(); if (index < 0 || index > 3) throw new ArgumentOutOfRangeException(nameof(index), "eInvalidIndex"); Finite(point); corners[index] = point; }
+        internal override string Kind => "Face";
+        internal override bool OutlineClosed => true;
+        internal override IReadOnlyList<Point3d> Outline() => corners[2] == corners[3] ? new[] { corners[0], corners[1], corners[2] } : corners;
+        internal override void Transform(Matrix3d m) { for (int i = 0; i < 4; i++) corners[i] = m * corners[i]; }
+        internal override DBObject Copy() { var c = (Face)base.Copy(); c.corners = (Point3d[])corners.Clone(); return c; }
+    }
+
+    public class Region : Entity
+    {
+        public double Area => 0;
+        internal override string Kind => "Region";
+        internal override void Transform(Matrix3d m) { }
+    }
+
     public enum AttachmentPoint
     {
         TopLeft = 1, TopCenter, TopRight,
@@ -1794,6 +1820,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         private Point3d position;
         private double rotation;
         private Scale3d scale = new Scale3d(1);
+        private Vector3d normal = Vector3d.ZAxis;
         private readonly long block;
         public AttributeCollection AttributeCollection { get; private set; }
         internal override DBObject Copy()
@@ -1819,6 +1846,7 @@ namespace Autodesk.AutoCAD.DatabaseServices
         public Point3d Position { get => position; set { W(); Finite(value); position = value; } }
         public double Rotation { get => rotation; set { W(); Finite(value, "Rotation"); rotation = value; } }
         public Scale3d ScaleFactors { get => scale; set { W(); scale = value; } }
+        public Vector3d Normal { get => normal; set { W(); Finite(new Point3d(value.X, value.Y, value.Z)); normal = value.GetNormal(); } }
         public ObjectId BlockTableRecord => new ObjectId(Definition, block);
         public string Name => (Definition.Lookup(block) as Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)?.Name ?? "";
         // A single flat, closed centreline can be projected exactly without exploding a definition.

@@ -19,6 +19,7 @@ import {
   branchCompileCheck, branchCompileDisabled, branchMathEval,
   type BranchCompileDiagnostic, type BranchCompileSummary,
 } from "./tools/branchCompileCheck.js";
+import type { BranchExecFeedback } from "./tools/branchExecVerify.js";
 import { BranchPackageError, MAX_PICK_INPUTS, PICK_DXF_NAMES, PICK_MIN_HOST_API, type CadPackageTarget } from "../registry/branchPackageSchema.js";
 
 import { repositoryReader } from "../../../agent/repositoryReader.js";
@@ -89,7 +90,7 @@ Studio sets hosts.min_release to 2023 when both compile and to 2025 otherwise, k
 Prefer APIs available on .NET Framework 4.8 (no MaxBy, MinBy, Chunk, DistinctBy, index-from-end, ranges or records) to reach AutoCAD 2023 and 2024 users.
 Fix compile and API-allowlist errors reported as V18 diagnostics and resubmit.
 Write C# operators literally (&&, <, >); never HTML entities.
-After a successful submission, end the turn at once with the single word Done: no summary, no more tool calls. Success still does not prove CAD execution. Do not call an APS Python test.
+After a successful submission, end the turn at once with the single word Done: no summary, no more tool calls. Before accepting a Branch submission, Studio executes the compiled tool on the project drawing (or an off-origin test drawing when none is loaded) and verifies three runtime facts: (1) drawing.write tools create or genuinely transform entities (read-only tools return non-null JSON), (2) locked layers remain completely untouched, and (3) placed/moved geometry stays inside any picked/site boundary and within sane off-origin coordinates. If execution verification fails (V20), you get at most one repair turn with the runtime diagnostic before the build fails honestly. Do not call an APS Python test.
 
 ToolGlobals exposes Ctx (IToolContext): Db (Database), Doc (Document), Ed (Editor,
 identity only), Args (JObject), Cancel (CancellationToken), Log (IToolLog), and Service.
@@ -464,15 +465,31 @@ export class BranchCompileRefusal extends BranchPackageError {
   }
 }
 
+export class BranchExecRefusal extends BranchPackageError {
+  constructor(path: string, message: string, readonly exec: BranchExecFeedback) {
+    super([{ rule: "V20", path, message }]);
+  }
+}
+
 export class BranchTokenLimitError extends Error {
   constructor() { super("This build exceeded its token limit."); }
 }
 
 export class BranchAuthorFailure extends Error {
-  constructor(message: string, readonly reason: Readonly<Record<string, string | number>>, readonly compile?: BranchCompileFeedback) {
+  constructor(
+    message: string,
+    readonly reason: Readonly<Record<string, string | number>>,
+    readonly compile?: BranchCompileFeedback,
+    readonly diagnostics?: string[],
+  ) {
     super(message);
     this.name = "BranchAuthorFailure";
   }
+}
+
+const recipeProposals = new WeakSet<object>();
+export function isBranchRecipeProposal(proposal: unknown): boolean {
+  return proposal !== null && typeof proposal === "object" && recipeProposals.has(proposal);
 }
 
 export interface BranchAuthorInput {
@@ -557,6 +574,7 @@ export async function runBranchTargetSession(
       : ductProposal(input.description, input.toolName ?? undefined)
         ?? roofProposal(input.description, input.toolName ?? undefined, process.env);
     if (recipe) {
+      recipeProposals.add(recipe);
       await input.submitBranchToolProposal(recipe);
       return { preview: recipe.description, telemetry: {
         turns: 0, input_tokens: 0, output_tokens: 0, models: [], total_cost_usd: 0,
@@ -579,7 +597,7 @@ export async function runBranchTargetSession(
     });
     let submitted = false;
     let validating = false;
-    let repairStop: "repeat" | "limit" | undefined;
+    let repairStop: "repeat" | "limit" | "exec_limit" | undefined;
     const failures = new Set<string>();
     let sessionClosed = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -588,6 +606,8 @@ export async function runBranchTargetSession(
     let lastRefusal: string | undefined;
     let lastRefusalRule: string | undefined;
     let lastCompile: BranchCompileFeedback | undefined;
+    let lastExec: BranchExecFeedback | undefined;
+    let execFailedOnce = false;
     let submitCalls = 0;
     const isPlainObj = (value: unknown): value is Record<string, unknown> => {
       if (value === null || typeof value !== "object" || Array.isArray(value) || types.isProxy(value)) return false;
@@ -769,7 +789,7 @@ export async function runBranchTargetSession(
       sdk.tool("submitBranchToolProposal", archicad
         ? "Validate and stage exactly one Archicad package. Returns V1..V18 diagnostics on refusal."
         : revit ? "Validate and stage exactly one Revit package. Returns V1..V18 diagnostics on refusal."
-        : "Validate V1..V19 feedback and publish exactly one branch package; staged lib modules merge automatically under proposal.lib. Returns rule diagnostics on refusal.", z.looseObject({
+        : "Validate V1..V19, execute against a drawing (V20), and publish exactly one branch package; staged lib modules merge automatically under proposal.lib. Keep description under 400 characters. Returns rule diagnostics on refusal.", z.looseObject({
         name: z.string(), version: z.string(), description: z.string(),
         params: z.record(z.string(), z.unknown()), returns: z.record(z.string(), z.unknown()),
         capabilities: z.array(z.string()),
@@ -805,20 +825,35 @@ export async function runBranchTargetSession(
         } catch (error) {
           lastRefusal = safeErrorMessage(error);
           lastCompile = error instanceof BranchCompileRefusal ? error.compile : undefined;
+          lastExec = error instanceof BranchExecRefusal ? error.exec : undefined;
           const rule = error instanceof BranchPackageError
             ? error.diagnostics[0]?.rule : /^(V-name|V\d{1,2}):/.exec(lastRefusal)?.[1];
           lastRefusalRule = rule && /^(V-name|V[1-9][0-9]?)$/.test(rule) ? rule : undefined;
-          // Retain only session-local identities. Never log compiler messages or paths.
-          const first = lastCompile?.diagnostics[0];
-          const key = first
-            ? JSON.stringify([first.file, first.line, first.column, first.code, first.message])
-            : lastRefusal;
-          if (failures.has(key) || submitCalls >= 3) {
-            repairStop = failures.has(key) ? "repeat" : "limit";
+          if (error instanceof BranchExecRefusal) {
+            if (execFailedOnce) {
+              repairStop = "exec_limit";
+              sessionClosed = true;
+              finishGrace();
+            } else {
+              execFailedOnce = true;
+            }
+          } else if (execFailedOnce) {
+            repairStop = "exec_limit";
             sessionClosed = true;
             finishGrace();
+          } else {
+            // Retain only session-local identities. Never log compiler messages or paths.
+            const first = lastCompile?.diagnostics[0];
+            const key = first
+              ? JSON.stringify([first.file, first.line, first.column, first.code, first.message])
+              : lastRefusal;
+            if (failures.has(key) || submitCalls >= 3) {
+              repairStop = failures.has(key) ? "repeat" : "limit";
+              sessionClosed = true;
+              finishGrace();
+            }
+            failures.add(key);
           }
-          failures.add(key);
           return reply(lastRefusal, true);
         } finally {
           validating = false;
@@ -950,6 +985,24 @@ export async function runBranchTargetSession(
     if (budgetExhausted && !submitted) {
       throw markAuthorBudgetExhausted(withAuthorCost(new Error(AUTHOR_BUDGET_EXHAUSTED), settledCost ?? 0));
     }
+    if (!submitted && repairStop === "exec_limit") {
+      const detail = lastExec
+        ? ` (${lastExec.code}): ${lastExec.diagnostics.join("; ") || lastExec.message}`
+        : lastRefusal ? `: ${lastRefusal}` : ".";
+      throw new BranchAuthorFailure(
+        `Tool execution verification failed after one repair attempt${detail}`,
+        {
+          code: "branch_author_exec_failed",
+          rule: lastRefusalRule ?? "V20",
+          ...(lastExec ? { exec_code: lastExec.code } : {}),
+          turns,
+          submit_calls: submitCalls,
+          repair_stop: repairStop,
+        },
+        lastCompile,
+        lastExec?.diagnostics,
+      );
+    }
     if (!submitted && repairStop) {
       throw new BranchAuthorFailure(repairStop === "repeat"
         ? "Package validation stopped because the same failure recurred."
@@ -957,6 +1010,20 @@ export async function runBranchTargetSession(
         code: "branch_author_package_refused", ...(lastRefusalRule ? { rule: lastRefusalRule } : {}), turns,
         submit_calls: submitCalls, repair_stop: repairStop,
       }, lastCompile);
+    }
+    if (!submitted && lastExec) {
+      throw new BranchAuthorFailure(
+        `Tool execution verification failed (${lastExec.code}): ${lastExec.diagnostics.join("; ") || lastExec.message}`,
+        {
+          code: "branch_author_exec_failed",
+          rule: "V20",
+          exec_code: lastExec.code,
+          turns,
+          submit_calls: submitCalls,
+        },
+        undefined,
+        lastExec.diagnostics,
+      );
     }
     if (!submitted && (!final || final.is_error || final.subtype !== "success")) {
       throw new BranchAuthorFailure("branch author session did not finish successfully", {
