@@ -465,6 +465,8 @@ export interface StageCustomizationRequest {
   budgetUsd?: number;
   /** Per-turn credential supplied by the trusted app (P4-S2c). Never logged or persisted. */
   credentialGrant?: AgentGrant;
+  /** Optional project drawing seed used to execution-verify Branch tools before reporting done (S9). */
+  drawingSeed?: Record<string, unknown>;
 }
 
 /** Immutable fields bound into the leaf.customization.v1 staged receipt. */
@@ -1560,6 +1562,8 @@ export interface HarnessPortsBase {
   branchRoute?: (tenantId: string) => Promise<{
     runner: import("../agent/branchTargetPrompt.js").BranchAuthorRunner;
   } | null>;
+  /** Optional execution-verification runner port for Branch packages (S9). Defaults to branch-emulate. */
+  branchExecRunner?: import("../agent/tools/branchExecVerify.js").BranchExecRunner;
   /**
    * OPTIONAL converse-turn runner (sessions wire, leaf-backend-gaps.md §2.1).
    * When present, the harness serves `POST /turn` (NDJSON) for the FastAPI

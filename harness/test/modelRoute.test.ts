@@ -26,6 +26,10 @@ import { execFileSync } from "node:child_process";
 import { AuthorLoop, GATEWAY_TARGET_UNSUPPORTED } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import * as compilePort from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
 import { branchCompileCheck, branchMathEval, setBranchCompileCheckForTests, setBranchCompileNet48CheckForTests, setBranchMathEvalForTests } from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
+import {
+  branchExecVerify, setBranchExecRunnerForTests, STRESS_FIXTURE_DRAWING_SEED,
+  type BranchExecRunner, type BranchExecRunRequest,
+} from "../src/vendor/mushy-author/agent/tools/branchExecVerify.js";
 import { carriedFailureCategory } from "../src/vendor/mushy-author/agent/captureGuards.js";
 import { BranchCompileRefusal, branchTargetPrompt, runBranchTargetSession, type BranchAuthorInput, type BranchAuthorSdk } from "../src/vendor/mushy-author/agent/branchTargetPrompt.js";
 import { LEAF_STD_CSX, LEAF_STD_SIGNATURES, withLeafStd, withLeafStdProposal } from "../src/vendor/mushy-author/agent/leafStd.js";
@@ -3258,6 +3262,312 @@ describe("Branch authoring v3 infrastructure invariants", () => {
       expect(archicadTools.has("testBranchMath")).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Branch execution verification loop (S9 / V20)", () => {
+  afterEach(() => {
+    setBranchCompileCheckForTests(null);
+    setBranchCompileNet48CheckForTests(null);
+    setBranchExecRunnerForTests(null);
+  });
+
+  const baseProposal = (overrides: Record<string, unknown> = {}) => ({
+    name: "exec-demo",
+    version: "1.0.0",
+    description: "Place markers inside the boundary.",
+    params: { type: "object", properties: {}, required: [], additionalProperties: false },
+    returns: { type: "object", properties: { placed: { type: "integer" } }, required: ["placed"] },
+    capabilities: ["drawing.read", "drawing.write"],
+    hosts: { min_release: 2023, min_host_api: 1 },
+    timeout_ms: 15000,
+    idempotent: false,
+    main_csx: "return new { placed = 1 };",
+    lib: {},
+    ...overrides,
+  });
+
+  function makeAuthorLoopForExec(
+    proposals: Array<Record<string, unknown>>,
+    execRunner: BranchExecRunner,
+    onToolReply?: (attempt: number, reply: { text: string; isError?: boolean }) => void,
+  ) {
+    const repo = new FakeTenantRepoProvider(FIXTURE);
+    let submitIdx = 0;
+    const branchRunner: BranchAuthorInput["submitBranchToolProposal"] extends never ? never : (input: BranchAuthorInput) => Promise<{ preview: string }> =
+      input => runBranchTargetSession(input, {
+        acceptedGraceMs: 10,
+        responses: {
+          tool(name, _d, _s, handler) {
+            if (name === "submitBranchToolProposal") (this as unknown as { submit?: typeof handler }).submit = handler;
+            return name;
+          },
+          createSdkMcpServer: o => o,
+          query() {
+            const self = this as unknown as { submit?: (args: Record<string, unknown>) => Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> };
+            return {
+              close() {},
+              async *[Symbol.asyncIterator]() {
+                while (submitIdx < proposals.length) {
+                  const idx = submitIdx++;
+                  const reply = await self.submit!(proposals[idx]!);
+                  onToolReply?.(idx + 1, { text: reply.content[0]?.text ?? "", isError: reply.isError });
+                  if (!reply.isError) break;
+                }
+                yield { type: "result", subtype: "success", usage: { input_tokens: 10, output_tokens: 5 }, num_turns: submitIdx };
+              },
+            };
+          },
+        },
+      });
+    const loop = new AuthorLoop({
+      oauth: new FakeOAuthGrantProvider(),
+      tenantRepo: repo,
+      broker: new FakeBrokerApsClient(),
+      agentRunner: new FakeAgentRunner(),
+      branchExecRunner: execRunner,
+      customizationCoordination: {
+        recordStaged: async () => {},
+        authorizePublish: async () => {},
+      },
+    }, branchRunner);
+    return { loop, repo };
+  }
+
+  async function stageExecTest(
+    loop: AuthorLoop,
+    description: string,
+    drawingSeed?: Record<string, unknown>,
+  ) {
+    const { base_commit } = await loop.ensureRepository("tenant-s9");
+    return loop.stage("tenant-s9", description, {
+      changeSetId: "11111111-2222-4333-8444-555555555555",
+      expectedBaseSha: base_commit,
+      platformRelease: "test-s9",
+      workspaceContractDigest: "a".repeat(64),
+      idempotencyKey: "k-s9",
+      target: "branch",
+      ...(drawingSeed ? { drawingSeed } : {}),
+    });
+  }
+
+  it("passes on 1st run (creation and geometric repositioning) and uses bundled stress fixture when no project drawing exists", async () => {
+    setBranchCompileCheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+    setBranchCompileNet48CheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+
+    const seenReqs: BranchExecRunRequest[] = [];
+    // Repositioning tool (like T01 Cat Mosaic): created=[], updated=["4D"] with real displacement.
+    const { loop } = makeAuthorLoopForExec([baseProposal()], async req => {
+      seenReqs.push(req);
+      return {
+        status: "ran",
+        ms: 12,
+        output: {
+          ok: true,
+          mode: "emulate",
+          ms: 12,
+          delta: { created: [], updated: ["4D"], erased: [] },
+          elements: [{ handle: "4D", type: "Polyline", layer: "POLYS", points: [[4976, 2970], [4992, 2970], [4992, 2979], [4976, 2979]], closed: true }],
+          returned: { moved: 1 },
+        },
+      };
+    });
+
+    const staged = await stageExecTest(loop, "Reposition objects into a cat silhouette.");
+    expect(seenReqs).toHaveLength(1);
+    expect(seenReqs[0]!.drawingSeed).toBe(STRESS_FIXTURE_DRAWING_SEED);
+    expect(staged.exec_attempts).toEqual([
+      expect.objectContaining({ n: 1, status: "pass", drawing: "fixture", created: 0, updated: 1, erased: 0 }),
+    ]);
+  });
+
+  it("feeds runtime diagnostic back on failure and succeeds after 1 repair turn", async () => {
+    setBranchCompileCheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+    setBranchCompileNet48CheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+
+    const replies: Array<{ attempt: number; text: string; isError?: boolean }> = [];
+    let runs = 0;
+    const { loop } = makeAuthorLoopForExec(
+      [baseProposal({ main_csx: "// broken no-op\nreturn new { placed = 0 };" }), baseProposal({ main_csx: "// fixed\nreturn new { placed = 2 };" })],
+      async () => {
+        runs++;
+        if (runs === 1) {
+          return {
+            status: "ran",
+            ms: 8,
+            output: { ok: true, mode: "emulate", ms: 8, delta: { created: [], updated: [], erased: [] }, elements: [], returned: { placed: 0 } },
+          };
+        }
+        return {
+          status: "ran",
+          ms: 9,
+          output: {
+            ok: true,
+            mode: "emulate",
+            ms: 9,
+            delta: { created: ["100"], updated: [], erased: [] },
+            elements: [{ handle: "100", type: "Circle", layer: "MARKERS", center: [5000, 3000], radius: 4 }],
+            returned: { placed: 2 },
+          },
+        };
+      },
+      (attempt, reply) => replies.push({ attempt, ...reply }),
+    );
+
+    const staged = await stageExecTest(loop, "Place markers inside the boundary.");
+    expect(runs).toBe(2);
+    expect(replies[0]).toMatchObject({ attempt: 1, isError: true });
+    expect(replies[0]!.text).toContain("V20");
+    expect(replies[0]!.text).toContain("no_effect");
+    expect(replies[1]).toMatchObject({ attempt: 2, isError: undefined });
+    expect(staged.exec_attempts).toHaveLength(2);
+    expect(staged.exec_attempts![0]).toMatchObject({ n: 1, status: "failed", code: "no_effect" });
+    expect(staged.exec_attempts![1]).toMatchObject({ n: 2, status: "pass", created: 1 });
+  });
+
+  it("stops after at most 1 repair turn and returns an honest failure when execution still fails", async () => {
+    setBranchCompileCheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+    setBranchCompileNet48CheckForTests(async () => ({ status: "accept", allowlistSha256: "a".repeat(64), ms: 1, summary: { pass: true, decision: "accept", errors: 0 } }));
+
+    let runs = 0;
+    const { loop } = makeAuthorLoopForExec(
+      [baseProposal(), baseProposal(), baseProposal()],
+      async () => {
+        runs++;
+        return {
+          status: "ran",
+          ms: 5,
+          output: {
+            ok: false,
+            mode: "emulate",
+            error: "script_error",
+            log: [{ level: "error", message: `NullReferenceException on attempt ${runs}` }],
+            delta: { created: [], updated: [], erased: [] },
+            elements: [],
+          },
+        };
+      },
+    );
+
+    await expect(stageExecTest(loop, "Place markers inside the boundary.")).rejects.toMatchObject({
+      status: 422,
+      message: expect.stringContaining("Tool execution verification failed after one repair attempt (runtime_error)"),
+      reason: expect.objectContaining({
+        code: "branch_author_exec_failed",
+        rule: "V20",
+        exec_code: "runtime_error",
+        submit_calls: 2,
+        repair_stop: "exec_limit",
+      }),
+    });
+    expect(runs).toBe(2);
+  });
+
+  it("catches locked layer violations, zero-displacement no-ops, and boundary violations without false positives on legends or unconfigured runners", async () => {
+    const manifest = prepareBranchPackage(baseProposal({
+      params: {
+        type: "object",
+        properties: {
+          boundary: { type: "string", "x-leaf-pick": { prompt: "Pick boundary", dxf: ["LWPOLYLINE"], closed: true } },
+        },
+        required: ["boundary"],
+        additionalProperties: false,
+      },
+      hosts: { min_release: 2023, min_host_api: 2 },
+    }), "branch-author:test").manifest;
+    const files = { "main.csx": "return new { placed = 1 };", "tool.json": JSON.stringify(manifest) };
+
+    // 1. Locked-layer mutation caught (handle 61 on LOCKED-REF)
+    const lockedMut = await branchExecVerify({
+      packageName: manifest.name,
+      manifest,
+      files,
+      description: "Place tables inside the boundary",
+      runner: async () => ({
+        status: "ran",
+        ms: 5,
+        output: {
+          ok: true,
+          delta: { created: [], updated: ["61"], erased: [] },
+          elements: [{ handle: "61", type: "Polyline", layer: "LOCKED-REF", points: [[5125, 2905], [5139, 2905], [5139, 2915], [5125, 2915]], closed: true }],
+        },
+      }),
+    });
+    expect(lockedMut).toMatchObject({ status: "failed", code: "locked_layer_violation" });
+
+    // 2. Identity-transform no-op caught (handle 4D unchanged coordinates)
+    const identityNoop = await branchExecVerify({
+      packageName: manifest.name,
+      manifest,
+      files,
+      description: "Move entities",
+      runner: async () => ({
+        status: "ran",
+        ms: 5,
+        output: {
+          ok: true,
+          delta: { created: [], updated: ["4D"], erased: [] },
+          elements: [{ handle: "4D", type: "Polyline", layer: "POLYS", points: [[4926, 2940], [4942, 2940], [4942, 2949], [4926, 2949]], closed: true }],
+        },
+      }),
+    });
+    expect(identityNoop).toMatchObject({ status: "failed", code: "no_effect" });
+
+    // 3. Picked boundary synthesized (handle 42) + concave notch leak caught
+    let pickedArg: unknown;
+    const outOfBoundary = await branchExecVerify({
+      packageName: manifest.name,
+      manifest,
+      files,
+      description: "Pack tables inside the picked boundary",
+      runner: async req => {
+        pickedArg = req.args.boundary;
+        return {
+          status: "ran",
+          ms: 5,
+          output: {
+            ok: true,
+            delta: { created: ["200"], updated: [], erased: [] },
+            // Placed inside the upper-left concave notch of BOUNDARY (4840..4960, 3045..3120)
+            elements: [{ handle: "200", type: "Polyline", layer: "TABLES", points: [[4870, 3070], [4900, 3070], [4900, 3090], [4870, 3090]], closed: true }],
+          },
+        };
+      },
+    });
+    expect(pickedArg).toBe("42");
+    expect(outOfBoundary).toMatchObject({ status: "failed", code: "boundary_violation" });
+
+    // 4. Inside boundary + external legend/schedule annotation passes cleanly (zero false positives)
+    const withLegend = await branchExecVerify({
+      packageName: manifest.name,
+      manifest,
+      files,
+      description: "Pack tables inside the picked boundary with a legend",
+      runner: async () => ({
+        status: "ran",
+        ms: 5,
+        output: {
+          ok: true,
+          delta: { created: ["200", "201", "202"], updated: [], erased: [] },
+          elements: [
+            { handle: "200", type: "Polyline", layer: "TABLES", points: [[4980, 2960], [5020, 2960], [5020, 2990], [4980, 2990]], closed: true },
+            { handle: "201", type: "MText", layer: "TABLES", position: [5250, 3150], text: "TOTAL: 1" },
+            { handle: "202", type: "Polyline", layer: "SITE-LEGEND", points: [[5200, 3100], [5300, 3100], [5300, 3140], [5200, 3140]], closed: true },
+          ],
+        },
+      }),
+    });
+    expect(withLegend).toMatchObject({ status: "pass" });
+
+    // 5. Graceful skip when LEAF_BRANCH_EMULATE_BIN is not configured
+    const prevBin = process.env.LEAF_BRANCH_EMULATE_BIN;
+    delete process.env.LEAF_BRANCH_EMULATE_BIN;
+    try {
+      const skipped = await branchExecVerify({ packageName: manifest.name, manifest, files, description: "Place tables" });
+      expect(skipped).toMatchObject({ status: "skipped", reason: "not_configured" });
+    } finally {
+      if (prevBin !== undefined) process.env.LEAF_BRANCH_EMULATE_BIN = prevBin;
     }
   });
 });
