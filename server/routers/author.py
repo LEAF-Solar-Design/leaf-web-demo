@@ -38,7 +38,7 @@ import author_quota
 import catalog
 import customization_flags
 import customization_service
-from branch_tools import online_signer, plan_export, tenant_catalog, tenant_publish, ui_save_validate
+from branch_tools import online_signer, plan_export, tenant_catalog, tenant_publish
 import broker_client
 import deps
 import entitlements
@@ -1778,6 +1778,12 @@ def stage_manifest_route(change_set_id: str, tenant=Depends(deps.require_tenant)
     return response
 
 
+def _authorize_ui_save(tenant: Any) -> tuple[CustomizationService, tuple[str, Any]]:
+    service = CustomizationService.configured()
+    actor = service.authorize_ui_save_actor(tenant=tenant, admit_review_call=_admit_review_call)
+    return service, actor
+
+
 @router.post("/api/author/stages/{change_set_id}/ui-save")
 async def stage_ui_save_route(
     change_set_id: str,
@@ -1797,6 +1803,23 @@ async def stage_ui_save_route(
         if denied is not None:
             denied.headers.update(_HOST_RUN_HEADERS)
             return denied
+        # Resolve binding, role, entitlement, and rate limit BEFORE reading or parsing body (L6).
+        service, authorized_actor = await run_in_threadpool(_authorize_ui_save, tenant)
+        header_idem: str | None = None
+        if isinstance(idempotency_key, str):
+            stripped = idempotency_key.strip()
+            try:
+                stripped.encode("utf-8")
+                valid_utf8 = True
+            except UnicodeEncodeError:
+                valid_utf8 = False
+            if not valid_utf8 or not stripped or len(idempotency_key) > 128:
+                raise CustomizationServiceError(
+                    "invalid_ui_save_request", 422,
+                    failures=[{"rule": "invalid_field", "path": "Idempotency-Key",
+                               "message": "Idempotency-Key must be 1..128 characters"}],
+                )
+            header_idem = stripped
         length = request.headers.get("content-length")
         if length is not None and (
             not re.fullmatch(r"[0-9]{1,12}", length) or int(length) > UI_SAVE_MAX_BODY_BYTES
@@ -1810,36 +1833,13 @@ async def stage_ui_save_route(
                 raise CustomizationServiceError("ui_save_request_too_large", 413)
             chunks.append(chunk)
         raw = b"".join(chunks)
-        try:
-            parsed = ui_save_validate.parse_ui_save_request(raw)
-        except ui_save_validate.UiSaveValidationError as exc:
-            raise CustomizationServiceError("invalid_ui_save_request", 422, failures=exc.failures) from exc
-        header_idem: str | None = None
-        if isinstance(idempotency_key, str):
-            stripped = idempotency_key.strip()
-            if not stripped or len(idempotency_key) > 128:
-                raise CustomizationServiceError(
-                    "invalid_ui_save_request", 422,
-                    failures=[{"rule": "invalid_field", "path": "Idempotency-Key",
-                               "message": "Idempotency-Key must be 1..128 characters"}],
-                )
-            header_idem = stripped
-        body_idem = parsed["idempotency_key"]
-        if header_idem is not None and body_idem is not None and header_idem != body_idem:
-            raise CustomizationServiceError(
-                "invalid_ui_save_request", 422,
-                failures=[{"rule": "invalid_field", "path": "idempotency_key",
-                           "message": "Idempotency-Key header and body idempotency_key must match"}],
-            )
-        effective_idem = body_idem if body_idem is not None else header_idem
         result, created = await run_in_threadpool(
-            CustomizationService.configured().ui_save_stage,
+            service.ui_save_stage_raw,
             tenant=tenant,
             parent_change_set_id=canonical_parent_id,
-            tool_json=parsed["tool_json"],
-            expected_parent_commit=parsed["expected_parent_commit"],
-            expected_parent_version=parsed["expected_parent_version"],
-            idempotency_key=effective_idem,
+            raw_body=raw,
+            header_idempotency_key=header_idem,
+            authorized_actor=authorized_actor,
             admit_review_call=_admit_review_call,
         )
         if created:

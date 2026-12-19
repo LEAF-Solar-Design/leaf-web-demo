@@ -712,13 +712,28 @@ def _sample_branch_manifest(name: str = "pack-panels", version: str = "1.0.0") -
                 "setback": {
                     "type": "number",
                     "default": 5,
-                    "minimum": 0,
+                    "minimum": 1,
+                    "exclusiveMinimum": 0,
                     "maximum": 100,
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["fixed", "tracker"],
                     "default": "tracker",
+                },
+                "tags": {
+                    "type": "array",
+                    "uniqueItems": True,
+                    "maxItems": 5,
+                    "items": {"type": "string", "enum": ["north", "south", "east"]},
+                },
+                "label": {
+                    "type": "string",
+                    "pattern": "^(a+)+$",
+                },
+                "boundary": {
+                    "type": "string",
+                    "x-leaf-pick": {"prompt": "Select boundary", "dxf": ["LWPOLYLINE"]},
                 },
                 "origin": {
                     "type": "array",
@@ -856,10 +871,14 @@ def ui_save_env(tmp_path, monkeypatch):
 
     # Guarantee zero LLM / harness HTTP calls can ever occur during UI-only save.
     import requests
-    monkeypatch.setattr(
-        requests, "post",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected LLM/harness HTTP call")),
-    )
+
+    def _no_llm(*_a, **_kw):
+        raise AssertionError("unexpected LLM/harness call")
+
+    monkeypatch.setattr(requests, "post", _no_llm)
+    monkeypatch.setattr(requests.Session, "request", _no_llm)
+    monkeypatch.setattr(customization_service, "_harness_config", _no_llm)
+    monkeypatch.setattr(service, "_harness_stage", _no_llm)
 
     return SimpleNamespace(
         client=client, service=service, store=store, actor=actor,
@@ -870,7 +889,7 @@ def ui_save_env(tmp_path, monkeypatch):
     )
 
 
-def test_ui_save_happy_path_byte_identical_code_zero_model_and_canonical_signing(ui_save_env):
+def test_ui_save_happy_path_byte_identical_code_zero_model_and_canonical_signing(ui_save_env):  # perf-allow: end-to-end ui-save + review + ECDSA signing + chained publish
     import copy
     import io
     import zipfile
@@ -895,12 +914,13 @@ def test_ui_save_happy_path_byte_identical_code_zero_model_and_canonical_signing
     edited["params"]["properties"]["setback"].update({"x-leaf-widget": "length", "x-leaf-unit": "ft"})
     edited["params"]["properties"]["mode"]["x-leaf-enum-names"] = ["Fixed Tilt", "Single-Axis Tracker"]
     edited["params"]["properties"]["mode"]["x-leaf-widget"] = "radio"
-    edited["params"]["x-leaf-order"] = ["mode", "row_pitch", "setback", "origin"]
+    edited["params"]["x-leaf-order"] = ["mode", "row_pitch", "setback", "tags", "label", "boundary", "origin"]
     edited["params"]["x-leaf-sections"] = [
         {"title": "Array Geometry", "params": ["row_pitch", "setback"]},
         {"title": "System Type", "params": ["mode"]},
     ]
-    edited["params"]["x-leaf-ui"] = {"action": "Pack Tables", "mode": "toggle", "point_param": "origin"}
+    # L4: toggle with pick_param aligns with package_check.interaction_failures.
+    edited["params"]["x-leaf-ui"] = {"action": "Pack Tables", "mode": "toggle", "pick_param": "boundary"}
 
     parent_main_oid = _git(env.bare_a, "rev-parse", f"{env.parent_a.staged_commit}:branch-tools/pack-panels/main.csx")
     parent_lib_oid = _git(env.bare_a, "rev-parse", f"{env.parent_a.staged_commit}:branch-tools/pack-panels/lib/helper.csx")
@@ -921,6 +941,15 @@ def test_ui_save_happy_path_byte_identical_code_zero_model_and_canonical_signing
     assert body["manifest"]["review"] == {"status": "unreviewed"}
     assert body["change_set_id"] != env.parent_a.change_set_id
     assert body["staged_commit"] != env.parent_a.staged_commit
+    # I1: audit trail records ui_save origin and parent linkage.
+    with env.store._connection() as conn:
+        audit_row = conn.execute(
+            "SELECT payload_json FROM customization_audit_events WHERE change_set_id = ? AND next_state = 'staged'",
+            (body["change_set_id"],),
+        ).fetchone()
+    audit_payload = json.loads(audit_row["payload_json"])
+    assert audit_payload["origin"] == "ui_save"
+    assert audit_payload["parent_change_set_id"] == env.parent_a.change_set_id
 
     # Every code file in the new commit is byte-identical AND reuses the exact parent Git blob OID.
     child_commit = body["staged_commit"]
@@ -1017,10 +1046,22 @@ _DISALLOWED_UI_MUTATIONS = [
     ("rename_param", lambda m: (m["params"]["properties"].__setitem__("spacing", m["params"]["properties"].pop("setback")))),
     ("change_param_type", lambda m: m["params"]["properties"]["row_pitch"].__setitem__("type", "string")),
     ("change_required", lambda m: m["params"].__setitem__("required", ["row_pitch", "setback"])),
+    ("change_additional_properties", lambda m: m["params"].__setitem__("additionalProperties", True)),
     ("change_enum_values", lambda m: m["params"]["properties"]["mode"].__setitem__("enum", ["fixed", "tracker", "dual"])),
+    ("change_items", lambda m: m["params"]["properties"]["tags"].__setitem__("items", {"type": "integer"})),
+    ("change_pattern", lambda m: m["params"]["properties"]["label"].__setitem__("pattern", "^[a-z]+$")),
+    ("change_exclusive_minimum", lambda m: m["params"]["properties"]["setback"].__setitem__("exclusiveMinimum", 1)),
+    ("change_x_leaf_pick", lambda m: m["params"]["properties"]["boundary"].__setitem__("x-leaf-pick", {"prompt": "Other", "dxf": ["LINE"]})),
+    ("change_x_leaf_point", lambda m: m["params"]["properties"]["origin"].__setitem__("x-leaf-point", {"prompt": "Other"})),
     ("change_tool_name", lambda m: m.__setitem__("name", "other-tool")),
+    ("change_top_description", lambda m: m.__setitem__("description", "Mutated top description")),
     ("change_entry", lambda m: m.__setitem__("entry", "evil.csx")),
     ("change_capabilities", lambda m: m.__setitem__("capabilities", ["drawing.read", "net.http:https://evil.test"])),
+    ("change_hosts", lambda m: m.__setitem__("hosts", {"min_release": 2020, "min_host_api": 1})),
+    ("change_timeout_ms", lambda m: m.__setitem__("timeout_ms", 60000)),
+    ("change_idempotent", lambda m: m.__setitem__("idempotent", False)),
+    ("change_returns", lambda m: m.__setitem__("returns", {"type": "string"})),
+    ("change_provenance", lambda m: m.__setitem__("provenance", {**m["provenance"], "author": "human"})),
     ("change_version", lambda m: m.__setitem__("version", "9.9.9")),
     ("change_review", lambda m: m.__setitem__("review", {"status": "reviewed"})),
     ("unknown_top_key_command", lambda m: m.__setitem__("command", "EVIL")),
@@ -1061,7 +1102,7 @@ def test_ui_save_refuses_schema_code_metadata_and_invalid_presentation_mutations
         )
         assert resp.status_code == 422, f"{label}: expected 422, got {resp.status_code}: {resp.text}"
         body = resp.json()
-        assert body["reason_code"] in {"ui_save_invalid", "branch_package_invalid"}
+        assert body["reason_code"] == "ui_save_invalid", f"{label}: wrong reason_code {body['reason_code']}"
         assert body.get("failures"), f"{label}: expected explicit field failures"
     assert _git(env.bare_a, "for-each-ref", "--format=%(refname)", "refs/leaf/changes/") == before_refs
 
@@ -1187,3 +1228,200 @@ def test_ui_save_enforces_strict_tenant_and_author_isolation_as_404(ui_save_env)
 
     assert _git(env.bare_a, "for-each-ref", "--format=%(refname)", "refs/leaf/changes/") == before_a
     assert _git(env.bare_b, "for-each-ref", "--format=%(refname)", "refs/leaf/changes/") == before_b
+
+
+def test_ui_save_dos_bounds_surrogates_and_role_before_parse(ui_save_env):
+    import copy
+    import time
+    from branch_tools import ui_save_validate
+
+    env = ui_save_env
+    # M1: 50,000-item uniqueItems default must return 422 well under 1s (no O(n^2) scan).
+    huge_arr = copy.deepcopy(env.manifest)
+    huge_arr["params"]["properties"]["tags"]["default"] = list(range(50_000))
+    tv0 = time.monotonic()
+    with pytest.raises(ui_save_validate.UiSaveValidationError):
+        ui_save_validate.validate_presentation_diff(env.manifest, huge_arr, target="branch")
+    assert time.monotonic() - tv0 < 0.1
+    t0 = time.monotonic()
+    r_arr = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        json={"tool_json": huge_arr, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert time.monotonic() - t0 < 1.0
+    assert r_arr.status_code == 422
+    assert r_arr.json()["reason_code"] == "ui_save_invalid"
+
+    # M1: catastrophic parent regex + long string default must return 422 quickly (no ReDoS).
+    redos = copy.deepcopy(env.manifest)
+    redos["params"]["properties"]["label"]["default"] = ("a" * 5000) + "!"
+    tv1 = time.monotonic()
+    with pytest.raises(ui_save_validate.UiSaveValidationError):
+        ui_save_validate.validate_presentation_diff(env.manifest, redos, target="branch")
+    assert time.monotonic() - tv1 < 0.1
+    t1 = time.monotonic()
+    r_re = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        json={"tool_json": redos, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert time.monotonic() - t1 < 1.5
+    assert r_re.status_code == 422
+    assert r_re.json()["reason_code"] == "ui_save_invalid"
+
+    # L5: lone UTF-16 surrogate key or value returns 422 (NEVER HTTP 500), and failures cap at 50.
+    for raw_payload in (
+        b'{"\\ud800":1,"tool_json":{},"expected_parent_commit":"' + b"0" * 40 + b'"}',
+        b'{"tool_json":{"x":"\\ud800"},"expected_parent_commit":"' + b"0" * 40 + b'"}',
+    ):
+        r_sur = env.client.post(
+            f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+            content=raw_payload,
+            headers={"content-type": "application/json"},
+        )
+        assert r_sur.status_code == 422, r_sur.text
+        assert r_sur.json()["reason_code"] == "invalid_ui_save_request"
+
+    many_keys = {f"bad_{i}": i for i in range(100)}
+    many_keys.update({"tool_json": {}, "expected_parent_commit": "0" * 40})
+    r_cap = env.client.post(f"/api/author/stages/{env.parent_a.change_set_id}/ui-save", json=many_keys)
+    assert r_cap.status_code == 422
+    assert len(r_cap.json()["failures"]) <= 50
+
+    # L6: viewer role is denied 403 BEFORE body size check or JSON parsing runs.
+    env.actor["role"] = "viewer"
+    r_viewer = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        content=b'{"\\ud800":1}',
+        headers={"content-type": "application/json", "content-length": "999999"},
+    )
+    assert r_viewer.status_code == 403
+    assert r_viewer.json()["reason_code"] == "tenant_role_denied"
+
+
+def test_ui_save_hardening_l1_l2_l4_l7_and_concurrent_race(ui_save_env, monkeypatch):
+    import copy
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from branch_tools import ui_save_validate
+
+    env = ui_save_env
+    # L1: a normal build whose free-text prompt happens to equal the ui-save marker
+    # MUST NOT block ui-save or break recover_stage.
+    marker = f"ui-save:{env.parent_a.change_set_id}:{env.parent_a.staged_commit}"
+    prompt_row, _ = env.store.reserve_stage(
+        tenant_id=_UI_SAVE_TENANT_A,
+        idempotency_key="author-stage:prompt-collision",
+        base_commit=env.base_a,
+        desired_platform_release=RELEASE,
+        workspace_contract_digest=CONTRACT_DIGEST,
+        author_subject="auth0|owner-a",
+        request_description=marker,
+        request_fingerprint=customization_service._stage_request_fingerprint(marker, "branch", create_name=None),
+        tool_target="branch",
+    )
+    rec_normal = env.client.post(
+        "/api/author/stage/recover",
+        json={"change_set_id": prompt_row.change_set_id},
+    )
+    assert rec_normal.status_code == 202
+    assert rec_normal.json()["status"] == "admission_pending"
+
+    # L4: non-branch target (archicad) skips Branch-only widget/control checks,
+    # and unchanged parent values do not block unrelated presentation edits.
+    arch_parent = copy.deepcopy(env.manifest)
+    arch_parent["hosts"] = {"archicad_min": 28}
+    arch_parent["params"]["properties"] = {
+        f"p{i}": {"type": "string", "x-leaf-unit": "legacy"} for i in range(26)
+    }
+    arch_parent["params"]["required"] = []
+    arch_cand = copy.deepcopy(arch_parent)
+    arch_cand["params"]["properties"]["p0"]["title"] = "Updated Label"
+    merged_arch = ui_save_validate.validate_presentation_diff(arch_parent, arch_cand, target="archicad")
+    assert merged_arch["params"]["properties"]["p0"]["title"] == "Updated Label"
+
+    # L7a: uncommitted DB exception deletes the staged Git ref (zero leaked refs).
+    before_refs = _git(env.bare_a, "for-each-ref", "--format=%(refname)", "refs/leaf/changes/")
+    real_record = env.store.record_ui_save_staged
+    monkeypatch.setattr(env.store, "record_ui_save_staged", lambda **_kw: (_ for _ in ()).throw(RuntimeError("pre-commit boom")))
+    edited = copy.deepcopy(env.manifest)
+    edited["params"]["properties"]["row_pitch"]["title"] = "Saved Pitch"
+    r_err = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        headers={"Idempotency-Key": "k-l7-uncommitted"},
+        json={"tool_json": edited, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert r_err.status_code == 503
+    assert _git(env.bare_a, "for-each-ref", "--format=%(refname)", "refs/leaf/changes/") == before_refs
+
+    # L7b: post-commit transport error PRESERVES the committed child's Git ref.
+    committed_id: list[str] = []
+
+    def _commit_then_drop(**kw):
+        row, created = real_record(**kw)
+        committed_id.append(row.change_set_id)
+        raise RuntimeError("post-commit transport drop")
+
+    monkeypatch.setattr(env.store, "record_ui_save_staged", _commit_then_drop)
+    r_drop = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        headers={"Idempotency-Key": "k-l2-replay"},
+        json={"tool_json": edited, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert r_drop.status_code == 503
+    assert len(committed_id) == 1
+    assert f"refs/leaf/changes/{committed_id[0]}" in _git(
+        env.bare_a, "for-each-ref", "--format=%(refname)", "refs/leaf/changes/",
+    )
+    monkeypatch.setattr(env.store, "record_ui_save_staged", real_record)
+
+    # L1: recover_stage hides genuine ui-save rows while normal rows above remain recoverable.
+    rec_ui = env.client.post("/api/author/stage/recover", json={"change_set_id": committed_id[0]})
+    assert rec_ui.status_code == 404
+    assert rec_ui.json()["status"] == "not_found"
+
+    # L2: replay k-l2-replay succeeds (200), then publish child, then replay AGAIN -> still 200!
+    r_rep1 = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        headers={"Idempotency-Key": "k-l2-replay"},
+        json={"tool_json": edited, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert r_rep1.status_code == 200, r_rep1.text
+    assert r_rep1.json()["change_set_id"] == committed_id[0]
+    pub = env.client.post("/api/author/reviews", json={
+        "change_set_id": r_rep1.json()["change_set_id"],
+        "staged_commit": r_rep1.json()["staged_commit"],
+        "catalog_digest": r_rep1.json()["catalog_digest"],
+        "decision": "approve",
+    })
+    assert pub.status_code == 200 and pub.json()["status"] == "published"
+    r_rep_after_pub = env.client.post(
+        f"/api/author/stages/{env.parent_a.change_set_id}/ui-save",
+        headers={"Idempotency-Key": "k-l2-replay"},
+        json={"tool_json": edited, "expected_parent_commit": env.parent_a.staged_commit},
+    )
+    assert r_rep_after_pub.status_code == 200, r_rep_after_pub.text
+    assert r_rep_after_pub.json()["change_set_id"] == committed_id[0]
+    assert r_rep_after_pub.json()["status"] == "published"
+
+    # Concurrent double-submit race on a fresh parent: exactly one 201 and one 409 stale_parent.
+    fresh = env.stage_branch_build(
+        _UI_SAVE_TENANT_A, env.bare_a, env.base_a, "auth0|owner-a",
+        _sample_branch_manifest("race-tool", "1.0.0"), env.main_bytes, env.lib_bytes,
+    )
+    barrier = threading.Barrier(2)
+
+    def _race_submit(idx: int):
+        cand = _sample_branch_manifest("race-tool", "1.0.0")
+        cand["params"]["properties"]["row_pitch"]["title"] = f"Race {idx}"
+        barrier.wait(timeout=5)
+        return env.client.post(
+            f"/api/author/stages/{fresh.change_set_id}/ui-save",
+            headers={"Idempotency-Key": f"race-key-{idx}"},
+            json={"tool_json": cand, "expected_parent_commit": fresh.staged_commit},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        res = list(pool.map(_race_submit, (1, 2)))
+    assert sorted(r.status_code for r in res) == [201, 409]
+    loser = next(r for r in res if r.status_code == 409)
+    assert loser.json()["reason_code"] == "stale_parent"

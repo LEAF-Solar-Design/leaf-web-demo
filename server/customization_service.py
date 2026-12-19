@@ -3000,7 +3000,12 @@ class CustomizationService:
             return not_found
         if change.request_description is None and change.request_fingerprint is None:
             return not_found
-        if isinstance(change.request_description, str) and change.request_description.startswith("ui-save:"):
+        if (
+            isinstance(change.idempotency_key, str)
+            and change.idempotency_key.startswith("ui-save:")
+            and isinstance(change.request_description, str)
+            and change.request_description.startswith("ui-save:")
+        ):
             return not_found
         if not _stage_request_matches(change):
             raise CustomizationServiceError("customization_stage_failed", 503)
@@ -3346,6 +3351,14 @@ class CustomizationService:
             "manifest": manifest,
         }
 
+    _UI_SAVE_REPLAY_STATES = frozenset({
+        ChangeState.STAGED,
+        ChangeState.AWAITING_APPROVAL,
+        ChangeState.APPROVED,
+        ChangeState.PUBLISHING,
+        ChangeState.PUBLISHED,
+    })
+
     def _ui_save_response(
         self,
         *,
@@ -3359,7 +3372,7 @@ class CustomizationService:
     ) -> dict[str, Any]:
         return {
             "contract": "leaf.customization-ui-save.v1",
-            "status": "staged",
+            "status": child.state.value,
             "change_set_id": child.change_set_id,
             "parent_change_set_id": parent.change_set_id,
             "parent_commit": parent.staged_commit,
@@ -3378,23 +3391,13 @@ class CustomizationService:
             "model_invoked": False,
         }
 
-    def ui_save_stage(
+    def authorize_ui_save_actor(
         self,
         *,
         tenant: Any,
-        parent_change_set_id: str,
-        tool_json: Mapping[str, Any],
-        expected_parent_commit: str,
-        expected_parent_version: str | None = None,
-        idempotency_key: str | None = None,
         admit_review_call: Callable[[str], bool],
-    ) -> tuple[dict[str, Any], bool]:
-        """Create a new staged CAD tool version from presentation-only tool.json edits.
-
-        Never calls any LLM/harness and never bypasses review or online signing:
-        the resulting stage starts ``STAGED`` with ``review.status = "unreviewed"``
-        and passes through the exact canonical review -> publish -> sign pipeline.
-        """
+    ) -> tuple[str, TenantBinding]:
+        """Verify tenant binding, builder role, entitlement, stage authority, and rate limit."""
         tenant_id = _tenant_id(tenant)
         if not enabled(5, tenant_id):
             raise CustomizationServiceError("customization_stage_disabled", 404)
@@ -3420,6 +3423,70 @@ class CustomizationService:
         )
         if not admit_review_call(binding.subject):
             raise CustomizationServiceError("review_rate_limited", 429)
+        return tenant_id, binding
+
+    def ui_save_stage_raw(
+        self,
+        *,
+        tenant: Any,
+        parent_change_set_id: str,
+        raw_body: bytes,
+        header_idempotency_key: str | None = None,
+        authorized_actor: tuple[str, TenantBinding] | None = None,
+        admit_review_call: Callable[[str], bool],
+    ) -> tuple[dict[str, Any], bool]:
+        """Parse the raw JSON body off the event loop (L6) and run ``ui_save_stage``."""
+        if authorized_actor is None:
+            authorized_actor = self.authorize_ui_save_actor(
+                tenant=tenant, admit_review_call=admit_review_call,
+            )
+        try:
+            parsed = ui_save_validate.parse_ui_save_request(raw_body)
+        except ui_save_validate.UiSaveValidationError as exc:
+            raise CustomizationServiceError("invalid_ui_save_request", 422, failures=exc.failures) from exc
+        body_idem = parsed["idempotency_key"]
+        if header_idempotency_key is not None and body_idem is not None and header_idempotency_key != body_idem:
+            raise CustomizationServiceError(
+                "invalid_ui_save_request", 422,
+                failures=[{"rule": "invalid_field", "path": "idempotency_key",
+                           "message": "Idempotency-Key header and body idempotency_key must match"}],
+            )
+        effective_idem = body_idem if body_idem is not None else header_idempotency_key
+        return self.ui_save_stage(
+            tenant=tenant,
+            parent_change_set_id=parent_change_set_id,
+            tool_json=parsed["tool_json"],
+            expected_parent_commit=parsed["expected_parent_commit"],
+            expected_parent_version=parsed["expected_parent_version"],
+            idempotency_key=effective_idem,
+            admit_review_call=admit_review_call,
+            authorized_actor=authorized_actor,
+        )
+
+    def ui_save_stage(
+        self,
+        *,
+        tenant: Any,
+        parent_change_set_id: str,
+        tool_json: Mapping[str, Any],
+        expected_parent_commit: str,
+        expected_parent_version: str | None = None,
+        idempotency_key: str | None = None,
+        admit_review_call: Callable[[str], bool],
+        authorized_actor: tuple[str, TenantBinding] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Create a new staged CAD tool version from presentation-only tool.json edits.
+
+        Never calls any LLM/harness and never bypasses review or online signing:
+        the resulting stage starts ``STAGED`` with ``review.status = "unreviewed"``
+        and passes through the exact canonical review -> publish -> sign pipeline.
+        """
+        if authorized_actor is None:
+            tenant_id, binding = self.authorize_ui_save_actor(
+                tenant=tenant, admit_review_call=admit_review_call,
+            )
+        else:
+            tenant_id, binding = authorized_actor
 
         # Strict tenant + actor lookup: missing or cross-tenant parent is always 404.
         try:
@@ -3503,9 +3570,66 @@ class CustomizationService:
 
         # Presentation-only diff validation (reconstructs manifest from server parent).
         try:
-            merged_manifest = ui_save_validate.validate_presentation_diff(parent_manifest, tool_json)
+            merged_manifest = ui_save_validate.validate_presentation_diff(
+                parent_manifest, tool_json, target=target,
+            )
         except ui_save_validate.UiSaveValidationError as exc:
             raise CustomizationServiceError("ui_save_invalid", 422, failures=exc.failures) from exc
+
+        # Deterministic request fingerprint (timestamp-free) and early idempotency replay
+        # lookup BEFORE published-lineage stale checks or main-branch base lookup (L2).
+        try:
+            request_fingerprint = hashlib.sha256(
+                online_signer.canonical_json({
+                    "parent_commit": expected_parent_commit,
+                    "params": merged_manifest["params"],
+                })
+            ).hexdigest()
+        except ValueError as exc:
+            raise CustomizationServiceError(
+                "ui_save_invalid", 422,
+                failures=[{"rule": "V15", "path": "params", "message": "manifest must use whole-numbered JSON (V15)"}],
+            ) from exc
+
+        if idempotency_key is not None:
+            scoped_key = "ui-save:" + hashlib.sha256(
+                json.dumps(
+                    [tenant_id, binding.subject, parent.change_set_id, idempotency_key],
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            try:
+                existing = self.store.get_change_set_by_idempotency(
+                    tenant_id=tenant_id, idempotency_key=scoped_key,
+                )
+            except ChangeSetNotFoundError:
+                existing = None
+            if existing is not None:
+                expected_marker = f"ui-save:{parent.change_set_id}:{expected_parent_commit}"
+                same_request = (
+                    existing.author_subject == binding.subject
+                    and existing.tool_target == target
+                    and existing.request_description == expected_marker
+                    and existing.request_fingerprint == request_fingerprint
+                    and existing.state in self._UI_SAVE_REPLAY_STATES
+                )
+                if not same_request:
+                    raise CustomizationServiceError("idempotency_replay", 409)
+                replay_files, _ = self._branch_package_files(existing)
+                replay_checked = check_branch_package(replay_files, tool_name, target=target)
+                if not replay_checked.ok or replay_checked.manifest is None or replay_checked.package_digest is None:
+                    raise CustomizationServiceError("stage_source_not_available", 404)
+                return self._ui_save_response(
+                    child=existing,
+                    parent=parent,
+                    tool_name=tool_name,
+                    target=target,
+                    package_path=package_path,
+                    manifest=replay_checked.manifest,
+                    package_digest=replay_checked.package_digest,
+                ), False
+        else:
+            scoped_key = f"ui-save:{uuid4().hex}"
 
         # Resolve target bare repo & base commit before stamping and checking published lineage.
         if template_pkg is not None:
@@ -3604,65 +3728,6 @@ class CustomizationService:
             change_kind = "create"
             target_tool_name = None
 
-        # Deterministic request fingerprint (timestamp-free) so idempotent retries succeed cleanly.
-        try:
-            request_fingerprint = hashlib.sha256(
-                online_signer.canonical_json({
-                    "parent_commit": expected_parent_commit,
-                    "params": merged_manifest["params"],
-                })
-            ).hexdigest()
-        except ValueError as exc:
-            raise CustomizationServiceError(
-                "ui_save_invalid", 422,
-                failures=[{"rule": "V15", "path": "params", "message": "manifest must use whole-numbered JSON (V15)"}],
-            ) from exc
-
-        if idempotency_key is not None:
-            scoped_key = "ui-save:" + hashlib.sha256(
-                json.dumps(
-                    [tenant_id, binding.subject, parent.change_set_id, idempotency_key],
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
-            try:
-                existing = self.store.get_change_set_by_idempotency(
-                    tenant_id=tenant_id, idempotency_key=scoped_key,
-                )
-            except ChangeSetNotFoundError:
-                existing = None
-            if existing is not None:
-                expected_marker = f"ui-save:{parent.change_set_id}:{expected_parent_commit}"
-                same_request = (
-                    existing.base_commit == base_commit
-                    and existing.desired_platform_release == release_id
-                    and existing.workspace_contract_digest == contract_digest
-                    and existing.author_subject == binding.subject
-                    and existing.change_kind == change_kind
-                    and existing.target_tool_name == target_tool_name
-                    and existing.tool_target == target
-                    and existing.request_description == expected_marker
-                    and existing.request_fingerprint == request_fingerprint
-                    and existing.state in {ChangeState.STAGED, ChangeState.PUBLISHED}
-                )
-                if not same_request:
-                    raise CustomizationServiceError("idempotency_replay", 409)
-                replay_files, _ = self._branch_package_files(existing)
-                replay_checked = check_branch_package(replay_files, tool_name, target=target)
-                if not replay_checked.ok or replay_checked.manifest is None or replay_checked.package_digest is None:
-                    raise CustomizationServiceError("stage_source_not_available", 404)
-                return self._ui_save_response(
-                    child=existing,
-                    parent=parent,
-                    tool_name=tool_name,
-                    target=target,
-                    package_path=package_path,
-                    manifest=replay_checked.manifest,
-                    package_digest=replay_checked.package_digest,
-                ), False
-        else:
-            scoped_key = f"ui-save:{uuid4().hex}"
-
         # Server stamps next patch version, provenance.modified, and unreviewed status.
         next_version = ui_save_validate.bump_patch_version(parent_manifest["version"])
         merged_manifest["version"] = next_version
@@ -3718,9 +3783,8 @@ class CustomizationService:
         change_ref = f"refs/leaf/changes/{new_change_set_id}"
         _git_bytes(bare, "update-ref", change_ref, staged_commit, _UI_SAVE_NULL_SHA)
 
+        # Phase 1: pre-DB verification (ref is guaranteed uncommitted on any error).
         try:
-            # Verify through the exact same stage policy gate as harness builds,
-            # plus an explicit byte-identical check on every copied code file.
             self._verify_catalog(tenant_id, staged_commit, catalog_digest)
             proposed = ChangeSet(
                 change_set_id=new_change_set_id,
@@ -3748,11 +3812,17 @@ class CustomizationService:
             for rel, original_bytes in parent_files.items():
                 if rel != "tool.json" and verified_files.get(rel) != original_bytes:
                     raise CustomizationServiceError("customization_stage_failed", 503)
+        except Exception:
+            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            raise
 
+        # Phase 2: durable DB commit with parent row-version CAS (L3) and post-commit ref guard (L7).
+        try:
             stored, created = self.store.record_ui_save_staged(
                 tenant_id=tenant_id,
                 parent_change_set_id=parent.change_set_id,
                 expected_parent_commit=expected_parent_commit,
+                expected_parent_row_version=parent.version,
                 change_set_id=new_change_set_id,
                 idempotency_key=scoped_key,
                 base_commit=base_commit,
@@ -3776,7 +3846,13 @@ class CustomizationService:
             _git_delete_ref_best_effort(bare, change_ref, staged_commit)
             raise CustomizationServiceError("idempotency_replay", 409) from exc
         except Exception:
-            _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            try:
+                self.store.get_change_set(tenant_id=tenant_id, change_set_id=new_change_set_id)
+            except ChangeSetNotFoundError:
+                _git_delete_ref_best_effort(bare, change_ref, staged_commit)
+            except Exception:
+                # Commit outcome unknown (e.g., transient DB outage after COMMIT); preserve ref.
+                pass
             raise
 
         if not created:

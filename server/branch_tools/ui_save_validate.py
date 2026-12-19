@@ -8,9 +8,10 @@ Enforces the S5 hard invariants without touching Git, SQLite, or any model:
   metadata (``name``, ``version``, ``entry``, ``capabilities``, ``hosts``,
   ``returns``, ``timeout_ms``, ``idempotent``, ``provenance``, ``review``,
   unknown keys) are strictly immutable.
-- Every present/changed presentation value is checked for type, bounds,
-  widget compatibility, V15 integer-only JSON, and Branch2025
-  ``PackageValidator.cs`` closed key sets.
+- Changed presentation values are checked in O(n) time with hard bounds on
+  default array/string lengths (no O(n^2) scans, no ReDoS), lone UTF-16
+  surrogates are rejected during JSON parsing, failure lists are bounded and
+  sanitized, and target-specific checks match ``package_check.py``.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from typing import Any
 from branch_tools.package_check import (
     LENGTH_UNITS,
     LINEWEIGHTS,
-    MAX_FORM_CONTROLS,
+    LIST_MAX_OPTIONS,
     POINT_KEYWORD,
     SLIDER_MAX_SPAN,
     UI_KEYWORD,
@@ -79,6 +80,7 @@ _HOST_INPUT_DISALLOWED_KEYS = frozenset({
 _MAX_SAFE_INT = (1 << 53) - 1
 _MIN_SAFE_INT = -_MAX_SAFE_INT
 _MAX_JSON_DEPTH = 64
+_MAX_FAILURES = 50
 _MAX_PRECISION = 10
 _MAX_TITLE_UNITS = 120
 _MAX_DESCRIPTION_UNITS = 500
@@ -86,6 +88,8 @@ _MAX_UNIT_UNITS = 16
 _MAX_ENUM_NAME_UNITS = 120
 _MAX_SECTION_TITLE_UNITS = 120
 _MAX_ACTION_UNITS = 60
+_MAX_DEFAULT_ARRAY_ITEMS = LIST_MAX_OPTIONS
+_MAX_DEFAULT_STRING_UNITS = 4096
 
 _UNCLASSIFIABLE = object()
 
@@ -94,21 +98,44 @@ class UiSaveValidationError(ValueError):
     """Raised when a UI-only save request or presentation diff violates policy."""
 
     def __init__(self, failures: list[dict[str, str]]) -> None:
-        self.failures = failures
-        summary = "; ".join(f"{item['path']}: {item['message']}" for item in failures[:5])
+        self.failures = failures[:_MAX_FAILURES]
+        summary = "; ".join(f"{item['path']}: {item['message']}" for item in self.failures[:5])
         super().__init__(summary or "ui_save_invalid")
 
 
+def _safe_label(text: Any, limit: int = 64) -> str:
+    """Return a bounded, valid-UTF-8 printable token safe for JSON failure responses."""
+    raw = str(text)
+    cleaned: list[str] = []
+    for ch in raw:
+        code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF or unicodedata.category(ch) in _REFUSED_TEXT_CATEGORIES:
+            cleaned.append(f"\\u{code:04x}")
+        else:
+            cleaned.append(ch)
+        if len(cleaned) >= limit:
+            break
+    return "".join(cleaned)[:limit]
+
+
 def _fail(rule: str, path: str, message: str) -> dict[str, str]:
-    return {"rule": rule, "path": path, "message": message}
+    return {"rule": rule, "path": _safe_label(path, 200), "message": _safe_label(message, 300)}
 
 
 def _utf16_units(text: str) -> int:
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
+def _has_lone_surrogate(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
 def _printable_text(value: Any, *, min_units: int, max_units: int, allow_blank: bool = False) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _has_lone_surrogate(value):
         return False
     units = _utf16_units(value)
     if units < min_units or units > max_units:
@@ -123,7 +150,7 @@ def _is_safe_int(value: Any) -> bool:
 
 
 def _json_identity(value: Any, depth: int = 0) -> Any:
-    """Exact JSON-typed comparison key where True != 1 and 1 != 1.0."""
+    """Exact JSON-typed hashable comparison key where True != 1 and 1 != 1.0."""
     if depth > _MAX_JSON_DEPTH:
         return _UNCLASSIFIABLE
     kind = type(value)
@@ -157,7 +184,7 @@ def json_equal(left: Any, right: Any) -> bool:
 def strict_parse_json_object(
     raw: bytes, *, max_depth: int = _MAX_JSON_DEPTH, root_path: str = "$",
 ) -> dict[str, Any]:
-    """Parse UTF-8 JSON object bytes, failing closed on BOM, dup keys, NaN, or deep nesting."""
+    """Parse UTF-8 JSON object bytes, failing closed on BOM, dup keys, NaN, surrogates, or deep nesting."""
     if raw[:3] == b"\xef\xbb\xbf":
         raise UiSaveValidationError([_fail("parse", root_path, "UTF-8 BOM is not allowed")])
     try:
@@ -168,8 +195,10 @@ def strict_parse_json_object(
     def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
+            if _has_lone_surrogate(key):
+                raise ValueError("lone Unicode surrogate in JSON key")
             if key in result:
-                raise ValueError(f"duplicate key '{key}'")
+                raise ValueError(f"duplicate key '{_safe_label(key)}'")
             result[key] = value
         return result
 
@@ -183,7 +212,7 @@ def strict_parse_json_object(
             parse_constant=_no_constants,
         )
     except (ValueError, RecursionError) as exc:
-        raise UiSaveValidationError([_fail("parse", root_path, f"invalid JSON: {exc}")]) from exc
+        raise UiSaveValidationError([_fail("parse", root_path, f"invalid JSON: {_safe_label(exc, 200)}")]) from exc
 
     if not isinstance(parsed, dict):
         raise UiSaveValidationError([_fail("parse", root_path, "expected a JSON object")])
@@ -193,7 +222,10 @@ def strict_parse_json_object(
         node, depth = stack.pop()
         if depth > max_depth:
             raise UiSaveValidationError([_fail("parse", root_path, f"JSON nested deeper than {max_depth}")])
-        if isinstance(node, dict):
+        if isinstance(node, str):
+            if _has_lone_surrogate(node):
+                raise UiSaveValidationError([_fail("parse", root_path, "lone Unicode surrogate is not allowed")])
+        elif isinstance(node, dict):
             stack.extend((val, depth + 1) for val in node.values())
         elif isinstance(node, list):
             stack.extend((val, depth + 1) for val in node)
@@ -206,35 +238,38 @@ def parse_ui_save_request(raw: bytes) -> dict[str, Any]:
     failures: list[dict[str, str]] = []
     for key in sorted(body):
         if key not in UI_SAVE_REQUEST_KEYS:
+            if len(failures) >= _MAX_FAILURES:
+                break
+            safe_key = _safe_label(key)
             failures.append(_fail(
-                "unknown_field", key,
-                f"unknown request field '{key}'; client may supply only tool_json and parent concurrency fields",
+                "unknown_field", safe_key,
+                f"unknown request field '{safe_key}'; client may supply only tool_json and parent concurrency fields",
             ))
     tool_json = body.get("tool_json")
-    if not isinstance(tool_json, dict):
+    if not isinstance(tool_json, dict) and len(failures) < _MAX_FAILURES:
         failures.append(_fail("invalid_field", "tool_json", "tool_json must be a JSON object"))
     expected_commit = body.get("expected_parent_commit")
-    if not isinstance(expected_commit, str) or not _SHA40_RE.fullmatch(expected_commit):
+    if (not isinstance(expected_commit, str) or not _SHA40_RE.fullmatch(expected_commit)) and len(failures) < _MAX_FAILURES:
         failures.append(_fail(
             "invalid_field", "expected_parent_commit",
             "expected_parent_commit must be a 40-character lowercase hex commit SHA",
         ))
     expected_version = body.get("expected_parent_version")
-    if expected_version is not None:
+    if expected_version is not None and len(failures) < _MAX_FAILURES:
         if not isinstance(expected_version, str) or not _SEMVER_RE.fullmatch(expected_version):
             failures.append(_fail(
                 "invalid_field", "expected_parent_version",
                 "expected_parent_version must be strict semver X.Y.Z",
             ))
     idem = body.get("idempotency_key")
-    if idem is not None:
+    if idem is not None and len(failures) < _MAX_FAILURES:
         if not isinstance(idem, str) or not idem.strip() or len(idem) > 128:
             failures.append(_fail(
                 "invalid_field", "idempotency_key",
                 "idempotency_key must be a non-empty string of at most 128 characters",
             ))
     if failures:
-        raise UiSaveValidationError(failures)
+        raise UiSaveValidationError(failures[:_MAX_FAILURES])
     return {
         "tool_json": tool_json,
         "expected_parent_commit": expected_commit,
@@ -303,14 +338,23 @@ def _matches_json_type(value: Any, json_type: str) -> bool:
 
 
 def _validate_default(
-    prop_name: str, prop: Mapping[str, Any], widget: str, failures: list[dict[str, str]],
+    prop_name: str,
+    prop: Mapping[str, Any],
+    widget: str,
+    failures: list[dict[str, str]],
+    *,
+    default_changed: bool,
+    bounds_changed: bool,
+    widget_changed: bool,
 ) -> None:
     if "default" not in prop:
         return
-    path = f"params.properties.{prop_name}.default"
+    if not (default_changed or bounds_changed or widget_changed):
+        return
+    path = f"params.properties.{_safe_label(prop_name)}.default"
     value = prop["default"]
     types = _allowed_types(prop)
-    if types:
+    if default_changed and types:
         if isinstance(value, float):
             failures.append(_fail("V15", path, "default must be a whole integer (V15 forbids non-integer numbers in tool.json)"))
             return
@@ -320,10 +364,10 @@ def _validate_default(
                 f"default does not match parameter type {' | '.join(types)}",
             ))
             return
-    if "enum" in prop and isinstance(prop["enum"], list):
+    if default_changed and "enum" in prop and isinstance(prop["enum"], list):
         if not any(json_equal(value, option) for option in prop["enum"]):
             failures.append(_fail("invalid_default", path, "default must be one of the parameter's enum values"))
-    if _is_safe_int(value):
+    if (default_changed or bounds_changed) and _is_safe_int(value):
         lo = prop.get("minimum")
         hi = prop.get("maximum")
         ex_lo = prop.get("exclusiveMinimum")
@@ -336,35 +380,46 @@ def _validate_default(
             failures.append(_fail("invalid_default", path, f"default {value} must be greater than exclusiveMinimum {ex_lo}"))
         if _is_safe_int(ex_hi) and value >= ex_hi:
             failures.append(_fail("invalid_default", path, f"default {value} must be less than exclusiveMaximum {ex_hi}"))
-    if type(value) is str:
+    if default_changed and type(value) is str:
+        # Hard length bound before any further string checks; never run unbounded regexes server-side.
+        if _utf16_units(value) > _MAX_DEFAULT_STRING_UNITS:
+            failures.append(_fail(
+                "invalid_default", path,
+                f"default string exceeds maximum length of {_MAX_DEFAULT_STRING_UNITS} characters",
+            ))
+            return
         min_len = prop.get("minLength")
         max_len = prop.get("maxLength")
-        pattern = prop.get("pattern")
         if type(min_len) is int and len(value) < min_len:
             failures.append(_fail("invalid_default", path, f"default length is less than minLength {min_len}"))
         if type(max_len) is int and len(value) > max_len:
             failures.append(_fail("invalid_default", path, f"default length exceeds maxLength {max_len}"))
-        if isinstance(pattern, str):
-            try:
-                if re.search(pattern, value) is None:
-                    failures.append(_fail("invalid_default", path, "default does not match parameter pattern"))
-            except re.error:
-                pass
-    if type(value) is list:
-        min_items = prop.get("minItems")
+    if default_changed and type(value) is list:
+        # Hard item cap and early return on maxItems before per-item or uniqueness checks (M1).
+        if len(value) > _MAX_DEFAULT_ARRAY_ITEMS:
+            failures.append(_fail(
+                "invalid_default", path,
+                f"default array exceeds maximum of {_MAX_DEFAULT_ARRAY_ITEMS} items",
+            ))
+            return
         max_items = prop.get("maxItems")
-        if type(min_items) is int and len(value) < min_items:
-            failures.append(_fail("invalid_default", path, f"default has fewer than minItems {min_items} entries"))
         if type(max_items) is int and len(value) > max_items:
             failures.append(_fail("invalid_default", path, f"default exceeds maxItems {max_items} entries"))
+            return
+        min_items = prop.get("minItems")
+        if type(min_items) is int and len(value) < min_items:
+            failures.append(_fail("invalid_default", path, f"default has fewer than minItems {min_items} entries"))
         if prop.get("uniqueItems") is True:
-            seen_ids = []
+            seen_ids: set[Any] = set()
             for item in value:
                 item_id = _json_identity(item)
+                if item_id is _UNCLASSIFIABLE:
+                    failures.append(_fail("invalid_default", path, "default contains an unsupported array item"))
+                    return
                 if item_id in seen_ids:
                     failures.append(_fail("invalid_default", path, "default contains duplicate items while uniqueItems is true"))
                     break
-                seen_ids.append(item_id)
+                seen_ids.add(item_id)
         items_schema = prop.get("items")
         if isinstance(items_schema, Mapping):
             item_types = _allowed_types(items_schema)
@@ -380,10 +435,23 @@ def _validate_default(
                 if item_enum is not None and not any(json_equal(item, opt) for opt in item_enum):
                     failures.append(_fail("invalid_default", item_path, "default item is not in items.enum"))
                     break
-    if widget == "color" and not (_is_safe_int(value) and 0 <= value <= 256):
-        failures.append(_fail("invalid_default", path, "color default must be an integer in 0..256"))
-    elif widget == "lineweight" and not (_is_safe_int(value) and value in LINEWEIGHTS):
-        failures.append(_fail("invalid_default", path, "lineweight default must be a supported AutoCAD lineweight"))
+    if default_changed or widget_changed:
+        if widget == "color" and not (_is_safe_int(value) and 0 <= value <= 256):
+            failures.append(_fail("invalid_default", path, "color default must be an integer in 0..256"))
+        elif widget == "lineweight" and not (_is_safe_int(value) and value in LINEWEIGHTS):
+            failures.append(_fail("invalid_default", path, "lineweight default must be a supported AutoCAD lineweight"))
+
+
+def _key_changed(parent_map: Mapping[str, Any], merged_map: Mapping[str, Any], key: str) -> bool:
+    if key not in merged_map:
+        return False
+    return key not in parent_map or not json_equal(parent_map[key], merged_map[key])
+
+
+def _key_differs(parent_map: Mapping[str, Any], merged_map: Mapping[str, Any], key: str) -> bool:
+    if (key in parent_map) != (key in merged_map):
+        return True
+    return key in merged_map and not json_equal(parent_map[key], merged_map[key])
 
 
 def _validate_param_presentation(
@@ -392,25 +460,27 @@ def _validate_param_presentation(
     merged_prop: Mapping[str, Any],
     failures: list[dict[str, str]],
 ) -> None:
-    base = f"params.properties.{prop_name}"
+    base = f"params.properties.{_safe_label(prop_name)}"
     is_host_input = "x-leaf-pick" in parent_prop or POINT_KEYWORD in parent_prop
     prop_types = _allowed_types(parent_prop)
     is_numeric = bool(prop_types) and all(t in ("number", "integer") for t in prop_types)
 
     if is_host_input:
         for key in sorted(_HOST_INPUT_DISALLOWED_KEYS):
-            if key in merged_prop and (key not in parent_prop or not json_equal(parent_prop[key], merged_prop[key])):
+            if _key_changed(parent_prop, merged_prop, key):
                 failures.append(_fail(
                     "invalid_presentation", f"{base}.{key}",
                     f"{key} is not allowed on a host pick/point input",
                 ))
 
-    if "title" in merged_prop and not _printable_text(merged_prop["title"], min_units=1, max_units=_MAX_TITLE_UNITS):
+    if _key_changed(parent_prop, merged_prop, "title") and not _printable_text(
+        merged_prop["title"], min_units=1, max_units=_MAX_TITLE_UNITS,
+    ):
         failures.append(_fail(
             "invalid_presentation", f"{base}.title",
             f"title must be 1..{_MAX_TITLE_UNITS} printable characters",
         ))
-    if "description" in merged_prop and not _printable_text(
+    if _key_changed(parent_prop, merged_prop, "description") and not _printable_text(
         merged_prop["description"], min_units=0, max_units=_MAX_DESCRIPTION_UNITS, allow_blank=True,
     ):
         failures.append(_fail(
@@ -418,25 +488,33 @@ def _validate_param_presentation(
             f"description must be at most {_MAX_DESCRIPTION_UNITS} printable characters",
         ))
 
+    widget_changed = _key_differs(parent_prop, merged_prop, "x-leaf-widget")
     requested_widget = merged_prop.get("x-leaf-widget")
     widget = _inferred_widget(merged_prop)
     if "x-leaf-widget" in merged_prop:
-        if not isinstance(requested_widget, str) or requested_widget not in WIDGET_TYPES:
-            failures.append(_fail(
-                "invalid_widget", f"{base}.x-leaf-widget",
-                f"unknown x-leaf-widget {requested_widget!r}",
-            ))
-        else:
+        if isinstance(requested_widget, str) and requested_widget in WIDGET_TYPES:
             widget = requested_widget
-            allowed = WIDGET_TYPES[widget]
-            if not (isinstance(parent_prop.get("type"), str) and parent_prop["type"] in allowed):
+        if _key_changed(parent_prop, merged_prop, "x-leaf-widget"):
+            if not isinstance(requested_widget, str) or requested_widget not in WIDGET_TYPES:
                 failures.append(_fail(
                     "invalid_widget", f"{base}.x-leaf-widget",
-                    f"widget {widget!r} is incompatible with parameter type {parent_prop.get('type')!r}",
+                    f"unknown x-leaf-widget '{_safe_label(requested_widget)}'",
                 ))
+            else:
+                allowed = WIDGET_TYPES[widget]
+                if not (isinstance(parent_prop.get("type"), str) and parent_prop["type"] in allowed):
+                    failures.append(_fail(
+                        "invalid_widget", f"{base}.x-leaf-widget",
+                        f"widget {widget!r} is incompatible with parameter type {parent_prop.get('type')!r}",
+                    ))
 
-    for bound_key in ("minimum", "maximum"):
-        if bound_key not in merged_prop:
+    min_changed = _key_changed(parent_prop, merged_prop, "minimum")
+    max_changed = _key_changed(parent_prop, merged_prop, "maximum")
+    bounds_changed = _key_differs(parent_prop, merged_prop, "minimum") or _key_differs(
+        parent_prop, merged_prop, "maximum"
+    )
+    for bound_key, changed in (("minimum", min_changed), ("maximum", max_changed)):
+        if bound_key not in merged_prop or not (changed or (widget_changed and widget == "slider")):
             continue
         if not is_numeric:
             failures.append(_fail(
@@ -452,16 +530,17 @@ def _validate_param_presentation(
 
     lo = merged_prop.get("minimum")
     hi = merged_prop.get("maximum")
-    if _is_safe_int(lo) and _is_safe_int(hi) and lo > hi:
-        failures.append(_fail("invalid_bounds", f"{base}.minimum", f"minimum ({lo}) must be <= maximum ({hi})"))
-    ex_lo = parent_prop.get("exclusiveMinimum")
-    ex_hi = parent_prop.get("exclusiveMaximum")
-    if _is_safe_int(lo) and _is_safe_int(ex_hi) and lo >= ex_hi:
-        failures.append(_fail("invalid_bounds", f"{base}.minimum", f"minimum ({lo}) must be < exclusiveMaximum ({ex_hi})"))
-    if _is_safe_int(ex_lo) and _is_safe_int(hi) and ex_lo >= hi:
-        failures.append(_fail("invalid_bounds", f"{base}.maximum", f"maximum ({hi}) must be > exclusiveMinimum ({ex_lo})"))
+    if bounds_changed or (widget_changed and widget == "slider"):
+        if _is_safe_int(lo) and _is_safe_int(hi) and lo > hi:
+            failures.append(_fail("invalid_bounds", f"{base}.minimum", f"minimum ({lo}) must be <= maximum ({hi})"))
+        ex_lo = parent_prop.get("exclusiveMinimum")
+        ex_hi = parent_prop.get("exclusiveMaximum")
+        if _is_safe_int(lo) and _is_safe_int(ex_hi) and lo >= ex_hi:
+            failures.append(_fail("invalid_bounds", f"{base}.minimum", f"minimum ({lo}) must be < exclusiveMaximum ({ex_hi})"))
+        if _is_safe_int(ex_lo) and _is_safe_int(hi) and ex_lo >= hi:
+            failures.append(_fail("invalid_bounds", f"{base}.maximum", f"maximum ({hi}) must be > exclusiveMinimum ({ex_lo})"))
 
-    if "x-leaf-step" in merged_prop:
+    if _key_changed(parent_prop, merged_prop, "x-leaf-step"):
         step = merged_prop["x-leaf-step"]
         if not is_numeric:
             failures.append(_fail("invalid_step", f"{base}.x-leaf-step", "x-leaf-step is only valid on numeric parameters"))
@@ -470,7 +549,7 @@ def _validate_param_presentation(
         elif not (_is_safe_int(step) and step > 0):
             failures.append(_fail("invalid_step", f"{base}.x-leaf-step", "x-leaf-step must be an integer > 0"))
 
-    if "x-leaf-precision" in merged_prop:
+    if _key_changed(parent_prop, merged_prop, "x-leaf-precision"):
         prec = merged_prop["x-leaf-precision"]
         if not is_numeric:
             failures.append(_fail(
@@ -483,7 +562,8 @@ def _validate_param_presentation(
                 f"x-leaf-precision must be an integer in 0..{_MAX_PRECISION}",
             ))
 
-    if "x-leaf-unit" in merged_prop:
+    unit_changed = _key_changed(parent_prop, merged_prop, "x-leaf-unit")
+    if "x-leaf-unit" in merged_prop and (unit_changed or (widget_changed and widget == "length")):
         unit = merged_prop["x-leaf-unit"]
         if not is_numeric:
             failures.append(_fail("invalid_unit", f"{base}.x-leaf-unit", "x-leaf-unit is only valid on numeric parameters"))
@@ -499,7 +579,7 @@ def _validate_param_presentation(
                 f"x-leaf-unit must be 1..{_MAX_UNIT_UNITS} printable characters",
             ))
 
-    if "x-leaf-enum-names" in merged_prop:
+    if _key_changed(parent_prop, merged_prop, "x-leaf-enum-names"):
         enum_names = merged_prop["x-leaf-enum-names"]
         enum_vals = parent_prop.get("enum")
         if not isinstance(enum_vals, list):
@@ -517,7 +597,7 @@ def _validate_param_presentation(
                 f"x-leaf-enum-names must list {len(enum_vals)} printable strings, one per enum value",
             ))
 
-    if widget == "slider":
+    if widget == "slider" and (widget_changed or bounds_changed):
         if not (_is_safe_int(lo) and _is_safe_int(hi)):
             failures.append(_fail("invalid_widget", f"{base}.x-leaf-widget", "slider requires both minimum and maximum"))
         elif hi - lo <= 0 or hi - lo > SLIDER_MAX_SPAN:
@@ -526,19 +606,24 @@ def _validate_param_presentation(
                 f"slider requires 1 <= maximum - minimum <= {SLIDER_MAX_SPAN}",
             ))
 
-    _validate_default(prop_name, merged_prop, widget, failures)
+    _validate_default(
+        prop_name,
+        merged_prop,
+        widget,
+        failures,
+        default_changed=_key_changed(parent_prop, merged_prop, "default"),
+        bounds_changed=bounds_changed,
+        widget_changed=widget_changed,
+    )
 
 
 def _validate_params_level_presentation(
+    parent_params: Mapping[str, Any],
     merged_params: Mapping[str, Any],
     parent_props: Mapping[str, Any],
     failures: list[dict[str, str]],
 ) -> None:
     prop_names = set(parent_props)
-    host_inputs = {
-        name for name, prop in parent_props.items()
-        if isinstance(prop, Mapping) and ("x-leaf-pick" in prop or POINT_KEYWORD in prop)
-    }
     point_inputs = {
         name for name, prop in parent_props.items()
         if isinstance(prop, Mapping) and POINT_KEYWORD in prop
@@ -548,7 +633,7 @@ def _validate_params_level_presentation(
         if isinstance(prop, Mapping) and "x-leaf-pick" in prop
     }
 
-    if "x-leaf-order" in merged_params:
+    if _key_changed(parent_params, merged_params, "x-leaf-order"):
         order = merged_params["x-leaf-order"]
         if not isinstance(order, list) or not all(isinstance(n, str) for n in order):
             failures.append(_fail("invalid_order", "params.x-leaf-order", "x-leaf-order must be a list of parameter names"))
@@ -556,12 +641,12 @@ def _validate_params_level_presentation(
             seen: set[str] = set()
             for name in order:
                 if name not in prop_names:
-                    failures.append(_fail("invalid_order", "params.x-leaf-order", f"unknown parameter '{name}'"))
+                    failures.append(_fail("invalid_order", "params.x-leaf-order", f"unknown parameter '{_safe_label(name)}'"))
                 elif name in seen:
-                    failures.append(_fail("invalid_order", "params.x-leaf-order", f"duplicate parameter '{name}'"))
+                    failures.append(_fail("invalid_order", "params.x-leaf-order", f"duplicate parameter '{_safe_label(name)}'"))
                 seen.add(name)
 
-    if "x-leaf-sections" in merged_params:
+    if _key_changed(parent_params, merged_params, "x-leaf-sections"):
         sections = merged_params["x-leaf-sections"]
         if not isinstance(sections, list):
             failures.append(_fail("invalid_sections", "params.x-leaf-sections", "x-leaf-sections must be a list of section objects"))
@@ -574,7 +659,8 @@ def _validate_params_level_presentation(
                     continue
                 for key in sorted(section):
                     if key not in _SECTION_KEYS:
-                        failures.append(_fail("unknown_key", f"{path}.{key}", f"unknown section key '{key}'"))
+                        safe_k = _safe_label(key)
+                        failures.append(_fail("unknown_key", f"{path}.{safe_k}", f"unknown section key '{safe_k}'"))
                 if not _printable_text(section.get("title"), min_units=1, max_units=_MAX_SECTION_TITLE_UNITS):
                     failures.append(_fail(
                         "invalid_sections", f"{path}.title",
@@ -586,14 +672,12 @@ def _validate_params_level_presentation(
                     continue
                 for name in sec_params:
                     if name not in prop_names:
-                        failures.append(_fail("invalid_sections", f"{path}.params", f"unknown parameter '{name}'"))
-                    elif name in host_inputs:
-                        failures.append(_fail("invalid_sections", f"{path}.params", f"host input '{name}' cannot be placed in a section"))
+                        failures.append(_fail("invalid_sections", f"{path}.params", f"unknown parameter '{_safe_label(name)}'"))
                     elif name in listed:
-                        failures.append(_fail("invalid_sections", f"{path}.params", f"parameter '{name}' listed in multiple sections"))
+                        failures.append(_fail("invalid_sections", f"{path}.params", f"parameter '{_safe_label(name)}' listed in multiple sections"))
                     listed.add(name)
 
-    if UI_KEYWORD in merged_params:
+    if _key_changed(parent_params, merged_params, UI_KEYWORD):
         ui = merged_params[UI_KEYWORD]
         path = f"params.{UI_KEYWORD}"
         if not isinstance(ui, Mapping):
@@ -601,7 +685,8 @@ def _validate_params_level_presentation(
         else:
             for key in sorted(ui):
                 if key not in _UI_KEYS:
-                    failures.append(_fail("unknown_key", f"{path}.{key}", f"unknown x-leaf-ui key '{key}'"))
+                    safe_k = _safe_label(key)
+                    failures.append(_fail("unknown_key", f"{path}.{safe_k}", f"unknown x-leaf-ui key '{safe_k}'"))
             if not _printable_text(ui.get("action"), min_units=1, max_units=_MAX_ACTION_UNITS):
                 failures.append(_fail(
                     "invalid_ui", f"{path}.action",
@@ -620,17 +705,19 @@ def _validate_params_level_presentation(
                     "invalid_ui", f"{path}.pick_param",
                     "pick_param must name an existing x-leaf-pick parameter",
                 ))
-            # Match Branch2025 PackageValidator.cs UiSpec.TryParse: toggle requires an x-leaf-point input.
-            if mode == "toggle" and "point_param" not in ui and not point_inputs:
+            # Match package_check.interaction_failures exactly (L4): toggle accepts point_param or pick_param.
+            if mode == "toggle" and "point_param" not in ui and "pick_param" not in ui:
                 failures.append(_fail(
                     "invalid_ui", f"{path}.mode",
-                    f"mode 'toggle' requires an {POINT_KEYWORD} parameter",
+                    "mode 'toggle' requires point_param or pick_param",
                 ))
 
 
 def validate_presentation_diff(
     parent_manifest: Mapping[str, Any],
     candidate_manifest: Mapping[str, Any],
+    *,
+    target: str = "branch",
 ) -> dict[str, Any]:
     """Validate that candidate_manifest differs from parent_manifest ONLY in allowlisted UI keys.
 
@@ -648,14 +735,17 @@ def validate_presentation_diff(
     parent_top = set(parent_manifest)
     cand_top = set(candidate_manifest)
     for key in sorted(cand_top - parent_top):
-        failures.append(_fail("immutable_field", key, f"cannot add top-level key '{key}' in UI-only save"))
+        safe_k = _safe_label(key)
+        failures.append(_fail("immutable_field", safe_k, f"cannot add top-level key '{safe_k}' in UI-only save"))
     for key in sorted(parent_top - cand_top):
-        failures.append(_fail("immutable_field", key, f"cannot remove top-level key '{key}' in UI-only save"))
+        safe_k = _safe_label(key)
+        failures.append(_fail("immutable_field", safe_k, f"cannot remove top-level key '{safe_k}' in UI-only save"))
     for key in sorted(parent_top & cand_top):
         if key == "params":
             continue
         if not json_equal(parent_manifest[key], candidate_manifest[key]):
-            failures.append(_fail("immutable_field", key, f"top-level field '{key}' cannot change in UI-only save"))
+            safe_k = _safe_label(key)
+            failures.append(_fail("immutable_field", safe_k, f"top-level field '{safe_k}' cannot change in UI-only save"))
 
     parent_params = parent_manifest.get("params")
     cand_params = candidate_manifest.get("params")
@@ -667,13 +757,14 @@ def validate_presentation_diff(
     parent_param_keys = set(parent_params)
     cand_param_keys = set(cand_params)
     for key in sorted((parent_param_keys | cand_param_keys) - PARAMS_LEVEL_PRESENTATION_KEYS - {"properties"}):
-        path = f"params.{key}"
+        safe_k = _safe_label(key)
+        path = f"params.{safe_k}"
         if key not in parent_param_keys:
-            failures.append(_fail("unknown_key", path, f"unknown or non-presentation params key '{key}'"))
+            failures.append(_fail("unknown_key", path, f"unknown or non-presentation params key '{safe_k}'"))
         elif key not in cand_param_keys:
-            failures.append(_fail("immutable_field", path, f"params.{key} cannot be removed in UI-only save"))
+            failures.append(_fail("immutable_field", path, f"params.{safe_k} cannot be removed in UI-only save"))
         elif not json_equal(parent_params[key], cand_params[key]):
-            failures.append(_fail("immutable_field", path, f"params.{key} cannot change in UI-only save"))
+            failures.append(_fail("immutable_field", path, f"params.{safe_k} cannot change in UI-only save"))
 
     # 3. params.properties must preserve the exact set of parameter names.
     parent_has_props = "properties" in parent_params
@@ -689,14 +780,16 @@ def validate_presentation_diff(
     parent_names = set(parent_props)
     cand_names = set(cand_props)
     for added in sorted(cand_names - parent_names):
+        safe_name = _safe_label(added)
         failures.append(_fail(
-            "immutable_schema", f"params.properties.{added}",
-            f"cannot add or rename parameter '{added}' in UI-only save",
+            "immutable_schema", f"params.properties.{safe_name}",
+            f"cannot add or rename parameter '{safe_name}' in UI-only save",
         ))
     for removed in sorted(parent_names - cand_names):
+        safe_name = _safe_label(removed)
         failures.append(_fail(
-            "immutable_schema", f"params.properties.{removed}",
-            f"cannot remove or rename parameter '{removed}' in UI-only save",
+            "immutable_schema", f"params.properties.{safe_name}",
+            f"cannot remove or rename parameter '{safe_name}' in UI-only save",
         ))
 
     # 4. Reconstruct merged params from parent (defense in depth) while diffing every property.
@@ -716,30 +809,32 @@ def validate_presentation_diff(
             if name not in cand_props:
                 continue
             c_prop = cand_props[name]
+            safe_name = _safe_label(name)
             if not isinstance(p_prop, Mapping) or not isinstance(c_prop, Mapping):
                 failures.append(_fail(
-                    "invalid_params", f"params.properties.{name}",
-                    f"parameter '{name}' schema must be a JSON object",
+                    "invalid_params", f"params.properties.{safe_name}",
+                    f"parameter '{safe_name}' schema must be a JSON object",
                 ))
                 continue
             p_keys = set(p_prop)
             c_keys = set(c_prop)
             for key in sorted((p_keys | c_keys) - PARAM_PRESENTATION_KEYS):
-                path = f"params.properties.{name}.{key}"
+                safe_k = _safe_label(key)
+                path = f"params.properties.{safe_name}.{safe_k}"
                 if key not in p_keys:
                     failures.append(_fail(
                         "unknown_key", path,
-                        f"unknown or non-presentation key '{key}' on parameter '{name}'",
+                        f"unknown or non-presentation key '{safe_k}' on parameter '{safe_name}'",
                     ))
                 elif key not in c_keys:
                     failures.append(_fail(
                         "immutable_schema", path,
-                        f"schema field '{key}' on parameter '{name}' cannot be removed in UI-only save",
+                        f"schema field '{safe_k}' on parameter '{safe_name}' cannot be removed in UI-only save",
                     ))
                 elif not json_equal(p_prop[key], c_prop[key]):
                     failures.append(_fail(
                         "immutable_schema", path,
-                        f"schema field '{key}' on parameter '{name}' cannot change in UI-only save",
+                        f"schema field '{safe_k}' on parameter '{safe_name}' cannot change in UI-only save",
                     ))
             rebuilt_prop = copy.deepcopy(dict(p_prop))
             for key in sorted(PARAM_PRESENTATION_KEYS):
@@ -750,29 +845,18 @@ def validate_presentation_diff(
             _validate_param_presentation(name, p_prop, rebuilt_prop, failures)
             merged_props[name] = rebuilt_prop
         merged_params["properties"] = merged_props
-    elif cand_has_props and not cand_props:
-        # Preserve parent absence of empty properties block.
-        pass
 
-    _validate_params_level_presentation(merged_params, parent_props, failures)
+    _validate_params_level_presentation(parent_params, merged_params, parent_props, failures)
 
     if not failures:
-        # Run canonical catalog/widget/interaction/pick diagnostics across ALL targets.
-        controls = sum(
-            1 for prop in (merged_params.get("properties") or {}).values()
-            if isinstance(prop, Mapping) and "x-leaf-pick" not in prop and POINT_KEYWORD not in prop
-        )
-        if controls > MAX_FORM_CONTROLS:
-            failures.append(_fail(
-                "V7", "params.properties",
-                f"at most {MAX_FORM_CONTROLS} form controls allowed, got {controls}",
-            ))
-        failures.extend(widget_failures(merged_params))
+        # Target-specific catalog diagnostics mirror check_branch_package exactly (L4).
+        if target == "branch":
+            failures.extend(widget_failures(merged_params))
+            failures.extend(pick_failures(merged_params, parent_manifest.get("hosts")))
         failures.extend(interaction_failures(merged_params))
-        failures.extend(pick_failures(merged_params, parent_manifest.get("hosts")))
 
     if failures:
-        raise UiSaveValidationError(failures[:50])
+        raise UiSaveValidationError(failures[:_MAX_FAILURES])
 
     merged_manifest["params"] = merged_params
     return merged_manifest

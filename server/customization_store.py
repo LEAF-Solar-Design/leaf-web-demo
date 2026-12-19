@@ -1597,6 +1597,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
         tenant_id: str,
         parent_change_set_id: str,
         expected_parent_commit: str,
+        expected_parent_row_version: Optional[int] = None,
         change_set_id: str,
         idempotency_key: str,
         base_commit: str,
@@ -1613,10 +1614,12 @@ class SQLiteCustomizationStore(CustomizationRepository):
         """Atomically record a UI-only saved stage with optimistic parent concurrency.
 
         Returns ``(change_set, created)``. Enforces under the store write fence that:
-        - ``parent_change_set_id`` belongs to ``tenant_id`` and still holds
-          ``expected_parent_commit`` in ``STAGED`` or ``PUBLISHED`` state;
-        - exact replays of ``idempotency_key`` return ``(existing, False)``,
-          while mismatched replays raise ``IdempotencyReplayError``;
+        - ``parent_change_set_id`` belongs to ``tenant_id``;
+        - exact replays of ``idempotency_key`` (matching immutable request facts)
+          return ``(existing, False)``, while mismatched replays raise
+          ``IdempotencyReplayError``;
+        - for new writes, ``parent`` still holds ``expected_parent_commit`` and
+          ``expected_parent_row_version`` in ``STAGED`` or ``PUBLISHED`` state;
         - no other active (non-deleted/non-failed/non-superseded/non-rolled-back)
           UI-save child already exists for this parent, otherwise raises
           ``ChangeSetConflictError("stale_parent")``.
@@ -1624,8 +1627,14 @@ class SQLiteCustomizationStore(CustomizationRepository):
         tenant_id = require_bounded(tenant_id, "tenant_id", 200)
         parent_change_set_id = require_uuid(parent_change_set_id)
         expected_parent_commit = require_sha(expected_parent_commit, 40, "expected_parent_commit")
+        if expected_parent_row_version is not None and (
+            type(expected_parent_row_version) is not int or expected_parent_row_version < 0
+        ):
+            raise ValueError("expected_parent_row_version must be a non-negative integer")
         change_set_id = require_uuid(change_set_id)
         idempotency_key = require_bounded(idempotency_key, "idempotency_key", 190)
+        if not idempotency_key.startswith("ui-save:"):
+            raise ValueError("ui-save idempotency_key must use the ui-save: namespace")
         base_commit = require_sha(base_commit, 40, "base_commit")
         staged_commit = require_sha(staged_commit, 40, "staged_commit")
         catalog_digest = require_sha(catalog_digest, 64, "catalog_digest")
@@ -1647,42 +1656,49 @@ class SQLiteCustomizationStore(CustomizationRepository):
         if tool_target not in {"branch", "archicad", "revit"}:
             raise ValueError("tool_target must be a CAD package target")
         parent_marker = f"ui-save:{parent_change_set_id}:{expected_parent_commit}"
+        replay_states = {
+            ChangeState.STAGED,
+            ChangeState.AWAITING_APPROVAL,
+            ChangeState.APPROVED,
+            ChangeState.PUBLISHING,
+            ChangeState.PUBLISHED,
+        }
         with self._transaction() as conn:
             parent = self._find_change_set(conn, tenant_id, parent_change_set_id)
-            if (
-                parent.staged_commit != expected_parent_commit
-                or parent.state not in {ChangeState.STAGED, ChangeState.PUBLISHED}
-            ):
-                raise ChangeSetConflictError("stale_parent")
             existing = conn.execute(
                 "SELECT * FROM customization_change_sets WHERE tenant_id = ? AND idempotency_key = ?",
                 (tenant_id, idempotency_key),
             ).fetchone()
             if existing is not None:
                 row = self._change_set(existing)
+                # Compare immutable request facts only so retries stay idempotent across
+                # later child lifecycle transitions or main-branch advances (L2).
                 same_request = (
-                    row.base_commit == base_commit
-                    and row.desired_platform_release == desired_platform_release
-                    and row.workspace_contract_digest == workspace_contract_digest
-                    and row.author_subject == author_subject
-                    and row.change_kind == change_kind
-                    and row.target_tool_name == target_tool_name
+                    row.author_subject == author_subject
                     and row.tool_target == tool_target
                     and row.request_description == parent_marker
                     and row.request_fingerprint == request_fingerprint
-                    and row.state in {ChangeState.STAGED, ChangeState.PUBLISHED}
+                    and row.state in replay_states
                 )
                 if not same_request:
                     raise IdempotencyReplayError("idempotency key belongs to a different ui-save request")
                 return row, False
+            if (
+                parent.staged_commit != expected_parent_commit
+                or parent.state not in {ChangeState.STAGED, ChangeState.PUBLISHED}
+                or (expected_parent_row_version is not None and parent.version != expected_parent_row_version)
+            ):
+                raise ChangeSetConflictError("stale_parent")
             superseding = conn.execute(
                 "SELECT change_set_id FROM customization_change_sets "
                 "WHERE tenant_id = ? AND request_description = ? "
+                "AND idempotency_key LIKE ? AND request_fingerprint IS NOT NULL "
                 "AND state NOT IN (?, ?, ?, ?, ?) AND idempotency_key != ? "
                 "LIMIT 1",
                 (
                     tenant_id,
                     parent_marker,
+                    "ui-save:%",
                     ChangeState.REJECTED.value,
                     ChangeState.FAILED.value,
                     ChangeState.SUPERSEDED.value,
@@ -1715,8 +1731,16 @@ class SQLiteCustomizationStore(CustomizationRepository):
                     target_tool_name,
                 ),
             )
+            ui_save_audit = {
+                "origin": "ui_save",
+                "parent_change_set_id": parent_change_set_id,
+                "parent_staged_commit": expected_parent_commit,
+            }
             created = self._find_change_set(conn, tenant_id, change_set_id)
-            self._append_audit(conn, created, None, ChangeState.CREATED, idempotency_key)
+            self._append_audit(
+                conn, created, None, ChangeState.CREATED, idempotency_key,
+                review_fields=ui_save_audit,
+            )
             staging = self._transition_row(
                 conn,
                 created,
@@ -1724,6 +1748,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 created.version,
                 f"staging:{idempotency_key}",
                 expected_state=ChangeState.CREATED,
+                audit_fields=ui_save_audit,
             )
             staged = self._transition_row(
                 conn,
@@ -1734,6 +1759,7 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 expected_state=ChangeState.STAGING,
                 staged_commit=staged_commit,
                 catalog_digest=catalog_digest,
+                audit_fields=ui_save_audit,
             )
             conn.execute(
                 "UPDATE customization_change_sets SET stage_lease_owner = NULL, "
