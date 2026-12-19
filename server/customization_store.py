@@ -310,6 +310,9 @@ class CustomizationRepository:
     ) -> list[ChangeSet]:
         raise NotImplementedError
 
+    def record_ui_save_staged(self, **kwargs: object) -> tuple[ChangeSet, bool]:
+        raise NotImplementedError
+
 
 class SQLiteCustomizationStore(CustomizationRepository):
     def __init__(self, database_path: str | Path) -> None:
@@ -1587,6 +1590,159 @@ class SQLiteCustomizationStore(CustomizationRepository):
                 (compile_summary_json, tenant_id, change_set_id),
             )
             return self._find_change_set(conn, tenant_id, change_set_id)
+
+    def record_ui_save_staged(
+        self,
+        *,
+        tenant_id: str,
+        parent_change_set_id: str,
+        expected_parent_commit: str,
+        change_set_id: str,
+        idempotency_key: str,
+        base_commit: str,
+        staged_commit: str,
+        catalog_digest: str,
+        desired_platform_release: str,
+        workspace_contract_digest: str,
+        author_subject: str,
+        change_kind: str,
+        target_tool_name: Optional[str],
+        tool_target: str,
+        request_fingerprint: str,
+    ) -> tuple[ChangeSet, bool]:
+        """Atomically record a UI-only saved stage with optimistic parent concurrency.
+
+        Returns ``(change_set, created)``. Enforces under the store write fence that:
+        - ``parent_change_set_id`` belongs to ``tenant_id`` and still holds
+          ``expected_parent_commit`` in ``STAGED`` or ``PUBLISHED`` state;
+        - exact replays of ``idempotency_key`` return ``(existing, False)``,
+          while mismatched replays raise ``IdempotencyReplayError``;
+        - no other active (non-deleted/non-failed/non-superseded/non-rolled-back)
+          UI-save child already exists for this parent, otherwise raises
+          ``ChangeSetConflictError("stale_parent")``.
+        """
+        tenant_id = require_bounded(tenant_id, "tenant_id", 200)
+        parent_change_set_id = require_uuid(parent_change_set_id)
+        expected_parent_commit = require_sha(expected_parent_commit, 40, "expected_parent_commit")
+        change_set_id = require_uuid(change_set_id)
+        idempotency_key = require_bounded(idempotency_key, "idempotency_key", 190)
+        base_commit = require_sha(base_commit, 40, "base_commit")
+        staged_commit = require_sha(staged_commit, 40, "staged_commit")
+        catalog_digest = require_sha(catalog_digest, 64, "catalog_digest")
+        desired_platform_release = require_bounded(
+            desired_platform_release, "desired_platform_release", 200
+        )
+        workspace_contract_digest = require_sha(
+            workspace_contract_digest, 64, "workspace_contract_digest"
+        )
+        author_subject = require_bounded(author_subject, "author_subject", 300)
+        request_fingerprint = require_sha(request_fingerprint, 64, "request_fingerprint")
+        if change_kind not in {"create", "revise"}:
+            raise ValueError("change_kind must be create or revise")
+        if change_kind == "create":
+            if target_tool_name is not None:
+                raise ValueError("create change cannot bind a target tool")
+        else:
+            target_tool_name = require_bounded(target_tool_name or "", "target_tool_name", 64)
+        if tool_target not in {"branch", "archicad", "revit"}:
+            raise ValueError("tool_target must be a CAD package target")
+        parent_marker = f"ui-save:{parent_change_set_id}:{expected_parent_commit}"
+        with self._transaction() as conn:
+            parent = self._find_change_set(conn, tenant_id, parent_change_set_id)
+            if (
+                parent.staged_commit != expected_parent_commit
+                or parent.state not in {ChangeState.STAGED, ChangeState.PUBLISHED}
+            ):
+                raise ChangeSetConflictError("stale_parent")
+            existing = conn.execute(
+                "SELECT * FROM customization_change_sets WHERE tenant_id = ? AND idempotency_key = ?",
+                (tenant_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                row = self._change_set(existing)
+                same_request = (
+                    row.base_commit == base_commit
+                    and row.desired_platform_release == desired_platform_release
+                    and row.workspace_contract_digest == workspace_contract_digest
+                    and row.author_subject == author_subject
+                    and row.change_kind == change_kind
+                    and row.target_tool_name == target_tool_name
+                    and row.tool_target == tool_target
+                    and row.request_description == parent_marker
+                    and row.request_fingerprint == request_fingerprint
+                    and row.state in {ChangeState.STAGED, ChangeState.PUBLISHED}
+                )
+                if not same_request:
+                    raise IdempotencyReplayError("idempotency key belongs to a different ui-save request")
+                return row, False
+            superseding = conn.execute(
+                "SELECT change_set_id FROM customization_change_sets "
+                "WHERE tenant_id = ? AND request_description = ? "
+                "AND state NOT IN (?, ?, ?, ?, ?) AND idempotency_key != ? "
+                "LIMIT 1",
+                (
+                    tenant_id,
+                    parent_marker,
+                    ChangeState.REJECTED.value,
+                    ChangeState.FAILED.value,
+                    ChangeState.SUPERSEDED.value,
+                    ChangeState.ROLLED_BACK.value,
+                    ChangeState.CONFLICTED.value,
+                    idempotency_key,
+                ),
+            ).fetchone()
+            if superseding is not None:
+                raise ChangeSetConflictError("stale_parent")
+            conn.execute(
+                "INSERT INTO customization_change_sets "
+                "(change_set_id, tenant_id, idempotency_key, state, version, base_commit, "
+                "desired_platform_release, workspace_contract_digest, author_subject, "
+                "request_description, request_fingerprint, tool_target, change_kind, target_tool_name) "
+                "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    change_set_id,
+                    tenant_id,
+                    idempotency_key,
+                    ChangeState.CREATED.value,
+                    base_commit,
+                    desired_platform_release,
+                    workspace_contract_digest,
+                    author_subject,
+                    parent_marker,
+                    request_fingerprint,
+                    tool_target,
+                    change_kind,
+                    target_tool_name,
+                ),
+            )
+            created = self._find_change_set(conn, tenant_id, change_set_id)
+            self._append_audit(conn, created, None, ChangeState.CREATED, idempotency_key)
+            staging = self._transition_row(
+                conn,
+                created,
+                ChangeState.STAGING,
+                created.version,
+                f"staging:{idempotency_key}",
+                expected_state=ChangeState.CREATED,
+            )
+            staged = self._transition_row(
+                conn,
+                staging,
+                ChangeState.STAGED,
+                staging.version,
+                f"staged:{idempotency_key}",
+                expected_state=ChangeState.STAGING,
+                staged_commit=staged_commit,
+                catalog_digest=catalog_digest,
+            )
+            conn.execute(
+                "UPDATE customization_change_sets SET stage_lease_owner = NULL, "
+                "stage_lease_expires_at = NULL, stage_phase = 'staged', "
+                "stage_finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+                "WHERE tenant_id = ? AND change_set_id = ?",
+                (tenant_id, change_set_id),
+            )
+            return self._find_change_set(conn, tenant_id, staged.change_set_id), True
 
     def publish(
         self,

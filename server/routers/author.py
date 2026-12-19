@@ -38,7 +38,7 @@ import author_quota
 import catalog
 import customization_flags
 import customization_service
-from branch_tools import online_signer, plan_export, tenant_catalog, tenant_publish
+from branch_tools import online_signer, plan_export, tenant_catalog, tenant_publish, ui_save_validate
 import broker_client
 import deps
 import entitlements
@@ -797,6 +797,11 @@ _CALLER_DRIVEN_CODES = frozenset({
     "aps_verify_empty_plan", "no_source_dwg",
     "host_run_request_too_large",
     "host_run_package_unsupported",
+    "invalid_ui_save_request",
+    "ui_save_request_too_large",
+    "ui_save_invalid",
+    "ui_save_target_unsupported",
+    "stale_parent",
     "invalid_publish_request",
     "invalid_publication_request",
     "inline_review_disabled",
@@ -947,7 +952,10 @@ def _customization_error(
         "error": {**error_obj("BAD_PARAMS", message, retryable=retryable), **limit},
         "reason_code": exc.code,
         **({"harness_not_called": True} if exc.harness_not_called else {}),
-        **({"failures": exc.failures} if exc.code in {"branch_package_invalid", "capability_not_allowed"} else {}),
+        **({"failures": exc.failures} if exc.code in {
+            "branch_package_invalid", "capability_not_allowed",
+            "ui_save_invalid", "invalid_ui_save_request",
+        } else {}),
         **({"author_cost_usd": author_cost} if author_cost is not None else {}),
         **({"change_set_id": exc.change_set_id, "poll_url": exc.poll_url}
            if isinstance(getattr(exc, "poll_url", None), str)
@@ -1525,6 +1533,7 @@ def stage_status_route(
 # args stay <= 16 KiB and drawing_seed <= 448 KiB (checked again in host_test_run); the
 # body cap leaves room for both plus framing.
 HOST_RUN_MAX_BODY_BYTES = 512 * 1024
+UI_SAVE_MAX_BODY_BYTES = 320 * 1024
 _HOST_RUN_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 APS_VERIFY_MAX_BODY_BYTES = 1024 * 1024
 _aps_verify_calls: OrderedDict[str, deque[float]] = OrderedDict()
@@ -1765,6 +1774,94 @@ def stage_manifest_route(change_set_id: str, tenant=Depends(deps.require_tenant)
             response = _customization_error(exc)
     except Exception as exc:
         response = _customization_error(CustomizationServiceError("stage_source_failed", 503), cause=exc)
+    response.headers.update(_HOST_RUN_HEADERS)
+    return response
+
+
+@router.post("/api/author/stages/{change_set_id}/ui-save")
+async def stage_ui_save_route(
+    change_set_id: str,
+    request: Request,
+    tenant=Depends(deps.require_tenant),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> Response:
+    """Save presentation-only tool.json edits as a new staged version without calling any model."""
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", change_set_id):
+            raise CustomizationServiceError(
+                "invalid_ui_save_request", 422,
+                failures=[{"rule": "invalid_field", "path": "change_set_id", "message": "change_set_id must be a UUID"}],
+            )
+        canonical_parent_id = str(UUID(change_set_id))
+        denied = _customization_gate(5, tenant)
+        if denied is not None:
+            denied.headers.update(_HOST_RUN_HEADERS)
+            return denied
+        length = request.headers.get("content-length")
+        if length is not None and (
+            not re.fullmatch(r"[0-9]{1,12}", length) or int(length) > UI_SAVE_MAX_BODY_BYTES
+        ):
+            raise CustomizationServiceError("ui_save_request_too_large", 413)
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > UI_SAVE_MAX_BODY_BYTES:
+                raise CustomizationServiceError("ui_save_request_too_large", 413)
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        try:
+            parsed = ui_save_validate.parse_ui_save_request(raw)
+        except ui_save_validate.UiSaveValidationError as exc:
+            raise CustomizationServiceError("invalid_ui_save_request", 422, failures=exc.failures) from exc
+        header_idem: str | None = None
+        if isinstance(idempotency_key, str):
+            stripped = idempotency_key.strip()
+            if not stripped or len(idempotency_key) > 128:
+                raise CustomizationServiceError(
+                    "invalid_ui_save_request", 422,
+                    failures=[{"rule": "invalid_field", "path": "Idempotency-Key",
+                               "message": "Idempotency-Key must be 1..128 characters"}],
+                )
+            header_idem = stripped
+        body_idem = parsed["idempotency_key"]
+        if header_idem is not None and body_idem is not None and header_idem != body_idem:
+            raise CustomizationServiceError(
+                "invalid_ui_save_request", 422,
+                failures=[{"rule": "invalid_field", "path": "idempotency_key",
+                           "message": "Idempotency-Key header and body idempotency_key must match"}],
+            )
+        effective_idem = body_idem if body_idem is not None else header_idem
+        result, created = await run_in_threadpool(
+            CustomizationService.configured().ui_save_stage,
+            tenant=tenant,
+            parent_change_set_id=canonical_parent_id,
+            tool_json=parsed["tool_json"],
+            expected_parent_commit=parsed["expected_parent_commit"],
+            expected_parent_version=parsed["expected_parent_version"],
+            idempotency_key=effective_idem,
+            admit_review_call=_admit_review_call,
+        )
+        if created:
+            _emit_author_event("author.ui_saved", tenant, {"target": result["target"]})
+        return JSONResponse(result, status_code=201 if created else 200, headers=_HOST_RUN_HEADERS)
+    except ChangeSetNotFoundError:
+        response = _customization_error(CustomizationServiceError("stage_not_available", 404), route="ui_save")
+    except ChangeSetConflictError:
+        response = _customization_error(CustomizationServiceError("stale_parent", 409), route="ui_save")
+    except IdempotencyReplayError:
+        response = _customization_error(CustomizationServiceError("idempotency_replay", 409), route="ui_save")
+    except (CustomizationServiceError, AuthorityError) as exc:
+        if isinstance(exc, AuthorityError):
+            response = _customization_error(
+                CustomizationServiceError(exc.reason_code, 403), from_authority=True, route="ui_save",
+            )
+        else:
+            response = _customization_error(exc, route="ui_save")
+    except Exception as exc:
+        response = _customization_error(
+            CustomizationServiceError("customization_stage_failed", 503), cause=exc, route="ui_save",
+        )
     response.headers.update(_HOST_RUN_HEADERS)
     return response
 
