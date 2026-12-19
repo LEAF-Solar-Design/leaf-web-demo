@@ -32,8 +32,8 @@ function provenanceParts(t) {
 }
 
 // `retryKey` (App's R ladder): the R keycap renders only while this row is the
-// ladder's active rung — a shown cap is never inert, never double-firing.
-export default function ToolsPanel({ tools, error, running, selectedTool, onRequestRun, onOpenTool, onReviseTool, onCatalogChanged, onRetry, retryKey, subtitle, writeLocked, writeLockNote = null, writeEntitled = true, runDisabled = false, runDisabledNote = null }) {
+// ladder's active rung: a shown cap is never inert, never double-firing.
+export default function ToolsPanel({ tools, error, running, selectedTool, onRequestRun, onOpenTool, onReviseTool, onCatalogChanged, onRetry, retryKey, subtitle, writeLocked, writeLockNote = null, writeEntitled = true, runDisabled = false, runDisabledNote = null, drawing = null, hostName = 'AutoCAD' }) {
   const [openName, setOpenName] = useState(null)
   const regionPrefix = useId()
   const [paramsByTool, setParamsByTool] = useState({})
@@ -53,7 +53,8 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
         {tools.map((t) => {
           const regionId = `${regionPrefix}-${encodeURIComponent(t.name)}`
           const open = openName === t.name
-          const params = paramsByTool[t.name] ?? defaultsOf(t.params)
+          const toolSchema = t.params ?? t.manifest?.params
+          const params = paramsByTool[t.name] ?? defaultsOf(toolSchema)
           const isRunningThis = running && selectedTool?.name === t.name
           const isWrite = isWriteTool(t)
           const locked = !!writeLocked && isWrite
@@ -102,8 +103,10 @@ export default function ToolsPanel({ tools, error, running, selectedTool, onRequ
                 <div className="tool-body" id={regionId}>
                   <ToolExplanation tool={t} />
                   <SchemaForm
-                    schema={t.params}
+                    schema={toolSchema}
                     values={params}
+                    drawing={drawing}
+                    hostName={hostName}
                     onChange={(v) => setParamsByTool((s) => ({ ...s, [t.name]: v }))}
                     onValidityChange={(valid) => setValidByTool((s) => s[t.name] === valid ? s : ({ ...s, [t.name]: valid }))}
                   />
