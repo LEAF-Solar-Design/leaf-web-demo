@@ -4,11 +4,13 @@ import type { HarnessPorts } from "../index.js";
 import { runBranchTargetSession, type BranchAuthorSdk } from "../../vendor/mushy-author/agent/branchTargetPrompt.js";
 import { withFailureCategory } from "../../vendor/mushy-author/agent/captureGuards.js";
 import { FileTenantProviderStore, isOpenAiChat, isStagingDeployment, openAiChatKey, TenantProviderConfigError } from "./tenantProviderStore.js";
-import { DEFAULT_OPENAI_REQUEST_TIMEOUT_MS } from "./openaiConverseRunner.js";
 import { gatewayRecord, hasRequestGatewayKey, resolveGateway, ProviderError } from "./gatewayProvider.js";
 import { ProviderSpend, rates, ceiling } from "./providerSpend.js";
-import { directStep, type Direct } from "./chatCompletionsTransport.js";
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, directStep, type Direct } from "./chatCompletionsTransport.js";
 import { functionsFor, executeCalls, type ToolCatalog } from "./openAiToolContract.js";
+
+/** Per-step wall-clock ceiling for branch-author LLM turns (bounded by the turn abort controller and SSE idle watchdog). */
+export const BRANCH_AUTHOR_STEP_TIMEOUT_MS = 300_000;
 
 type Args = Record<string, unknown>;
 type Permission = (name: string, args: Args) => Promise<{ behavior: string; updatedInput?: Args }>;
@@ -17,7 +19,12 @@ type Usage = { input_tokens: number; output_tokens: number };
 export class BranchRouteError extends TenantProviderConfigError {}
 
 export function createBranchRoute(grantsDir: string,
-  env: NodeJS.ProcessEnv = process.env): NonNullable<HarnessPorts["branchRoute"]> {
+  env: NodeJS.ProcessEnv = process.env,
+  routeOptions?: { stepTimeoutMs?: number; streamIdleTimeoutMs?: number }): NonNullable<HarnessPorts["branchRoute"]> {
+  const stepTimeoutMs = routeOptions?.stepTimeoutMs !== undefined
+    && Number.isFinite(routeOptions.stepTimeoutMs) && routeOptions.stepTimeoutMs > 0
+    ? routeOptions.stepTimeoutMs : BRANCH_AUTHOR_STEP_TIMEOUT_MS;
+  const streamIdleTimeoutMs = routeOptions?.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   const store = new FileTenantProviderStore(grantsDir);
   return async tenantId => {
     const raw = await store.get(tenantId);
@@ -51,7 +58,9 @@ export function createBranchRoute(grantsDir: string,
           : { provider: "openai", model: "gpt-5" }, gateway?.rate ?? rates["gpt-5"], cap, input.providerOperation);
         const direct: Direct = { apiKey, gateway, spend };
         try {
-          return await runBranchTargetSession(input, { responses: responsesSdk(direct, input.onOpenAiUsage) });
+          return await runBranchTargetSession(input, {
+            responses: responsesSdk(direct, input.onOpenAiUsage, stepTimeoutMs, streamIdleTimeoutMs),
+          });
         } catch (error) {
           const summary = spend.summary();
           const refused = direct.failure ?? error;
@@ -66,7 +75,12 @@ export function createBranchRoute(grantsDir: string,
   };
 }
 
-function responsesSdk(direct: Direct, observe?: (usage: Usage) => void): BranchAuthorSdk {
+function responsesSdk(
+  direct: Direct,
+  observe?: (usage: Usage) => void,
+  stepTimeoutMs: number = BRANCH_AUTHOR_STEP_TIMEOUT_MS,
+  streamIdleTimeoutMs: number = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+): BranchAuthorSdk {
   const tools: ToolCatalog = new Map();
   return {
     tool(name, description, shape, handler) {
@@ -86,9 +100,9 @@ function responsesSdk(direct: Direct, observe?: (usage: Usage) => void): BranchA
         close: () => controller.abort(),
         async *[Symbol.asyncIterator]() {
           for (let turn = 1; turn <= Number(options.maxTurns); turn++) {
-            const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(DEFAULT_OPENAI_REQUEST_TIMEOUT_MS)]);
+            const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(stepTimeoutMs)]);
             signal.throwIfAborted();
-            const data = await directStep(direct, options.systemPrompt, input, functions, signal, () => {}, observe)
+            const data = await directStep(direct, options.systemPrompt, input, functions, signal, () => {}, observe, streamIdleTimeoutMs)
               .catch(error => {
                 if (error instanceof ProviderError) direct.failure = error;
                 if (error instanceof ProviderError && error.status === 429)

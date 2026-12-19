@@ -1881,11 +1881,19 @@ def test_live_turn_author_returns_at_once_then_collects_and_releases_on_failure(
     started = time.monotonic()
     first = call("live-a")
     assert time.monotonic() - started < 2
-    assert (first["contract"], first["status"]) == ("leaf.customization-stage-job.v1", "running")
+    assert (first["contract"], first["status"], first.get("live_turn_async")) == (
+        "leaf.customization-stage-job.v1", "running", True)
     assert first["poll_url"] == f"/api/author/stages/{first['change_set_id']}"
     # The model's retry of the same request waits on the running job; it never starts another.
     again = call("live-a", poll_change_set_id=first["change_set_id"])
-    assert again["status"] == "running"
+    assert again["status"] == "running" and again.get("live_turn_async") is True
+    # A poll miss on another replica while still STAGING also carries live_turn_async=True.
+    held_entry = customization_service._LIVE_TURN_STAGES._entries.pop((TENANT, "live-a", "sess-a", TURN))
+    try:
+        replica_poll = call("live-a", poll_change_set_id=first["change_set_id"])
+        assert replica_poll["status"] == "running" and replica_poll.get("live_turn_async") is True
+    finally:
+        customization_service._LIVE_TURN_STAGES._entries[(TENANT, "live-a", "sess-a", TURN)] = held_entry
     gate.set()
     settle("live-a")
     done = call("live-a", poll_change_set_id=first["change_set_id"])
@@ -1926,3 +1934,100 @@ def test_live_turn_author_returns_at_once_then_collects_and_releases_on_failure(
     gate.set()
     assert call("live-c")["change_set_id"] != stuck["change_set_id"]
     settle("live-c")
+
+
+def test_post_author_free_grant_server_budget_uses_live_turn_async_and_unbudgeted_omits_flag(tmp_path, monkeypatch):
+    """Studio Lite free-credit turns send budget_usd=None with X-Author-Async: 1.
+    _free_grant_author_gate supplies the server-side budget, so POST /api/author
+    must return 202 with live_turn_async=True and settle on poll. An unbudgeted
+    enqueue_stage 202 must omit live_turn_async so the client does not poll it."""
+    import threading
+    from decimal import Decimal
+    from fastapi.responses import JSONResponse
+    from routers import author as author_router
+
+    monkeypatch.setenv("LEAF_CUSTOMIZATION_R5_MODE", "all")
+    monkeypatch.delenv("LEAF_TENANT_MCP_BROKER_URL", raising=False)
+    service = customization_service.CustomizationService(
+        SQLiteCustomizationStore(tmp_path / "customization.db"))
+    monkeypatch.setattr(customization_service, "_harness_config", lambda: ("http://harness.invalid", "secret"))
+    monkeypatch.setattr(customization_service.customization_flags, "plan_mode_enabled", lambda *_: False)
+    monkeypatch.setattr(customization_service, "_binding",
+                        lambda ctx: TenantBinding(str(ctx), ctx.subject, "owner", True))
+    monkeypatch.setattr(customization_service.entitlements, "resolve_tier", lambda *_: "hosted_pro")
+    monkeypatch.setattr(customization_service.entitlements, "resolve_roles", lambda *_: ((), False))
+    monkeypatch.setattr(customization_service.entitlements, "entitlements_for",
+                        lambda *_, **__: {"build": True})
+    monkeypatch.setattr(customization_service.author_quota, "enforce", lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_authority", lambda: SimpleNamespace(authorize_stage=lambda **_: None))
+    monkeypatch.setattr(service, "_release", lambda: SimpleNamespace(
+        release_id="release-a", workspace_contract_sha256="d" * 64))
+    monkeypatch.setattr(service, "_stage_admission_base", lambda *_a, **_k: ("a" * 40, None))
+    monkeypatch.setattr(deps, "auth_live", lambda: True)
+    monkeypatch.setattr(deps, "stage_author_identity", lambda t, _s, _u: t)
+    monkeypatch.setattr(author_router.turn_runner, "turn_plan_choice", lambda *_a, **_k: None)
+    monkeypatch.setattr(author_router.turn_runner, "turn_budget", lambda *_a, **_k: None)
+    monkeypatch.setattr(author_router.turn_runner, "active_turn_route_kind", lambda *_a, **_k: None)
+    monkeypatch.setattr(author_router.turn_runner, "active_turn_credential_grant", lambda *_a, **_k: None)
+    monkeypatch.setattr(author_router.agent_gate, "author_plan_mode", lambda *_a, **_k: False)
+    monkeypatch.setattr(author_router.CustomizationService, "configured", classmethod(lambda cls: service))
+
+    gate = threading.Event()
+    monkeypatch.setattr(service, "_harness_stage", lambda *_a, **_k: (gate.wait(5), {"author_cost_usd": 0.08})[1])
+    monkeypatch.setattr(service, "_reconcile_staging", lambda change, body, author_cost_usd=None: {
+        "receipt": {"change_set_id": change.change_set_id}, "author_cost_usd": author_cost_usd})
+
+    tenant = deps.TenantContext(TENANT, subject=SUBJECT)
+    req = author_router.AuthorRequest(description="build a box tool", mode="build")
+    assert req.budget_usd is None
+
+    # 1. Server-budgeted free-credit turn (budget_usd=None on request, gate returns Decimal hold).
+    monkeypatch.setattr(author_router, "_free_grant_author_gate", lambda *_a, **_k: Decimal("0.50"))
+    first = author_router.author(
+        req, tenant=tenant, idempotency_key="free-grant-key",
+        authority_session_id="sess-free", authority_turn_id=TURN,
+        author_async="1", author_poll_change_set=None,
+    )
+    assert isinstance(first, JSONResponse) and first.status_code == 202
+    first_body = json.loads(first.body)
+    assert first_body["contract"] == "leaf.customization-stage-job.v1"
+    assert first_body["status"] == "running"
+    assert first_body["live_turn_async"] is True
+
+    polling = author_router.author(
+        req, tenant=tenant, idempotency_key="free-grant-key",
+        authority_session_id="sess-free", authority_turn_id=TURN,
+        author_async="1", author_poll_change_set=first_body["change_set_id"],
+    )
+    assert isinstance(polling, JSONResponse) and polling.status_code == 202
+    assert json.loads(polling.body)["live_turn_async"] is True
+
+    gate.set()
+    scoped_key = author_router._subject_scoped_key("free-grant-key", tenant)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        entry = customization_service._LIVE_TURN_STAGES._entries.get((TENANT, scoped_key, "sess-free", TURN))
+        if entry is None or entry["done"]:
+            break
+        time.sleep(0.01)
+
+    settled = author_router.author(
+        req, tenant=tenant, idempotency_key="free-grant-key",
+        authority_session_id="sess-free", authority_turn_id=TURN,
+        author_async="1", author_poll_change_set=first_body["change_set_id"],
+    )
+    assert isinstance(settled, dict)
+    assert settled == {"receipt": {"change_set_id": first_body["change_set_id"]}, "author_cost_usd": 0.08}
+
+    # 2. Normal unbudgeted turn (no grant hold) with X-Author-Async: 1 uses enqueue_stage and omits live_turn_async.
+    monkeypatch.setattr(author_router, "_free_grant_author_gate", lambda *_a, **_k: None)
+    monkeypatch.setattr(author_router, "_unbudgeted_usage_author_refusal", lambda *_a, **_k: None)
+    unbudgeted = author_router.author(
+        req, tenant=tenant, idempotency_key="unbudgeted-key",
+        authority_session_id="sess-free", authority_turn_id=TURN,
+        author_async="1", author_poll_change_set=None,
+    )
+    assert isinstance(unbudgeted, JSONResponse) and unbudgeted.status_code == 202
+    unbudgeted_body = json.loads(unbudgeted.body)
+    assert unbudgeted_body["contract"] == "leaf.customization-stage-job.v1"
+    assert "live_turn_async" not in unbudgeted_body

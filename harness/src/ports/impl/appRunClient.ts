@@ -297,8 +297,12 @@ function waitMs(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /** The change set of a still-running live-turn stage job (a 202), else undefined. */
-function runningStageJob(reply: { status: number; body: Record<string, unknown> }): string | undefined {
+function runningStageJob(
+  reply: { status: number; body: Record<string, unknown> },
+  requireLiveTurnFlag = false,
+): string | undefined {
   const { body } = reply;
+  if (requireLiveTurnFlag && body.live_turn_async !== true) return undefined;
   return reply.status === 202 && body.contract === "leaf.customization-stage-job.v1"
     && typeof body.change_set_id === "string" && CanonicalChangeSetId.safeParse(body.change_set_id).success
     ? body.change_set_id : undefined;
@@ -1002,8 +1006,10 @@ export class HttpAppRunClient implements AppRunClient {
         ? { "x-authority-turn-id": authority.turnId }
         : {}),
     };
-    // Only a budgeted live-turn build used to run synchronously inside the request.
-    if (body.budget_usd === undefined || !authority?.sessionId || !authority?.turnId) {
+    // Every live-turn call opts into X-Author-Async: 1 so server-budgeted turns
+    // (such as Studio Lite free credit) also answer 202 and poll instead of hitting
+    // the edge proxy timeout. Unbudgeted queued 202s omit live_turn_async and return at once.
+    if (!authority?.sessionId || !authority?.turnId) {
       return this.request(tenantId, "POST", "/api/author", body, headers);
     }
     return this.liveTurnAuthor(tenantId, body, { ...headers, "x-author-async": "1" }, signal);
@@ -1020,6 +1026,7 @@ export class HttpAppRunClient implements AppRunClient {
     tenantId: string, body: Record<string, unknown>, headers: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    const requireLiveTurnFlag = body.budget_usd === undefined;
     const deadline = Date.now() + authorPollBudgetMs();
     const send = async (extra: Record<string, string>) => {
       if (signal?.aborted) throw authorWaitAborted();
@@ -1042,14 +1049,14 @@ export class HttpAppRunClient implements AppRunClient {
     let changeSetId: string | undefined;
     try {
       const first = await send({});
-      changeSetId = runningStageJob(first);
+      changeSetId = runningStageJob(first, requireLiveTurnFlag);
       if (changeSetId === undefined) return first.body;
     } catch (error) {
       if (!(error instanceof AppRunClientError) || error.status !== 409) throw error;
       if (error.retryNow === true) {
         // An abandoned attempt was just released: this one is admitted at once.
         const retried = await send({});
-        changeSetId = runningStageJob(retried);
+        changeSetId = runningStageJob(retried, requireLiveTurnFlag);
         if (changeSetId === undefined) return retried.body;
       } else if (error.pollChangeSetId !== undefined && AUTHOR_STAGE_RUNNING_CODES.has(error.errorCode ?? "")) {
         // This turn's attempt is still running: wait on it instead of failing.
@@ -1075,6 +1082,8 @@ export class HttpAppRunClient implements AppRunClient {
         }
         continue;
       }
+      // Once polling a confirmed live-turn job, any 202 job status keeps waiting
+      // (including across a rolling deploy before every replica emits live_turn_async).
       const next = runningStageJob(reply);
       if (next === undefined) return reply.body;
       changeSetId = next;

@@ -960,9 +960,9 @@ describe("live-turn author back-edge never outlives the edge proxy (2026-12-16 5
   const TENANT_ID = "1b60bef6-0000-4000-8000-000000000001";
   const CHANGE = "a8bd2e57-0000-4000-8000-000000000002";
   const AUTHORITY = { sessionId: "sess-live", turnId: "turn-live" };
-  const job = (status: "running" | "queued") => Response.json({
+  const job = (status: "running" | "queued", extra: Record<string, unknown> = {}) => Response.json({
     contract: "leaf.customization-stage-job.v1", change_set_id: CHANGE, status,
-    poll_url: `/api/author/stages/${CHANGE}`,
+    poll_url: `/api/author/stages/${CHANGE}`, ...extra,
   }, { status: 202 });
 
   async function client(replies: Array<() => Response>) {
@@ -1030,7 +1030,28 @@ describe("live-turn author back-edge never outlives the edge proxy (2026-12-16 5
     await expect(unbudgeted.app.authorTool(TENANT_ID, "a box tool", "build", "author:k", AUTHORITY))
       .resolves.toMatchObject({ status: "queued" });
     expect(unbudgeted.sent).toHaveLength(1);
-    expect(unbudgeted.sent[0]["x-author-async"]).toBeUndefined();
+    expect(unbudgeted.sent[0]["x-author-async"]).toBe("1");
+
+    const noAuthority = await client([() => job("queued")]);
+    await expect(noAuthority.app.authorTool(TENANT_ID, "a box tool", "build", "author:k"))
+      .resolves.toMatchObject({ status: "queued" });
+    expect(noAuthority.sent).toHaveLength(1);
+    expect(noAuthority.sent[0]["x-author-async"]).toBeUndefined();
+  });
+
+  it("polls server-budgeted (free-credit) live-turn builds with budgetUsd omitted when 202 carries live_turn_async", async () => {
+    vi.useFakeTimers();
+    const { app, sent } = await client([
+      () => job("running", { live_turn_async: true }),
+      () => new Response("<html>524</html>", { status: 524, headers: { "content-type": "text/html" } }),
+      () => job("running", { live_turn_async: true }),
+      () => Response.json({ receipt: { change_set_id: CHANGE }, author_cost_usd: 0.09 }),
+    ]);
+    const done = app.authorTool(TENANT_ID, "a box tool", "build", "author:free", AUTHORITY);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(done).resolves.toEqual({ receipt: { change_set_id: CHANGE }, author_cost_usd: 0.09 });
+    expect(sent.map(h => h["x-author-async"])).toEqual(["1", "1", "1", "1"]);
+    expect(sent.map(h => h["x-author-poll-change-set"])).toEqual([undefined, CHANGE, CHANGE, CHANGE]);
   });
 
   it("routes project-bound drawing_state(what=inspect) through /internal/integrations/project-drawing-inspect", async () => {

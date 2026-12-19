@@ -2117,7 +2117,7 @@ class CustomizationService:
             raise
         _LOG.info("customization_stage_started: tenant=%s change_set=%s live_turn_async=1",
                   tenant_id, change.change_set_id)
-        return self.stage_status_change(change)
+        return {**self.stage_status_change(change), "live_turn_async": True}
 
     def _live_turn_outcome(self, tenant_id: str, held: Mapping[str, Any]) -> dict[str, Any]:
         """A registered live-turn job: its status while running, else its exact outcome once."""
@@ -2127,7 +2127,7 @@ class CustomizationService:
                     tenant_id=tenant_id, change_set_id=held["change_set_id"])
             except (sqlite3.DatabaseError, PostgresError, OSError, RuntimeError) as exc:
                 raise CustomizationServiceError("record_fields_read_failed", 503) from exc
-            return self.stage_status_change(change)
+            return {**self.stage_status_change(change), "live_turn_async": True}
         if held["error"] is not None:
             raise held["error"]
         return held["result"]
@@ -2154,7 +2154,7 @@ class CustomizationService:
         if change.authority_turn_id != authority_turn_id:
             raise CustomizationServiceError("stage_not_available", 404)
         if change.state is ChangeState.STAGING:
-            return self.stage_status_change(change)
+            return {**self.stage_status_change(change), "live_turn_async": True}
         if change.state is ChangeState.STAGED:
             return self._receipt(change, changed=self._verify_bound_stage_policy(change))
         if change.state is ChangeState.FAILED:

@@ -10,7 +10,7 @@ import { archicadGuide, preserveSelectionRequest, selectionProposal } from "../s
 import { prepareBoundBranchPackage, submitBranchToolProposal } from "../src/vendor/mushy-author/agent/tools/submitBranchToolProposal.js";
 import { checkGridInputs } from "../src/agent/gridInputs.js";
 import { catalog, gatewayOptions, hasRequestGatewayKey, invalidate, resolveGateway, UNAVAILABLE_GATEWAY_KEY, withGatewayKey } from "../src/ports/impl/gatewayProvider.js";
-import { directStep, type Direct } from "../src/ports/impl/chatCompletionsTransport.js";
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, directStep, type Direct } from "../src/ports/impl/chatCompletionsTransport.js";
 import { ceiling, ProviderSpend } from "../src/ports/impl/providerSpend.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { markAuthorBudgetExhausted, withAuthorCost } from "../src/ports/impl/agentSdkRunner.js";
-import { createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
+import { BRANCH_AUTHOR_STEP_TIMEOUT_MS, createBranchRoute } from "../src/ports/impl/openaiBranchRunner.js";
 import { execFileSync } from "node:child_process";
 import { AuthorLoop, GATEWAY_TARGET_UNSUPPORTED } from "../src/vendor/mushy-author/agent/authorLoop.js";
 import * as compilePort from "../src/vendor/mushy-author/agent/tools/branchCompileCheck.js";
@@ -2148,6 +2148,146 @@ describe("free grant: unbilled upstream errors and per-turn gateway keys", () =>
     await expect(check(chunk({}))).resolves.toBeTruthy();
     request.mockResolvedValueOnce(sse([...body, { ...chunk({}), usage }, { ...chunk({}), usage }]));
     await expect(step(ledger())).rejects.toMatchObject({ code: "provider_response_incomplete" });
+  });
+
+  it("resets the SSE idle-chunk watchdog on every chunk and aborts a genuinely stalled stream", async () => {
+    expect(DEFAULT_STREAM_IDLE_TIMEOUT_MS).toBe(90_000);
+    expect(BRANCH_AUTHOR_STEP_TIMEOUT_MS).toBe(300_000);
+    vi.useFakeTimers();
+    const request = vi.spyOn(globalThis, "fetch");
+    const encoder = new TextEncoder();
+    const sseLine = (payload: unknown) => encoder.encode("data: " + JSON.stringify(payload) + "\n\n");
+    try {
+      // 1. Active stream exceeding 120s total (3 chunks spaced 50s apart = 150s) completes under 90s idle watchdog.
+      const activeStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          setTimeout(() => controller.enqueue(sseLine({ choices: [{ delta: { content: "part1 " }, finish_reason: null }] })), 50_000);
+          setTimeout(() => controller.enqueue(sseLine({ choices: [{ delta: { content: "part2" }, finish_reason: "stop" }] })), 100_000);
+          setTimeout(() => {
+            controller.enqueue(sseLine({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, cost: 0.0002 } }));
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          }, 150_000);
+        },
+      });
+      request.mockResolvedValueOnce(new Response(activeStream, { headers: { "content-type": "text/event-stream" } }));
+      const activeSpend = ledger();
+      const activePromise = directStep(
+        { gateway, apiKey: "test", spend: activeSpend }, "system", [{ role: "user", content: "hi" }], [],
+        new AbortController().signal, () => {}, undefined, DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      );
+      await vi.advanceTimersByTimeAsync(150_000);
+      const activeResult = await activePromise;
+      expect(activeResult.output).toEqual([{ type: "message", content: [{ type: "output_text", text: "part1 part2" }] }]);
+      expect(activeSpend.summary()).toMatchObject({ usage_incomplete: false, total_cost_usd: 0.0002 });
+
+      // 2. Genuinely stalled stream aborts cleanly after idle timeout and fails closed on spend.
+      let cancelled = false;
+      const stalledStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(sseLine({ choices: [{ delta: { content: "start" }, finish_reason: null }] }));
+          // Never emits another chunk or closes.
+        },
+        cancel() { cancelled = true; },
+      });
+      request.mockResolvedValueOnce(new Response(stalledStream, { headers: { "content-type": "text/event-stream" } }));
+      const stalledSpend = ledger();
+      const stalledPromise = directStep(
+        { gateway, apiKey: "test", spend: stalledSpend }, "system", [{ role: "user", content: "hi" }], [],
+        new AbortController().signal, () => {}, undefined, DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+      ).catch(error => error);
+      await vi.advanceTimersByTimeAsync(89_999);
+      expect(cancelled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const stalledError = await stalledPromise;
+      expect(cancelled).toBe(true);
+      expect(stalledError).toMatchObject({ code: "provider_temporarily_unavailable", status: 503 });
+      expect(stalledSpend.summary()).toMatchObject({ usage_incomplete: true, total_cost_usd: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets a streaming branch-author step complete beyond the idle watchdog while aborting a stalled branch step", async () => {
+    writeFileSync(join(dir, "acme.provider.json"), JSON.stringify({ provider: "gateway", preset: "openrouter", model,
+      updated_at: new Date().toISOString() }));
+    const staging: NodeJS.ProcessEnv = {
+      LEAF_STANDARD_SERVICES_ENV: "staging", LEAF_STUDIO_GATEWAY: "1", LEAF_STUDIO_GATEWAY_AUTHOR: "1",
+      LEAF_STUDIO_PROVIDER_MAX_USD: "1", STUDIO_GATEWAY_OPENROUTER_KEY_61636D65: SECRET,
+    };
+    const encoder = new TextEncoder();
+    const sseLine = (payload: unknown) => encoder.encode("data: " + JSON.stringify(payload) + "\n\n");
+    const proposalArgs = JSON.stringify({
+      name: "box-tool", version: "1.0.0", description: "Draw a box",
+      params: { type: "object", properties: {} }, returns: { type: "object" },
+      capabilities: ["drawing.read"], hosts: { min_release: 2025, min_host_api: 1 },
+      timeout_ms: 5000, idempotent: true, main_csx: "return new { ok = true };", lib: {},
+    });
+    const makeInput = () => {
+      const submit = vi.fn<BranchAuthorInput["submitBranchToolProposal"]>().mockResolvedValue({
+        manifest: {
+          name: "box-tool", version: "1.0.0", description: "Draw a box", entry: "main.csx",
+          params: { type: "object", properties: {} }, returns: { type: "object" },
+          capabilities: ["drawing.read"], hosts: { min_release: 2025, min_host_api: 1 },
+          timeout_ms: 5000, idempotent: true, review: { status: "unreviewed" },
+          provenance: { author: "agent", session: "test", created: "2026-12-19T00:00:00Z", modified: "2026-12-19T00:00:00Z" },
+        },
+        files: ["tool.json", "main.csx"],
+        package_path: "branch/box-tool",
+        package_digest: "sha256:abc",
+        contents: { "tool.json": "{}", "main.csx": "return new { ok = true };" },
+      });
+      const input: BranchAuthorInput = {
+        description: "draw a box", systemPrompt: "shared", repoDir: dir,
+        grant: { kind: "api_key", apiKey: "unused" },
+        fsTenantRepo: { root: dir, readFile: () => "repo", exists: () => true, listDir: () => [] },
+        submitBranchToolProposal: submit,
+      };
+      return { input, submit };
+    };
+
+    // Active stream lasting 150ms (> 90ms idle watchdog, < 1000ms step ceiling) succeeds cleanly.
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [modelsRow] });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const half = Math.floor(proposalArgs.length / 2);
+          setTimeout(() => controller.enqueue(sseLine({
+            choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call-1", function: { name: "submitBranchToolProposal", arguments: proposalArgs.slice(0, half) } }] }, finish_reason: null }],
+          })), 50);
+          setTimeout(() => controller.enqueue(sseLine({
+            choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: proposalArgs.slice(half) } }] }, finish_reason: "tool_calls" }],
+          })), 100);
+          setTimeout(() => {
+            controller.enqueue(sseLine({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 40, cost: 0.0003 } }));
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          }, 150);
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    });
+    const activeRoute = await createBranchRoute(dir, staging, { stepTimeoutMs: 1_000, streamIdleTimeoutMs: 90 })("acme");
+    const active = makeInput();
+    const out = await activeRoute!.runner(active.input);
+    expect(active.submit).toHaveBeenCalledTimes(1);
+    expect(out.telemetry?.total_cost_usd).toBe(0.0003);
+
+    // Stalled stream aborts at the idle watchdog (~60ms) rather than waiting for the step ceiling.
+    request.mockImplementation(async (url) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [modelsRow] });
+      const stalled = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(sseLine({ choices: [{ index: 0, delta: { content: "thinking" }, finish_reason: null }] }));
+        },
+      });
+      return new Response(stalled, { headers: { "content-type": "text/event-stream" } });
+    });
+    const stalledRoute = await createBranchRoute(dir, staging, { stepTimeoutMs: 5_000, streamIdleTimeoutMs: 60 })("acme");
+    const started = Date.now();
+    const err = await stalledRoute!.runner(makeInput().input).catch(e => e);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(err).toMatchObject({ code: "provider_temporarily_unavailable", status: 503 });
   });
 });
 

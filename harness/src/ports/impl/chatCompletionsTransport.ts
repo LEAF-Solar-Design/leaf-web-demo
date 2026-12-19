@@ -37,8 +37,11 @@ function messages(system: unknown, input: Item[]) {
   return result;
 }
 
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+
 async function decode(response: Response, text: (fragment: string) => void,
-    failedUsage: (usage: Step["usage"]) => void): Promise<Step> {
+    failedUsage: (usage: Step["usage"]) => void, signal: AbortSignal,
+    idleTimeoutMs: number = DEFAULT_STREAM_IDLE_TIMEOUT_MS): Promise<Step> {
   const calls = new Map<number, Call>();
   let content = "", finish = "", usage: Chunk["usage"], done = false, repeated = false;
   const invalid = () => new ProviderError("provider_response_incomplete");
@@ -79,13 +82,45 @@ async function decode(response: Response, text: (fragment: string) => void,
     input_tokens_details: usage.prompt_tokens_details, cost: usage.cost, cost_details: usage.cost_details };
   try {
     if (response.headers.get("content-type")?.includes("text/event-stream")) {
-      const reader = response.body!.getReader();
+      if (!response.body) throw invalid();
+      const reader = response.body.getReader();
       const decoder = new TextDecoder();
+      const effectiveIdleMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0
+        ? idleTimeoutMs : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
       let buffer = "", size = 0;
+      let deadlineAt = Date.now() + effectiveIdleMs;
+      const readChunk = async () => {
+        signal.throwIfAborted();
+        const remaining = Math.max(0, deadlineAt - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        let onAbort: (() => void) | undefined;
+        const raced = new Promise<never>((_resolve, reject) => {
+          onAbort = () => {
+            void reader.cancel().catch(() => {});
+            reject(signal.reason ?? new Error("aborted"));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          timer = setTimeout(() => {
+            timedOut = true;
+            void reader.cancel().catch(() => {});
+            reject(new ProviderError("provider_temporarily_unavailable", 503));
+          }, remaining);
+        });
+        try {
+          const part = await Promise.race([reader.read(), raced]);
+          if (timedOut) throw new ProviderError("provider_temporarily_unavailable", 503);
+          return part;
+        } finally {
+          clearTimeout(timer);
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      };
       try {
         while (!done) {
-          const part = await reader.read();
+          const part = await readChunk();
           if (part.done || (size += part.value.length) > 32 * 1024 * 1024) throw invalid();
+          if (part.value.length > 0) deadlineAt = Date.now() + effectiveIdleMs;
           buffer += decoder.decode(part.value, { stream: true });
           const lines = buffer.split(/\r?\n/);
           buffer = lines.pop()!;
@@ -143,7 +178,8 @@ function captureGatewayRequest(model: string, serialized: string) {
 export type Direct = { failure?: ProviderError; spend: ProviderSpend; gateway?: Gateway; apiKey: string };
 export async function directStep({ spend, gateway, apiKey }: Direct, instructions: unknown,
     input: Item[], tools: Item[], signal: AbortSignal, onText: (text: string) => void,
-    observe?: (row: ReturnType<ProviderSpend["summary"]>) => void): Promise<Step> {
+    observe?: (row: ReturnType<ProviderSpend["summary"]>) => void,
+    idleTimeoutMs: number = DEFAULT_STREAM_IDLE_TIMEOUT_MS): Promise<Step> {
   signal.throwIfAborted();
   const model = spend.identity.model;
   if (gateway && onlineModel(model)) throw new ProviderError("provider_cost_unknown");
@@ -182,7 +218,7 @@ export async function directStep({ spend, gateway, apiKey }: Direct, instruction
         observe?.(row);
       }
     };
-    const step = gateway ? await decode(response, onText, recordFailure)
+    const step = gateway ? await decode(response, onText, recordFailure, signal, idleTimeoutMs)
       : !response.headers.get("content-type")?.includes("application/json")
         ? await readResponseStream(response.body!, onText, (code, usage) => {
             recordFailure(usage);
